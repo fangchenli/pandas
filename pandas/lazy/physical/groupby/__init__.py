@@ -20,5 +20,6 @@ Over batches, within a memory budget (lazy_dev/docs/LARGER_THAN_MEMORY.md):
   - ``sorted_run`` -- the input comes in the order of its first key;
   - ``dense`` -- a place for each value of a whole-number key;
   - ``table`` -- one table of all groups.
+- ``numbered`` -- text keys as whole numbers, for any of these ways.
 - ``over_sort`` -- a group-by right above a sort that is not done.
 """

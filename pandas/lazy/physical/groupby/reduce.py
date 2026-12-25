@@ -851,21 +851,40 @@ def _groups_dense(n_groups: int, n: int, nt: int) -> bool:
     return n_groups * 2 * nt >= n
 
 
+def _count_or_sum(g: np.ndarray, w: np.ndarray | None, n_groups: int) -> np.ndarray:
+    """``np.bincount`` on one thread; floats with a kernel that does not hold
+    the GIL, so that threads run side by side."""
+    if (
+        w is None
+        or w.dtype != np.float64
+        or g.dtype != np.int64
+        or not (w.flags.c_contiguous and g.flags.c_contiguous)
+    ):
+        return np.bincount(g, weights=w, minlength=n_groups)
+    from pandas._libs.lazy_groupby import grouped_float_sum
+
+    out = np.zeros(n_groups, dtype=np.float64)
+    grouped_float_sum(g, w, 0, len(g), out)
+    return out
+
+
 def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
     """np.bincount over row chunks in the groupby pool for large inputs
-    (bincount releases the GIL; ~2x at 6M rows)."""
+    (~2x at 6M rows)."""
     n = len(g)
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS:
-        return np.bincount(g, weights=weights, minlength=n_groups)
     nt = thread_count()
-    if _groups_dense(n_groups, n, nt):
-        return np.bincount(g, weights=weights, minlength=n_groups)
+    if (
+        n < gates.PARALLEL_GROUPBY_MIN_ROWS
+        or on_engine_thread()
+        or _groups_dense(n_groups, n, nt)
+    ):
+        return _count_or_sum(g, weights, n_groups)
     step = (n + nt - 1) // nt
 
     def part(i: int) -> np.ndarray:
         lo, hi = i * step, min(n, (i + 1) * step)
         w = None if weights is None else weights[lo:hi]
-        return np.bincount(g[lo:hi], weights=w, minlength=n_groups)
+        return _count_or_sum(g[lo:hi], w, n_groups)
 
     return _summed(groupby_pool().map(part, range(nt)))
 
@@ -970,7 +989,11 @@ def _first_positions(idx: np.ndarray, nbins: int) -> np.ndarray:
     groupby pool, each chunk into its own array, then keep the earliest."""
     n = len(idx)
     nt = thread_count()
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or _groups_dense(nbins, n, nt):
+    if (
+        n < gates.PARALLEL_GROUPBY_MIN_ROWS
+        or on_engine_thread()
+        or _groups_dense(nbins, n, nt)
+    ):
         first = np.empty(nbins, dtype=np.int64)
         first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
         return first
@@ -1036,7 +1059,7 @@ def _int_counts_many(
 
     n = max(len(g) for g, _ in jobs)
     nt = thread_count()
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
+    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
         return [run(g, w, 0, len(g)) for g, w in jobs]
     if _groups_dense(n_groups, n, nt):
         return list(
@@ -1064,16 +1087,17 @@ def _bincount_many(
         return []
     if all(_counts_in_int64(g, w) for g, w in jobs):
         return _int_counts_many(jobs, n_groups)
-    if max(len(g) for g, _ in jobs) < gates.PARALLEL_GROUPBY_MIN_ROWS:
-        return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
+    n = max(len(g) for g, _ in jobs)
+    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or on_engine_thread():
+        return [_count_or_sum(g, w, n_groups) for g, w in jobs]
     nt = thread_count()
-    if _groups_dense(n_groups, max(len(g) for g, _ in jobs), nt):
+    if _groups_dense(n_groups, n, nt):
         # as many groups as a chunk has rows: per-chunk counts would each be
         # group-sized, and adding them up costs more than the counting; the
         # jobs run side by side instead, each over all its rows
         return list(
             groupby_pool().map(
-                lambda job: np.bincount(job[0], weights=job[1], minlength=n_groups),
+                lambda job: _count_or_sum(job[0], job[1], n_groups),
                 jobs,
             )
         )
@@ -1083,9 +1107,7 @@ def _bincount_many(
         g, w = jobs[j]
         step = (len(g) + nt - 1) // nt
         lo, hi = i * step, min(len(g), (i + 1) * step)
-        return np.bincount(
-            g[lo:hi], weights=None if w is None else w[lo:hi], minlength=n_groups
-        )
+        return _count_or_sum(g[lo:hi], None if w is None else w[lo:hi], n_groups)
 
     tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
     parts = list(groupby_pool().map(part, tasks))

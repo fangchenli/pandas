@@ -955,7 +955,7 @@ groups that can match the predicate, go through the query's filters and computed
 columns, and tell how many rows will reach the group-by, whether the keys pack and
 whether text keys have few values. This takes 20 to 50 ms, or 6 to 30 where one row
 group is enough to say no. Reading whole is still faster for fewer rows (6M: 0.8 s
-against 1.1), for one whole-number key, and for text keys of many values.
+against 1.1) and for one whole-number key. Text keys are next.
 
 SF-10 `lineitem` (60M rows), default budget:
 
@@ -971,6 +971,52 @@ SF-10 `lineitem` (60M rows), default budget:
 A group-by that takes batches for speed keeps the order of its groups when a sort
 above would check for ties: counts nearly always tie, and the query then ran again
 in order (the 10 largest counts would take 5.8 s).
+
+### Group-bys by text
+
+Text keys had no number either, so with many values they were read whole, or their
+rows were split by key. Now (`groupby/numbered.py`, December 24, 2026) each text gets
+one from `TextIds`, as in "Distinct rows that repeat", on the threads that take the
+batches:
+
+- **The groups are made by the numbers**, in any of the ways there are for whole
+  numbers: one text key has its place without a table, more keys go to the table of
+  groups or are split. The texts are put back at the end, for a top 10 those of its
+  rows only.
+- **Read as codes** where the file stores a dictionary: a value is numbered once per
+  batch, however many rows have it.
+- **With few groups** the thread that numbers a batch makes its partial table too.
+- **When the texts have used up their share of the budget** (0.6 of the group-by's),
+  no new text gets a number. A row with one is grouped with the others of its batch
+  by the codes, and goes on with its texts, split by key as before. A text has its
+  number in all batches or in none, so no group is in both.
+- **When it is used**: in every group-by that takes batches, unless an aggregate
+  other than count reads the key or over 90% of the first rows have a text of
+  their own. With memory for the whole input, batches are taken from 8M rows on by
+  text alone, else from 16M; at 5M rows reading whole is a little faster.
+
+Seconds and peak memory in GB, before, now and in Polars 2.2; 20M rows of ClickBench
+`hits`, then SF-10 TPC-H. The runs at 500 MB write to a file.
+
+| | default budget | 500 MB |
+| --- | --- | --- |
+| search phrases | 1.1 / 1.9, 0.85 / 0.9, 0.36 / 0.6 | 1.55 / 1.4, 1.45 / 1.0, 0.6 / 0.6 |
+| URLs | 2.4 / 5.0, 2.5 / 2.9, 1.5 / 2.7 | 5.1 / 3.1, 4.7 / 1.8, 6.9 / 1.2 |
+| titles | 2.7 / 5.9, 2.3 / 2.4, 1.5 / 2.7 | 6.0 / 3.9, 4.7 / 1.9, 8.7 / 1.2 |
+| user and search phrase | 1.45 / 2.2, 1.45 / 2.2, 0.75 / 1.1 | 1.95 / 1.5, 1.95 / 1.5, 1.35 / 0.8 |
+| clerks (15M orders) | 1.05, 0.4, 0.24 | 1.1, 0.5, 0.4 |
+| ship mode and part (60M rows) | 8.7 / 6.1, 3.7 / 2.3, 5.0 / 3.9 | 12.1, 7.1, 17.4 |
+| ship mode (60M rows) | 1.8, 0.8 | |
+
+A number and a text as keys take from 0.85 to 1.15 of the time of reading whole, with
+half to all of its memory. ClickBench q35, by a constant and the URL, is slower: 2.4 s
+against 1.9, with 2.5 GB against 5.1. Behind Polars most: a 64-bit number and a text
+of many values, which do not fit one key together.
+
+Partial tables made side by side waited for each other: their sums went to one
+pool, and `np.bincount` holds the GIL for part of the time. They stay on their thread
+now, and floats are added by `lazy_groupby.grouped_float_sum` (TPC-H q1 at SF-10: 2.5
+to 2.3 s).
 
 ### Sorts in the middle of a plan
 
@@ -1299,6 +1345,8 @@ cuts of a run and the file of the parts.
 
 `pandas/tests/lazy/test_groupby_table.py` checks the table of groups, its kernels,
 and group-bys whose groups do not all fit it.
+`pandas/tests/lazy/test_groupby_numbered.py` does so for text keys, stored as codes
+and plain, with budgets that all, some or hardly any of the texts fit.
 
 `pandas/tests/lazy/test_seen_keys.py` checks the table of the keys seen, its
 kernels and the distincts that use it.

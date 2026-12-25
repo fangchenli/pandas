@@ -262,6 +262,11 @@ def _carried_codes(
     if isinstance(node, PhysicalDistinct) and not node.sorted_by:
         # (it numbers the values of a dictionary, and not each row's)
         return scan.codable(carried_columns(names, pipeline.operators, ()), None)
+    if isinstance(node, PhysicalHashAggregate) and not node.sorted_by:
+        keys, specs = node._keys_and_specs()
+        read = {col for _, col, func in specs if func != "count"}
+        carried = carried_columns(names, pipeline.operators, ())
+        return scan.codable(carried & (set(keys) - read), None)
     if not isinstance(node, PhysicalSort) or ctx.memory_budget is None:
         return {}
     carried = carried_columns(names, pipeline.operators, node.by)
@@ -313,7 +318,8 @@ def _many_rows(
 
     A group-by needs keys and aggregates that the table takes (groupby/table.py).
     One whole-number key is faster read whole, where its values serve as places,
-    and text sooner in batches, as the codes that the file stores.
+    and text sooner in batches, as the codes that the file stores, unless nearly
+    every row has its own.
     """
     if (
         _one_key(node)
@@ -336,25 +342,38 @@ def _many_rows(
 
 
 def _one_key(node: PhysicalHashAggregate | PhysicalDistinct) -> bool:
-    """Whether ``node`` has one key, for a distinct one of whole numbers."""
-    if isinstance(node, PhysicalHashAggregate):
-        return len(node.group_by) < 2
+    """Whether ``node`` has one key, and that is no text, for a distinct a whole
+    number."""
     names = _compared(node)
+    if len(names) > 1 or any(_are_text(node)):
+        return False
+    if isinstance(node, PhysicalHashAggregate):
+        return True
     dtype = node.output_schema.fields[names[0]].numpy_dtype
-    return len(names) == 1 and dtype is not None and dtype.kind in "iu"
+    return dtype is not None and dtype.kind in "iu"
+
+
+def _are_text(node: PhysicalHashAggregate | PhysicalDistinct) -> list[bool]:
+    """Which of the keys are text."""
+    fields = node.output_schema.fields
+    return [
+        name in fields and is_text_type(fields[name].arrow_type)
+        for name in _compared(node)
+    ]
 
 
 def _least_rows(node: PhysicalHashAggregate | PhysicalDistinct) -> int:
     """From how many rows on batches are faster."""
-    if isinstance(node, PhysicalDistinct) and all(
-        is_text_type(node.output_schema.fields[name].arrow_type)
-        for name in _compared(node)
-    ):
+    if not all(_are_text(node)):
+        return _TABLE_MIN_ROWS
+    if isinstance(node, PhysicalDistinct):
         return _DISTINCT_MIN_ROWS
-    return _TABLE_MIN_ROWS
+    return _TEXT_GROUPS_MIN_ROWS
 
 
-def _compared(node: PhysicalDistinct) -> list[str]:
+def _compared(node: PhysicalHashAggregate | PhysicalDistinct) -> list[str]:
+    if isinstance(node, PhysicalHashAggregate):
+        return [extract_output_name(e) for e in node.group_by]
     return list(node.subset or node.output_schema.names)
 
 
@@ -383,12 +402,17 @@ def _many_in_sample(
     if isinstance(node, PhysicalDistinct):
         coded = _carried_codes(pipeline, scan, ctx).keys()
         return fits_one_table(batch, _compared(node), coded)
-    return fits_table(node, batch, int(_FEW_GROUPS * kept))
+    return fits_table(node, batch)
 
 
 # (at 12M rows both ways took as long, at 24M batches 0.5 to 0.9 of the time)
 _TABLE_MIN_ROWS = 1 << 24
+# (at 5M rows a little slower than whole, at 20M 0.3 to 0.95 of the time)
+_TEXT_GROUPS_MIN_ROWS = 1 << 23
 _SAMPLED_ROW_GROUPS = 4
+
+# The rows of a batch whose text keys are to be numbered
+_NUMBERED_ROWS = 1 << 19
 
 
 def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
@@ -1305,12 +1329,12 @@ class PipelineExecutor:
             ops = pipeline.operators
             coded: dict[str, pa.DataType] = {}
             if streamed is not None and isinstance(node, PhysicalParquetScan):
-                node = dataclasses.replace(
-                    node,
-                    stream_rows=stream_rows(ctx.memory_budget, node.output_schema),
-                    coded=_carried_codes(pipeline, node, ctx),
-                )
-                coded = node.coded
+                coded = _carried_codes(pipeline, node, ctx)
+                rows = stream_rows(ctx.memory_budget, node.output_schema)
+                if coded and isinstance(streamed, PhysicalHashAggregate):
+                    # (its texts are numbered on other threads as they are read)
+                    rows = min(rows, _NUMBERED_ROWS)
+                node = dataclasses.replace(node, stream_rows=rows, coded=coded)
                 if (
                     not ctx.source_index_read
                     and ops

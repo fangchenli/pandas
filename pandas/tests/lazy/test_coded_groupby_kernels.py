@@ -103,6 +103,22 @@ def test_grouped_int_sum(dtype):
     tm.assert_numpy_array_equal(counts, np.bincount(codes, minlength=37))
 
 
+def test_grouped_float_sum():
+    rng = np.random.default_rng(4)
+    codes = rng.integers(0, 40, 10_000)
+    values = rng.normal(size=10_000) * 10.0 ** rng.integers(-9, 9, 10_000)
+    values[:3] = [np.nan, np.inf, -0.0]
+    out = np.zeros(41)
+    lg.grouped_float_sum(codes, values, 0, 10_000, out)
+    # (the same bits: added in the order of the rows)
+    expected = np.bincount(codes, weights=values, minlength=41)
+    tm.assert_numpy_array_equal(out, expected)
+    with pytest.raises(ValueError, match="outside"):
+        lg.grouped_float_sum(np.array([0, -1]), np.ones(2), 0, 2, out)
+    with pytest.raises(ValueError, match="fit"):
+        lg.grouped_float_sum(np.array([0, 1]), np.ones(2), 0, 3, out)
+
+
 def test_grouped_int_sum_refuses_bad_codes():
     out = np.zeros(2, dtype=np.int64)
     with pytest.raises(ValueError, match="outside"):

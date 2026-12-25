@@ -306,8 +306,8 @@ def test_same_groups(frame, path, tables, keys, budget, some):
     assert memory.used == 0
     if budget == 10**8:
         assert tables[:1] == ["start"]
-        # (rows with a missing key are left)
-        missing = frame[keys].isna().any(axis=None)
+        # (rows with a missing key are left, but for texts, which get numbers)
+        missing = frame[keys].drop(columns="t", errors="ignore").isna().any(axis=None)
         assert ("_add_others" in tables[1:]) == missing
         assert memory.spilled_bytes == 0
 
@@ -403,24 +403,17 @@ class TestFileThatFits:
                 ),
                 True,
             ),
-            # one key, an aggregate that no table holds, a text of many values
+            (lambda q: q.group_by("a", "t").agg(*AGGS), True),
+            # one key, an aggregate that no table holds
             (lambda q: q.group_by("a").agg(*AGGS), False),
             (lambda q: q.group_by("a", "b").agg(col("v").median().alias("m")), False),
-            (lambda q: q.group_by("a", "t").agg(*AGGS), False),
         ],
-        ids=["plain", "filter", "few_left", "computed", "one_key", "median", "text"],
+        ids=["plain", "filter", "few_left", "computed", "text", "one_key", "median"],
     )
     def test_when(self, frame, path, tables, query, taken):
         result = query(scan(path)).collect()
         tm.assert_frame_equal(result, query(frame.lazy()).collect(), rtol=1e-12)
         assert (tables[:1] == ["start"]) == taken
-
-    def test_text_of_few_values(self, frame, path, tables, monkeypatch):
-        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.002)
-        query = scan(path).group_by("a", "t").agg(*AGGS)
-        expected = frame.lazy().group_by("a", "t").agg(*AGGS).collect()
-        tm.assert_frame_equal(query.collect(), expected, rtol=1e-12)
-        assert tables[:1] == ["start"]
 
     @pytest.mark.parametrize("cut", [True, False])
     def test_ties(self, frame, path, tables, cut):

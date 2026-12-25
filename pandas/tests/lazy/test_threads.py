@@ -136,3 +136,11 @@ def test_pool_map_raises_in_order(failing):
         assert seen == list(range(failing))
     finally:
         threads._pools.pop("lazy-test-raise").shutdown()
+
+
+def test_pool_shut_down_by_its_own_thread():
+    # as when garbage of a failed query is collected there
+    pool = threads.LazyPool(max_workers=2)
+    assert pool.submit(pool.shutdown).result(timeout=20) is None
+    with pytest.raises(RuntimeError, match="after shutdown"):
+        pool.submit(int)

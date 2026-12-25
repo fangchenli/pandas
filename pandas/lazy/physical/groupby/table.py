@@ -31,6 +31,7 @@ from pandas._libs.lazy_rows import (
     rows_by_region,
 )
 
+from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.physical.groupby.dense import (
     is_float,
     is_whole,
@@ -324,7 +325,7 @@ class GroupTable:
             # (the pieces are put together in that order)
             names = [name for name, _, _ in self.specs]
             first = table[f"f{names.index(self.first_row)}"][at]
-            at = at[np.argsort(first)]
+            at = at[_argsort(np.ascontiguousarray(first))]
         out = unpacked(held[at], self.columns, self.like)
         for j, (name, _, _) in enumerate(self.specs):
             like = self.like[name]

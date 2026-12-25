@@ -25,7 +25,6 @@ from pandas._libs.lazy_rows import unseen_rows
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.physical.by_parts import INPUT_ROW
 from pandas.lazy.physical.distinct_two_passes import Memory
-from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import bounded_map
 from pandas.lazy.physical.seen_keys import (
@@ -36,7 +35,7 @@ from pandas.lazy.physical.seen_keys import (
     pack_plan,
     packed,
 )
-from pandas.lazy.physical.text_codes import texts_at
+from pandas.lazy.physical.text_codes import rows_at
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -281,18 +280,3 @@ class OneTable:
             made.cancel()
         self.pieces = []
         self.memory.give()
-
-
-def rows_at(
-    arrays: ArrayDict, rows: np.ndarray | None, coded: Mapping[str, pa.DataType]
-) -> ArrayDict:
-    """The ``rows`` of ``arrays`` (None: all), the ``coded`` columns as text."""
-    if rows is not None and len(rows) == n_rows(arrays):
-        rows = None
-    plain = {name: arr for name, arr in arrays.items() if name not in coded}
-    if rows is not None and plain:
-        plain = dict(take_all_columns(plain, rows, late=False))
-    return {
-        name: plain[name] if name in plain else texts_at(arr, rows, coded[name])
-        for name, arr in arrays.items()
-    }

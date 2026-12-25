@@ -482,7 +482,7 @@ cdef bint _has_room(Region* r, int64_t rows, int64_t size) noexcept nogil:
     cdef:
         int64_t room
         void* moved
-    while <uint64_t>(r.n + rows) * 3 > r.n_slots * 2:
+    while <uint64_t>(r.n + rows) * 3 > r.n_slots * 2 or r.n_slots == 0:
         if not _more_slots(r):
             return False
     if r.n + rows >= r.room:
@@ -506,9 +506,11 @@ cdef bint _has_room(Region* r, int64_t rows, int64_t size) noexcept nogil:
 
 cdef class TextIds:
     """The texts of a stream, each with a number (see the module): below 64
-    times the most texts that a region has. Any thread may ask for more."""
+    times the most texts that a region has. Any thread may ask for more. The
+    number of text ``i`` of region ``r`` is ``64 * i + r``."""
 
     cdef Region regions[REGIONS]
+    cdef long closed
 
     def __cinit__(self):
         # (all zero: Cython clears the struct)
@@ -542,7 +544,7 @@ cdef class TextIds:
     @cython.initializedcheck(False)
     def ids(self, TextColumn column, int64_t[::1] out):
         """The numbers of the texts of ``column`` into ``out``, -1 where one is
-        missing."""
+        missing, and -2 where it has none: see ``close``."""
         cdef:
             const Texts* rows = &column.texts
             Py_ssize_t n = column.n, i, first[REGIONS + 1]
@@ -598,6 +600,7 @@ cdef class TextIds:
                         order + begin,
                         first[r] - begin,
                         r,
+                        self.closed != 0,
                         &out[0],
                     )
                     lazy_unlock(&self.regions[r].lock)
@@ -613,6 +616,50 @@ cdef class TextIds:
         if not enough:
             raise MemoryError
 
+    def close(self):
+        """Number no more texts than there are. A text either has its number for
+        all that ask or for none: threads see this once they hold a region."""
+        self.closed = 1
+
+    def sizes(self):
+        """How many texts, and bytes of them, each region has."""
+        cdef:
+            int i
+            int64_t[:, ::1] out = np.zeros((REGIONS, 2), dtype=np.int64)
+        for i in range(REGIONS):
+            if self.regions[i].n:
+                out[i, 0] = self.regions[i].n
+                out[i, 1] = self.regions[i].ends[self.regions[i].n]
+        return np.asarray(out)
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def move_out(self, int r, int64_t[::1] ends, uint8_t[::1] data, int64_t begin):
+        """Move the texts of region ``r`` to ``data``, which begins at byte
+        ``begin`` of them all, and where each ends there to ``ends``. Nothing may
+        be asked for any more."""
+        cdef:
+            Region* region = &self.regions[r]
+            int64_t i, size
+        if not 0 <= r < REGIONS:
+            raise IndexError(r)
+        size = region.ends[region.n] if region.n else 0
+        if ends.shape[0] != region.n or data.shape[0] != size:
+            raise ValueError("no room for the texts")
+        with nogil:
+            for i in range(region.n):
+                ends[i] = begin + region.ends[i + 1]
+            if size:
+                memcpy(&data[0], region.data, size)
+            free(region.slots)
+            free(region.ends)
+            free(region.data)
+            region.slots = NULL
+            region.ends = NULL
+            region.data = NULL
+            region.n = region.room = region.data_room = 0
+            region.n_slots = 0
+
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
@@ -623,10 +670,11 @@ cdef bint _number(
     const Py_ssize_t* order,
     Py_ssize_t n,
     int number,
+    bint closed,
     int64_t* out,
 ) noexcept nogil:
     """The numbers of the rows ``order``, all of one region; False when the
-    memory ran out."""
+    memory ran out. If ``closed`` a new text gets none."""
     cdef:
         Py_ssize_t start, stop = 0, k, row
         uint64_t at[BLOCK]
@@ -636,7 +684,7 @@ cdef bint _number(
     while stop < n:
         start = stop
         stop = min(start + BLOCK, n)
-        if not _has_room(region, stop - start, 0):
+        if not _has_room(region, 0 if closed else stop - start, 0):
             return False
         n_slots = region.n_slots
         for k in range(start, stop):
@@ -662,6 +710,8 @@ cdef bint _number(
             while True:
                 seen = region.slots[slot]
                 if seen == 0:
+                    if closed:
+                        break
                     if not _has_room(region, 0, size):
                         return False
                     entry = region.n
@@ -682,5 +732,7 @@ cdef bint _number(
                 slot += 1
                 if slot == n_slots:
                     slot = 0
-            out[row] = (entry << REGION_BITS) | number
+            out[row] = -2 if seen == 0 and closed else (
+                (entry << REGION_BITS) | number
+            )
     return True

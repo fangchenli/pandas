@@ -129,11 +129,11 @@ def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
     return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
-def _text_numbers(
+def text_numbers(
     arr: pa.Array | pa.ChunkedArray, ids: TextIds
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """The number in ``ids`` of each value of ``arr``, -1 for a missing one, and
-    which are missing."""
+    """The number in ``ids`` of each value of ``arr``, below 0 for a missing one
+    (``TextIds.ids``), and which are missing."""
     out = np.empty(len(arr), dtype=np.int64)
     at = 0
     for chunk in _chunks(arr):
@@ -380,14 +380,6 @@ def _numbers_fit(
         plains[i] = None
 
 
-def few_texts(columns: list[PackedColumn] | None, most: int) -> bool:
-    """Whether there is such a plan, by ``pack_plan`` of a sample, and in it no
-    text of more than ``most`` values: more may come than a table takes."""
-    return columns is not None and all(
-        c.texts is None or len(c.texts) <= most for c in columns
-    )
-
-
 def _space(columns: list[PackedColumn]) -> int:
     """How many keys ``columns`` can have."""
     return math.prod(column.width + 1 for column in columns)
@@ -407,7 +399,7 @@ def packed(
             plain = (*_places(arr, column.texts), True)
         elif column.ids is not None and column.dtype is None:
             assert not isinstance(arr, np.ndarray)
-            plain = (*_text_numbers(arr, column.ids), True)
+            plain = (*text_numbers(arr, column.ids), True)
         else:
             plain = _plain(arr)
             if plain is not None and column.ids is not None:

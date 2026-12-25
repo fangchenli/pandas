@@ -24,6 +24,7 @@ from pandas.lazy.physical.seen_keys import (
     packed,
 )
 from pandas.lazy.physical.text_codes import (
+    codes_at,
     text_codes,
     texts_at,
 )
@@ -77,7 +78,38 @@ class TestTextIds:
         assert len(frame.drop_duplicates()) == 50_000
         assert frame["number"].nunique() == 50_000
 
+    def test_close(self):
+        # a text has its number for all or for none
+        ids = TextIds()
+        ids.close()
+        assert _numbers(ids, pa.array(["a", None])).tolist() == [-2, -1]
+        ids = TextIds()
+        first = _numbers(ids, pa.array([f"t{i}" for i in range(5_000)]))
+        ids.close()
+        again = _numbers(ids, pa.array([f"t{i}" for i in range(4_990, 5_010)] + [None]))
+        assert again.tolist() == [*first[-10:].tolist(), *[-2] * 10, -1]
+        assert len(ids) == 5_000
+
+    def test_move_out(self):
+        ids = TextIds()
+        texts = ["", "é", *(f"text {i}" for i in range(900))]
+        numbers = _numbers(ids, pa.array(texts))
+        sizes = ids.sizes()
+        assert sizes[:, 0].sum() == len(texts)
+        found = {}
+        for r, (n, size) in enumerate(sizes.tolist()):
+            ends, data = np.zeros(n, dtype=np.int64), np.empty(size, dtype=np.uint8)
+            with pytest.raises(ValueError, match="no room"):
+                ids.move_out(r, np.zeros(n + 1, dtype=np.int64), data, 0)
+            ids.move_out(r, ends, data, 7)
+            parts = np.split(data, ends[:-1] - 7)[:n]
+            found.update({64 * i + r: bytes(t).decode() for i, t in enumerate(parts)})
+        assert [found[number] for number in numbers.tolist()] == texts
+        assert ids.nbytes == len(ids) == 0
+
     def test_checks(self):
+        with pytest.raises(IndexError, match="64"):
+            TextIds().move_out(64, np.empty(0, np.int64), np.empty(0, np.uint8), 0)
         with pytest.raises(ValueError, match="fewer rows"):
             TextIds().ids(text_column(pa.array(["a", "b"])), np.empty(1, np.int64))
 
@@ -169,6 +201,8 @@ def test_texts_at(chunked):
         assert got.type == pa.large_string()
         want = texts if rows is None else [texts[i] for i in rows]
         assert got.to_pylist() == want
+        if at is not None:
+            assert codes_at(arr, at).to_pylist() == want
     codes = text_codes(arr)
     assert (codes == -1).tolist() == [text is None for text in texts]
     of_code = {}

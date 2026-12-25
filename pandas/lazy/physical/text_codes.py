@@ -28,6 +28,8 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import PhysicalMaterialize
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,
@@ -150,16 +152,26 @@ def texts_at(
 ) -> pa.Array | pa.ChunkedArray:
     """The texts, of type ``kind``, that the codes ``arr`` stand for at ``rows``
     (ascending; None: all)."""
+    codes = arr if rows is None else codes_at(arr, rows)
+    out = [
+        chunk.dictionary.take(chunk.indices).cast(kind)
+        for chunk in (codes.chunks if isinstance(codes, pa.ChunkedArray) else [codes])
+        if len(chunk)
+    ]
+    return out[0] if len(out) == 1 else pa.chunked_array(out, kind)
+
+
+def codes_at(
+    arr: pa.DictionaryArray | pa.ChunkedArray, rows: np.ndarray
+) -> pa.ChunkedArray:
+    """The codes ``arr`` at ``rows`` (ascending). (Arrow takes none of chunks whose
+    dictionaries differ.)"""
     out, start = [], 0
     for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
-        indices = chunk.indices
-        if rows is not None:
-            lo, hi = np.searchsorted(rows, [start, start + len(chunk)])
-            indices = indices.take(pa.array(rows[lo:hi] - start))
-            start += len(chunk)
-        if len(indices):
-            out.append(chunk.dictionary.take(indices).cast(kind))
-    return out[0] if len(out) == 1 else pa.chunked_array(out, kind)
+        lo, hi = np.searchsorted(rows, [start, start + len(chunk)])
+        out.append(chunk.take(pa.array(rows[lo:hi] - start)))
+        start += len(chunk)
+    return pa.chunked_array(out, arr.type)
 
 
 def text_codes(arr: pa.DictionaryArray | pa.ChunkedArray) -> np.ndarray:
@@ -172,3 +184,18 @@ def text_codes(arr: pa.DictionaryArray | pa.ChunkedArray) -> np.ndarray:
         out.append(codes + n_values)
         n_values += len(chunk.dictionary)
     return np.concatenate(out)
+
+
+def rows_at(
+    arrays: ArrayDict, rows: np.ndarray | None, coded: Mapping[str, pa.DataType]
+) -> ArrayDict:
+    """The ``rows`` of ``arrays`` (None: all), the ``coded`` columns as text."""
+    if rows is not None and len(rows) == n_rows(arrays):
+        rows = None
+    plain = {name: arr for name, arr in arrays.items() if name not in coded}
+    if rows is not None and plain:
+        plain = dict(take_all_columns(plain, rows, late=False))
+    return {
+        name: plain[name] if name in plain else texts_at(arr, rows, coded[name])
+        for name, arr in arrays.items()
+    }

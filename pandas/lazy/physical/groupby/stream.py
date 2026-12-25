@@ -21,6 +21,9 @@ input row it was seen at, by which the groups of all parts are put in the
 first-appearance order of the in-memory paths (``InputOrder``) where that is
 seen. An input in the order of its first key needs neither: see
 groupby/sorted_run.py. A consumer that takes batches gets the groups in pieces.
+
+Text keys are numbered as they are read (groupby/numbered.py). Rows whose texts got no
+number, as the budget was used up, have a second state of their own.
 """
 
 from __future__ import annotations
@@ -38,8 +41,11 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -60,6 +66,10 @@ from pandas.lazy.physical.groupby.dense import (
     DenseGroups,
     is_float,
     is_whole,
+)
+from pandas.lazy.physical.groupby.numbered import (
+    NumberedKeys,
+    text_keys,
 )
 from pandas.lazy.physical.groupby.partials import (
     _group_by,
@@ -86,9 +96,10 @@ from pandas.lazy.physical.partitions import (
     bounded_map,
     grouped,
 )
-from pandas.lazy.physical.seen_keys import (
-    few_texts,
-    pack_plan,
+from pandas.lazy.physical.seen_keys import pack_plan
+from pandas.lazy.physical.text_codes import (
+    rows_at,
+    text_codes,
 )
 from pandas.lazy.threads import shared_pool
 
@@ -98,12 +109,14 @@ if TYPE_CHECKING:
         Generator,
         Iterable,
         Iterator,
+        Mapping,
     )
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
+        ArrayLike,
     )
     from pandas.lazy.physical.base import ExecutionContext
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
@@ -127,6 +140,15 @@ _RUN_ROWS = 1 << 18
 
 # Groups of the first batch from which a place for each key may pay
 _MANY_GROUPS = 1 << 10
+
+# The texts of numbered keys take this share of the state's at most
+_TEXTS_SHARE = 0.6
+
+# Text keys are numbered for speed where at most this share of a sample's rows has
+# a new one, and the keys fit a table if each had so many
+_NEW_TEXTS = 0.9
+_TEXTS_SAMPLED = 1 << 16
+_MANY_TEXTS = 1 << 28
 
 # Batches on their way into a table of groups at once, at most
 _BATCHES_ADDED = 4
@@ -224,6 +246,12 @@ class _Streamed:
         self.may_be_table = bool(plan.group_cols) and plan.partial is not None
         # about how many groups there are, by those of the first batch
         self.groups = 0.0
+        # the keys are the numbers of texts, given back at the end; the groups with
+        # a text that has none, apart
+        self.numbers: NumberedKeys | None = None
+        self.others: _Streamed | None = None
+        # the plan of the partial tables that all groups are to come as
+        self.as_partials: _Plan | None = None
         # a partial table, for the types of its columns
         self.like: ArrayDict = {}
         self.n_input = 0
@@ -255,6 +283,24 @@ class _Streamed:
         if self.may_be_table and self.like and self._add_table(arrays, rows, offset):
             return
         self._add_rows(arrays, rows, selection, offset)
+
+    def add_apart(self, arrays: ArrayDict) -> None:
+        """Take rows with their ``INPUT_ROW``, or a partial table."""
+        if INPUT_ROW in arrays:
+            at = np.asarray(arrays.pop(INPUT_ROW))
+            self._hold(_Piece(arrays, 0, at))
+            return
+        self.n_partials += 1
+        self._hold(_Piece(arrays))
+
+    @property
+    def has_few_groups(self) -> bool:
+        """Whether each batch shrinks to a small partial table, by the first."""
+        return (
+            bool(self.like)
+            and self.plan.partial is not None
+            and not (self.may_be_dense or self.may_be_table)
+        )
 
     def _add_rows(
         self,
@@ -768,7 +814,7 @@ class _Streamed:
         result = _joined(list(self._results()))
         first_row = self.plan.first_row
         if not self.in_order and first_row in result and n_rows(result):
-            order = np.argsort(np.asarray(result[first_row]), kind="stable")
+            order = _argsort(np.asarray(result[first_row]))
             if not (order[1:] > order[:-1]).all():
                 result = dict(take_all_columns(result, order, late=False))
         return self._shape(result, context)
@@ -783,7 +829,9 @@ class _Streamed:
     @property
     def in_order(self) -> bool:
         """Whether ``_results`` come in the order the groups are wanted in."""
-        return self.run is not None or self.plan.first_row is None
+        if self.plan.first_row is None:
+            return True
+        return self.run is not None and self.others is None
 
     def _in_first_row_order(self, results: Iterator[ArrayDict]) -> Iterator[ArrayDict]:
         first = next(results)
@@ -795,27 +843,47 @@ class _Streamed:
             (_by_first_row(piece, first_row) for piece in with_first(first, results)),
             self.budget,
             self.n_input,
-            lambda: self.done,
+            self._done,
         )
 
     def _results(self) -> Generator[ArrayDict]:
         """The groups in pieces (one at least)."""
         try:
-            while self.adding:
-                self._added()
-            self.placing.finish()
-            if self.dense is not None:
-                yield from _some(self._dense_results(self.dense))
-            elif self.table is not None:
-                yield from _some(self._table_results(self.table))
-            elif self.run is not None:
-                yield from self._run_results(self.run)
-            elif self.parts is None:
-                yield self._finish_held([p.arrays for p in self.pending])
-            else:
-                yield from _some(self._part_results(self.parts))
+            if self.others is None:
+                yield from self._own_results()
+                return
+            assert self.numbers is not None
+            own = map(self.numbers.with_texts, self._own_results(with_first=True))
+            yield from _some(chain(own, self.others._own_results(with_first=True)))
         finally:
             self.let_go()
+
+    def _done(self) -> float:
+        """The share of the groups handed out, of those with others."""
+        if self.others is None:
+            return self.done
+        return (self.done + self.others.done) / 2
+
+    def _own_results(self, with_first: bool = False) -> Generator[ArrayDict]:
+        """``_results`` without ``others``. ``with_first``: with the first row of
+        each group also where the groups come in order."""
+        while self.adding:
+            self._added()
+        self.placing.finish()
+        if self.dense is not None:
+            yield from _some(self._dense_results(self.dense))
+        elif self.table is not None:
+            yield from _some(self._table_results(self.table))
+        elif self.run is not None:
+            yield from self._run_results(self.run)
+        elif self.parts is None:
+            with_first = with_first or self.as_partials is not None
+            first_row = self.plan.first_row if with_first else None
+            yield self._finish_held(
+                [p.with_first_rows(first_row) for p in self.pending]
+            )
+        else:
+            yield from _some(self._part_results(self.parts))
 
     def let_go(self) -> None:
         """Give back what is held: at the end, or after an error."""
@@ -826,6 +894,10 @@ class _Streamed:
         self.adding.clear()
         if self.table is not None:
             self.table.close()
+        if self.numbers is not None:
+            self.numbers.let_go()
+        if self.others is not None:
+            self.others.let_go()
 
     def _run_results(self, run: SortedRun) -> Iterator[ArrayDict]:
         held, self.pending = [p.arrays for p in self.pending], []
@@ -922,10 +994,11 @@ class _Streamed:
         if plan.merge is None:
             joined = _joined(pieces)
             specs = list(plan.specs)
-            if self.table_plan is not None:
+            as_partials = self.table_plan or self.as_partials
+            if as_partials is not None:
                 # (as the groups of the table are)
-                assert self.table_plan.partial is not None
-                specs = self.table_plan.partial
+                assert as_partials.partial is not None
+                specs = as_partials.partial
             elif plan.first_row is not None and plan.first_row in joined:
                 specs.append((plan.first_row, plan.first_row, "min"))
             if context is not None:
@@ -959,7 +1032,9 @@ class _Streamed:
             yield self._merge([arrays], context)
 
     def _shape(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
-        plan = self.table_plan or self.plan
+        plan = self.table_plan or self.as_partials or self.plan
+        if self.numbers is not None and self.others is None:
+            result = self.numbers.with_texts(result, late=True)
         return shaped(self.node, plan, result, context)
 
 
@@ -972,17 +1047,35 @@ def _addable(specs: list[AggSpec], arrays: ArrayDict) -> bool:
     )
 
 
-def fits_table(node: PhysicalHashAggregate, sample: ArrayDict, texts: int) -> bool:
-    """Whether a ``GroupTable`` takes the groups of ``node``, judged by a
-    ``sample`` of its input. A text key may have ``texts`` values in it."""
-    plan = _plan(node, *node._keys_and_specs(), sample)
+def fits_table(node: PhysicalHashAggregate, sample: ArrayDict) -> bool:
+    """Whether a ``GroupTable`` or ``DenseGroups`` takes the groups of ``node``, by
+    the numbers of its texts, judged by a ``sample`` of its input; not where nearly
+    every row has texts of its own."""
+    group_cols, specs = node._keys_and_specs()
+    texts = text_keys(sample, group_cols, specs, {})
+    if texts:
+        if node.dependent_keys:
+            return False
+        if not _texts_repeat([sample[name] for name in texts]):
+            return False
+        # (as if there were many of each)
+        numbers = np.linspace(0, _MANY_TEXTS, n_rows(sample), dtype=np.int64)
+        sample = {**sample, **dict.fromkeys(texts, numbers)}
+    plan = _plan(node, group_cols, specs, sample)
     if plan is None or plan.partial is None:
         return False
     # (the rows' numbers come with each batch)
     specs = [spec for spec in plan.partial if spec[0] != plan.first_row]
-    return few_texts(pack_plan(sample, plan.group_cols), texts) and _addable(
+    return pack_plan(sample, plan.group_cols) is not None and _addable(
         specs, _with_floats(sample, plan.floats)
     )
+
+
+def _texts_repeat(columns: list[ArrayLike]) -> bool:
+    """Whether the rows of a sample often have the same texts as others."""
+    names = [str(i) for i in range(len(columns))]
+    found = pa.table(columns, names).group_by(names).aggregate([])
+    return found.num_rows <= _NEW_TEXTS * len(columns[0])
 
 
 def _joined(pieces: list[ArrayDict]) -> ArrayDict:
@@ -1014,7 +1107,7 @@ def _by_first_row(piece: ArrayDict, first_row: str) -> ArrayDict:
     """``piece`` in the order of its groups' first rows, as ``INPUT_ROW``."""
     rows = np.asarray(piece[first_row])
     if not (rows[1:] > rows[:-1]).all():
-        piece = dict(take_all_columns(piece, np.argsort(rows), late=False))
+        piece = dict(take_all_columns(piece, _argsort(rows), late=False))
     return {INPUT_ROW if k == first_row else k: arr for k, arr in piece.items()}
 
 
@@ -1082,10 +1175,20 @@ def _run(
 ) -> _Streamed | ArrayDict:
     """The state after the last batch, or the result of the in-memory
     group-by over the whole input where batches do not do."""
-    rows = stream_rows(context.memory_budget, node.input.output_schema)
-    source = gathered(node.input.execute_batches(context), rows)
-    first = next(source, None)
     schema = node.input.output_schema
+    rows = stream_rows(context.memory_budget, schema)
+    batches = node.input.execute_batches(context)
+    coded = getattr(node.input, "coded", None) or {}
+    head = next((batch for batch in batches if n_rows(batch)), None)
+    batches = with_first(head, batches)
+    if head is not None:
+        state = _run_numbered(node, group_cols, specs, context, head, batches, coded)
+        if state is not None:
+            return state
+    if coded:
+        batches = (rows_at(batch, None, coded) for batch in batches)
+    source = gathered(batches, rows)
+    first = next(source, None)
     plan = None if first is None else _plan(node, group_cols, specs, first)
     if plan is None:
         rest = [] if first is None else [first, *source]
@@ -1105,3 +1208,121 @@ def _run(
         state.let_go()
         raise
     return state
+
+
+def _run_numbered(
+    node: PhysicalHashAggregate,
+    group_cols: list[str],
+    specs: list[AggSpec],
+    context: ExecutionContext,
+    first: ArrayDict,
+    batches: Iterator[ArrayDict],
+    coded: Mapping[str, pa.DataType],
+) -> _Streamed | None:
+    """As ``_run``, by the numbers of the texts in the keys (groupby/numbered.py),
+    of ``batches``, which begin with ``first``; None, with nothing read, where that
+    is not done."""
+    kinds = text_keys(first, group_cols, specs, coded)
+    if not kinds or node.dependent_keys or node.sorted_by:
+        return None
+    sample = {name: first[name][:_TEXTS_SAMPLED] for name in kinds}
+    if n_rows(sample) >= _MANY_GROUPS and not _texts_repeat(
+        list(rows_at(sample, None, coded).values())
+    ):
+        return None
+    none = np.zeros(0, dtype=np.int64)
+    as_text = rows_at(first, none, coded)
+    text_plan = _plan(node, group_cols, specs, as_text)
+    plan = _plan(node, group_cols, specs, {**as_text, **dict.fromkeys(kinds, none)})
+    if plan is None or text_plan is None:
+        return None
+    if plan.first_row is None:
+        node.order_dropped.seen = True
+    state = _Streamed(node, plan, context)
+    state.as_partials = None if plan.partial is None else plan
+    budget = context.memory_budget
+    most = None if budget is None else budget.share(STATE_SHARE * _TEXTS_SHARE)
+    others = _Streamed(node, text_plan, context)
+    others.as_partials = None if text_plan.partial is None else text_plan
+    numbers = NumberedKeys(
+        kinds,
+        coded,
+        most,
+        state._reserve,
+        state._release,
+        functools.partial(_text_groups, others, kinds, coded),
+    )
+    state.numbers = numbers
+    limit = None if budget is None else budget.share(_PLACING_SHARE)
+    rows = stream_rows(budget, node.input.output_schema)
+    held: list[ArrayDict] = []
+    offset = 0
+
+    def add_held() -> None:
+        nonlocal offset
+        if held:
+            batch = concat_batches(held, None)
+            held.clear()
+            state.add(batch, offset)
+            offset += n_rows(batch)
+
+    try:
+        for batch in numbers.batches(batches, limit):
+            if batch.others is not None:
+                state.others = others
+                others.add_apart(batch.others)
+            if batch.grouped:
+                # (in the order of the input: a merge takes the first row it meets)
+                add_held()
+                state.add_apart(batch.arrays)
+                continue
+            held.append(batch.arrays)
+            if sum(map(n_rows, held)) >= rows * 3 // 4:
+                add_held()
+                if state.has_few_groups:
+                    numbers.partial = functools.partial(_partial_table, state, plan)
+        add_held()
+        state.n_input = numbers.n_input
+    except BaseException:
+        state.let_go()
+        raise
+    return state
+
+
+def _partial_table(state: _Streamed, plan: _Plan, arrays: ArrayDict) -> ArrayDict:
+    """The partial table by ``plan`` of rows with their ``INPUT_ROW``, on one
+    thread."""
+    assert plan.partial is not None
+    at = arrays.pop(INPUT_ROW)
+    if plan.first_row is not None:
+        arrays[plan.first_row] = at
+    context = state.sub.clone_for_subplan()
+    return state._aggregate_part(arrays, plan.partial, context)
+
+
+def _text_groups(
+    state: _Streamed,
+    kinds: Mapping[str, pa.DataType],
+    coded: Mapping[str, pa.DataType],
+    arrays: ArrayDict,
+) -> ArrayDict:
+    """What ``state`` takes (``add_apart``) of the rows ``arrays`` whose keys
+    ``kinds`` are texts, or codes of them: a partial table by the codes, or if it
+    makes none the rows."""
+    plan = state.plan
+    if plan.partial is None:
+        return rows_at(arrays, None, coded)
+    values = {}
+    for name in kinds:
+        arr = arrays[name]
+        assert not isinstance(arr, np.ndarray)
+        if not pa.types.is_dictionary(arr.type):
+            arr = arr.dictionary_encode()
+        chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+        values[name] = pa.chunked_array([chunk.dictionary for chunk in chunks])
+        arrays[name] = text_codes(arr)
+    out = _partial_table(state, plan, arrays)
+    for name, kind in kinds.items():
+        texts = values[name].take(pa.array(out[name])).cast(kind)
+        out[name] = one_chunk(texts)
+    return out

@@ -180,6 +180,7 @@ def _low_gates(mp):
     mp.setattr(gb_reduce, "_DENSE_COUNT_KERNEL_MAX_ROWS", 0)
     mp.setattr("pandas.lazy.engine.pipeline._TABLE_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.engine.pipeline._DISTINCT_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.pipeline._TEXT_GROUPS_MIN_ROWS", 0)
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)

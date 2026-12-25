@@ -25,6 +25,10 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.groupby.coded import part_aggregates
+from pandas.lazy.physical.late import (
+    raw_items,
+    with_late,
+)
 from pandas.lazy.physical.partitions import storable
 
 if TYPE_CHECKING:
@@ -261,7 +265,9 @@ def shaped(
     context: ExecutionContext,
 ) -> ArrayDict:
     """Each mean finished, the outputs in the operator's order."""
-    out: ArrayDict = {c: result[c] for c in plan.group_cols}
+    # (texts that are not gathered yet stay so)
+    raw = dict(raw_items(result))
+    out: ArrayDict = {c: raw[c] for c in plan.group_cols}
     for name, _, _ in plan.specs:
         if name in plan.means:
             s, c = plan.means[name]
@@ -279,7 +285,7 @@ def shaped(
         if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
             out[name] = arr.chunk(0)
     if plan.group_cols:
-        return node._place_group_keys(out, plan.group_cols, context)
+        return node._place_group_keys(with_late(out), plan.group_cols, context)
     return out
 
 

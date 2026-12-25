@@ -850,6 +850,35 @@ def grouped_int_sum(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def grouped_float_sum(
+    const int64_t[::1] codes,
+    const double[::1] values,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    double[::1] out,
+):
+    """As ``grouped_int_sum``, for floats, in the order of the rows (what
+    ``np.bincount`` gives, which holds the GIL for part of the time)."""
+    cdef:
+        Py_ssize_t i
+        uint64_t m = <uint64_t>out.shape[0]
+        int64_t c
+        bint bad = False
+    if lo < 0 or hi > codes.shape[0] or hi > values.shape[0]:
+        raise ValueError("rows do not fit the columns")
+    with nogil:
+        for i in range(lo, hi):
+            c = codes[i]
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            out[c] += values[i]
+    if bad:
+        raise ValueError("a code outside the output")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def grouped_row_count(
     const int64_t[::1] codes, Py_ssize_t lo, Py_ssize_t hi, int64_t[::1] out
 ):

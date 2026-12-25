@@ -9,8 +9,6 @@ it and rebuilt when it changes (``shared_pool``).
 
 from __future__ import annotations
 
-import os
-import threading
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
@@ -18,6 +16,8 @@ from concurrent.futures import (
 from contextlib import contextmanager
 from contextvars import copy_context
 from functools import partial
+import os
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -139,6 +139,14 @@ class LazyPool(ThreadPoolExecutor):
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> Future[Any]:
         return super().submit(copy_context().run, fn, *args, **kwargs)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        # (what a failed query leaves may be collected on a thread of its own pool,
+        # which cannot wait for itself)
+        super().shutdown(wait=False, cancel_futures=cancel_futures)
+        if wait:
+            for thread in self._threads - {threading.current_thread()}:
+                thread.join()
 
     def map(
         self,

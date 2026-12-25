@@ -46,7 +46,6 @@ from pandas.lazy.physical.by_parts import (
 )
 from pandas.lazy.physical.distinct_one_table import (
     OneTable,
-    rows_at,
 )
 from pandas.lazy.physical.distinct_two_passes import distinct_in_two_passes
 from pandas.lazy.physical.gather import take_all_columns
@@ -60,7 +59,10 @@ from pandas.lazy.physical.sort_limit import (
     multikey_sort_indices,
 )
 from pandas.lazy.physical.sort_stream import sorted_stream
-from pandas.lazy.physical.text_codes import text_codes
+from pandas.lazy.physical.text_codes import (
+    rows_at,
+    text_codes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
