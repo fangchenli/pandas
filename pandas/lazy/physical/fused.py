@@ -100,6 +100,7 @@ from pandas.lazy.threads import (
     on_elementwise_thread,
     thread_count,
 )
+from pandas.lazy.type_inference import is_value_dependent
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
@@ -161,6 +162,14 @@ def projected_schema(exprs: tuple[Expr, ...], schema: Schema | None) -> Schema |
         return Schema.from_exprs(exprs, schema)
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def runs_on_dropped_rows(ir: IRNode, schema: Schema | None) -> bool:
+    """Whether ``ir`` may also see the rows an earlier filter drops: no
+    other row's result, type or error changes."""
+    if not is_row_wise(ir):
+        return False
+    return schema is not None and not is_value_dependent(ir, schema)
 
 
 # The kept fraction above which deferring a filter (``defer_selection``)
@@ -966,7 +975,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         for i_op, op in enumerate(self.operations):
             if op.op_type == "filter":
-                if current_mask is not None and not is_row_wise(op.filter_ir):
+                if current_mask is not None and not runs_on_dropped_rows(
+                    op.filter_ir, schema
+                ):
                     # an order- or whole-input-dependent predicate
                     # (cum_sum, x > x.mean()) must see only the rows the
                     # earlier filters kept, so apply their mask first

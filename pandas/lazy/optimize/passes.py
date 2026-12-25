@@ -71,7 +71,10 @@ from pandas.lazy.plan import (
     TopK,
     with_inputs,
 )
-from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.type_inference import (
+    infer_expr_dtype,
+    is_value_dependent,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -461,8 +464,15 @@ class FilterFusion(PlanVisitor):
 
         # Check if input is also a Filter. An order- or whole-input-dependent
         # outer predicate (cum_sum, x > x.mean()) must only see the rows the
-        # inner filter kept, so it stays a separate filter.
-        if isinstance(new_input, Filter) and is_row_wise(plan.predicate._ir):
+        # inner filter kept, so it stays a separate filter. So does one that a
+        # dropped row could make fail.
+        if (
+            isinstance(new_input, Filter)
+            and is_row_wise(plan.predicate._ir)
+            and not is_value_dependent(
+                plan.predicate._ir, new_input.input.resolve_schema()
+            )
+        ):
             # Combine predicates with AND
 
             combined_predicate = Expr(
@@ -489,6 +499,19 @@ def _and_predicates(first: Expr | None, second: Expr) -> Expr:
     if first is None:
         return second
     return Expr(Call("and_", (first._ir, second._ir)))
+
+
+def _all_of(parts: list[IRNode]) -> Expr:
+    """The conjunction of ``parts``."""
+    return Expr(functools.reduce(lambda x, y: Call("and_", (x, y)), parts))
+
+
+def _drops_rows(plan: LogicalPlan) -> bool:
+    """Whether a filter below ``plan`` sees rows that one above does not
+    (a filter also goes below nodes that change their columns or order)."""
+    if isinstance(plan, (ParquetSource, CSVSource)):
+        return plan.predicate is not None
+    return isinstance(plan, (Filter, Join))
 
 
 def _rejoin(join: Join, left: LogicalPlan, right: LogicalPlan) -> Join:
@@ -574,6 +597,18 @@ class PredicatePushdown(PlanVisitor):
             # must see exactly the rows it saw before; only a row-wise
             # projection is transparent to it
             return Filter(input_plan, predicate)
+
+        if _drops_rows(input_plan):
+            schema = input_plan.resolve_schema()
+            stays: list[IRNode] = []
+            goes: list[IRNode] = []
+            for part in split_conjuncts(predicate._ir):
+                (stays if is_value_dependent(part, schema) else goes).append(part)
+            if stays:
+                # what a dropped row could make fail stays above
+                if goes:
+                    input_plan = self._push_filter(input_plan, _all_of(goes))
+                return Filter(input_plan, _all_of(stays))
 
         if isinstance(input_plan, Filter):
             # Combine filters and try to push the combined filter
@@ -778,8 +813,7 @@ class PredicatePushdown(PlanVisitor):
         new_join = _rejoin(input_plan, new_left, new_right)
         if not remainder:
             return new_join
-        rem_ir = functools.reduce(lambda x, y: Call("and_", (x, y)), remainder)
-        return Filter(new_join, Expr(rem_ir))
+        return Filter(new_join, _all_of(remainder))
 
 
 # =============================================================================

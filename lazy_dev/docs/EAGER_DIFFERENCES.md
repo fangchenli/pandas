@@ -80,7 +80,10 @@ decision.
 - An integer divided by zero (`//`, `%`) follows each storage's eager
   answer: a NumPy column becomes `float64` with `inf` / `NaN` (a type that
   depends on the values: the plan says `int64`), a masked column gives
-  `0`. An Arrow column gives a missing value (see above).
+  `0`. An Arrow column gives a missing value (see above). Only rows that
+  reach the division decide: one that a filter or a join before it drops
+  does not count, and does not make a cast fail either
+  (`type_inference.is_value_dependent` keeps such an expression above it).
 - Rolling windows read `inf` and `-inf` as missing values, as eager does
   on every storage: `rolling_max(2)` of `[inf, 1.0]` is missing at the
   second row, not `inf`. Sums, means and deviations use pandas' own

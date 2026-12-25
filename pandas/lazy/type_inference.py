@@ -11,12 +11,11 @@ instead of inside ``types`` — so there is no ``types`` <-> ``ir`` import cycle
 
 from __future__ import annotations
 
-import functools
-
-import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+import functools
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -27,6 +26,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import ELEMENT_INTERPOLATIONS
+from pandas.lazy.expr_props import child_nodes
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -37,9 +37,13 @@ from pandas.lazy.ir import (
 from pandas.lazy.types import LazyDtype
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas._typing import Dtype
+
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
 
@@ -144,6 +148,57 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
         return LazyDtype("object", np.dtype("object"), None, True)
 
 
+def is_value_dependent(node: IRNode, schema: Schema) -> bool:
+    """
+    True if a value in one row can make ``node`` raise, or change the type of
+    the whole result: a cast of a text or of a missing value to integers, NumPy
+    integers divided by zero.
+
+    Such an expression must not see a row that an earlier filter or join drops.
+    """
+    if isinstance(node, Cast):
+        source, target = (
+            infer_expr_dtype(node.arg, schema),
+            _cast_target(node.target_dtype),
+        )
+        if not (target.is_string() or _cast_takes_any_value(source, target)):
+            return True
+    elif isinstance(node, Call):
+        if node.function in ("floor_divide", "modulo", "power"):
+            if _depends_on_second_operand(node, schema):
+                return True
+    children = child_nodes(node)
+    return children is None or any(is_value_dependent(c, schema) for c in children)
+
+
+def _is_numpy_number(dtype: LazyDtype, kinds: str) -> bool:
+    return (
+        dtype.arrow_type is None
+        and dtype.numpy_dtype is not None
+        and np.dtype(dtype.numpy_dtype).kind in kinds
+    )
+
+
+def _cast_takes_any_value(source: LazyDtype, target: LazyDtype) -> bool:
+    if _is_numpy_number(source, "biu") and not source.nullable:
+        return _is_numpy_number(target, "biuf")
+    return _is_numpy_number(source, "f") and _is_numpy_number(target, "f")
+
+
+def _depends_on_second_operand(node: Call, schema: Schema) -> bool:
+    """Whether a zero divisor or a negative exponent matters: for integers,
+    unless the operand is a literal that is neither."""
+    second = node.args[1]
+    if isinstance(second, Literal) and isinstance(second.value, (int, float)):
+        if second.value > 0 or (second.value and node.function != "power"):
+            return False
+    result = infer_expr_dtype(node, schema)
+    if node.function == "power":
+        return not _is_numpy_number(result, "f")
+    # a masked integer divided by zero is 0, an Arrow one is missing
+    return _is_numpy_number(result, "biu") and not result.nullable
+
+
 def _cast_target(target: LazyDtype | Dtype) -> LazyDtype:
     """The dtype a cast names: a LazyDtype, a pandas dtype, or what eager
     ``astype`` takes for one (``"string"``, ``int``, ``"int64[pyarrow]"``)."""
@@ -163,8 +218,9 @@ def _named_cast_target(target: str) -> LazyDtype:
 
 
 def _resolve_cast_target(target: Dtype) -> LazyDtype:
-    from pandas import CategoricalDtype
     from pandas.core.dtypes.common import pandas_dtype
+
+    from pandas import CategoricalDtype
 
     try:
         dtype = pandas_dtype(target)

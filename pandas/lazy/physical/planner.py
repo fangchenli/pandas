@@ -57,6 +57,8 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
     blanked_text_parts,
+    projected_schema,
+    runs_on_dropped_rows,
 )
 from pandas.lazy.physical.fused_translate import translate
 from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
@@ -1630,7 +1632,9 @@ def _can_select_for_chain(fused: PhysicalFusedPipeline) -> bool:
         if op.op_type != "filter":
             break
         assert op.predicate is not None
-        if n_filters and not is_row_wise(op.predicate._ir):
+        if n_filters and not runs_on_dropped_rows(
+            op.predicate._ir, fused.input.output_schema
+        ):
             return False
         n_filters += 1
     rest = ops[n_filters:]
@@ -1710,20 +1714,24 @@ def _can_defer_selection(fused: Any) -> bool:
     every projection (and later predicate) after the first filter is
     row-wise: a deferred filter evaluates those on the unselected rows
     too, which changes order-, window- or whole-input-dependent results
-    (shift, ``x - x.mean()``)."""
+    (shift, ``x - x.mean()``). Nor may a dropped row make one fail."""
 
     ops = fused.operations
     if any(op.op_type == "limit" for op in ops):
         return False
     filtered = False
+    schema = fused.input.output_schema
     for op in ops:
         if op.op_type == "filter":
-            if filtered and not is_row_wise(op.predicate._ir):
+            if filtered and not runs_on_dropped_rows(op.predicate._ir, schema):
                 return False
             filtered = True
-        elif filtered and op.op_type == "project":
-            if not all(is_row_wise(e._ir) for e in op.exprs):
+        elif op.op_type == "project":
+            if filtered and not all(
+                runs_on_dropped_rows(e._ir, schema) for e in op.exprs
+            ):
                 return False
+            schema = projected_schema(op.exprs, schema)
     return filtered
 
 
