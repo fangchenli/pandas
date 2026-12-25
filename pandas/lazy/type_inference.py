@@ -1021,10 +1021,12 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     cases = node.kwargs.get("cases", ())
     otherwise_node = node.kwargs.get("otherwise")
 
-    # Collect all value types from cases and otherwise
-    value_types = [infer_expr_dtype(value_node, schema) for _, value_node in cases]
+    # the types of all values but the constant None, which is missing in theirs
+    values = [v for _, v in cases]
     if otherwise_node:
-        value_types.append(infer_expr_dtype(otherwise_node, schema))
+        values.append(otherwise_node)
+    known = [v for v in values if not (isinstance(v, Literal) and v.value is None)]
+    value_types = [infer_expr_dtype(value_node, schema) for value_node in known]
 
     if not value_types:
         return _OBJECT
@@ -1038,13 +1040,10 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     result_dtype = _unified_value_dtype(value_types) or value_types[0]
     # missing where no condition holds and there is no otherwise, or where
     # the value taken may be missing
-    values = [v for _, v in cases]
-    if otherwise_node:
-        values.append(otherwise_node)
     nullable = (
         not otherwise_node
+        or len(known) < len(values)
         or any(d.nullable for d in value_types)
-        or any(isinstance(v, Literal) and v.value is None for v in values)
     )
     return result_dtype.with_nullable(nullable)
 

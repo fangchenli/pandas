@@ -18,6 +18,7 @@ from typing import (
 import numpy as np
 
 from pandas._libs import lib
+from pandas._libs.missing import NA
 
 from pandas.core.dtypes.generic import (
     ABCExtensionArray,
@@ -394,20 +395,23 @@ class Evaluator:
         # Evaluate the otherwise value first to get the base result
         otherwise_value = self.evaluate(otherwise_node)
 
-        # If otherwise is a scalar, we need to broadcast it
         from pandas import Series
 
         evaluated = [
             (self.evaluate(condition_node), self.evaluate(value_node))
             for condition_node, value_node in reversed(cases)
         ]
-        if not hasattr(otherwise_value, "__len__") or isinstance(otherwise_value, str):
-            result = Series(
-                _missing_beside(
-                    otherwise_value, [v for _, v in evaluated], len(self._df)
-                ),
-                index=self._df.index,
-            )
+        missing = [v is None or v is NA for _, v in evaluated]
+        if otherwise_value is None or otherwise_value is NA or any(missing):
+            # a missing value beside others is missing in their type
+            result = self._repeated(node, None)
+            if otherwise_value is not None and otherwise_value is not NA:
+                result = result.mask(np.ones(len(result), bool), otherwise_value)
+        elif not hasattr(otherwise_value, "__len__") or isinstance(
+            otherwise_value, str
+        ):
+            # If otherwise is a scalar, we need to broadcast it
+            result = Series([otherwise_value] * len(self._df), index=self._df.index)
         else:
             result = otherwise_value.copy()
 
@@ -426,6 +430,10 @@ class Evaluator:
             if hasattr(value, "__len__") and not isinstance(value, str):
                 # value is a Series
                 result = result.where(~condition, value)
+            elif value is None and result.dtype == object:
+                # (``mask`` would write NaN)
+                result = result.copy()
+                result[condition] = None
             else:
                 # value is a scalar
                 result = result.mask(condition, value)
@@ -937,25 +945,6 @@ def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
     offset = node.kwargs.get("offset", 0)
     return Series(range(offset, offset + len(ev._df)), index=ev._df.index)
-
-
-def _missing_beside(
-    otherwise: object, values: list[object], n: int
-) -> np.ndarray | list[object]:
-    """A scalar ``otherwise`` as ``n`` values: a missing one (None) beside
-    branch values that are all NumPy float, datetime or timedelta columns
-    is NaN / NaT in their type, as planned (backends/array_eval.py does
-    the same); anything else a list of it."""
-    if otherwise is None and values:
-        dtypes = [
-            d for v in values if isinstance(d := getattr(v, "dtype", None), np.dtype)
-        ]
-        if len(dtypes) == len(values):
-            if all(d.kind == "f" for d in dtypes):
-                return np.full(n, np.nan, dtype=np.result_type(*dtypes))
-            if all(d.kind in "mM" for d in dtypes) and len(set(dtypes)) == 1:
-                return np.full(n, np.array("NaT", dtype=dtypes[0]))
-    return [otherwise] * n
 
 
 def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd.Series:

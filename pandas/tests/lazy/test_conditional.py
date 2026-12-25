@@ -2,6 +2,7 @@
 Tests for pandas.lazy conditional expressions (when/then/otherwise).
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -422,3 +423,78 @@ class TestWhenNullCondition:
         # Physical path must not raise "boolean value of NA is ambiguous" and
         # must agree (null condition -> otherwise branch).
         assert q.collect(use_physical_planner=True)["r"].tolist() == [1, 0, 0]
+
+
+OF_EACH_KIND = {
+    "int64": "Int64",
+    "int8": "Int8",
+    "bool": "boolean",
+    "float32": "float32",
+    "str": "str",
+    "category": "category",
+    "datetime64[us]": "datetime64[us]",
+    "datetime64[us, UTC]": "datetime64[us, UTC]",
+    "timedelta64[s]": "timedelta64[s]",
+    "Int64": "Int64",
+    "int64[pyarrow]": "int64[pyarrow]",
+    "object": "object",
+}
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("dtype", OF_EACH_KIND)
+@pytest.mark.parametrize("none_first", [False, True])
+def test_none_beside_a_column_is_missing_in_its_type(dtype, none_first, physical):
+    # NumPy integers and booleans became Python objects, which are slow and have no
+    # sum or mean over the whole frame; a None that came first gave the type object
+    text = ["1", "0", "1"] if dtype in ("str", "category") else [1, 0, 1]
+    df = pd.DataFrame({"v": pd.Series(text).astype(dtype), "n": [1, 2, 3]})
+    if none_first:
+        value = when(col("n") == 2).then(None).otherwise(col("v"))
+    else:
+        value = when(col("n") != 2).then(col("v")).otherwise(None)
+    query = df.lazy().select(value.alias("r"))
+    result = query.collect(use_physical_planner=physical)["r"]
+    assert query.schema["r"].to_pandas_dtype() == result.dtype == OF_EACH_KIND[dtype]
+    assert result.isna().tolist() == [False, True, False]
+    assert result.dropna().tolist() == df["v"][[0, 2]].tolist()
+    if df["v"].dtype.kind in "iufb":
+        totals = [getattr(col("r"), f)().alias(f) for f in ("sum", "mean", "count")]
+        row = query.agg(*totals).collect(use_physical_planner=physical).iloc[0]
+        assert row.tolist() == [2, 1.0, 2]
+
+
+@pytest.mark.parametrize("physical", [False, True])
+def test_none_beside_constants(physical):
+    df = pd.DataFrame({"n": [1, 2, 3], "x": [0.5, 1.5, 2.5], "big": [2**60 + 1] * 3})
+    second = when(col("n") == 2)
+    values = {
+        "integer": second.then(None).otherwise(1),
+        "float": second.then(None).otherwise(0.5),
+        "bool": second.then(None).otherwise(True),
+        "text": second.then(None).otherwise("a"),
+        "mixed": when(col("n") == 1)
+        .then(col("n"))
+        .when(col("n") == 2)
+        .then(None)
+        # an integer beside a float
+        .otherwise(col("x")),
+        "exact": second.then(None).otherwise(col("big")),
+        "none": second.then(None).otherwise(None),
+        "all": when(col("n") > 5).then(None).otherwise(col("n")),
+    }
+    query = df.lazy().select(*(e.alias(name) for name, e in values.items()))
+    result = query.collect(use_physical_planner=physical)
+    expected = pd.DataFrame(
+        {
+            "integer": pd.array([1, None, 1], "Int64"),
+            "float": [0.5, np.nan, 0.5],
+            "bool": pd.array([True, None, True], "boolean"),
+            "text": pd.array(["a", None, "a"], "str"),
+            "mixed": [1.0, np.nan, 2.5],
+            "exact": pd.array([2**60 + 1, None, 2**60 + 1], "Int64"),
+            "none": pd.Series([None] * 3, dtype=object),
+            "all": pd.array([1, 2, 3], "Int64"),
+        }
+    )
+    tm.assert_frame_equal(result, expected)

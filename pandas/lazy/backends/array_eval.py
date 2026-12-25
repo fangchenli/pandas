@@ -430,22 +430,6 @@ def _predicate_slice(tree: PredicateTree, lo: int, hi: int) -> np.ndarray:
     return np.logical_or(left, _predicate_slice(tree[2], lo, hi), out=left)  # type: ignore[arg-type]
 
 
-def _missing_beside(otherwise: object, values: list[object], n: int) -> np.ndarray:
-    """A scalar ``otherwise`` as a NumPy column of ``n`` rows. A missing one
-    (None) beside branch values that are all NumPy float, datetime or
-    timedelta columns is NaN / NaT in their type, as planned (and as eager's
-    ``Series.where(cond, None)`` gives); an object column of None made every
-    value a Python object (2M rows: 187 -> 42 ms)."""
-    if otherwise is None and values:
-        dtypes = [v.dtype for v in values if isinstance(v, np.ndarray)]
-        if len(dtypes) == len(values):
-            if all(d.kind == "f" for d in dtypes):
-                return np.full(n, np.nan, dtype=np.result_type(*dtypes))
-            if all(d.kind in "mM" for d in dtypes) and len(set(dtypes)) == 1:
-                return np.full(n, np.array("NaT", dtype=dtypes[0]))
-    return np.full(n, otherwise)
-
-
 def _condition_to_bool_array(condition: ArrayLike) -> np.ndarray:
     """Coerce a when()/case condition to a null-free NumPy bool array.
 
@@ -640,6 +624,83 @@ def _arrow_scalar(value: object) -> pa.Scalar:
 def _is_one_value(arg: object) -> bool:
     """Whether ``arg`` is a literal or a whole-column aggregate, not a column."""
     return isinstance(arg, pa.Scalar) or np.ndim(arg) == 0  # type: ignore[arg-type]
+
+
+def _is_missing(value: object) -> bool:
+    """Whether a branch's value is the constant None (or ``pd.NA``)."""
+    import pandas as pd
+
+    return value is None or value is pd.NA
+
+
+def _arrow_case_when(
+    otherwise: Any, cases: list[tuple[Any, Any]], n: int
+) -> pa.Array | pa.ChunkedArray:
+    """``when`` of Arrow columns and constants; ``cases`` from the last to the first."""
+    if not isinstance(otherwise, (pa.Array, pa.ChunkedArray)):
+        otherwise = pa.repeat(_arrow_scalar(otherwise), n)
+    result = otherwise
+    for condition, value in cases:
+        # A null condition must fall through to the otherwise branch
+        # (treat null as False), matching pandas when() semantics.
+        condition = selection_to_arrow(condition)
+        if condition.null_count:
+            condition = pc.fill_null(condition, False)
+        if not isinstance(value, (pa.Array, pa.ChunkedArray)):
+            value = _arrow_scalar(value)
+        result = pc.if_else(condition, value, result)
+    return result
+
+
+def _numpy_case_when(
+    otherwise: Any, cases: list[tuple[Any, Any]], known: list[Any], n: int
+) -> ArrayLike:
+    """``when`` of NumPy columns and constants; ``cases`` from the last to the first,
+    ``known`` the values that are not the constant None. Rows that take None are
+    missing in the type of the others: integers and booleans become a masked column."""
+    missing = None
+    if len(known) <= len(cases):
+        missing = np.full(n, _is_missing(otherwise))
+        if _is_missing(otherwise):
+            first = next((v for v in known if isinstance(v, np.ndarray)), known[0])
+            otherwise = np.zeros(n, dtype=np.asarray(first).dtype)
+    if not isinstance(otherwise, np.ndarray):
+        otherwise = np.full(n, otherwise)
+    result = otherwise
+    for condition, value in cases:
+        # a missing condition is False (it falls through to otherwise)
+        condition = _condition_to_bool_array(condition)
+        if _is_missing(value):
+            assert missing is not None
+            missing |= condition
+            continue
+        if missing is not None:
+            missing &= ~condition
+        if not isinstance(value, np.ndarray):
+            # a fraction taken into an int column makes it float
+            # (full_like would cut 1.5 to 1)
+            try:
+                # a text value by its own width (NumPy takes a
+                # Python str as weak: "positive" into <U4 is "posi")
+                common = np.result_type(
+                    result,
+                    np.asarray(value) if isinstance(value, (str, bytes)) else value,
+                )
+            except TypeError:
+                common = result.dtype
+            value = np.full(len(result), value, dtype=common)
+        result = np.where(condition, value, result)
+    if missing is None:
+        return result
+    result = np.asarray(result)
+    if result.dtype.kind in "iub":
+        return pa.array(result, mask=missing)
+    if result.dtype.kind in "fmM":
+        gap = np.nan if result.dtype.kind == "f" else "NaT"
+        return np.where(missing, np.array(gap, dtype=result.dtype), result)
+    result = result.astype(object)
+    result[missing] = None
+    return result
 
 
 def _is_text_dtype(target: Dtype) -> bool:
@@ -1913,63 +1974,18 @@ class ArrayEvaluator:
         # conditions are selection vectors and adapt to the values' format.
         # Values built only from scalars become a new NumPy column, as eager
         # builds them. Values mixing formats go to eager pandas.
-        value_storage = self._input_storage([otherwise] + [v for _, v in evaluated])
+        values = [otherwise] + [v for _, v in evaluated]
+        value_storage = self._input_storage(values)
         if value_storage == "mixed":
             return self._eager_node(node, "mixed NumPy/Arrow inputs")
-        backend = "arrow" if value_storage == "arrow" else "numpy"
-
-        if not isinstance(otherwise, (np.ndarray, pa.Array, pa.ChunkedArray)):
-            # Scalar - broadcast
-            if backend == "arrow":
-                otherwise = pa.repeat(_arrow_scalar(otherwise), arr_len)
-            else:
-                otherwise = _missing_beside(
-                    otherwise, [v for _, v in evaluated], arr_len
-                )
-        result = otherwise
-
-        # Apply cases in reverse order
-        for condition, value in evaluated:
-            if backend == "arrow":
-                # A null condition must fall through to the otherwise branch
-                # (treat null as False), matching pandas when() semantics.
-                condition = selection_to_arrow(condition)
-                if condition.null_count:
-                    condition = pc.fill_null(condition, False)
-                # Arrow if_else: if_else(condition, if_true, if_false)
-                if not isinstance(value, (pa.Array, pa.ChunkedArray)):
-                    value = _arrow_scalar(value)
-                result = pc.if_else(condition, value, result)
-            else:
-                # NumPy where — coerce a nullable-boolean condition so a null
-                # is False (falls through to otherwise) rather than raising
-                # "boolean value of NA is ambiguous".
-                condition = _condition_to_bool_array(condition)
-                if value is None:
-                    # as eager's Series.mask: the column widens to hold it
-                    import pandas as pd
-
-                    masked = pd.Series(result).mask(condition, None)
-                    result = np.asarray(masked)
-                    continue
-                if not isinstance(value, np.ndarray):
-                    # a fraction taken into an int column makes it float
-                    # (full_like would cut 1.5 to 1)
-                    try:
-                        # a text value by its own width (NumPy takes a
-                        # Python str as weak: "positive" into <U4 is "posi")
-                        common = np.result_type(
-                            result,
-                            np.asarray(value)
-                            if isinstance(value, (str, bytes))
-                            else value,
-                        )
-                    except TypeError:
-                        common = result.dtype
-                    value = np.full(len(result), value, dtype=common)
-                result = np.where(condition, value, result)
-
-        return result
+        known = [v for v in values if not _is_missing(v)]
+        if not known:
+            return np.full(arr_len, None, dtype=object)
+        if value_storage == "arrow" or (
+            len(known) < len(values) and all(isinstance(v, str) for v in known)
+        ):
+            return _arrow_case_when(otherwise, evaluated, arr_len)
+        return _numpy_case_when(otherwise, evaluated, known, arr_len)
 
     def _evaluate_window(self, node: Call) -> ArrayLike:
         """
