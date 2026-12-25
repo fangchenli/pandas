@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 from statistics import median
@@ -31,10 +30,7 @@ def numbers(value: object) -> list[float]:
     return [
         float(v)
         for v in value[:10]
-        if isinstance(v, (int, float))
-        and not isinstance(v, bool)
-        and math.isfinite(v)
-        and v > 0
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1e30
     ]
 
 
@@ -121,13 +117,24 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
         shown = ", ".join(f"`{name}`" for name in lost[:MAX_NAMES])
         more = f" and {len(lost) - MAX_NAMES} more" if len(lost) > MAX_NAMES else ""
         missing = [f"Could not be checked: {shown}{more}.", ""]
+    changed = results.get("changed")
+    stopped = changed.get("stopped") if isinstance(changed, dict) else None
+    if isinstance(stopped, list) and stopped:
+        shown = ", ".join(f"`{clean(name)}`" for name in stopped[:MAX_NAMES])
+        more = ", ..." if len(stopped) > MAX_NAMES else ""
+        missing += [
+            f"Cython code also calls {shown}{more}. Benchmarks that only reach it that "
+            "way are not included. To run them, name them: `/benchmark <pattern>`.",
+            "",
+        ]
     if not total:
         if lost:
             lines = [f"**Found no benchmarks to run**, but the search for {commits}"]
             lines += [f"was incomplete. {link}", "", *missing]
             return "\n".join(lines)
-        what = f"match `{clean(pattern)}`" if pattern else "run the code that changed"
-        return f"No benchmarks {what} in {commits}. {link}\n"
+        what = f"match `{pattern}`" if pattern else "run the code that changed"
+        lines = [f"No benchmarks {what} in {commits}. {link}", "", *missing]
+        return "\n".join(lines).rstrip() + "\n"
 
     slower, faster = len(groups["slower"]), len(groups["faster"])
     compared = slower + faster + len(groups["same"])
@@ -191,7 +198,7 @@ def main() -> None:
     if path.exists() and path.stat().st_size <= MAX_BYTES:
         try:
             results = json.loads(path.read_text())
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     if not isinstance(results, dict):
         results = {}

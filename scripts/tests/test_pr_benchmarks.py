@@ -3,12 +3,14 @@ from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
+from functools import partial
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "ci" / "pr_benchmarks"))
 
 from changed_code import (
+    changed_benchmarks,
     changed_code,
     changed_cython,
     changed_python,
@@ -18,8 +20,10 @@ from related import (
     Watch,
     choose,
     failed_modules,
+    run_all_values,
     run_benchmark,
 )
+import report
 from report import (
     compare,
     write_comment,
@@ -79,6 +83,8 @@ def test_changed_python_follows_constants():
             {"C.h"},
             {},
         ),
+        # A constant that is made from another one
+        ("y = 1\nx = y * 2", "y = 5\nx = y * 2", {"A.f", "B.g"}, {}),
         # Only for type checkers
         (
             "if TYPE_CHECKING:\n    from a import x",
@@ -104,6 +110,52 @@ class B:
     else:
         old, new = f"{old}\n{rest}", f"{new}\n{rest}"
     assert changed_python(old, new) == (changed, inherited)
+
+
+@pytest.mark.parametrize(
+    "added, changed, inherited",
+    [
+        ("_fast = True", {"A.f"}, {}),
+        ("take = other", set(), {"B": ["take"]}),
+        ("__slots__ = ()", {"B.g"}, {}),
+        ("__doc__ = 'x'", set(), {}),
+    ],
+)
+def test_new_class_attribute(added, changed, inherited):
+    old = """
+class A:
+    _fast = False
+    def f(self): return self._fast
+class B(A):
+    def g(self): pass
+"""
+    assert changed_python(old, f"{old}    {added}\n") == (changed, inherited)
+
+
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        ("params = [1]", "params = [1, 2]", {"A.time_a", "B.time_b"}),
+        ("params = [1]", "params = [1]\n    number = 1", {"A.time_a", "B.time_b"}),
+        ("N = 1", "N = 2", {"C.time_c"}),
+        ("time_d.unit = 1", "time_d.unit = 2", {"time_d"}),
+    ],
+)
+def test_changed_benchmark_parameters(old, new, expected):
+    text = """
+N = 1
+class A:
+    params = [1]
+    def time_a(self, n): pass
+class B(A):
+    def time_b(self, n): pass
+class C:
+    params = [N]
+    def time_c(self, n): pass
+def time_d(): pass
+time_d.unit = 1
+"""
+    assert changed_benchmarks(text, text.replace(old, new)) == expected
 
 
 @pytest.fixture
@@ -166,6 +218,14 @@ from a cimport one, two
 
 cdef int LIMIT = 5
 
+names = {
+    "a": {"b": one},
+    "c": 2,
+}
+
+cdef enum Kind:
+    kind_a = 1
+
 cdef class Table:
     cdef:
         int size
@@ -179,7 +239,13 @@ cdef (int64_t, int) pair(int x):
 
 def other(int x):
     return two(x)
+
+cpdef ndarray[int64_t, ndim=1] typed(int x):
+    n = x + 1
+    return n
 """
+
+EVERYTHING = {"get", "pair", "other", "typed"}
 
 
 @pytest.mark.parametrize(
@@ -189,10 +255,21 @@ def other(int x):
         ("return one(x), LIMIT", "return one(x), 3", {"pair"}),
         ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
         ("int size", "long size", {"size"}),
+        ('    "a": {"b": one},\n', "", {"names"}),
+        ("    kind_a = 1", "    kind_a = 2", {"Kind", "kind_a"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
+        ("n = x + 1", "n = x + 2", {"typed"}),
         ("def other(int x):\n    return two(x)\n", "", {"other"}),
-        ("cdef class Table:", "cdef class Table(Base):", {"get", "pair", "other"}),
-        ("\nfrom a", "# cython: wraparound=False\nfrom a", {"get", "pair", "other"}),
+        (
+            "cdef class Table:",
+            "cdef class Table(Base):",
+            EVERYTHING,
+        ),
+        (
+            "\nfrom a",
+            "# cython: wraparound=False\nfrom a",
+            EVERYTHING,
+        ),
         ("cdef int LIMIT", "# A comment\ncdef int LIMIT", set()),
         ("cdef int LIMIT", "cdef int MORE = 1\ncdef int LIMIT", set()),
     ],
@@ -226,6 +303,60 @@ def test_cython_helper_used_through_its_module(tmp_path, commit):
     assert cython["pandas._libs.a"] == ["first"]
     assert cython["pandas._libs.b"] == ["second"]
     assert "pandas._libs.c" not in cython
+
+
+def test_def_that_only_cython_calls(tmp_path, commit):
+    source = """
+    def _work(x):
+        return x
+
+    def roll_max(x):
+        return _work(x)
+
+    def calls_it(x):
+        return roll_max(x)
+    """
+    files = {
+        "pandas/_libs/a.pyx": source,
+        "pandas/core/b.py": """
+        def f(x):
+            '''Like _work.'''
+            return a.roll_max(x)  # _work
+        """,
+    }
+    base = commit(files)
+    changed = source.replace("return x\n", "return x + 1\n")
+    head = commit({"pandas/_libs/a.pyx": changed})
+    result = changed_code(str(tmp_path), base, head)
+    assert result["cython"] == {"pandas._libs.a": ["_work", "roll_max"]}
+    assert result["stopped"] == ["roll_max"]
+
+
+@pytest.mark.parametrize(
+    "imported",
+    [
+        "from pandas._libs.table cimport Table",
+        "from pandas._libs import (\n    a,\n    table as _table,\n)",
+    ],
+)
+def test_method_of_an_imported_class(tmp_path, commit, imported):
+    table = """
+    cdef class Table:
+        cpdef get_item(self, x):
+            return x
+    """
+    files = {
+        "pandas/_libs/table.pyx": table,
+        "pandas/_libs/index.pyx": f"{imported}\n\ndef get_loc(self, x):\n"
+        "    return self.mapping.get_item(x)\n",
+        "pandas/_libs/other.pyx": "def other(x):\n    return x.get_item(1)\n",
+    }
+    base = commit(files)
+    head = commit({"pandas/_libs/table.pyx": table.replace("return x", "return 1")})
+    assert changed_code(str(tmp_path), base, head)["cython"] == {
+        "pandas._libs.index": ["get_loc"],
+        "pandas._libs.table": ["get_item"],
+    }
 
 
 def test_changed_c_files(tmp_path, commit):
@@ -282,9 +413,6 @@ def test_changed_tests_and_docs_need_no_benchmarks(tmp_path, commit):
 
 @pytest.fixture
 def watch():
-    if sys.version_info < (3, 12):
-        pytest.skip("needs sys.monitoring")
-
     def watch(**changed):
         empty = {"python": {}, "benchmarks": {}, "cython": {}}
         empty |= {"inherited": {}, "unseen": []}
@@ -309,6 +437,48 @@ def test_watch_marks_inherited_methods(watch, tmp_path, monkeypatch):
     watched = watch(inherited=inherited)
     assert watched.is_changed_python(watched_example.A.take.__code__)
     assert not watched.is_changed_python(watched_example.A.other.__code__)
+
+
+def test_watch_looks_inside_partial_and_base_classes(watch):
+    class Base:
+        def __init__(self): ...
+
+    class Child(Base): ...
+
+    class Other: ...
+
+    def function(): ...
+
+    Base.__module__ = "pandas._libs.a"
+    watched = watch(cython={"pandas._libs.a": ["__init__"], __name__: ["function"]})
+    assert watched.is_changed_cython(partial(partial(function, 1), 2))
+    assert watched.is_changed_cython(Child)
+    assert not watched.is_changed_cython(Other)
+    assert not watched.is_changed_cython(partial(len))
+
+
+def test_watch_knows_functions_with_a_public_module(watch):
+    def function(): ...
+
+    function.__module__ = "pandas.api.types"
+    watched = watch(cython={__name__: ["function"]})
+    assert watched.is_changed_cython(function)
+
+
+def test_every_value_is_used_when_combinations_are_skipped():
+    class Benchmark:
+        params = (["a", "b"], ["x", "y", "z"])
+
+    accepted = {0, 1, 5}  # (a, x), (a, y), (b, z)
+    ran = []
+
+    def run(i):
+        ran.append(i)
+        return i in accepted
+
+    tried = run_all_values(Benchmark, run)
+    assert accepted <= set(tried)
+    assert len(ran) == len(set(ran))
 
 
 @pytest.mark.parametrize("changed, found", [(True, [("a", 1.0)]), (False, [])])
@@ -337,7 +507,7 @@ def test_benchmark_that_fails_in_changed_code_is_kept(watch, changed, found, tmp
     process = context.Process(target=run_benchmark, args=args)
     process.start()
     sender.close()
-    assert receiver.recv() == found
+    assert receiver.recv() == (found, [0])
     process.join()
 
 
@@ -379,7 +549,7 @@ def test_choose_takes_turns_between_benchmarks():
         # The middle value is far off, but the runs overlap
         ([1.0, 1.5, 1.6], "same"),
         ([], "failed"),
-        ([float("nan"), "1", None], "failed"),
+        ([float("nan"), "1", None, 10**400], "failed"),
         # Too few runs to tell a change from noise
         ([1.5, 1.6], "unsure"),
     ],
@@ -431,3 +601,19 @@ def test_comment_after_an_incomplete_search():
     assert "incomplete" in text
     assert "`a.b?`" in text
     assert "incomplete" not in comment()
+
+
+def test_comment_names_functions_that_were_not_followed():
+    text = comment(changed={"stopped": ["is_monotonic@"]})
+    assert "No benchmarks run the code that changed" in text
+    assert "Cython code also calls `is_monotonic" in text
+    assert "@" not in text
+
+
+def test_report_command(tmp_path, monkeypatch, capsys):
+    results = tmp_path / "results.json"
+    results.write_text("[" * 200_000)
+    args = ["report.py", str(results), "--base", "b", "--head", "h", "--url", "u"]
+    monkeypatch.setattr(sys, "argv", [*args, "--pattern=-rolling|expanding$"])
+    report.main()
+    assert "did not finish" in capsys.readouterr().out

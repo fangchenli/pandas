@@ -43,6 +43,7 @@ build() {
 }
 
 main() {
+    PS4='+ $(date +%T) '
     set -ex
     # Ubuntu updates itself in the background, which would disturb the timings and
     # can hold the lock that apt-get needs.
@@ -57,10 +58,6 @@ main() {
         [ "$attempt" -lt 10 ]
         sleep 15
     done
-    if ! command -v pixi; then
-        curl -fsSL https://pixi.sh/install.sh |
-            PIXI_VERSION=v0.82.1 PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
-    fi
 
     git clone --quiet "https://github.com/$REPOSITORY" clone
     # The version number comes from the tags, which a fork may not have.
@@ -73,12 +70,19 @@ main() {
     git -C clone checkout --quiet --detach "$HEAD"
     # asv refuses to start without this branch
     git -C clone branch --force main "$BASE"
+    if ! command -v pixi; then
+        # The version that the other workflows use
+        version=$(sed -n '/^  pixi-version:/,/default:/s/.*default: *//p' \
+            tools/.github/actions/setup-pixi/action.yml)
+        curl -fsSL https://pixi.sh/install.sh |
+            PIXI_VERSION=$version PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
+    fi
     build base
     build head
 
     python=.pixi/envs/asv/bin/python
     "head/$python" tools/ci/pr_benchmarks/related.py --repo clone \
-        --base "$BASE" --head "$HEAD" --pattern "${PATTERN:-}" --out related.json
+        --base "$BASE" --head "$HEAD" --pattern="${PATTERN:-}" --out related.json
     # What is left of the time limit, less a few minutes to stop and upload.
     left=$((LIMIT - SECONDS / 60 - 5))
     "head/$python" tools/ci/pr_benchmarks/measure.py --related related.json \
