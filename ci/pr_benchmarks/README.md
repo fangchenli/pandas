@@ -34,7 +34,7 @@ time in them. The benchmarks that fail in changed code come first. What it canno
   as a changed default in `cf.register_option(...)`
 - options in the build files
 - calls from Cython to a changed `def` function, if its name also appears in Python
-  code. It counts only the calls from Python.
+  code. It counts only the calls from Python. The comment names these functions.
 - changed Cython operators and properties, for which every benchmark that uses the
   module counts as related, after all others
 
@@ -45,7 +45,8 @@ in it, so these pick more benchmarks than needed.
 **Comparing.** The two versions take turns, three times each. A benchmark is reported
 only if all three runs worked in both, the middle values are more than 10% apart and
 every run of one version is slower than every run of the other. Small changes are
-therefore missed. The full timings are in the artifact of the workflow run.
+therefore missed. The full timings, and why each benchmark was chosen, are in the artifact of the
+workflow run.
 
 ## Security
 

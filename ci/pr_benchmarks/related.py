@@ -119,6 +119,10 @@ class Watch:
             return self.is_changed_member(function, "__init__")
         name = getattr(function, "__name__", None)
         module = getattr(function, "__module__", None)
+        # Some functions in the public API say that they are from another module.
+        scope = getattr(function, "__globals__", None)
+        if isinstance(scope, dict):
+            module = scope.get("__name__", module)
         if not isinstance(module, str):
             owner = getattr(function, "__objclass__", None)
             owner = owner or type(getattr(function, "__self__", None))

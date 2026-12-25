@@ -58,10 +58,6 @@ main() {
         [ "$attempt" -lt 10 ]
         sleep 15
     done
-    if ! command -v pixi; then
-        curl -fsSL https://pixi.sh/install.sh |
-            PIXI_VERSION=v0.82.1 PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
-    fi
 
     git clone --quiet "https://github.com/$REPOSITORY" clone
     # The version number comes from the tags, which a fork may not have.
@@ -74,6 +70,13 @@ main() {
     git -C clone checkout --quiet --detach "$HEAD"
     # asv refuses to start without this branch
     git -C clone branch --force main "$BASE"
+    if ! command -v pixi; then
+        # The version that the other workflows use
+        version=$(sed -n '/^  pixi-version:/,/default:/s/.*default: *//p' \
+            tools/.github/actions/setup-pixi/action.yml)
+        curl -fsSL https://pixi.sh/install.sh |
+            PIXI_VERSION=$version PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
+    fi
     build base
     build head
 

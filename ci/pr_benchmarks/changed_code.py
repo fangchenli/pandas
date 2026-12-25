@@ -431,14 +431,20 @@ class CythonSources:
         return re.sub(r"\.(pyx|pxd)$", "", path).replace("/", ".")
 
     def users(self, module: str, name: str) -> list[str]:
-        """Files that may use a function: its module, and files that import it."""
+        """
+        Files that may use a function.
+
+        These are its module, files that import it, and files that import something
+        else from its module and use an attribute with this name. That can be a method
+        of an imported class.
+        """
         short = module.rsplit(".", 1)[1]
         names = re.compile(
             rf"^\s*from\s+[\w.]*\b{short}\s+c?import\s*(\([^)]*\)|[^\n]*)", re.M
         )
         whole = re.compile(
-            rf"^\s*(?:from\s+[\w.]+\s+)?cimport\s+(?:[\w.]+\.)?{short}\b"
-            r"(?:\s+as\s+(\w+))?",
+            rf"^\s*(?:from\s+[\w.]+\s+)?c?import\s*(?:[\w.]+\.{short}\b"
+            rf"|\([^)]*\b{short}\b|[^\n(]*\b{short}\b)",
             re.M,
         )
         uses = re.compile(rf"\b{name}\b")
@@ -446,10 +452,9 @@ class CythonSources:
         def imports(text: str) -> bool:
             if any(uses.search(m[1]) for m in names.finditer(text)):
                 return True
-            return any(
-                re.search(rf"\b{m[1] or short}\.{name}\b", text)
-                for m in whole.finditer(text)
-            )
+            if not names.search(text) and not whole.search(text):
+                return False
+            return re.search(rf"\.{name}\b", text) is not None
 
         return [
             path
@@ -554,27 +559,40 @@ class CythonSources:
                     found.add(module)
         return sorted(found)
 
-    def reach(self, start: set[tuple[str, str]]) -> dict[str, set[str]]:
-        """Name patterns by module, for all functions that lead to ``start``."""
+    def reach(
+        self, start: set[tuple[str, str]], stopped: set[str]
+    ) -> dict[str, set[str]]:
+        """
+        Name patterns by module, for all functions that lead to ``start``.
+
+        ``stopped`` collects the functions whose callers in Cython are left out.
+        """
         todo, seen = list(start), set(start)
         result: dict[str, set[str]] = defaultdict(set)
         while todo:
             module, name = todo.pop()
             result[module].add(name)
-            if name.startswith("__") or self.python_calls(module, name):
-                # Python calls it, so the watcher sees the calls that matter most.
-                # Going on would mark most of the time zone code.
+            if name.startswith("__"):
                 continue
             uses = re.compile(rf"\b{name}\b")
-            for path in self.users(module, name):
-                for other, body in self.functions[path].items():
-                    if not uses.search(body):
-                        continue
-                    for target in self.modules(path):
-                        item = (target, name_pattern(other))
-                        if item not in seen:
-                            seen.add(item)
-                            todo.append(item)
+            callers = [
+                (path, other)
+                for path in self.users(module, name)
+                for other, body in self.functions[path].items()
+                if name_pattern(other) != name and uses.search(body)
+            ]
+            if self.python_calls(module, name):
+                # Python calls it, so the watcher sees the calls that matter most.
+                # Going on would mark most of the time zone code.
+                if callers:
+                    stopped.add(name)
+                continue
+            for path, other in callers:
+                for target in self.modules(path):
+                    item = (target, name_pattern(other))
+                    if item not in seen:
+                        seen.add(item)
+                        todo.append(item)
         return result
 
 
@@ -589,7 +607,8 @@ def changed_code(repo: str, base: str, head: str) -> dict:
         ``cython`` maps modules to patterns of function names. ``inherited`` maps
         files to classes and the methods that they now get from somewhere else.
         ``unseen`` lists the modules with changed functions that Python can run
-        without calling them.
+        without calling them. ``stopped`` lists functions that Cython code calls too,
+        which is not followed.
     """
     python, benchmarks, inherited = {}, {}, {}
     start: set[tuple[str, str]] = set()
@@ -623,7 +642,8 @@ def changed_code(repo: str, base: str, head: str) -> dict:
                 for name in compare(path, changed_cython):
                     pattern = name_pattern(name)
                     start |= {(m, pattern) for m in sources.modules(path)}
-    cython = sources.reach(start) if sources else {}
+    stopped: set[str] = set()
+    cython = sources.reach(start, stopped) if sources else {}
     for module in whole:
         cython[module].add(".*")
     return {
@@ -632,4 +652,5 @@ def changed_code(repo: str, base: str, head: str) -> dict:
         "inherited": inherited,
         "cython": {k: sorted(v) for k, v in sorted(cython.items())},
         "unseen": sources.unseen(cython) if sources else [],
+        "stopped": sorted(stopped),
     }

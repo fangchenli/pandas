@@ -329,6 +329,34 @@ def test_def_that_only_cython_calls(tmp_path, commit):
     head = commit({"pandas/_libs/a.pyx": changed})
     result = changed_code(str(tmp_path), base, head)
     assert result["cython"] == {"pandas._libs.a": ["_work", "roll_max"]}
+    assert result["stopped"] == ["roll_max"]
+
+
+@pytest.mark.parametrize(
+    "imported",
+    [
+        "from pandas._libs.table cimport Table",
+        "from pandas._libs import (\n    a,\n    table as _table,\n)",
+    ],
+)
+def test_method_of_an_imported_class(tmp_path, commit, imported):
+    table = """
+    cdef class Table:
+        cpdef get_item(self, x):
+            return x
+    """
+    files = {
+        "pandas/_libs/table.pyx": table,
+        "pandas/_libs/index.pyx": f"{imported}\n\ndef get_loc(self, x):\n"
+        "    return self.mapping.get_item(x)\n",
+        "pandas/_libs/other.pyx": "def other(x):\n    return x.get_item(1)\n",
+    }
+    base = commit(files)
+    head = commit({"pandas/_libs/table.pyx": table.replace("return x", "return 1")})
+    assert changed_code(str(tmp_path), base, head)["cython"] == {
+        "pandas._libs.index": ["get_loc"],
+        "pandas._libs.table": ["get_item"],
+    }
 
 
 def test_changed_c_files(tmp_path, commit):
@@ -421,12 +449,20 @@ def test_watch_looks_inside_partial_and_base_classes(watch):
 
     def function(): ...
 
-    Base.__module__ = function.__module__ = "pandas._libs.a"
-    watched = watch(cython={"pandas._libs.a": ["function", "__init__"]})
+    Base.__module__ = "pandas._libs.a"
+    watched = watch(cython={"pandas._libs.a": ["__init__"], __name__: ["function"]})
     assert watched.is_changed_cython(partial(partial(function, 1), 2))
     assert watched.is_changed_cython(Child)
     assert not watched.is_changed_cython(Other)
     assert not watched.is_changed_cython(partial(len))
+
+
+def test_watch_knows_functions_with_a_public_module(watch):
+    def function(): ...
+
+    function.__module__ = "pandas.api.types"
+    watched = watch(cython={__name__: ["function"]})
+    assert watched.is_changed_cython(function)
 
 
 def test_every_value_is_used_when_combinations_are_skipped():
@@ -565,6 +601,13 @@ def test_comment_after_an_incomplete_search():
     assert "incomplete" in text
     assert "`a.b?`" in text
     assert "incomplete" not in comment()
+
+
+def test_comment_names_functions_that_were_not_followed():
+    text = comment(changed={"stopped": ["is_monotonic@"]})
+    assert "No benchmarks run the code that changed" in text
+    assert "Cython code also calls `is_monotonic" in text
+    assert "@" not in text
 
 
 def test_report_command(tmp_path, monkeypatch, capsys):
