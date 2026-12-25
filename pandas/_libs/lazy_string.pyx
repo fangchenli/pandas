@@ -688,3 +688,90 @@ def merge_text_extremes(
                 keep_ptr = <const uint8_t*>best_ptr[p, g]
                 keep_len = best_len[p, g]
             best[0, g] = keep_row
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def size_of_codes(
+    const int64_t[::1] offsets, const int32_t[::1] codes, const uint8_t[::1] valid
+) -> int:
+    """The bytes of the texts that ``codes`` stand for, where ``valid`` (empty: all
+    of them). ``offsets``: where each text of the dictionary starts."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        int64_t known = offsets.shape[0] - 1, size = 0, code
+        bint all_valid = valid.shape[0] == 0, fits = True
+
+    if not all_valid and valid.shape[0] != n:
+        raise ValueError("valid must have a place for each code")
+    with nogil:
+        for i in range(n):
+            if all_valid or valid[i]:
+                code = codes[i]
+                if not 0 <= code < known:
+                    fits = False
+                    break
+                size += offsets[code + 1] - offsets[code]
+    if not fits:
+        raise IndexError("a code has no text")
+    return size
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def texts_of_codes(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int32_t[::1] codes,
+    const uint8_t[::1] valid,
+    int64_t[::1] out_offsets,
+    uint8_t[::1] out,
+    int64_t start,
+    int64_t stop,
+) -> None:
+    """Write the texts that ``codes`` stand for to ``out`` between ``start`` and
+    ``stop`` (``size_of_codes`` apart), and where each starts to ``out_offsets``.
+    Faster where ``data`` goes on for 16 bytes after a text."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        int64_t at = start, first, length, k, code
+        int64_t known = offsets.shape[0] - 1, size = data.shape[0]
+        bint all_valid = valid.shape[0] == 0
+        const uint8_t* source
+        uint8_t* to
+
+    if out_offsets.shape[0] != n or not 0 <= start <= stop <= out.shape[0]:
+        raise ValueError("no room for the texts")
+    if not all_valid and valid.shape[0] != n:
+        raise ValueError("valid must have a place for each code")
+    with nogil:
+        for i in range(n):
+            out_offsets[i] = at
+            if not all_valid and not valid[i]:
+                continue
+            code = codes[i]
+            if not 0 <= code < known:
+                at = -1
+                break
+            first = offsets[code]
+            length = offsets[code + 1] - first
+            if length > stop - at or first + length > size:
+                at = -1
+                break
+            source = &data[0] + first
+            to = &out[0] + at
+            if (
+                length <= 64
+                and at + length + 16 <= stop
+                and first + length + 16 <= size
+            ):
+                # (in steps of 16 bytes, over what is written next)
+                k = 0
+                while k < length:
+                    memcpy(to + k, source + k, 16)
+                    k += 16
+            else:
+                memcpy(to, source, length)
+            at += length
+    if at != stop:
+        raise ValueError("the texts do not fill the room")

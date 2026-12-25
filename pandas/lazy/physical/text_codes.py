@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.coded_text import texts_of
 from pandas.lazy.ir import (
     Alias,
     FieldRef,
@@ -136,12 +137,20 @@ class TextCodes:
             elif dictionaries:
                 out[name] = pa.DictionaryArray.from_arrays(indices, values)
             else:
-                out[name] = pc.take(values, indices)
+                out[name] = as_text(pa.DictionaryArray.from_arrays(indices, values))
         return out
+
+
+def _repeat(chunks: list[pa.DictionaryArray]) -> bool:
+    """Whether there are more codes than texts in the dictionaries. (Arrow is sooner
+    done with a few rows of many texts.)"""
+    return sum(map(len, chunks)) > sum(len(chunk.dictionary) for chunk in chunks)
 
 
 def as_text(arr: pa.DictionaryArray) -> pa.Array:
     """The values that a dictionary made by ``TextCodes.decode`` stands for."""
+    if pa.types.is_large_string(arr.type.value_type) and _repeat([arr]):
+        return texts_of([arr])
     return pc.take(arr.dictionary, arr.indices)
 
 
@@ -153,9 +162,12 @@ def texts_at(
     """The texts, of type ``kind``, that the codes ``arr`` stand for at ``rows``
     (ascending; None: all)."""
     codes = arr if rows is None else codes_at(arr, rows)
+    chunks = codes.chunks if isinstance(codes, pa.ChunkedArray) else [codes]
+    if pa.types.is_large_string(kind) and _repeat(chunks):
+        return texts_of(chunks)
     out = [
         chunk.dictionary.take(chunk.indices).cast(kind)
-        for chunk in (codes.chunks if isinstance(codes, pa.ChunkedArray) else [codes])
+        for chunk in chunks
         if len(chunk)
     ]
     return out[0] if len(out) == 1 else pa.chunked_array(out, kind)

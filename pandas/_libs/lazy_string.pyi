@@ -77,3 +77,18 @@ def merge_text_extremes(
     best_len: np.ndarray,  # const int64_t[:, ::1]
     want_max: bool,
 ) -> None: ...
+def size_of_codes(
+    offsets: np.ndarray,  # const int64_t[::1]
+    codes: np.ndarray,  # const int32_t[::1]
+    valid: np.ndarray,  # const uint8_t[::1]
+) -> int: ...
+def texts_of_codes(
+    offsets: np.ndarray,  # const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    codes: np.ndarray,  # const int32_t[::1]
+    valid: np.ndarray,  # const uint8_t[::1]
+    out_offsets: np.ndarray,  # int64_t[::1]
+    out: np.ndarray,  # uint8_t[::1]
+    start: int,
+    stop: int,
+) -> None: ...

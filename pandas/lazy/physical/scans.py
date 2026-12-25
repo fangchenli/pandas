@@ -37,6 +37,7 @@ from pandas.lazy.backends.arrow.chunks import (
     joined_as_large,
     one_chunk,
 )
+from pandas.lazy.backends.arrow.coded_text import texts_of
 from pandas.lazy.backends.convert import (
     column_array,
     concat_parts,
@@ -431,6 +432,27 @@ def _empty_scanned(schema: Schema) -> ArrayDict:
 # gain.)
 _PLACED_ROWS = 1 << 18
 _PLACED_MIN_ROWS = 1 << 20
+
+
+def _placed_tasks(
+    fragments: list[ds.ParquetFileFragment],
+) -> tuple[list[_Task], int]:
+    """All row groups in tasks of ``_PLACED_ROWS`` or a little more, each with the
+    number of its first row, and how many rows there are."""
+    tasks: list[_Task] = []
+    n = 0
+    for fragment in fragments:
+        groups: list[int] = []
+        start = n
+        for group in fragment.row_groups:
+            groups.append(group.id)
+            n += group.num_rows
+            if n - start >= _PLACED_ROWS:
+                tasks.append((fragment, groups, [start]))
+                groups, start = [], n
+        if groups:
+            tasks.append((fragment, groups, [start]))
+    return tasks, n
 
 
 def _put_values(column: pa.ChunkedArray, out: np.ndarray, start: int) -> bool:
@@ -1477,14 +1499,15 @@ class PhysicalParquetScan(PhysicalPlan):
                 if not parts:
                     return _empty_scanned(self.schema)
                 return _concat_scanned(parts)
-        placed = self._read_numbers(dataset) if self.predicate is None else {}
+        placed: ArrayDict = {}
+        if self.predicate is None:
+            placed = {**self._read_numbers(dataset), **self._read_few_texts(dataset)}
         if placed:
             names = list(self.columns) if self.columns else dataset.schema.names
             rest = tuple(name for name in names if name not in placed)
-            arrays = placed
             if rest:
-                others = replace(self, columns=rest)._read_whole(context)
-                arrays = {n: placed[n] if n in placed else others[n] for n in names}
+                placed |= replace(self, columns=rest)._read_whole(context)
+            arrays = {name: placed[name] for name in names}
             if context.source_index_read:
                 n = len(next(iter(placed.values())))
                 arrays[INDEX_COL_NAME] = np.arange(n, dtype=np.int64)
@@ -1548,19 +1571,7 @@ class PhysicalParquetScan(PhysicalPlan):
                 kinds[name] = dtype
         if not kinds:
             return {}
-        tasks: list[_Task] = []
-        n = 0
-        for fragment in fragments:
-            groups: list[int] = []
-            start = n
-            for group in fragment.row_groups:
-                groups.append(group.id)
-                n += group.num_rows
-                if n - start >= _PLACED_ROWS:
-                    tasks.append((fragment, groups, [start]))
-                    groups, start = [], n
-            if groups:
-                tasks.append((fragment, groups, [start]))
+        tasks, n = _placed_tasks(fragments)
         if n < _PLACED_MIN_ROWS:
             return {}
         out = {name: np.empty(n, dtype) for name, dtype in kinds.items()}
@@ -1580,6 +1591,40 @@ class PhysicalParquetScan(PhysicalPlan):
             pass
         # (missing integers that the file's statistics do not tell of)
         return {} if failed else out
+
+    def _read_few_texts(self, dataset: ds.Dataset) -> ArrayDict:
+        """The text columns of few different texts, all row groups. Arrow reads the
+        codes that the file has, in a tenth of the time it takes to make them into
+        texts, and ``texts_of`` writes the texts side by side."""
+        rows = self.file_rows()
+        if (
+            rows < _PLACED_MIN_ROWS
+            or self.pieces is not None
+            or self.dtype_backend is not None
+            or not isinstance(dataset, ds.FileSystemDataset)
+        ):
+            return {}
+        # (Arrow hashes each text of a dictionary: with more than about a byte a row
+        # of them, that takes as long as reading the texts)
+        columns = set(self.columns or dataset.schema.names)
+        names = [
+            name
+            for name, kind in self.codable(columns, limit=rows).items()
+            if pa.types.is_large_string(kind)
+        ]
+        if not names:
+            return {}
+
+        def read(file: pq.ParquetFile, task: _Task, use_threads: bool) -> ArrayDict:
+            table = file.read_row_groups(task[1], names, use_threads=use_threads)
+            return dict(zip(table.column_names, table.columns, strict=True))
+
+        tasks, _ = _placed_tasks(list(dataset.get_fragments()))
+        chunks: dict[str, list[pa.DictionaryArray]] = {name: [] for name in names}
+        for part in _read_in_order(tasks, read, lambda task: names):
+            for name in names:
+                chunks[name] += part[name].chunks  # type: ignore[union-attr]
+        return {name: texts_of(chunks.pop(name)) for name in names}
 
     def _read_filtered_first(self, dataset: ds.Dataset) -> ArrayDict | None:
         """The scan read as the predicate's columns first and the other

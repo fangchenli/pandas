@@ -335,9 +335,39 @@ The smallest query over the line items (scan, five rows) 37 to 3 ms from the sec
 on. Benchmarks, new code off and on in turn: TPC-H SF-10 33.5 to 28.1 s (q18 1.92 to
 1.18, q9 3.27 to 2.44, q17 2.73 to 1.96), ClickBench 26.7 to 25.3 s; no query slower.
 
-Tried, no gain: another memory allocator. Left: text columns read whole go through
-Arrow's chunks as before (ship mode is six times Polars). Group-bys and distincts read
-them as the codes of the file, so few queries meet it.
+Tried, no gain: another memory allocator.
+
+### Texts of few values read as codes
+
+For text Arrow's decoding is the gap: it appends one value after the other to a
+builder, 1.3 s of CPU for 60M ship modes whose codes it reads in 0.1 s. A text column
+read whole whose file has dictionaries of at most about a byte a row is now read as
+codes (`PhysicalParquetScan._read_few_texts`), and `coded_text.texts_of` adds up the
+sizes of the texts and writes them on all threads, straight to their place. Sorts and
+filters that carry codes write their texts with it too (`text_codes.py`).
+
+Columns read whole, old and new in turn, ms (December 25, 2026):
+
+| | before | after | Polars |
+| --- | --- | --- | --- |
+| ship mode (60M) | 552 | 221 | 75 |
+| return flag, line status (60M) | 799 | 392 | 150 |
+| order priority (15M) | 151 | 71 | 21 |
+| phone model (20M) | 110 | 79 | 29 |
+| clerk (15M, 10,000 values) | 204 | 189 | 35 |
+
+ClickBench and TPC-H take the same time as before: their group-bys and filters
+already read such columns as codes. Polars keeps 16 bytes a row that point to the
+texts of the dictionary; pandas' strings hold every text, which has to be written.
+
+Tried and dropped:
+
+- **An own decoder for text pages** (page headers, runs and packed codes, plain
+  texts; Arrow only unpacked the pages). Right on eight benchmark columns, but
+  long texts gained little: URLs 657 to about 500-550 ms, comments 440 to 380-430.
+  Not worth 870 lines that read a file format. Arrow stays the only Parquet reader.
+- **Long texts from small tasks**, written in place as numbers are: the same time as
+  now.
 
 ### The filter's columns first
 

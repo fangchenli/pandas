@@ -185,6 +185,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.physical.groupby.places._SHARED_ROWS", 0)
     mp.setattr("pandas.lazy.physical.scans._PLACED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.scans._PLACED_ROWS", 7)
+    mp.setattr("pandas.lazy.backends.arrow.coded_text._ROWS", 7)
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)
