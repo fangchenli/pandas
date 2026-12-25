@@ -46,7 +46,7 @@ the compiled parser, about four times as fast.
 - Aggregates with `FILTER` and `DISTINCT`, quantiles, `corr`.
 - Window functions: rankings, `lag` / `lead`, `first_value` / `last_value`,
   `ntile`, aggregates over a partition (also `DISTINCT` ones), running and moving
-  aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 7 DAY
+  aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 3 MONTH
   PRECEDING`), also ones that look ahead (`FOLLOWING`).
 - Times plus and minus intervals, also ones whose length comes from a column:
   `d + INTERVAL (n) DAY`, `d - n * INTERVAL 1 MONTH`, `to_years(n)`. A month ends
@@ -64,7 +64,7 @@ decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 A query with a part that is not supported raises `UnsupportedSQLError`; the
 translation never passes over a part. Not supported today: a full or
 right join after comma tables, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
-looks ahead, windows by a number of months or of groups, and columns of lists, structs or maps other than to select them.
+looks ahead, windows by a number of groups, and columns of lists, structs or maps other than to select them.
 An interval of months that differs by row can only be added to a time, not selected or
 compared.
 

@@ -192,8 +192,8 @@ class TestErrors:
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r LIMIT 3) "
             "SELECT n FROM r",
             "SELECT sum(DISTINCT i) OVER (ORDER BY i ROWS 1 PRECEDING) FROM t",
-            "SELECT sum(i) OVER (ORDER BY DATE '2020-01-01' + i RANGE INTERVAL 1 "
-            "MONTH PRECEDING) FROM t",
+            "SELECT sum(i) OVER (ORDER BY i RANGE INTERVAL 1 MONTH - INTERVAL 1 DAY "
+            "PRECEDING) FROM t",
             "SELECT rank(ORDER BY s) OVER (ORDER BY i) FROM t",
             "SELECT count(*) OVER (ORDER BY i GROUPS 1 PRECEDING) FROM t",
             "SELECT strftime(DATE '2020-01-01', '%j %U %q')",

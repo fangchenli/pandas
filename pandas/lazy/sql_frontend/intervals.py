@@ -40,6 +40,9 @@ class Interval:
         """To compare by: a month is 30 days, as in other databases."""
         return self.rest + self.months * Timedelta(days=30)
 
+    def __neg__(self) -> Interval:
+        return Interval(-self.months, -self.rest)
+
     def times(self, number: int | float | Decimal, node: exp.Expr) -> Interval:
         if self.months and number != int(number):
             raise unsupported(node, "a fraction of a month")

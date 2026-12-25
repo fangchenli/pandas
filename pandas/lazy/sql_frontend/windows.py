@@ -33,6 +33,7 @@ from pandas.lazy.sql_frontend.errors import (
     unsupported,
 )
 from pandas.lazy.sql_frontend.frames import frame_of
+from pandas.lazy.sql_frontend.intervals import Interval
 from pandas.lazy.sql_frontend.values import (
     NULL,
     Const,
@@ -371,6 +372,13 @@ class Windows:
             return Const(0) if isinstance(function, exp.Count) else NULL
         if frame.is_partition:
             return self._whole(node, function, value)
+        if frame.is_between_values or (
+            # (sums and the like of an open window are exact in two parts)
+            frame.has_distance
+            and type(function) in _SPREADS
+            and not any(isinstance(x, Val) and x.missing for x, _ in self._by)
+        ):
+            return self._between(node, function, value, frame.start, frame.end)
         parts = frame.parts()
         if len(parts) == 1:
             return self._part(node, function, value, frame.kind, parts[0])
@@ -422,7 +430,7 @@ class Windows:
                 )
         if kind == "rows":
             assert isinstance(part.near, int)
-            assert not isinstance(part.far, Timedelta)
+            assert not isinstance(part.far, Interval)
             if part.near:
                 moved = self._over(value.expr.lag(part.near), "moved", True)
                 value = Val(moved, True)
@@ -457,9 +465,11 @@ class Windows:
             if isinstance(function, exp.Count):
                 return Val(result.expr.fill_null(0).cast("int64"), False)
             return result
-        if part.far is None or part.near not in (None, 0):
-            raise unsupported(node, "this window frame")
-        return self._by_value(node, function, value, part)
+        if part.far is None:
+            assert part.near is not None
+            return self._between(node, function, value, None, -part.near)
+        with_equal = part.near is not None
+        return self._between(node, function, value, -part.far, 0, with_equal)
 
     @contextmanager
     def _backwards(self) -> Iterator[None]:
@@ -482,32 +492,46 @@ class Windows:
             relation.frame = relation.frame.sort(*self._partitions, position)
             self._position, self._last_peer, self._by = state
 
-    def _by_value(
-        self, node: exp.Window, function: exp.Expr, value: Val, part: Part
+    def _between(
+        self,
+        node: exp.Window,
+        function: exp.Expr,
+        value: Val,
+        start: Distance | None,
+        end: Distance | None,
+        with_equal: bool = True,
     ) -> Val:
-        """An aggregate of the rows whose value in the order is at most ``part.far``
-        before that of the current row: a rolling window of time."""
-        relation, names = self.values.relation, self.names
+        """An aggregate of the rows whose value in the order is between two distances
+        from that of the current row. ``with_equal``: also of the rows at ``end``."""
+        values, relation, names = self.values, self.values.relation, self.names
         name = _ROLLING.get(type(function))
-        if name is None or kind_of(self.values.dtype(value.expr)) not in (
-            "int",
-            "float",
-        ):
+        if name is None or values.kind(value) not in ("int", "float"):
             raise unsupported(node, "this function with this window frame")
-        assert part.far is not None
-        moment, flag = self._moment(node, part.far)
+        if len(self._by) != 1:
+            raise SQLError("a RANGE of values needs an ORDER BY of one value")
+        order, down = self._by[0]
+        if not isinstance(order, Val):
+            raise unsupported(node, "a RANGE of values in the order of a constant")
+        if None in (start, end) and order.missing:
+            raise unsupported(node, "this window frame where the order has a NULL")
+        moment, flag = self._moment(node, order, [d for d in (start, end) if d])
+        ends = [self._moved(moment, flag, d, down, node) for d in (start, end)]
+        closed: Literal["both", "left", "right"] = "both"
+        if not with_equal:
+            closed = "right" if down else "left"
         by = [*self._partitions, *([flag] if flag else [])]
-        number = names.fresh("row", False)
-        matching = names.fresh("row", False)
+        x = named(values, value, "value")
+        number, matching = names.fresh("row", False), names.fresh("row", False)
         rolled = names.fresh("window", True)
-        # in nanoseconds; a whole number is so many microseconds
-        length = part.far.value if isinstance(part.far, Timedelta) else part.far * 1000
-        # (without the rows equal to the current one where they are in the other part)
-        closed: Literal["both", "left"] = "both" if part.near is not None else "left"
-        x = named(self.values, value, "value")
+        read = dict.fromkeys((*by, moment, *(e for e in ends if e is not None), x))
         windows = (
-            relation.frame.select(*dict.fromkeys((*by, moment, x)))
-            .rolling(moment, period=f"{length}ns", by=by or None, closed=closed)
+            relation.frame.select(*read)
+            .rolling(
+                moment,
+                between=(ends[1], ends[0]) if down else (ends[0], ends[1]),
+                by=by or None,
+                closed=closed,
+            )
             .agg(getattr(col(x), name)().alias(rolled))
         )
         # one row for each row, in their order
@@ -518,52 +542,70 @@ class Windows:
             right_on=matching,
             how="left",
         )
-        result = Val(col(rolled), True)
-        if part.near is not None and self._orders:
-            at_last = self._row_number() == self._last_equal()
-            result = self._at(result, at_last, *self._orders)
+        result = col(rolled)
         if isinstance(function, exp.Count):
-            return Val(result.expr.fill_null(0).cast("int64"), False)
-        if type(function) in (exp.Sum, exp.Min, exp.Max):
-            dtype = self.values.dtype(value.expr)
-            if kind_of(dtype) == "int":
-                whole = stored_as(dtype, "Int64", "Int64", "int64[pyarrow]")
-                return Val(result.expr.cast(whole), True)
-        return result
+            return Val(result.fill_null(0).cast("int64"), False)
+        dtype = values.dtype(value.expr)
+        if type(function) in (exp.Sum, exp.Min, exp.Max) and kind_of(dtype) == "int":
+            result = result.cast(stored_as(dtype, "Int64", "Int64", "int64[pyarrow]"))
+        return Val(result, True)
 
-    def _moment(self, node: exp.Window, length: Distance) -> tuple[str, str | None]:
-        """The column a window by value is ordered by, as a time that increases, and
-        a column that tells its missing values."""
-        if len(self._by) != 1:
-            raise SQLError("a RANGE of values needs an ORDER BY of one value")
-        values, (value, down) = self.values, self._by[0]
-        kind = values.kind(value)
+    def _moment(
+        self, node: exp.Window, order: Val, distances: list[Distance]
+    ) -> tuple[str, str | None]:
+        """The column a window by value is ordered by, as a time, and a column that
+        tells its missing values."""
+        values = self.values
+        kind = values.kind(order)
         by_time = kind in ("time", "date")
         if not by_time and kind not in ("int", "float"):
             raise unsupported(node, f"a RANGE of values of kind {kind}")
-        if by_time is not isinstance(length, Timedelta):
+        if any(by_time is not isinstance(d, Interval) for d in distances):
             wanted = "an INTERVAL" if by_time else "a whole number"
             raise SQLError(f"the RANGE of this window must be {wanted}")
-        assert isinstance(value, Val)
         flag = None
-        start = lit(Timestamp(0))
-        x = values.moment(value) if by_time else value.expr
-        if value.missing:
+        x = values.moment(order) if by_time else order.expr
+        if order.missing:
             flag = self.names.fresh("is null", False)
-            values.relation.add(value.expr.is_null().alias(flag))
-            x = x.fill_null(start if by_time else 0)
-        if by_time:
-            x = start - (x - start) if down else x
-        else:
+            values.relation.add(order.expr.is_null().alias(flag))
+            x = x.fill_null(lit(Timestamp(0)) if by_time else 0)
+        if not by_time:
             # whole numbers as microseconds
             if kind == "float":
                 # (whole numbers with missing ones; a fraction fails when run)
                 x = x.cast("Int64")
-            x = x.cast("int64")
-            x = (-x if down else x).cast("datetime64[us]")
+            x = x.cast("int64").cast("datetime64[us]")
         moment = self.names.fresh("moment", False)
         values.relation.add(x.alias(moment))
         return moment, flag
+
+    def _moved(
+        self,
+        moment: str,
+        flag: str | None,
+        distance: Distance | None,
+        down: bool,
+        node: exp.Window,
+    ) -> str | None:
+        """The column with the times at a distance from those of ``moment``."""
+        if not distance:
+            return None if distance is None else moment
+        if not isinstance(distance, Interval):
+            distance = Interval(0, Timedelta(microseconds=distance))
+        x = col(moment)
+        if distance.months:
+            by = Const(distance)
+            moved = self.values.shifted(Val(x, False), by, -1 if down else 1, node)
+            assert isinstance(moved, Val)
+            x = moved.expr
+        else:
+            x = x - distance.rest if down else x + distance.rest
+        if flag is not None:
+            # (NULL and a distance is NULL: the window of such a row is all of them)
+            x = when(col(flag)).then(col(moment)).otherwise(x)
+        name = self.names.fresh("moment", False)
+        self.values.relation.add(x.alias(name))
+        return name
 
     def _argument(
         self,

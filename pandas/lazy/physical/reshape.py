@@ -458,7 +458,7 @@ class PhysicalAsofJoin(PhysicalPlan):
 
 @dataclass
 class PhysicalTimeRolling(PhysicalPlan):
-    """Statistics over a time window ending at each row (see
+    """Statistics over a time window of each row (see
     ``TimeRollingSpec``), computed by pandas' rolling kernels. Childless, as
     ``PhysicalAsofJoin`` is: a window needs the rows around it, in order."""
 
@@ -485,5 +485,5 @@ class PhysicalTimeRolling(PhysicalPlan):
     def __repr__(self) -> str:
         return (
             f"PhysicalTimeRolling({self.spec.index_column}, "
-            f"period={self.spec.period}, input={type(self.input).__name__})"
+            f"{self.spec.length}, input={type(self.input).__name__})"
         )
