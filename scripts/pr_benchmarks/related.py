@@ -102,6 +102,16 @@ class Watch:
             if self.depth == 0:
                 self.inside += perf_counter() - self.started
 
+    def finish(self) -> None:
+        """
+        Count the time of a call that did not report its end.
+
+        Python does not report it for a Cython method that is called with ``*args``.
+        """
+        if self.depth:
+            self.depth = 1
+            self.leave()
+
     def is_changed_python(self, code) -> bool:
         if (known := self.known.get(code)) is None:
             path = code.co_filename
@@ -351,6 +361,7 @@ def run_benchmark(
             began = perf_counter()
             benchmark.func(*benchmark._build_params())
             total = perf_counter() - began
+            watch.finish()
             inside, seen = watch.inside, watch.calls or near or watch.near
             benchmark.do_teardown()
         except Exception:

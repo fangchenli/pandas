@@ -28,7 +28,7 @@ defaults:
 jobs:
   check:
     name: Check the request
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     if: >-
       vars.PR_BENCHMARKS == 'on' &&
       github.event_name == 'issue_comment' &&
@@ -127,7 +127,7 @@ jobs:
     name: Run on Azure
     needs: check
     if: needs.check.outputs.allowed == 'yes'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 210
     # Azure trusts only this environment, and it accepts only the main branch.
     environment: azure-benchmarks
@@ -178,7 +178,7 @@ jobs:
     needs: [check, run]
     # Also after a failed run, but not after a cancelled one
     if: ${{ !cancelled() && needs.check.outputs.allowed == 'yes' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: write
@@ -210,7 +210,7 @@ jobs:
     name: Delete machines left behind
     # Also when it is "off", so that turning it off leaves no machine running
     if: vars.PR_BENCHMARKS != '' && github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: azure-benchmarks
     permissions:
       contents: read

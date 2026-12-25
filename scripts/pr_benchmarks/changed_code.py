@@ -408,7 +408,9 @@ class CythonSources:
         files = read_all(repo, commit, "pandas/")
         libs = {k: v for k, v in files.items() if k.startswith(LIBS)}
         self.text = {k: v for k, v in libs.items() if k.endswith(CYTHON_SUFFIXES)}
-        self.functions = {p: CythonParts(t).functions for p, t in self.text.items()}
+        parts = {path: CythonParts(text) for path, text in self.text.items()}
+        self.functions = {path: part.functions for path, part in parts.items()}
+        self.values = {path: part.values for path, part in parts.items()}
         self.c_text = {k: v for k, v in libs.items() if k.endswith(C_SUFFIXES)}
         self.meson = {k: v for k, v in libs.items() if k.endswith("/meson.build")}
         # What the Python code of pandas mentions, to tell what it may call
@@ -594,13 +596,20 @@ class CythonSources:
                 for other, body in self.functions[path].items()
                 if name_pattern(other) != name and uses.search(body)
             ]
+            # Operators can be made by a function: __add__ = _make_operator("+")
+            operators = [
+                (path, other)
+                for path in self.users(module, name)
+                for other, text in self.values[path].items()
+                if other.startswith("__") and uses.search(text)
+            ]
             if self.python_calls(module, name):
                 # Python calls it, so the watcher sees the calls that matter most.
                 # Going on would mark most of the time zone code.
                 if callers:
                     stopped.add(name)
-                continue
-            for path, other in callers:
+                callers = []
+            for path, other in callers + operators:
                 for target in self.modules(path):
                     item = (target, name_pattern(other))
                     if item not in seen:

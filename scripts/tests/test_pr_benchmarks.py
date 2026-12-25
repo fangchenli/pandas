@@ -370,6 +370,22 @@ def test_method_of_an_imported_class(tmp_path, commit, imported):
     }
 
 
+def test_operator_that_a_function_makes(tmp_path, commit):
+    source = """
+    def _make_operator(name):
+        return name
+
+    cdef class Delta:
+        __add__ = _make_operator("+")
+        other = 1
+    """
+    base = commit({"pandas/_libs/a.pyx": source})
+    head = commit({"pandas/_libs/a.pyx": source.replace("return name", "return 1")})
+    result = changed_code(str(tmp_path), base, head)
+    assert result["cython"] == {"pandas._libs.a": ["__add__", "_make_operator"]}
+    assert result["unseen"] == ["pandas._libs.a"]
+
+
 @pytest.mark.parametrize("decorator", ["property", "cache_readonly"])
 def test_changed_cython_property(tmp_path, commit, decorator):
     source = f"""
@@ -497,6 +513,19 @@ def test_watch_counts_time_after_a_generator_is_closed(watch):
         total = perf_counter() - began
     assert watched.depth == 0
     assert watched.inside > total / 2
+
+
+def test_watch_counts_a_call_without_an_end(watch):
+    watched = watch()
+    watched.enter()
+    watched.enter()
+    sleep(0.01)
+    watched.finish()
+    assert watched.depth == 0
+    assert watched.inside >= 0.01
+    inside = watched.inside
+    watched.finish()
+    assert watched.inside == inside
 
 
 def test_watch_looks_at_parameters(watch):
