@@ -11,9 +11,12 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
+    coalesce,
     col,
     concat,
+    lit,
     scan,
+    when,
 )
 from pandas.lazy.backends.convert import date_objects
 from pandas.lazy.optimize.arrow_dates import with_arrow_dates
@@ -81,8 +84,15 @@ QUERIES = {
     "between": (lambda f, g: f.filter(col("e").between(DAY, DAY)), ["d", "e"]),
     "is_null": (lambda f, g: f.filter(col("d").is_null()), ["d", "e"]),
     # a missing date is unequal to any
-    "not_equal": (lambda f, g: f.filter(col("d") != DAY), ["e"]),
-    "not": (lambda f, g: f.filter(~(col("d") > DAY)), ["e"]),
+    "not_equal": (lambda f, g: f.filter(col("d") != DAY), ["d", "e"]),
+    "not_equal_columns": (lambda f, g: f.filter(col("d") != col("e")), ["d", "e"]),
+    "not": (lambda f, g: f.filter(~(col("d") > DAY)), ["d", "e"]),
+    "not_between": (lambda f, g: f.filter(~col("d").between(DAY, DAY)), ["d", "e"]),
+    "isin_missing": (lambda f, g: f.filter(~col("d").isin([DAY, None])), ["d", "e"]),
+    "not_equal_to_the_last": (
+        lambda f, g: f.filter(col("d") != col("d").max().over("k")),
+        ["d", "e"],
+    ),
     "group": (
         lambda f, g: f.group_by("d").agg(
             col("x").sum().alias("s"),
@@ -111,8 +121,64 @@ QUERIES = {
         lambda f, g: f.with_columns(col("x").sum().over("e").alias("w")),
         ["d", "e"],
     ),
-    "shift": (lambda f, g: f.with_columns(col("e").shift(1).alias("w")), ["d"]),
-    "flag": (lambda f, g: f.with_columns((col("e") > DAY).alias("w")), ["d"]),
+    "shift": (lambda f, g: f.with_columns(col("e").shift(1).alias("w")), ["d", "e"]),
+    "flag": (lambda f, g: f.with_columns((col("d") > DAY).alias("w")), ["d", "e"]),
+    "flags": (
+        lambda f, g: f.with_columns(
+            (col("d") != col("d").shift(1)).alias("changed"),
+            (~(col("d") <= col("e")) & (col("x") > 5)).alias("both"),
+            col("d").isin([DAY]).alias("in"),
+        ),
+        ["d", "e"],
+    ),
+    "values": (
+        lambda f, g: f.select(
+            col("d").fill_null(DAY).alias("a"),
+            col("d").fill_null(col("e")).alias("b"),
+            coalesce(col("d"), lit(DAY)).alias("c"),
+            when(col("d") > DAY).then(col("d")).otherwise(col("e")).alias("f"),
+            when(col("d") > DAY).then(lit(DAY)).otherwise(col("d")).alias("g"),
+            col("d").shift(-2, fill_value=DAY).alias("h"),
+            col("d").cum_max().alias("i"),
+            col("d").first().over("k").alias("j"),
+        ),
+        ["d", "e"],
+    ),
+    "numbers": (
+        lambda f, g: f.select(
+            when(col("d") > DAY).then(1).otherwise(0).alias("a"),
+            col("d").rank().alias("b"),
+            col("e").rank(descending=True).over("k").alias("c"),
+            (col("d") != DAY).sum().alias("f"),
+            col("d").count().over("k").alias("g"),
+            col("d").n_unique().alias("h"),
+            col("d").cast("datetime64[s]").dt.month.alias("i"),
+            col("d").cast(str).alias("j"),
+            col("d").cast(str).str.slice(0, 7).alias("l"),
+        ),
+        ["d", "e"],
+    ),
+    "sum_of_flags": (
+        lambda f, g: f.group_by("k").agg(
+            (col("d") != DAY).sum().alias("s"),
+            col("d").fill_null(DAY).max().alias("m"),
+        ),
+        ["d"],
+    ),
+    "group_by_flag": (
+        lambda f, g: (
+            f.group_by((col("d") > DAY).alias("late"))
+            .agg(col("x").sum().alias("s"))
+            .sort("late")
+        ),
+        ["d"],
+    ),
+    # (differences are timedelta objects)
+    "difference": (
+        lambda f, g: f.with_columns((col("e") - col("d")).alias("w")),
+        [],
+    ),
+    "text": (lambda f, g: f.select((col("d") == "1970-02-01").alias("w"), "e"), ["e"]),
     "join": (
         lambda f, g: f.join(
             g.distinct("e").select("e", col("x").alias("y")), on="e", how="inner"
@@ -131,9 +197,7 @@ QUERIES = {
     # a column that is compared with objects is one of objects
     "join_objects": (
         lambda f, g: f.join(
-            g.with_columns(col("e").shift(1).alias("e")).distinct("e").select("e"),
-            on="e",
-            how="inner",
+            pd.DataFrame({"e": [DAY]}, dtype=object).lazy(), on="e", how="inner"
         ),
         ["d"],
     ),
@@ -141,12 +205,9 @@ QUERIES = {
     "concat": (lambda f, g: concat([f, g]), ["d", "d", "e", "e"]),
     "concat_objects": (
         lambda f, g: concat(
-            [
-                f.select("d", "e"),
-                g.select(col("e").alias("d"), col("d").shift(1).alias("e")),
-            ]
+            [f.select("d", "e"), pd.DataFrame({"e": [DAY], "d": [DAY]}).lazy()]
         ),
-        ["d", "e"],
+        [],
     ),
 }
 
@@ -160,9 +221,14 @@ def test_same_as_objects(files, name):
         assert _held(lazy) == held
     result = lazy.collect()
     expected = query(*(frame.lazy() for frame in frames)).collect()
+    if name == "values":
+        # (a running maximum of objects is NaN where one is missing)
+        expected["i"] = expected["i"].where(expected["i"].notna(), None)
     tm.assert_frame_equal(result, expected)
-    for column in result.columns[result.dtypes == object]:
-        assert {type(v) for v in result[column]} <= {datetime.date, type(None)}
+    if name != "difference":
+        for column in result.columns[result.dtypes == object]:
+            kinds = {type(v) for v in result[column]}
+            assert kinds <= {datetime.date, type(None)}
 
 
 def test_extremes_from_footers_of_unlike_columns(tmp_path):
@@ -301,3 +367,31 @@ def test_sort_key_without_room_for_missing_values():
     array = pa.array([largest, None, 0])
     assert sort_limit._whole_number_key(array, False) is None
     assert sort_limit._whole_number_key(pa.array([largest, 0]), False) is not None
+
+
+def test_flags_on_a_missing_key(files):
+    # the rows of a missing key are in no partition
+    paths, frames = files
+    query = [
+        col("e").count().over("d").alias("a"),
+        (col("e") > DAY).sum().over("d").alias("b"),
+        col("e").rank().over("d").alias("c"),
+        col("e").n_unique().over("d").alias("f"),
+        col("e").max().over("d").alias("g"),
+    ]
+    lazy = scan(paths[0]).select(*query)
+    assert _held(lazy) == ["d", "e"]
+    result = lazy.collect()
+    expected = frames[0].lazy().select(*query).collect()
+    expected["g"] = expected["g"].where(expected["g"].notna(), None)
+    tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("target", ["str", "string", "datetime64[ns]"])
+def test_dates_as_other_types(target):
+    dates = pa.array([-719162, None, 0, 2932896], pa.int32()).cast(pa.date32())
+    if target == "datetime64[ns]":
+        dates = dates[1:3]
+    column = pd.Series(pd.array(dates, dtype=pd.ArrowDtype(dates.type)), name="d")
+    result = column.to_frame().lazy().select(col("d").cast(target).alias("d"))
+    tm.assert_series_equal(result.collect()["d"], column.astype(target))

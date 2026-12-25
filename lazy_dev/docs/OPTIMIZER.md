@@ -120,17 +120,25 @@ After the passes, `with_arrow_dates` (`optimize/arrow_dates.py`) looks for date 
 CSV and Parquet files that can stay Arrow dates in the engine. A column can when every
 use of it gives the same as for `datetime.date` objects:
 
-- passed on or renamed; keys of a sort, group-by, distinct or window;
-- filters with `==`, `<`, `<=`, `>`, `>=`, `between`, `isin`, `is_null` and `is_not_null`
-  against plain `datetime.date` constants, joined by "and" and "or" (not `!=` or a negation,
-  where a missing value would count as true for objects);
-- `min`, `max`, `first`, `last`, `count`, `n_unique` of the column;
-- join keys and concats if the columns on all sides can.
+- passed on or renamed; keys of a sort, group-by, distinct or window; join keys and
+  concats if the columns on all sides can;
+- expressions that give dates again: `shift`, `fill_null`, `coalesce`, `when`, the
+  smallest, largest, first and last, also running or over a window. Other values among
+  them must be plain `datetime.date` constants or such columns;
+- comparisons, `between`, `isin`, `is_null` and `is_not_null` with such values, `count`,
+  `n_unique`, `rank`, and casts to timestamps or text.
 
-Any other use (a shift, a flag computed from the date, an index) makes it objects from the
-read on. `with_arrow_dates` also returns the declared types, to which the result is
-converted. It does nothing if another column's type would change, for `optimize=False`,
-a `dtype_backend`, `preserve_index` and distributed runs.
+**A missing date** is where the two differ: `missing != day` is True for objects and
+missing for Arrow. A filter takes a missing result for False, so `==`, `<`, `<=`, `>`, `>=`
+under "and" and "or" stay as they are there. Any other condition is completed on the spot
+(`fill_null`, with True for `!=`, and a cast to a NumPy bool), so what follows, such as a
+negation or a sum, is the same as for objects. A rank becomes `float64` in the same way.
+
+Any other use (a difference of dates, a comparison with text, an index) makes the column
+objects from the read on. The analysis runs twice: first to find the columns, then to
+rewrite the expressions. `with_arrow_dates` also returns the declared types, to which the
+result is converted. It does nothing if another column's type would change, for
+`optimize=False`, a `dtype_backend`, `preserve_index` and distributed runs.
 
 ### Backends
 

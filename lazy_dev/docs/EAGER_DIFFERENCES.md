@@ -102,6 +102,9 @@ decision.
   `LazyDataFrame.schema` can differ from the result until a query has read the
   rest, and `head` gives the types of the rows it read.
 - Date columns of files hold `None` for a missing date everywhere, also in the rows
-  that an outer join did not match (eager: `NaN`), and the maximum of nothing but
+  that an outer join did not match and in running extremes (eager: `NaN`), and the maximum of nothing but
   missing dates is `None` in an object column (eager: `NaN`, `float64`). The dates are
   Arrow dates until the result is made.
+- A function of a whole-column aggregate or of a literal is that of a column of one row:
+  `col("a").max().fill_null(0)`, `(col("a").max() > 1).sum()` (1 or 0, not the number of
+  rows). Eager has a scalar there, without such methods.

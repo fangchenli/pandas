@@ -1574,13 +1574,25 @@ The same 8M rows, best of three runs, old and new in turn, seconds:
 | distinct dates | 1.02 | 0.46 | 0.53 | 0.20 |
 | sort by date and number | 2.15 | 1.09 | 1.61 | 0.74 |
 
+Computed from the date, with objects and now:
+
+| | CSV, objects | CSV now | Parquet, objects | Parquet now |
+|---|---|---|---|---|
+| filter with `!=` | 0.92 | 0.39 | 0.29 | 0.09 |
+| a flag (`d > day`) | 0.85 | 0.36 | 0.49 | 0.10 |
+| `d != d.shift(1)` | 1.15 | 0.35 | 0.76 | 0.13 |
+| rows of the latest date per number | 2.95 | 0.45 | 1.99 | 0.20 |
+| rank | 7.63 | 0.54 | 6.73 | 0.31 |
+| sum by year (cast to a timestamp) | 1.09 | 0.44 | 0.72 | 0.25 |
+| cast to text | 5.37 | 0.52 | 5.62 | 0.24 |
+
 - **Objects for the result** come from a table with one object for each day between the
   first and the last (`convert.date_objects`), in half the time Arrow takes.
 - **Sorts** by Arrow whole numbers, dates and times use the engine's radix sort of their
   integers, not Arrow's `sort_indices`. By a date and a number in Arrow columns: 8.1 to
   1.4 s.
 
-Three mistakes were found on the way, all older:
+Mistakes found on the way, all older:
 
 - A filter above a distinct, as one side of a join under a budget, was ignored. The
   filter marks its rows (`SelectedArrays`) and `concat_batches` took all of them.
@@ -1589,6 +1601,11 @@ Three mistakes were found on the way, all older:
 - `sink_parquet` lost the values of an object column written beside Arrow columns.
 - The minimum of two Parquet columns, read from the footers, failed when only one of
   them has missing values.
+- A function of a whole-column aggregate, such as `col("a").max().fill_null(0)`, raised,
+  and `~(col("a").max() > 1)` gave -2 in the reference evaluator. Such a value now counts
+  as a column of one row whose result goes to every row.
+- A grouped count over many rows of an Arrow column with both `NaN` and missing values
+  counted the `NaN`s.
 
 ### A warning when a join will not fit
 
