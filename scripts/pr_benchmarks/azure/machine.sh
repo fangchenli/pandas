@@ -81,11 +81,18 @@ main() {
     build head
 
     python=.pixi/envs/asv/bin/python
-    "head/$python" tools/ci/pr_benchmarks/related.py --repo clone \
-        --base "$BASE" --head "$HEAD" --pattern="${PATTERN:-}" --out related.json
+    if [ -n "${PATTERN:-}" ]; then
+        which=(--pattern="$PATTERN")
+    else
+        "head/$python" tools/scripts/pr_benchmarks/changed_code.py --repo clone \
+            --base "$BASE" --head "$HEAD" --out changed.json
+        which=(--changed changed.json)
+    fi
+    "head/$python" tools/scripts/pr_benchmarks/related.py --repo clone \
+        "${which[@]}" --out related.json
     # What is left of the time limit, less a few minutes to stop and upload.
     left=$((LIMIT - SECONDS / 60 - 5))
-    "head/$python" tools/ci/pr_benchmarks/measure.py --related related.json \
+    "head/$python" tools/scripts/pr_benchmarks/measure.py --related related.json \
         --bench-dir clone/asv_bench --base "$BASE" --head "$HEAD" \
         --base-python "base/$python" --head-python "head/$python" \
         --minutes "$((left < MINUTES ? left : MINUTES))" --machine "$MACHINE" --out results.json

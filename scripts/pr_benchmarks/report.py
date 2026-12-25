@@ -47,7 +47,8 @@ def clean(name: object) -> str:
 def show(value: float, unit: object) -> str:
     for size, label in SCALES.get(unit, ()) if isinstance(unit, str) else ():
         if value >= size:
-            return f"{value / size:.3g} {label}"
+            value /= size
+            return f"{value:.0f} {label}" if value >= 999.5 else f"{value:.3g} {label}"
     return f"{value:.3g}"
 
 
@@ -107,8 +108,12 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
     link = f"[Full results and log]({url})"
     commits = f"`{head[:9]}` against `{base[:9]}`"
     rounds = count(results.get("rounds"))
+    late = ""
+    if results.get("out_of_time") is True:
+        late = "It ran out of time. `/benchmark <pattern>` can run fewer benchmarks."
     if "timings" not in results or (total and not rounds):
-        return f"The benchmark run for {commits} did not finish. {link}\n"
+        text = f"The benchmark run for {commits} did not finish. {late} {link}\n"
+        return text.replace("  ", " ")
     related = count(results.get("related"))
     lost = results.get("lost")
     lost = [clean(name) for name in lost] if isinstance(lost, list) else []
@@ -175,6 +180,18 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
             if len(broken) > MAX_ROWS:
                 lines.append(f"- {len(broken) - MAX_ROWS} more")
             lines.append("")
+    changed, shares = results.get("changed"), results.get("shares")
+    known = isinstance(shares, dict) and isinstance(changed, dict)
+    if known and not (slower or faster):
+        most = max((v for x in shares.values() for v in numbers([x])), default=0)
+        # The share is not known if Python can run the changed code without a call.
+        if 0 < most < FACTOR - 1 and not changed.get("unseen"):
+            lines += [
+                f"These spend at most {most:.1%} of their time in the changed code, so "
+                "a change in its speed would not show.",
+                "",
+            ]
+    lines += [late, ""] if late else []
     lines += missing
     machine = clean(results.get("machine") or "unknown machine")
     lines.append(
