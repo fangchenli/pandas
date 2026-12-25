@@ -57,10 +57,12 @@ from pandas.lazy.physical.join.pairs import (
     _dense_membership_keep,
     _from_either,
     _masked_integers,
+    _membership_keep,
     _one_key,
     _order_by,
     _without_missing_keys,
     in_one_storage,
+    in_storage_of,
     inner_pairs,
     same_type,
     with_unmatched,
@@ -291,15 +293,14 @@ class PhysicalHashJoin(PhysicalPlan):
         if paired is not None:
             ask, among = paired
             keep = _dense_membership_keep(ask, among, self.how == "semi")
-            if keep is not None:
-                return {
-                    n: parallel_index(a, keep)
-                    if isinstance(a, np.ndarray)
-                    else take_all_columns({n: a}, keep)[n]
-                    for n, a in left_data.items()
-                }
-            # (one number for all the keys)
-            lk, rk = {lkeys[0]: ask}, {rkeys[0]: among}
+            if keep is None:
+                keep = _membership_keep(ask, among, self.how == "semi")
+            return {
+                n: parallel_index(a, keep)
+                if isinstance(a, np.ndarray)
+                else take_all_columns({n: a}, keep)[n]
+                for n, a in left_data.items()
+            }
 
         # The rows to keep are found from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
@@ -719,6 +720,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         left_df = to_frame(left_arrays, keep_left_index)
         right_df = to_frame(right_arrays)
+        retyped: ArrayDict = {}
         for a, b in self.key_pairs() or []:
             # integers in Arrow and floats: pd.merge would cast the one to
             # the other's type, which not every value fits
@@ -733,6 +735,8 @@ class PhysicalHashJoin(PhysicalPlan):
                     left_df[a] = ArrowExtensionArray(_chunked(same[0]))
                 if same[1] is not ra:
                     right_df[b] = ArrowExtensionArray(_chunked(same[1]))
+                if a != b:
+                    retyped |= {a: la, b: ra}
         if self.on is not None:
             merged = pd.merge(
                 left_df,
@@ -751,6 +755,9 @@ class PhysicalHashJoin(PhysicalPlan):
                 suffixes=self.suffix,
             )
         out, _, _ = dataframe_to_arrays(merged)
+        for name, key in retyped.items():
+            if name in out:
+                out[name] = in_storage_of(key, out[name])
         if keep_left_index:
             # (the merged frame's own index was put under the same names)
             for name in left_arrays:

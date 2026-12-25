@@ -9,6 +9,7 @@ the rows of the other:
   pandas' nullable integers are kept), is a number that no other row has;
 - floats, such as integers of a NumPy column with missing values, are made integers
   first (``comparable``);
+- times, dates and durations are their ticks (``as_ticks``);
 - texts are numbered (``TextKeys``);
 - more than two keys, or two whose ranges are too wide, are packed into one
   number. Where that does not fit an int64 either, the values of a key are
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
     TypeGuard,
     cast,
 )
@@ -77,8 +79,84 @@ def is_int_key(arr: ArrayLike | None) -> bool:
 
 def joinable(a: ArrayLike | None, b: ArrayLike | None) -> bool:
     """Whether key columns ``a`` and ``b`` can be numbered alike: both
-    integers, in either storage, or both text."""
-    return (is_int_key(a) and is_int_key(b)) or (is_text(a) and is_text(b))
+    integers, in either storage, both text, or both times of one kind and unit."""
+    if (is_int_key(a) and is_int_key(b)) or (is_text(a) and is_text(b)):
+        return True
+    kind = time_kind(a)
+    return kind is not None and kind == time_kind(b)
+
+
+class TimeKind(NamedTuple):
+    """What two columns of times have in common if their ticks can be compared."""
+
+    kind: str  # "date", "time" (a moment without a zone), "moment", "duration"
+    unit: str
+
+
+def kind_of_time(dtype: pa.DataType | np.dtype | None) -> TimeKind | None:
+    """The kind of times of a storage type, None for other types."""
+    if isinstance(dtype, np.dtype):
+        if dtype.kind not in "mM":
+            return None
+        unit, count = np.datetime_data(dtype)
+        if unit not in _PER_SECOND or count != 1:
+            return None
+        return TimeKind("time" if dtype.kind == "M" else "duration", unit)
+    if dtype is None:
+        return None
+    if pa.types.is_date32(dtype):
+        return TimeKind("date", "D")
+    if pa.types.is_timestamp(dtype):
+        return TimeKind("time" if dtype.tz is None else "moment", dtype.unit)
+    if pa.types.is_duration(dtype):
+        return TimeKind("duration", dtype.unit)
+    return None
+
+
+def time_kind(arr: ArrayLike | None) -> TimeKind | None:
+    if arr is None or (isinstance(arr, np.ndarray) and arr.ndim != 1):
+        return None
+    return kind_of_time(arr.dtype if isinstance(arr, np.ndarray) else arr.type)
+
+
+_PER_SECOND = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
+
+
+def as_ticks(arr: ArrayLike) -> ArrayLike:
+    """A column of times as integers, in its memory; in Arrow if some are missing."""
+    if not isinstance(arr, np.ndarray):
+        return arr.cast(pa.int32() if pa.types.is_date32(arr.type) else pa.int64())
+    ticks = arr.view(np.int64)
+    if len(ticks) and ticks.min() == _INT64.min:
+        return pa.array(ticks, mask=ticks == _INT64.min)
+    return ticks
+
+
+def _in_unit(ticks: ArrayLike, times: int) -> ArrayLike | None:
+    """``ticks`` in a unit ``times`` as fine; None if one does not fit an int64."""
+    if times == 1:
+        return ticks
+    column = pa.array(ticks) if isinstance(ticks, np.ndarray) else ticks
+    try:
+        finer = pc.multiply_checked(column, times)
+    except pa.ArrowInvalid:
+        return None
+    return finer if finer.null_count else finer.to_numpy()
+
+
+def _ticks_of_pair(
+    a: ArrayLike, b: ArrayLike, first: TimeKind, second: TimeKind
+) -> tuple[ArrayLike, ArrayLike]:
+    """Two columns of times as integers of the finer unit; as they are if they cannot
+    be compared."""
+    if first.kind != second.kind:
+        return a, b
+    if first.unit == second.unit:
+        return as_ticks(a), as_ticks(b)
+    per = _PER_SECOND[first.unit], _PER_SECOND[second.unit]
+    left = _in_unit(as_ticks(a), max(per) // per[0])
+    right = _in_unit(as_ticks(b), max(per) // per[1])
+    return (a, b) if left is None or right is None else (left, right)
 
 
 def is_float_key(arr: ArrayLike | None) -> TypeGuard[ArrayLike]:
@@ -91,9 +169,12 @@ def is_float_key(arr: ArrayLike | None) -> TypeGuard[ArrayLike]:
 def comparable(
     a: ArrayLike, b: ArrayLike, ordered: bool = False
 ) -> tuple[ArrayLike, ArrayLike]:
-    """A pair of key columns, floats as integers that are equal where the numbers
-    are (and with ``ordered`` in their order, missing ones last); as they are if that
-    cannot be. A missing float gets a number that no value of the pair has."""
+    """A pair of key columns, times and floats as integers that are equal where the
+    keys are (and with ``ordered`` in their order, missing ones last); as they are if
+    that cannot be. A missing float gets a number that no value of the pair has."""
+    times = time_kind(a), time_kind(b)
+    if times[0] is not None and times[1] is not None:
+        return _ticks_of_pair(a, b, times[0], times[1])
     floats = is_float_key(a), is_float_key(b)
     if not any(floats) or not all(
         is_float or is_int_key(arr)
@@ -382,8 +463,12 @@ class JoinKeys:
     columns, which ``key_packing`` can make one, or with ``single`` one."""
 
     def __init__(self, keys: Sequence[ArrayLike], single: bool = False) -> None:
+        self._times = [time_kind(key) for key in keys]
         self._each: list[TextKeys | _Integers] = [
-            TextKeys(key) if is_text(key) else _Integers(key) for key in keys
+            TextKeys(key)
+            if is_text(key)
+            else _Integers(key if kind is None else as_ticks(key))
+            for key, kind in zip(keys, self._times, strict=True)
         ]
         self._pairs: list[_Pair] = []
         cols = [each.codes for each in self._each]
@@ -401,7 +486,7 @@ class JoinKeys:
 
     @classmethod
     def of(cls, keys: Sequence[ArrayLike]) -> JoinKeys | None:
-        """None when a key is neither integers nor text."""
+        """None when a key is neither integers, times nor text."""
         if not all(joinable(key, key) for key in keys):
             return None
         return cls(keys)
@@ -410,8 +495,12 @@ class JoinKeys:
         """The key columns of the other table, or of a batch of it, as the
         same integers; None when they are of another kind."""
         cols = []
-        for each, key in zip(self._each, keys, strict=True):
-            if isinstance(each, TextKeys):
+        for each, key, kind in zip(self._each, keys, self._times, strict=True):
+            if time_kind(key) != kind:
+                return None
+            if kind is not None:
+                cols.append(each.find(as_ticks(key)))
+            elif isinstance(each, TextKeys):
                 if not is_text(key):
                     return None
                 cols.append(each.find(key))
@@ -431,7 +520,7 @@ def paired_keys(
     left: Sequence[ArrayLike], right: Sequence[ArrayLike]
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """The key columns of two tables as one integer column each, equal where
-    all the keys are; None when a pair is neither integers nor text."""
+    all the keys are; None when a pair is neither integers, times nor text."""
     if not all(joinable(a, b) for a, b in zip(left, right, strict=True)):
         return None
     swap = len(left[0]) < len(right[0])

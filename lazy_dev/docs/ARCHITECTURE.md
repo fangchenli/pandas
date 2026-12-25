@@ -243,6 +243,11 @@ evaluator and every optimizer pass already knows them.
   are not all whole numbers go to `pd.merge`. Semi and anti joins on other keys
   use pandas' `hashtable.ismember` or Arrow's semi join, whichever has the
   keys' storage (the `semi_join` kernels).
+- **Times are integers to a join or a group-by.** The keys of times, dates and
+  durations, in NumPy or Arrow, are compared by their ticks (`join_keys.as_ticks`,
+  `groupby/keys.numbers_of_key`), in the finer unit if two sides differ. The columns
+  themselves stay as they are. Joins of files on them stream and split as those on
+  integers do.
 - **Grace hash join (size-triggered, out-of-core)** — used *only* when
   spilling is enabled **and** the materialized inputs exceed the operator
   budget; small joins with spill enabled still take the fast `pd.merge` path.
