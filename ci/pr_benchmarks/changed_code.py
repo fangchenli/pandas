@@ -272,7 +272,7 @@ def _statement_names(text: str) -> list[str]:
     if match := re.match(r"[^=(]*?(\w+)\s*(?:\"[^\"]*\"\s*)?\(", text):
         return [match[1]]
     found = []
-    for part in re.sub(r"\[[^]]*\]|=\s*\(.*", "", text, flags=re.S).split(","):
+    for part in re.sub(r"\[[^]]*\]|=\s*[({].*", "", text, flags=re.S).split(","):
         words = re.findall(r"\w+", part.split("=")[0])
         found += words[-1:]
     return [name for name in found if name not in ("cdef", "pass")]
@@ -294,7 +294,7 @@ class CythonParts:
         lines = [self._clean(line) for line in source.splitlines()]
         lines = [line for line in lines if line]
         decorators: list[str] = []
-        block = None  # The indent and name of a struct, enum or fused type
+        block = None  # The indent, name and kind of a struct, enum or fused type
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -310,7 +310,7 @@ class CythonParts:
                 self.functions[match["name"]] += "\n".join(body) + "\n"
                 decorators = []
                 continue
-            while line.count("(") + line.count("[") > line.count(")") + line.count("]"):
+            while self._is_open(line):
                 if i == len(lines):
                     break
                 line += "\n" + lines[i]
@@ -320,15 +320,19 @@ class CythonParts:
                 continue
             if block and indent > block[0]:
                 self.values[block[1]] += line
+                if block[2] != "fused":
+                    # Functions can use a member without the name of the type.
+                    for name in _statement_names(line.strip()):
+                        self.values[name] += line
                 continue
             block = None
             text = line.strip()
             if match := re.match(
                 r"(?:cdef|ctypedef)\s+(?:public\s+|packed\s+)*"
-                r"(?:struct|union|enum|fused)\s+(\w+)",
+                r"(struct|union|enum|fused)\s+(\w+)",
                 text,
             ):
-                block = indent, match[1]
+                block = indent, match[2], match[1]
             self._add(text, decorators)
             decorators = []
 
@@ -337,6 +341,12 @@ class CythonParts:
         if re.match(r"#\s*(?:cython|distutils)\s*:", line):
             return line.rstrip()
         return re.sub(r"\s#.*$|^#.*$", "", line).rstrip().expandtabs()
+
+    def _is_open(self, line: str) -> bool:
+        """Whether a statement goes on in the next line."""
+        if self.is_template:
+            line = re.sub(r"\{\{|\}\}", "", line)
+        return sum(map(line.count, "([{")) > sum(map(line.count, ")]}"))
 
     @staticmethod
     def _indent(line: str) -> int:

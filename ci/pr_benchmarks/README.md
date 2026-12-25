@@ -60,12 +60,14 @@ You need the Azure CLI, and the Owner role on the subscription. Some subscriptio
 cannot use the machine in every region. This lists the regions where yours can:
 
 ```sh
-az vm list-skus --all --size Standard_D8as_v5 --output table
-```
-
-```sh
 az login
 az account set --subscription "<subscription>"
+az vm list-skus --size Standard_D8as_v5 --output table
+```
+
+Create everything in one of them:
+
+```sh
 az group create --name pandas-benchmarks --location westus3
 az deployment group create --resource-group pandas-benchmarks \
   --template-file ci/pr_benchmarks/azure/setup.bicep \

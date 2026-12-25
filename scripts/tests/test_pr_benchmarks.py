@@ -218,6 +218,14 @@ from a cimport one, two
 
 cdef int LIMIT = 5
 
+names = {
+    "a": {"b": one},
+    "c": 2,
+}
+
+cdef enum Kind:
+    kind_a = 1
+
 cdef class Table:
     cdef:
         int size
@@ -247,6 +255,8 @@ EVERYTHING = {"get", "pair", "other", "typed"}
         ("return one(x), LIMIT", "return one(x), 3", {"pair"}),
         ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
         ("int size", "long size", {"size"}),
+        ('    "a": {"b": one},\n', "", {"names"}),
+        ("    kind_a = 1", "    kind_a = 2", {"Kind", "kind_a"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
         ("n = x + 1", "n = x + 2", {"typed"}),
         ("def other(int x):\n    return two(x)\n", "", {"other"}),
