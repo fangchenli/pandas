@@ -145,6 +145,8 @@ ROW_WISE_FUNCTIONS = frozenset(
         "dt_second",
         "dt_strftime",
         "dt_time",
+        "dt_tz_convert",
+        "dt_tz_localize",
         "dt_week",
         "dt_weekday",
         "dt_year",

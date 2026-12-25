@@ -12,9 +12,13 @@ group-by result before merging it (captured TPC-H q21 did).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from pandas.lazy.naming import renamed_column
+from pandas.lazy.naming import (
+    extract_output_name,
+    renamed_column,
+)
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
     Aggregate,
@@ -33,13 +37,8 @@ def unique_on(plan: LogicalPlan, keys: frozenset[str]) -> bool:
     """Whether ``plan`` is known to have at most one row per value of
     ``keys`` (False when not known)."""
     if isinstance(plan, Aggregate):
-        names = []
-        for expr in plan.group_by:
-            plain = renamed_column(expr)
-            if plain is None:
-                return False
-            names.append(plain[0])
-        return bool(names) and set(names) <= keys
+        names = {extract_output_name(expr) for expr in plan.group_by}
+        return bool(names) and names <= keys
     if isinstance(plan, Distinct):
         subset = plan.subset
         if subset is None:
@@ -94,12 +93,4 @@ class UnseenSortRemoval(PlanVisitor):
                 right = unsorted
         if left is plan.left and right is plan.right:
             return plan
-        return Join(
-            left,
-            right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        )
+        return replace(plan, left=left, right=right)

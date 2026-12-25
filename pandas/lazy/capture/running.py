@@ -387,11 +387,10 @@ def _read_later(node: LogicalPlan, calling: Calling) -> set[str]:
 
     None of rows that are little more than those of a source.
     """
-    if not _takes_work(node):
+    if not _takes_work(node) or (later := calling.later) is None:
         return set()
-    later = calling.later
     found: set[str] = set()
-    for proxy in () if later is None else later.live:
+    for proxy in later.live:
         if proxy._rows is None or proxy._eager is not None:
             continue
         plan = proxy._rows.plain._plan

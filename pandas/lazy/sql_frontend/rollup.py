@@ -14,7 +14,9 @@ from sqlglot import exp
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pandas.lazy.sql_frontend.values import Values
+    from pandas.lazy.sql_frontend.values import (
+        Values,
+    )
 
 
 class Partials:

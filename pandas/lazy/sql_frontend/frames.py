@@ -19,7 +19,9 @@ from pandas.lazy.sql_frontend.errors import (
 from pandas.lazy.sql_frontend.intervals import Interval
 
 if TYPE_CHECKING:
-    from pandas.lazy.sql_frontend.values import Values
+    from pandas.lazy.sql_frontend.values import (
+        Values,
+    )
 
 
 # A number of rows, or a distance between two values of the order

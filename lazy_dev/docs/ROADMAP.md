@@ -120,21 +120,12 @@ because the early joins then land on low-cardinality `nationkey` and explode the
 supplier×customer intermediate. Closing the gap needs a real cost-based join
 reorderer (cardinality-driven) plus pipelined joins — mature-optimizer work.
 
-**Join-reorder prototype (built, opt-in via `compute.lazy.join_reorder`, OFF by
-default — `optimize/join_reorder.py`).** A greedy left-deep reorderer with a
-System-R cardinality model (NDV from the existing sampler). It confirms the
-lever: on a controlled star join written in a bad order it cuts time ~1.8x and
-the *optimal* order makes our engine **beat Polars** (49 ms vs 122 ms — and
-Polars does not cost-reorder multi-way joins at all, so a working reorderer
-would let us leapfrog it). But it is **off by default because the cardinality
-estimator is the wall**, exactly as Leis et al. (VLDB 2015) predict: sampled
-NDV underestimates (`l_partkey` 200k→56k), which hides that joining a *filtered*
-dimension early is restrictive — so on hand-ordered TPC-H Q9 the model is
-confidently *backwards* (rates the bad order 3x cheaper) and a confidence margin
-can't save a backwards model. The honest blockers, in order: (1) reliable
-distinct-count estimation (HyperLogLog-class), (2) bushy enumeration (GOO) so a
-restrictive filtered dimension can stay a small separate subtree, (3) pipelined
-joins. The enumeration is the easy part; cardinality is the real work.
+**Join order (done, on by default: `optimize/join_reorder.py`).** See "Join Order" in
+OPTIMIZER.md. The first version was off because sampled counts of distinct values were
+too low (`l_partkey` 200k as 56k), which made the model prefer the wrong order for TPC-H
+q9. The counts are now corrected for the size of the sample, and a join that hardly
+drops rows is not trusted. Not done: bushy trees, where two joined tables are the right
+side of another join.
 
 | Category | Standing | Driver |
 |----------|----------|--------|
@@ -758,11 +749,8 @@ upstream; masked-`Float64` storage flag; chain build caps at scale.
   at SF-3 went 112 → 399 ms with it on). *The flag is gone: shared subplans
   now always execute once (`PhysicalCachedSubplan`).*
   build caps at scale.
-- **P3 — Cardinality, then reorder default-on.** Exact NDV for small relations
-  (dimensions are cheap to count exactly), HyperLogLog-class sketches for fact
-  tables; re-test the q9 backwards-model case; then enable `JoinReorder` by
-  default behind its confidence gate; bushy (GOO) after. *Gate: naive-order
-  queries ≥2x with zero regressions on hand-ordered ones.*
+- **P3 — Cardinality, then reorder default-on.** Done, with corrected samples in place
+  of sketches; bushy trees are left.
 - **P4 — String representation (parallel track, long lead).** The only path
   past the bandwidth wall is `string_view` ("German strings"): contribute
   take/hash kernels to Arrow upstream, or vendor a Cython string-view gather.

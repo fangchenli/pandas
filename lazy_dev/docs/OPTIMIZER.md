@@ -22,9 +22,11 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 3b | `ProjectAboveJoin` (`optimize/project_lift.py`) | `Join(Project(Join(a, b), cols), c)` → `Project(Join(Join(a, b), c), <its columns>)` for a plain selection (no rename, no computed column; `col(x).alias(x)` counts as plain) whose dropped names are not on the other side. Selections a lift stacks are merged first, so a chain of three or more joins with a selection after each becomes one chain. The chain of joins then reaches join reordering and the physical join chain; eager-style code selects after each merge (TPC-H q3 written so: 54 → 24 ms at SF-1) |
 | 3c | `UnseenSortRemoval` (`optimize/unseen_sort.py`) | Drop a `Sort` under a join's right side when no row order can show it: inner or left join with at most one right row per key (grouped by the keys, or distinct on them), or any semi / anti join |
 | 4 | `PredicatePushdown` | Move filters toward sources (through Project/Join/Concat/file sources) |
-| 5 | `AggregatePushdown` | Push aggregates through pass-through projects |
+| 5 | `AggregatePushdown` | Push aggregates through pass-through projects; a filter above such a project goes below it, right above the aggregate |
 | 5b | `ShiftedSumRewrite` (`optimize/shifted_sums.py`) | Two or more `sum(x + c)` of one `int64` expression `x` with integer constants `c` → one `sum(x)`, one `count(x)` and `sum(x) + c * count(x)` in the projection above. Not for narrower integers (they add in their own width) or floats (not exact) |
-| 5c | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1) |
+| 5c | `JoinReorder` (`optimize/join_reorder.py`) | Inner joins next to one another, also with filters and selections between them, in the order that costs least, where no result shows the order of the rows (see "Join Order"). Off with `compute.lazy.join_reorder` |
+| 5d | `SemiJoinsLater` (same file) | A semi or anti join below an inner join that keeps fewer rows → above it. The rows and their order are the same (TPC-H q16: 18 → 14 ms) |
+| 5e | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1) |
 | 6 | `ProjectionPruning` | Drop columns not needed downstream; push column selection into file scans |
 | 7 | `LimitPushdown` | Push `Limit` through `Project`; merge consecutive limits |
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
@@ -46,6 +48,8 @@ ExpressionSimplif.    passes see the simplest form
 FilterFusion          before pushdown: a single fused filter is easier to push
 PredicatePushdown     before pruning: filters may reference columns that
                       pruning would otherwise remove
+JoinReorder           after pushdown: the rows of a table are those that its
+                      filters leave; before pruning, which looks at the final joins
 ProjectionPruning     after pushdown: filter columns are now in final position
 LimitPushdown         after pruning: fewer columns flow through limits
 CSE                   late: folding/simplification have maximized exact-match
@@ -155,10 +159,40 @@ a share of the memory budget; batches are not kept.
 TPC-H over Parquet at scale 10: q21 3.1 to 2.0 s (peak 4.4 to 3.3 GB), q17 1.4 to
 0.9 s (2.7 to 1.7 GB), q18 1.2 to 0.9 s.
 
+### Join Order
+
+`row_order.joins_in_any_order` finds the joins whose order of rows no result shows: those
+below a sort on all keys of a group-by, below aggregates of the whole frame, in the
+right side of a semi or anti join, or marked with `Join(..., any_order=True)`, as SQL
+may do. A block of such joins is a list of tables and of classes of equal columns, so
+that `a = b` and `b = c` also joins `a` with `c`. Filters between the joins go to the
+first join that has their columns, selections to the tables.
+
+A join costs the rows that it leaves and three times the rows that go into a table of
+keys (the smaller of its right side and its result). From each table one order is
+followed that takes the table that leaves the fewest rows next. An order that does not
+start with the largest table counts twice. The written order stays unless another costs
+less than 0.9 of it, and always if no table has 50,000 rows. The numbers were found by
+timing all orders of the joins of TPC-H and TPC-DS: the orders taken are within 3% of the
+best ones.
+
+What the estimates must get right, each found by a query that became slow:
+
+- Rows that a key matches: only the part of a table of dates that lies in the years of
+  the sales counts. A filter may leave rows inside that part or spread over all, so the
+  geometric mean of both is taken.
+- Joins on several keys: no more combinations than a side has rows.
+- An OR above several joins implies a filter for each table. It is only added once, or
+  its share is multiplied several times.
+- A join that keeps more than 0.8 of the rows is taken to keep them all: the counts of
+  distinct values come from samples.
+
 ### Estimates
 
 `column_statistics(name)` tells about how many distinct values a column has, its
-range and its missing values. A frame in memory is sampled. A Parquet file answers
+range and its missing values. A frame in memory is
+sampled: if all values are equally frequent, `n` rows of the sample show
+`d * (1 - exp(-n / d))` of `d` values, which is solved for `d`. A Parquet file answers
 from its footers, which do not count distinct values: whole numbers are taken to
 have as many as their range is wide, if that is no more than the rows. Joins and
 concats pass the statistics of their inputs on. They only choose between plans that

@@ -247,7 +247,7 @@ and eager runs the same call on those: it adds the empty bins and gives the inde
 - `ffill`, `bfill`, `nearest` and `asfreq` put rows at the labels of bins. Eager does
   that at the call, at little cost, and a plan can start from the result.
 - Bins are of the rows as they were at `resample`, also where the frame is written to
-  later. Eager keeps them only if the times were in no order (P40). A column taken
+  later. Eager keeps them only if the times were in no order (P44). A column taken
   from a group-by is as it was then too, and a group-by without one sees what is
   written, both as in eager.
 
@@ -365,7 +365,7 @@ over a day, so compare within a row.
 |---|---:|---:|---:|
 | TPC-H SF-1, 22 queries | 9,454 | 799 | 560 |
 | ClickBench 2M rows, 43 queries | 11,163 | 2,208 | 1,470 |
-| TPC-H, 2026-12-25 | | 755 (712 with `ignore_index`) | 573 |
+| TPC-H, 2026-12-25 | | 710 (657 with `ignore_index`) | 557 |
 | ClickBench, 2026-12-25 | | 1,947 (1,431 with `ignore_index`) | 1,235 |
 | Typical scripts, 2K rows | 227 | 409 | |
 | Typical scripts, 20K rows | 484 | 495 | |
@@ -398,5 +398,5 @@ difference: an `Index` of names is cached, and columns are picked and put togeth
 as blocks, not by way of Series. Totals that differ in the last digit put rows of
 nearly equal ones in another order (`customers` and `rfm` in the typical scripts). Code that is one pass over one column after the other
 gains little from a plan; the gain there is from kernels that use all cores.
-Between captured and hand-written queries lie numbers that are needed at once, and
-joins written in an order that the optimizer keeps (TPC-H q9, q16, q21).
+Between captured and hand-written queries lie numbers that are needed at once and the
+tracing itself, 4 to 5 ms for a TPC-H query.

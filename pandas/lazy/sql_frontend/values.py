@@ -11,20 +11,17 @@ is true, or the rows where it is false, and an unknown one is in neither.
 from __future__ import annotations
 
 import datetime
-from functools import partial
-import math
-import operator
-import re
-from dataclasses import dataclass
 from decimal import (
     Decimal,
     InvalidOperation,
     localcontext,
 )
+from functools import partial
+import math
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
-    TypeAlias,
 )
 
 import numpy as np
@@ -59,6 +56,29 @@ from pandas.lazy.sql_frontend.intervals import (
     days_moved,
     make_interval,
 )
+from pandas.lazy.sql_frontend.kinds import (
+    NULL,
+    Const,
+    Span,
+    Truth,
+    Unit,
+    Val,
+    Value,
+    any_missing,
+    as_time,
+    constant_for,
+    kind_of,
+    masked_name,
+    null_like,
+    stored_as,
+    unit_of,
+)
+from pandas.lazy.sql_frontend.zones import (
+    in_one_zone,
+    read_in,
+    wall_time,
+    zone_of,
+)
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
@@ -68,95 +88,11 @@ if TYPE_CHECKING:
     )
 
     from pandas.lazy.sql_frontend.names import (
-        Missing,
         Names,
         Relation,
     )
     from pandas.lazy.sql_frontend.subqueries import Subquery
     from pandas.lazy.types import LazyDtype
-
-
-@dataclass(frozen=True)
-class Const:
-    """A value known when the query is read. None is NULL.
-
-    ``is_date``: a DATE, which is kept as a timestamp at midnight.
-    """
-
-    value: Any
-    is_date: bool = False
-
-
-@dataclass(frozen=True, eq=False)
-class Val:
-    """A value for each row, and whether it may be missing.
-
-    ``may_miss`` can be a function: to find out may take a look at the whole
-    column, and a filter ``x > 1`` never has to know. ``is_date``: a DATE that is
-    kept as timestamps at midnight.
-    """
-
-    expr: Expr
-    may_miss: Missing
-    is_date: bool = False
-
-    @property
-    def missing(self) -> bool:
-        return self.may_miss if isinstance(self.may_miss, bool) else self.may_miss()
-
-
-class Span(Val):
-    """An interval for each row with a number of months in it. No type of column holds
-    one, so it can only be added to a time: ``expr`` is an error."""
-
-    def __init__(self, months: int | Expr, rest: Timedelta | Expr, may_miss: Missing):
-        object.__setattr__(self, "months", months)
-        object.__setattr__(self, "rest", rest)
-        object.__setattr__(self, "may_miss", may_miss)
-
-    months: int | Expr
-    rest: Timedelta | Expr
-
-    @property
-    def expr(self) -> Expr:
-        raise UnsupportedSQLError(
-            "an interval of months for each row, other than to add it to a time"
-        )
-
-
-Value: TypeAlias = Const | Val
-
-
-@dataclass(frozen=True, eq=False)
-class Truth:
-    """The rows where a condition holds.
-
-    ``exact``: an unknown row is NA, not False, so that this is the condition's
-    value and not only the rows where it is true. (``is_exact`` can be a function,
-    as ``Val.may_miss``.)
-    """
-
-    expr: Expr | bool
-    is_exact: Missing = True
-
-    @property
-    def exact(self) -> bool:
-        return self.is_exact if isinstance(self.is_exact, bool) else self.is_exact()
-
-    def as_expr(self) -> Expr:
-        return lit(self.expr) if isinstance(self.expr, bool) else self.expr
-
-
-NULL = Const(None)
-
-
-def any_missing(*values: Value) -> Missing:
-    """Whether one of ``values`` may be missing, found out when asked."""
-    asked = [v.may_miss for v in values if isinstance(v, Val)]
-    if NULL in values or True in asked:
-        return True
-    later = [miss for miss in asked if not isinstance(miss, bool)]
-    return (lambda: any(miss() for miss in later)) if later else False
 
 
 _COMPARE: dict[type[exp.Expr], str] = {
@@ -193,72 +129,10 @@ CONDITIONS = (
 )
 
 
-def kind_of(dtype: LazyDtype) -> str:
-    """What SQL sees in a column: text, int, float, bool, time, date, duration
-    or other."""
-    arrow = dtype.arrow_type
-    if arrow is not None:
-        if pa.types.is_dictionary(arrow):
-            return "text" if dtype.is_string() else "other"
-        if pa.types.is_nested(arrow):
-            return "nested"
-        if pa.types.is_date(arrow):
-            return "date"
-        if pa.types.is_duration(arrow):
-            return "duration"
-        if pa.types.is_decimal(arrow):
-            return "float"
-    if dtype.is_string():
-        return "text"
-    if dtype.is_datetime():
-        return "time"
-    if dtype.is_boolean():
-        return "bool"
-    kind = np.dtype(dtype.numpy_dtype).kind if dtype.numpy_dtype is not None else "O"
-    if dtype.pandas_dtype is not None:
-        return "other"
-    # (an object column: dates as files and pandas hold them, or text)
-    return {"i": "int", "u": "int", "f": "float", "m": "duration", "M": "time"}.get(
-        kind, "object"
-    )
-
-
 def _is_null(node: exp.Expr) -> bool:
     while type(node) is exp.Cast:
         node = node.this
     return isinstance(node, exp.Null)
-
-
-def _has_zone(dtype: LazyDtype) -> bool:
-    given = dtype.arrow_type if dtype.arrow_type is not None else dtype.pandas_dtype
-    return getattr(given, "tz", None) is not None
-
-
-def masked_name(plain: np.dtype) -> str:
-    """The masked type of a NumPy type of whole numbers or booleans."""
-    if plain.kind == "b":
-        return "boolean"
-    return plain.name.replace("int", "Int").replace("uI", "UI")
-
-
-def stored_as(like: LazyDtype, numpy: str, masked: str, arrow: str) -> str:
-    """The name of a type in the storage of a column of type ``like``."""
-    if like.na_semantics == "arrow":
-        return arrow
-    return masked if like.na_semantics == "na" else numpy
-
-
-def null_like(dtype: LazyDtype | None) -> Expr:
-    """NULL as a column that can stand beside one of type ``dtype``."""
-    if dtype is None:
-        return lit(None)
-    kind = kind_of(dtype)
-    if dtype.na_semantics == "nan" and kind in ("int", "float"):
-        return lit(float("nan"))
-    if dtype.na_semantics == "nan" and kind in ("time", "duration"):
-        never = lit(Timestamp(0) if kind == "time" else Timedelta(0))
-        return when(lit(False)).then(never).otherwise(None)
-    return lit(None, dtype=dtype.after_introducing_nulls())
 
 
 class Values:
@@ -341,7 +215,7 @@ class Values:
         if constant is None:
             return null_like(like)
         if like is not None:
-            constant = _constant_for(constant, kind_of(like))
+            constant = constant_for(constant, kind_of(like))
         if isinstance(constant, Decimal):
             constant = float(constant)
         if isinstance(constant, Interval):
@@ -440,18 +314,22 @@ class Values:
         months, rest = self._parts(interval)
         if not isinstance(rest, Timedelta) or rest:
             rest = self._times_length(rest, times, is_whole, node)
+        unit = unit_of(interval)
+        if unit == "days" and not is_whole:
+            unit = "both"
         if isinstance(months, int) and not months:
             assert isinstance(rest, Expr)
-            return Val(rest, missing)
+            return Val(rest, missing, unit=unit)
         months = months * times
         if not is_whole:
             # (a fraction of a month is one of 30 days)
             whole = _towards_zero(months)
             days = self._times_length(_DAY * 30, months - whole, False, node)
             months, rest = whole, days + rest if isinstance(rest, Expr) else days
+            unit = "both"
         if self.dtype(months).arrow_type is not None:
             months = months.cast("int64[pyarrow]")
-        return Span(months, rest, missing)
+        return Span(months, rest, missing, unit)
 
     def _times_length(
         self,
@@ -488,7 +366,7 @@ class Values:
             if value.value is None:
                 return value
             if isinstance(value.value, Interval):
-                return Const(Interval(-value.value.months, -value.value.rest))
+                return Const(-value.value)
             self._number(value, node)
             return Const(-value.value)
         if self.kind(value) == "duration":
@@ -650,17 +528,23 @@ class Values:
         if self.kind(left) == "text" or self.kind(right) == "text":
             other = "time"
             left, right = (
-                Const(_constant_for(v.value, other)) if isinstance(v, Const) else v
+                Const(constant_for(v.value, other)) if isinstance(v, Const) else v
                 for v in (left, right)
             )
         dates = self._is_date(left), self._is_date(right)
+        if "int" not in (self.kind(left), self.kind(right)):
+            left, right = in_one_zone(self, [left, right], of_one_type=False)
+        elif zone_of(self, left) or zone_of(self, right):
+            raise SQLError(f"{text_of(node)} needs an interval, not a number")
         if isinstance(left, Const) and isinstance(right, Const):
             if isinstance(left.value, Timestamp) and type(right.value) is int:
                 return Const(left.value + sign * Timedelta(days=right.value), dates[0])
             if sign > 0 or isinstance(left.value, int):
                 raise unsupported(node)
             apart = left.value - right.value
-            return Const(apart.days) if all(dates) else Const(Interval(0, apart))
+            if all(dates):
+                return Const(apart.days)
+            return Const(Interval(0, apart, apart))
         a, b = self.moment(left), self.moment(right)
         missing = any_missing(left, right)
         if all(dates) and sign < 0:
@@ -676,15 +560,21 @@ class Values:
         return value.is_date or self.kind(value) == "date"
 
     def _sum_of_intervals(self, left: Value, right: Value, sign: int) -> Value:
+        if isinstance(left, Const) and isinstance(right, Const):
+            return Const(left.value + (right.value if sign > 0 else -right.value))
         (months, rest), (more_months, more) = self._parts(left), self._parts(right)
         months = months + sign * more_months
         rest = rest + more if sign > 0 else rest - more
-        if isinstance(months, int) and isinstance(rest, Timedelta):
-            return Const(Interval(months, rest))
+        units = {
+            unit_of(value)
+            for value, part in ((left, self._parts(left)[1]), (right, more))
+            if not isinstance(part, Timedelta) or part
+        }
+        unit: Unit = "both" if len(units) > 1 else next(iter(units), "clock")
         missing = any_missing(left, right)
         if isinstance(months, int) and not months and not isinstance(rest, Timedelta):
-            return Val(rest, missing)
-        return Span(months, rest, missing)
+            return Val(rest, missing, unit=unit)
+        return Span(months, rest, missing, unit)
 
     def shifted(self, value: Value, by: Value, sign: int, node: exp.Expr) -> Value:
         """A time plus or minus an interval."""
@@ -693,23 +583,69 @@ class Values:
         months, rest = self._parts(by)
         if isinstance(value, Const):
             value = Const(as_time(value.value))
+        zone = zone_of(self, value)
+        if zone is not None:
+            return self._shifted_in_zone(value, by, sign, zone, node)
+        if isinstance(value, Const):
             if isinstance(months, int) and isinstance(rest, Timedelta):
                 later = value.value + DateOffset(months=sign * months)
                 return Const(later + sign * rest)
-        elif _has_zone(self.dtype(value.expr)) and not (
-            isinstance(rest, Timedelta)
-            and rest % Timedelta(days=1)
-            and isinstance(months, int)
-            and not months
-        ):
-            # (a day there can have 23 or 25 hours)
-            raise unsupported(node, "adding days to a time with a time zone")
         moved = self.moment(value)
         if not isinstance(months, int) or months:
             moved = moved + self._days_moved(value, sign * months) * _DAY
         if not isinstance(rest, Timedelta) or rest:
             moved = moved + rest if sign > 0 else moved - rest
         return Val(moved, any_missing(value, by))
+
+    def _shifted_in_zone(
+        self, value: Value, by: Value, sign: int, zone: str, node: exp.Expr
+    ) -> Value:
+        """A time with a zone plus or minus an interval: months and days are those of
+        the clocks there, so a day can have 23 or 25 hours."""
+        months, rest = self._parts(by)
+        days: Timedelta | Expr = Timedelta(0)
+        clock: Timedelta | Expr = Timedelta(0)
+        if isinstance(by, Const):
+            days, clock = by.value.rest - by.value.clock, by.value.clock
+        elif isinstance(rest, Timedelta) and not rest:
+            pass
+        elif by.unit == "both":
+            raise unsupported(node, "days and hours that differ by row")
+        elif by.unit == "days":
+            days = rest
+        else:
+            clock = rest
+        moves_days = not isinstance(days, Timedelta) or days != Timedelta(0)
+        if moves_days or not isinstance(months, int) or months:
+            by_days: Value = Span(months, days, any_missing(by))
+            if isinstance(months, int) and isinstance(days, Timedelta):
+                by_days = Const(Interval(months, days))
+            before = wall_time(self, value)
+            after = self.shifted(before, by_days, sign, node)
+            moved = read_in(self, after, zone)
+            # In the hour that the clocks show twice, a day later is 24 hours later
+            # if that is one of the two, as in DuckDB.
+            if isinstance(months, int) and not months:
+                near = self._after_length(value, days, sign)
+            else:
+                near = value
+            if isinstance(moved, Const) and isinstance(near, Const):
+                same = wall_time(self, near) == Const(moved.value.tz_localize(None))
+                value = near if same else moved
+            else:
+                same_ = self.expr(wall_time(self, near)) == self.expr(after)
+                value = self.pick([(same_, near)], moved)
+        if isinstance(clock, Timedelta) and not clock:
+            return value
+        return self._after_length(value, clock, sign)
+
+    def _after_length(self, value: Value, by: Timedelta | Expr, sign: int) -> Value:
+        """A time plus or minus a length of time, which can miss where ``by`` does."""
+        if isinstance(value, Const) and isinstance(by, Timedelta):
+            return Const(value.value + sign * by)
+        x = self.expr(value)
+        missing = any_missing(value) if isinstance(by, Timedelta) else True
+        return Val(x + by if sign > 0 else x - by, missing)
 
     def _days_moved(self, value: Value, months: int | Expr) -> Expr:
         from pandas.lazy.sql_frontend.windows import named
@@ -813,6 +749,8 @@ class Values:
         values = [value for _, value in cases] + [otherwise]
         if all(value == NULL for value in values):
             return NULL
+        values = in_one_zone(self, values, of_one_type=True)
+        otherwise = values[-1]
         like = self.common_dtype(values)
         exprs = [
             self._in_storage_of(like, self.expr(value, like))
@@ -960,7 +898,7 @@ class Values:
         if isinstance(value, Const):
             if value.value is None:
                 return Truth(False, is_exact=False)
-            constant = _constant_for(value.value, "bool")
+            constant = constant_for(value.value, "bool")
             if not isinstance(constant, (bool, int, float, Decimal)):
                 raise SQLError(f"not a condition: {value.value!r}")
             return Truth(bool(constant) is want)
@@ -1000,6 +938,7 @@ class Values:
 
     def aligned(self, left: Value, right: Value) -> tuple[Expr, Expr]:
         """Two values as expressions that can be compared."""
+        left, right = in_one_zone(self, [left, right], of_one_type=False)
         kinds = self.kind(left), self.kind(right)
         if isinstance(left, Val) and isinstance(right, Val):
             if kinds[0] != kinds[1] and {"time"} < set(kinds) <= _DATES:
@@ -1039,10 +978,15 @@ class Values:
         if isinstance(left, Const) and isinstance(right, Const):
             a, b = left.value, right.value
             if isinstance(a, Timestamp) or isinstance(b, Timestamp):
-                a, b = _constant_for(a, "time"), _constant_for(b, "time")
+                sides = [Const(constant_for(x, "time")) for x in (a, b)]
+                a, b = (
+                    side.value
+                    for side in in_one_zone(self, sides, of_one_type=False)
+                    if isinstance(side, Const)
+                )
             if isinstance(a, str) is not isinstance(b, str):
-                a = _constant_for(a, self.kind(right))
-                b = _constant_for(b, self.kind(left))
+                a = constant_for(a, self.kind(right))
+                b = constant_for(b, self.kind(left))
             if isinstance(a, Interval) and isinstance(b, Interval):
                 a, b = a.length, b.length
             try:
@@ -1136,10 +1080,13 @@ class Values:
             return self.holds(either, want)
         has_null = None in known
         self.common_dtype([value, *others])
+        value, *others = in_one_zone(self, [value, *others], of_one_type=False)
+        assert isinstance(value, Val)
+        known = [other.value for other in others if isinstance(other, Const)]
         kind = self.kind(value)
         listed = [
             float(v) if isinstance(v, Decimal) else v
-            for v in (_constant_for(o, kind) for o in known if o is not None)
+            for v in (constant_for(o, kind) for o in known if o is not None)
         ]
         if not listed:
             return Truth(False, is_exact=False)
@@ -1179,6 +1126,7 @@ class Values:
             return NULL
         if len(values) == 1:
             return values[0]
+        values = in_one_zone(self, values, of_one_type=True)
         like = self.common_dtype(values)
         exprs = [self.expr(value, like) for value in values]
         last = values[-1]
@@ -1223,56 +1171,12 @@ _ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 }
 
 
-_A_DATE = re.compile(r"\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}")
 # enough for the largest integers of any database
 _MANY_DIGITS = 100
 
 
 def _towards_zero(x: Expr) -> Expr:
     return when(x < 0).then(-(-x // 1)).otherwise(x // 1)
-
-
-def _constant_for(constant: object, kind: str) -> object:
-    """A constant as the kind of the column it meets: text is read as a time or
-    a number, a time as a date."""
-    if isinstance(constant, str) and (
-        kind in ("time", "date")
-        # (text has a type of its own, so this is a column of dates)
-        or (kind == "object" and _A_DATE.match(constant))
-    ):
-        try:
-            # (pandas reads '1-01-01' as a day of 2001, and '10:00' as one of today)
-            if not _A_DATE.match(constant):
-                raise ValueError
-            constant = Timestamp(constant)
-        except ValueError:
-            raise SQLError(f"not a time: {constant!r}") from None
-    elif isinstance(constant, str) and kind in ("int", "float"):
-        try:
-            number = Decimal(constant)
-        except InvalidOperation:
-            raise SQLError(f"not a number: {constant!r}") from None
-        if not number.is_finite():
-            return float(number)
-        constant = int(number) if number == int(number) else number
-    elif isinstance(constant, str) and kind == "bool":
-        if constant.lower() not in ("true", "false", "t", "f", "1", "0"):
-            raise SQLError(f"not a truth value: {constant!r}")
-        constant = constant.lower() in ("true", "t", "1")
-    if isinstance(constant, Timestamp) and kind in ("date", "object"):
-        return constant.date()
-    if type(constant) is int and kind == "object":
-        # (Arrow does not compare a decimal with every whole number)
-        return Decimal(constant)
-    return constant
-
-
-def as_time(constant: object) -> Timestamp:
-    """A constant, which must be a time or read as one."""
-    time = _constant_for(constant, "time")
-    if not isinstance(time, Timestamp):
-        raise SQLError(f"not a time: {constant!r}")
-    return time
 
 
 _VALUES: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {

@@ -201,3 +201,24 @@ def test_nullable_numbers_of_days_beside_dates(dtype):
     tm.assert_frame_equal(result, expected)
     assert result["later"].tolist() == [True, False, True]
     assert result["minus"][2] == pd.Timestamp("2020-12-29")
+
+
+@pytest.mark.parametrize("operation", ["add", "radd", "sub"])
+def test_numpy_dates_beside_arrow_numbers_of_days(operation):
+    pytest.importorskip("pyarrow")
+    dates = pd.Series([pd.Timestamp("2020-01-31"), None, pd.Timestamp("2021-01-01")])
+    frame = pd.DataFrame(
+        {
+            "d": dates.astype("datetime64[us]"),
+            "a": pd.array([1, -2, None], "int64[pyarrow]"),
+        }
+    )
+    days = col("a") * pd.Timedelta(days=1)
+    moved = {"add": col("d") + days, "radd": days + col("d"), "sub": col("d") - days}
+    lazy_frame = frame.lazy().select(moved[operation].alias("v"))
+    result = lazy_frame.collect()["v"]
+    expected = lazy_frame.collect(optimize=False, use_physical_planner=False)["v"]
+    tm.assert_series_equal(result, expected)
+    day = 30 if operation == "sub" else 32
+    assert result[0] == pd.Timestamp("2020-01-01") + pd.Timedelta(days=day - 1)
+    assert result.isna().tolist() == [False, True, True]

@@ -34,16 +34,19 @@ from pandas.lazy.sql_frontend.errors import (
     only,
     unsupported,
 )
+from pandas.lazy.sql_frontend.kinds import (
+    Val,
+    masked_name,
+    null_like,
+)
 from pandas.lazy.sql_frontend.names import (
     Output,
     Relation,
 )
 from pandas.lazy.sql_frontend.values import (
-    Val,
     Values,
-    masked_name,
-    null_like,
 )
+from pandas.lazy.sql_frontend.zones import zone_of
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
     )
 
     from pandas._typing import DtypeObj
+
     from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.schema import Schema
     from pandas.lazy.sql_frontend.binder import Statement
@@ -246,6 +250,8 @@ def _column(statement: Statement, output: Output, label: str, physical: str) -> 
         )
     expr = _plain(values, value)
     kind = {"object": "text", "date": "time"}.get(kind, kind)
+    if zone_of(values, value) is not None:
+        kind = "time with a zone"
     return _Column(label, values.dtype(expr), kind, missing, is_date)
 
 

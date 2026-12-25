@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import math
-import re
 from decimal import (
     ROUND_HALF_UP,
     Decimal,
     localcontext,
 )
+import math
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,23 +38,35 @@ from pandas.lazy.sql_frontend.intervals import (
     Interval,
     make_interval,
 )
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Truth,
     Val,
-    _constant_for,
-    _has_zone,
     any_missing,
     as_time,
+    constant_for,
     stored_as,
+)
+from pandas.lazy.sql_frontend.zones import (
+    UTC,
+    in_one_zone,
+    in_utc,
+    moved_to,
+    offset_text,
+    read_in,
+    wall_time,
+    zone_named,
+    zone_of,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas.lazy.sql_frontend.values import (
+    from pandas.lazy.sql_frontend.kinds import (
         Value,
+    )
+    from pandas.lazy.sql_frontend.values import (
         Values,
     )
 
@@ -82,7 +94,8 @@ def as_text(values: Values, value: Value) -> Value:
                 return Const(day)
             whole, _, rest = time.partition(".")
             rest = rest.rstrip("0")
-            return Const(f"{day} {whole}.{rest}" if rest else f"{day} {whole}")
+            zone = "" if constant.tz is None else _offset_of(constant)
+            return Const(f"{day} {whole}{f'.{rest}' if rest else ''}{zone}")
         if isinstance(constant, Decimal):
             return Const(f"{constant:f}")
         return Const(str(constant))
@@ -95,13 +108,23 @@ def as_text(values: Values, value: Value) -> Value:
         raise SQLError(f"a column of kind {kind} cannot be made text")
     if value.is_date or kind == "date":
         return Val(values.moment(value).dt.strftime("%Y-%m-%d"), value.may_miss)
-    if kind == "time" and not _has_zone(values.dtype(value.expr)):
+    if kind == "time" and zone_of(values, value) is not None:
+        local = as_text(values, wall_time(values, value))
+        assert isinstance(local, Val)
+        return Val(local.expr + offset_text(value.expr), value.may_miss)
+    if kind == "time":
         # (as pandas writes them depends on the other rows)
         written = _written(values, value.expr, "%Y-%m-%d %H:%M:%S.%f")
         written = written.str.replace(r"\.0+$", "", regex=True)
         written = written.str.replace(r"(\.\d*[1-9])0+$", r"\1", regex=True)
         return Val(written, value.may_miss)
     return Val(value.expr.cast("str"), value.may_miss)
+
+
+def _offset_of(time: Timestamp) -> str:
+    """How far the clocks of a time are ahead of UTC: +02, -03:30."""
+    offset = time.strftime("%z")
+    return offset[:3] if offset[3:] == "00" else f"{offset[:3]}:{offset[3:5]}"
 
 
 def _written(values: Values, time: Expr, pattern: str) -> Expr:
@@ -630,7 +653,7 @@ def _greatest(values: Values, node: exp.Greatest | exp.Least) -> Value:
         # (a text among numbers is one)
         (kind,) = kinds
         given = [
-            Const(_constant_for(v.value, kind)) if isinstance(v, Const) else v
+            Const(constant_for(v.value, kind)) if isinstance(v, Const) else v
             for v in given
         ]
     best = given[0]
@@ -655,6 +678,11 @@ def _greatest(values: Values, node: exp.Greatest | exp.Least) -> Value:
 
 
 def _time_arg(values: Values, node: exp.Expr) -> Value:
+    """An argument that is a time: what the clocks show, if it has a zone."""
+    return wall_time(values, _moment_arg(values, node))
+
+
+def _moment_arg(values: Values, node: exp.Expr) -> Value:
     value = values.value(node)
     kind = values.kind(value)
     if kind == "text" and isinstance(value, Const):
@@ -731,9 +759,25 @@ def _day_of_week(values: Values, node: exp.DayOfWeek) -> Value:
 def _truncate(values: Values, node: exp.Expr) -> Value:
     only(node, "this", "unit")
     unit = node.args["unit"].name.lower().rstrip("s")
-    value = _time_arg(values, node.this)
+    return _truncated(values, _moment_arg(values, node.this), unit, node)
+
+
+def _truncated(values: Values, value: Value, unit: str, node: exp.Expr) -> Value:
+    """The first moment of the unit (a day, a month, ...) that a time is in."""
     if value == NULL:
         return NULL
+    zone = zone_of(values, value)
+    if zone is not None:
+        local = wall_time(values, value)
+        start = _truncated(values, local, unit, node)
+        if unit not in _FLOORS or unit == "day":
+            return read_in(values, start, zone)
+        # (not from what the clocks show: they show an hour twice)
+        if isinstance(value, Const):
+            assert isinstance(local, Const) and isinstance(start, Const)
+            return Const(value.value - (local.value - start.value))
+        assert isinstance(local, Val) and isinstance(start, Val)
+        return Val(value.expr - (local.expr - start.expr), value.may_miss)
     if isinstance(value, Const):
         periods = {"week": "W", "month": "M", "quarter": "Q", "year": "Y"}
         if unit in periods:
@@ -746,20 +790,20 @@ def _truncate(values: Values, node: exp.Expr) -> Value:
         return Val(x.dt.floor(_FLOORS[unit]), value.may_miss)
     day = x.dt.floor("D")
     if unit == "week":
-        start = day - x.dt.weekday * _DAY
+        first = day - x.dt.weekday * _DAY
     elif unit == "month":
-        start = _month_start(day)
+        first = _month_start(day)
     elif unit == "year":
-        start = day - (x.dt.dayofyear - 1) * _DAY
+        first = day - (x.dt.dayofyear - 1) * _DAY
     elif unit == "quarter":
-        start = _month_start(day)
+        first = _month_start(day)
         for left in (2, 1):
             # one month back, as often as the month is past the quarter's first
-            back = _month_start(start - _DAY)
-            start = when((x.dt.month - 1) % 3 >= 3 - left).then(back).otherwise(start)
+            back = _month_start(first - _DAY)
+            first = when((x.dt.month - 1) % 3 >= 3 - left).then(back).otherwise(first)
     else:
         raise unsupported(node, f"the unit {unit}")
-    return Val(start, value.may_miss)
+    return Val(first, value.may_miss)
 
 
 _FLOORS = {"day": "D", "hour": "h", "minute": "min", "second": "s"}
@@ -775,7 +819,11 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
     unit = (
         node.args["unit"].name.lower().rstrip("s") if node.args.get("unit") else "day"
     )
-    late, early = (_time_arg(values, node.this), _time_arg(values, node.expression))
+    late, early = in_one_zone(
+        values,
+        [_moment_arg(values, node.this), _moment_arg(values, node.expression)],
+        of_one_type=True,
+    )
     if NULL in (late, early):
         return NULL
     missing = any_missing(late, early)
@@ -787,14 +835,18 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
             return on_constant(value.value)
         return on_column(value.expr)
 
+    if unit == "day":
+        # (a day can have 23 or 25 hours)
+        late, early = wall_time(values, late), wall_time(values, early)
     if unit in _FLOORS:
-        step, floor = Timedelta(1, unit), _FLOORS[unit]
+        step = Timedelta(1, unit)
         a, b = (
-            v.value.floor(floor) if isinstance(v, Const) else v.expr.dt.floor(floor)
-            for v in (late, early)
+            v.value if isinstance(v, Const) else v.expr
+            for v in (_truncated(values, given, unit, node) for given in (late, early))
         )
         apart = (a - b) // step
         return Const(apart) if both_known else Val(apart, missing)
+    late, early = wall_time(values, late), wall_time(values, early)
     per_year = {"month": 12, "quarter": 4, "year": 1}.get(unit)
     if per_year is None:
         raise unsupported(node, f"the unit {unit}")
@@ -815,7 +867,7 @@ def _date_add(values: Values, node: exp.DateAdd | exp.DateSub) -> Value:
     only(node, "this", "expression", "unit")
     sign = -1 if isinstance(node, (exp.DateSub, exp.TimestampSub)) else 1
     amount = values.value(node.expression)
-    value = _time_arg(values, node.this)
+    value = _moment_arg(values, node.this)
     if NULL in (value, amount):
         return NULL
     if values.kind(amount) == "int":
@@ -848,23 +900,40 @@ def _strftime(values: Values, node: exp.TimeToStr) -> Value:
 def _epoch(values: Values, node: exp.TimeToUnix) -> Value:
     """Seconds since 1970."""
     only(node, "this")
-    value = _time_arg(values, node.this)
+    value = _moment_arg(values, node.this)
     if value == NULL:
         return NULL
+    if zone_of(values, value) is not None:
+        value = in_utc(values, value)
     second = Timedelta(seconds=1)
     if isinstance(value, Const):
         return Const((value.value - Timestamp(0)) / second)
-    if _has_zone(values.dtype(value.expr)):
-        raise unsupported(node, "a time with a time zone")
     return Val((values.moment(value) - Timestamp(0)) / second, value.may_miss)
 
 
 def _today(values: Values, node: exp.Expr) -> Value:
-    return Const(values.names.now.normalize(), is_date=True)
+    return Const(values.names.now.tz_localize(None).normalize(), is_date=True)
 
 
 def _now(values: Values, node: exp.Expr) -> Value:
     return Const(values.names.now)
+
+
+def _local_now(values: Values, node: exp.Expr) -> Value:
+    return Const(values.names.now.tz_localize(None))
+
+
+def _at_time_zone(values: Values, node: exp.AtTimeZone) -> Value:
+    """What the clocks in a zone show at a time, or when they show a time that has no
+    zone itself."""
+    only(node, "this", "zone")
+    zone = zone_named(values.constant(node.args["zone"], "a time zone", str))
+    value = _moment_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if zone_of(values, value) is None:
+        return read_in(values, value, zone)
+    return wall_time(values, moved_to(values, value, zone))
 
 
 # --------------------------------------------------------------------------
@@ -922,16 +991,27 @@ def cast(values: Values, node: exp.Cast) -> Value:
         if not isinstance(value, Const):
             value = to_float(values, value, "float64", node)
         elif not isinstance(value.value, (int, Decimal)):
-            number = _constant_for(value.value, "float")
+            number = constant_for(value.value, "float")
             if not isinstance(number, (int, float, Decimal)):
                 raise SQLError(f"{text_of(node.this)} is not a number")
             value = Const(number)
         return rounded(values, value, digits)
+    if target is _T.TIMESTAMPTZ:
+        if kind not in ("text", "time", "date"):
+            raise SQLError(f"{text_of(node.this)} is not a time")
+        if to.expressions:
+            raise unsupported(node, "a number of digits of a time")
+        if kind == "text" and isinstance(value, Val):
+            raise unsupported(node, "a column of text as times with a zone")
+        if zone_of(values, value) is not None:
+            return value
+        return read_in(values, value, UTC)
     if target is _T.DATE or target in TIMES:
         if kind not in ("text", "time", "date", "object"):
             raise SQLError(f"{text_of(node.this)} is not a time")
         if to.expressions:
             raise unsupported(node, "a number of digits of a time")
+        value = wall_time(values, value)
         if isinstance(value, Const):
             # (without a time zone that the text may name)
             moment = as_time(value.value).tz_localize(None)
@@ -939,8 +1019,6 @@ def cast(values: Values, node: exp.Cast) -> Value:
                 return Const(moment.normalize(), is_date=True)
             return Const(moment)
         x = value.expr
-        if kind == "time" and _has_zone(values.dtype(x)):
-            raise unsupported(node, "a time with a zone, without the zone")
         if kind == "text":
             x = x.cast("datetime64[us]")
         if target is _T.DATE:
@@ -957,7 +1035,7 @@ def cast(values: Values, node: exp.Cast) -> Value:
 def to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
     kind = values.kind(value)
     if isinstance(value, Const):
-        number = _constant_for(value.value, "int")
+        number = constant_for(value.value, "int")
         if isinstance(number, bool):
             return Const(int(number))
         if not isinstance(number, (int, float, Decimal)):
@@ -1004,7 +1082,7 @@ def to_nearest(values: Values, value: Val) -> Val:
 def to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
     kind = values.kind(value)
     if isinstance(value, Const):
-        number = _constant_for(value.value, "float")
+        number = constant_for(value.value, "float")
         if not isinstance(number, (int, float, Decimal)):
             raise SQLError(f"{text_of(node.this)} is not a number")
         plain = float(number if name == "float64" else np.float32(number))
@@ -1029,7 +1107,7 @@ def _to_bool(values: Values, value: Value, node: exp.Cast) -> Value:
     if kind == "bool":
         return value
     if isinstance(value, Const):
-        constant = _constant_for(value.value, "bool")
+        constant = constant_for(value.value, "bool")
         return Const(bool(constant))
     if kind not in ("int", "float"):
         raise unsupported(node)
@@ -1054,6 +1132,8 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.ConcatWs: _concat_ws,
     exp.CurrentDate: _today,
     exp.CurrentTimestamp: _now,
+    exp.Localtimestamp: _local_now,
+    exp.AtTimeZone: _at_time_zone,
     exp.DateAdd: _date_add,
     exp.DateSub: _date_add,
     exp.TimestampAdd: _date_add,

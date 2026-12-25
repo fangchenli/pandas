@@ -6,7 +6,10 @@ it matches nothing, so the rows without a key are left out of one side first.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,11 +33,12 @@ from pandas.lazy.sql_frontend.errors import (
     UnsupportedSQLError,
     text_of,
 )
-from pandas.lazy.sql_frontend.names import Relation
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     Val,
-    Values,
 )
+from pandas.lazy.sql_frontend.names import Relation
+from pandas.lazy.sql_frontend.values import Values
+from pandas.lazy.sql_frontend.zones import in_one_type
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -185,6 +189,10 @@ class Matcher:
             frame = self.left.frame.join(
                 right, left_on=self.left_keys, right_on=self.right_keys
             )
+            join = frame._plan
+            assert isinstance(join, Join)
+            # (the rows have no order in SQL, so the optimizer orders the joins)
+            frame = LazyDataFrame(replace(join, any_order=True), frame._schema)
         else:
             frame = self.left.frame.join(right, how="cross")
         joined = Relation(frame, [*self.left.columns, *self.right.columns])
@@ -404,6 +412,8 @@ class Matcher:
 def _times_alike(*sides: tuple[Values, Val]) -> list[Val]:
     """Times to join on: pandas does not merge Arrow's timestamps with its own, so
     both become Arrow's, in the finer unit."""
+    alike = in_one_type(*sides)
+    sides = tuple((values, x) for (values, _), x in zip(sides, alike, strict=True))
     storages = {values.dtype(x.expr).na_semantics == "arrow" for values, x in sides}
     if len(storages) == 1:
         return [value for _, value in sides]
@@ -411,16 +421,16 @@ def _times_alike(*sides: tuple[Values, Val]) -> list[Val]:
 
 
 def as_arrow_times(*sides: tuple[Values, Val]) -> list[Val]:
+    alike = in_one_type(*sides)
+    sides = tuple((values, x) for (values, _), x in zip(sides, alike, strict=True))
     dtypes = [values.dtype(value.expr) for values, value in sides]
     kinds = [
         dtype.arrow_type or pa.from_numpy_dtype(np.dtype(dtype.numpy_dtype))
         for dtype in dtypes
         if dtype.arrow_type is not None or dtype.numpy_dtype is not None
     ]
-    if len(kinds) < len(sides) or any(
-        getattr(kind, "tz", None) is not None for kind in kinds
-    ):
-        raise SQLError("cannot join times with a time zone to times of another type")
+    if len(kinds) < len(sides):
+        raise SQLError("cannot join times to values of another type")
     # (a date has no unit)
     units = [getattr(kind, "unit", "s") for kind in kinds]
     unit = max(units, key=["s", "ms", "us", "ns"].index)

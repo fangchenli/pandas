@@ -129,6 +129,9 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
                 return LazyDtype(
                     "datetime", np.dtype(f"M8[{node.value.unit}]"), None, False
                 )
+            if isinstance(node.value, pd.Timestamp) and node.value.tz is not None:
+                zoned = pd.DatetimeTZDtype(node.value.unit, node.value.tz)
+                return LazyDtype.from_pandas_dtype(zoned)
             if isinstance(node.value, pd.Timedelta):
                 return LazyDtype(
                     "object", np.dtype(f"m8[{node.value.unit}]"), None, False
@@ -714,6 +717,27 @@ def _dtype_rounded_time(node: Call, schema: Schema) -> LazyDtype:
     if inner.arrow_type is None and inner.numpy_dtype == np.dtype(object):
         return LazyDtype("datetime", np.dtype("datetime64[s]"), None, True)
     return inner
+
+
+def _dtype_zone_changed(node: Call, schema: Schema) -> LazyDtype:
+    """tz_convert, tz_localize: the times with the zone, in the same unit and
+    storage."""
+    import pandas as pd
+
+    inner = _dtype_from_first_argument(node, schema)
+    tz = node.kwargs["tz"]
+    if inner.arrow_type is not None:
+        times = pa.timestamp(getattr(inner.arrow_type, "unit", "us"), tz)
+        return LazyDtype("datetime", None, times, True)
+    unit: Any = "us"
+    if _is_zoned(inner):
+        unit = inner.pandas_dtype.unit
+    elif inner.numpy_dtype is not None:
+        unit = np.datetime_data(inner.numpy_dtype)[0]
+    if tz is None:
+        return LazyDtype("datetime", np.dtype(f"M8[{unit}]"), None, inner.nullable)
+    zoned = LazyDtype.from_pandas_dtype(pd.DatetimeTZDtype(unit, tz))
+    return zoned.with_nullable(inner.nullable)
 
 
 def _dtype_datetime_component(node: Call, schema: Schema) -> LazyDtype:
@@ -1337,6 +1361,7 @@ _CALL_DTYPE_RULES = {
     **_by_function(
         _dtype_rounded_time, "dt_floor", "dt_ceil", "dt_round", "dt_normalize"
     ),
+    **_by_function(_dtype_zone_changed, "dt_tz_convert", "dt_tz_localize"),
     **_by_function(_dtype_fill, "fill_null", "coalesce"),
     "window": _dtype_window,
     **_by_function(_dtype_rank, *_RANK_FUNCS),

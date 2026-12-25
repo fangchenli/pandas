@@ -16,6 +16,9 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.kinds import (
+    Val,
+)
 from pandas.lazy.sql_frontend.matching import (
     SWAPPED,
     Condition,
@@ -24,7 +27,6 @@ from pandas.lazy.sql_frontend.matching import (
     split_condition,
 )
 from pandas.lazy.sql_frontend.names import Relation
-from pandas.lazy.sql_frontend.values import Val
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -32,7 +34,9 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Statement
-    from pandas.lazy.sql_frontend.values import Values
+    from pandas.lazy.sql_frontend.values import (
+        Values,
+    )
 
 # Whether the nearest row is looked for before or after, and may be equal
 _NEAREST: dict[type[exp.Expr], tuple[Literal["backward", "forward"], bool]] = {
