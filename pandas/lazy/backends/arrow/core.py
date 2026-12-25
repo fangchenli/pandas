@@ -775,6 +775,10 @@ def _integer_floor_divmod(
         safe = pc.if_else(zero, 1, b)
     quotient = pc.divide(a, safe)  # truncates toward zero
     remainder = pc.subtract(a, pc.multiply(quotient, safe))
+    if isinstance(safe, int) and safe > 0 and not isinstance(a, int):
+        lowest = pc.min(a).as_py()
+        if lowest is None or lowest >= 0:
+            return quotient, remainder  # (truncated is floored)
     # floor: one less where the remainder and the divisor differ in sign
     behind = pc.and_(
         pc.not_equal(remainder, 0),

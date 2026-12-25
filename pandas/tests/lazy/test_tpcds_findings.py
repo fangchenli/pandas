@@ -179,3 +179,25 @@ def test_not_of_a_missing_comparison_beside_a_nested_when(text, filled):
     )
     for options in ({}, {"optimize": False, "use_physical_planner": False}):
         assert lazy_frame.collect(**options)["c"].tolist() == ["", "i", "i", "w"]
+
+
+@pytest.mark.parametrize("dtype", ["Int64", "Float64"])
+def test_nullable_numbers_of_days_beside_dates(dtype):
+    # computed by Arrow, and NaT, not the smallest integer, where a value is missing
+    pytest.importorskip("pyarrow")
+    days = pd.array([1, None, 3], "Int64").astype(dtype)
+    dates = pd.Series([pd.Timestamp("2020-01-31"), None, pd.Timestamp("2021-01-01")])
+    frame = pd.DataFrame({"d": dates.astype("datetime64[us]"), "k": days, "n": 1})
+    day = pd.Timedelta(days=1)
+    lazy_frame = frame.lazy().select(
+        (col("d") + col("k") * day).alias("plus"),
+        (col("d") - col("k") * day).alias("minus"),
+        (col("d") + (-col("k")) * day).alias("before"),
+        (col("n") * day - day * col("k")).alias("negative"),
+        (col("d") + col("k") * day > col("d")).alias("later"),
+    )
+    result = lazy_frame.collect()
+    expected = lazy_frame.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(result, expected)
+    assert result["later"].tolist() == [True, False, True]
+    assert result["minus"][2] == pd.Timestamp("2020-12-29")
