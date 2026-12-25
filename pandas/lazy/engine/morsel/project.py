@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         ArrayDict,
         ArrayLike,
     )
+    from pandas.lazy.expr import Expr
     from pandas.lazy.physical.base import (
         PhysicalPlan,
         ProjectionLevels,
@@ -100,19 +101,19 @@ class ProjectionPlan:
         return local
 
 
-def plan_projection(
-    levels: ProjectionLevels, schema: Schema | None, available: set[str]
-) -> ProjectionPlan | None:
-    """Split the outputs of ``levels`` over a source with columns
-    ``available`` (and ``schema``) into passed-through and computed; None
-    when nothing is computed or an expression is not row-wise."""
-
+def _by_name(levels: ProjectionLevels) -> list[dict[str, Expr]] | None:
+    """The expressions of each level by their outputs; None if two have one name."""
     maps = []
     for exprs in levels:
         by_name = {extract_output_name(e): e for e in exprs}
         if len(by_name) != len(exprs):
             return None
         maps.append(by_name)
+    return maps
+
+
+def _passed_through(maps: list[dict[str, Expr]], available: set[str]) -> dict[str, str]:
+    """The outputs of the last level that are columns of the source as they are."""
 
     def source(name: str, k: int) -> str | None:
         expr = maps[k].get(name)
@@ -127,13 +128,30 @@ def plan_projection(
             return ir.name if ir.name in available else None
         return source(ir.name, k - 1)
 
+    found = {name: source(name, len(maps) - 1) for name in maps[-1]}
+    return {name: src for name, src in found.items() if src is not None}
+
+
+def passed_through(levels: ProjectionLevels, available: set[str]) -> dict[str, str]:
+    """The outputs of ``levels`` that are columns of the source (``available``) as
+    they are, and those columns."""
+    maps = _by_name(levels)
+    return {} if maps is None else _passed_through(maps, available)
+
+
+def plan_projection(
+    levels: ProjectionLevels, schema: Schema | None, available: set[str]
+) -> ProjectionPlan | None:
+    """Split the outputs of ``levels`` over a source with columns
+    ``available`` (and ``schema``) into passed-through and computed; None
+    when nothing is computed or an expression is not row-wise."""
+
+    maps = _by_name(levels)
+    if maps is None:
+        return None
     last = len(levels) - 1
     final_names = list(maps[last])
-    passthrough = {}
-    for name in final_names:
-        src = source(name, last)
-        if src is not None:
-            passthrough[name] = src
+    passthrough = _passed_through(maps, available)
     computed = [n for n in final_names if n not in passthrough]
     if not computed:
         return None

@@ -57,11 +57,13 @@ if TYPE_CHECKING:
         ArrayDict,
         ArrayLike,
     )
+    from pandas.lazy.engine.morsel.project import ProjectionPlan
     from pandas.lazy.physical.base import (
         ExecutionContext,
         ProjectionLevels,
     )
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
+    from pandas.lazy.physical.join.table_keys import KeySplit
     from pandas.lazy.types import Schema
 
 
@@ -161,6 +163,10 @@ class PhysicalJoinChain(PhysicalPlan):
     # grouped aggregate made of sums (set by the planner): the morsels
     # then hand over one row per group, not every joined row.
     partial: Any = None
+    # The outputs of that projection that the aggregate right above only groups by
+    # (set by the planner): several of one small table are numbered on the table
+    # (join/table_keys.py).
+    group_keys: tuple[str, ...] = ()
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -218,16 +224,31 @@ class PhysicalJoinChain(PhysicalPlan):
             self.order_free or len(self.steps) > 1 or batch is not None
         )
         restore = self.restore_order and not self.order_free
+        split = None
+        if compose_ok and batch is None and self.group_keys and self.partial is None:
+            from pandas.lazy.physical.join.table_keys import split_keys
+
+            split = split_keys(
+                self.group_keys, self.projection, self.schema, base_arrays
+            )
         if (
             compose_ok
             and (self.order_free or restore)
             and self.steps
             and runs_morsels()
         ):
-            ran = self._run_morsels(base_arrays, restore, batch)
+            ran = self._run_morsels(base_arrays, restore, batch, split)
             encode = None if batch is None else batch.encode
             if ran is not None:
                 ran_comp, prefiltered, projected = ran
+                if split is not None:
+                    return self._finish_split(
+                        context,
+                        ran_comp,
+                        split,
+                        prefiltered,
+                        cast("tuple[ProjectionPlan, ArrayDict] | None", projected),
+                    )
                 if projected is None:
                     return self._finish(
                         context, ran_comp, prefiltered=prefiltered, encode=encode
@@ -255,6 +276,8 @@ class PhysicalJoinChain(PhysicalPlan):
             assert acc is not None
             acc = step._join_arrays(context, acc, materialized(right))
         if comp is not None:
+            if split is not None:
+                return self._finish_split(context, comp, split)
             return self._finish(
                 context, comp, encode=None if batch is None else batch.encode
             )
@@ -300,19 +323,21 @@ class PhysicalJoinChain(PhysicalPlan):
         base_arrays: list[ArrayDict],
         restore: bool,
         batch: ChainBatch | None = None,
+        split: KeySplit | None = None,
     ) -> tuple[CompositeJoin, bool, tuple[object, ...] | None] | None:
         """The chain run as morsel pipelines (``jointree.run_chain``)."""
         names = None
         if self.outputs is not None:
             names = set(self.outputs) | set(self.deferred) | set(self.coded)
+        read_after = set() if split is None else split.inputs
         return engine_entry.run_chain(
             self.steps,
             base_arrays,
             names=names,
             prefilter=None if self.prefilter is None else self.prefilter._ir,
             schema=self.schema,
-            projection=self.projection,
-            late=set(self.deferred) | set(self.coded),
+            projection=self.projection if split is None else split.rest,
+            late=set(self.deferred) | set(self.coded) | read_after,
             partial=self.partial,
             coded=self.coded,
             encode=string_codes if batch is None else batch.encode,
@@ -408,6 +433,45 @@ class PhysicalJoinChain(PhysicalPlan):
         out.levels = self.projection
         return out
 
+    def _finish_split(
+        self,
+        context: ExecutionContext,
+        comp: CompositeJoin,
+        split: KeySplit,
+        prefiltered: bool = False,
+        projected: tuple[ProjectionPlan, ArrayDict] | None = None,
+    ) -> ArrayDict:
+        """The finished output of the projection above, with the group keys of
+        ``split.tables`` numbered on their tables where that pays."""
+        from pandas.lazy.physical.join import table_keys
+
+        if self.prefilter is not None and not prefiltered:
+            self._apply_prefilter(comp)
+        out = Projected()
+        for table in split.tables:
+            columns, numbered = table_keys.keys_of_joined_rows(
+                table, comp, self.schema, context
+            )
+            out.update(raw_items(columns))
+            if numbered is not None:
+                context.table_keys.setdefault(self.number, []).append(numbered)
+        if projected is None:
+            read = {
+                name for e in split.rest[0] for name in get_referenced_columns(e)
+            } & set(comp.col_map)
+            rest = comp.gather(read, late=True)
+            columns = table_keys.evaluated(split.rest, rest, self.schema, context)
+            out.update(raw_items(columns))
+        else:
+            plan, computed = projected
+            late = frozenset(plan.passthrough.values())
+            rest = self._finish(context, comp, True, names=late) if late else {}
+            for name, source in plan.passthrough.items():
+                dict.__setitem__(out, name, dict.__getitem__(rest, source))
+            out.update(computed)
+        out.levels = self.projection
+        return out
+
     def _finish(
         self,
         context: ExecutionContext,
@@ -432,7 +496,7 @@ class PhysicalJoinChain(PhysicalPlan):
         coded: ArrayDict = {}
         for d in self.coded:
             at = comp.col_map.get(d)
-            if at is None:
+            if at is None or (names is not None and d not in names):
                 continue
             idx = comp.indices[at]
             if idx is None:

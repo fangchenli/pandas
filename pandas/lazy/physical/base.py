@@ -324,6 +324,10 @@ class ExecutionContext:
     # see PhysicalJoinChain.coded.
     key_dictionaries: dict[tuple[int, str], Any] = field(default_factory=dict)
 
+    # Group keys that a join chain numbered on their tables for the aggregate above
+    # it (chain -> ``join.table_keys.TableKeys`` of each table)
+    table_keys: dict[int, list[Any]] = field(default_factory=dict)
+
     # Parallelism configuration
     # Number of workers for parallel execution (None = auto based on CPU count)
     n_workers: int | None = None
@@ -566,7 +570,9 @@ def take_finished(node: PhysicalPlan, arrays: ArrayDict) -> ArrayDict | None:
         return None
     if not same_levels(arrays.levels, node.projection_levels()):
         raise RuntimeError("a finished projection reached the wrong operator")
-    return dict(arrays)
+    from pandas.lazy.physical.late import with_late
+
+    return with_late(dict(arrays))
 
 
 def concat_batches(parts: list[ArrayDict], schema: Schema | None) -> ArrayDict:
