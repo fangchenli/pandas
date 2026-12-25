@@ -296,6 +296,49 @@ gap on the text queries (q23 in memory 2.5 s against Polars 0.44; q34
 Polars' reader (Title 1.1 s). In this dev build each fresh process also
 compiles the engine modules it imports first (~20 ms a query).
 
+### Numbers read in place
+
+Where the time of a whole read went (December 25, 2026): not to decoding. Arrow takes
+2 to 14 ns of CPU a number, within about 1.3 times Polars (prices 21 against 11).
+What came after it cost as much again or more: the chunks Arrow makes were joined
+into one array, which was copied once more, on one thread, for the result. And each
+query opened the file several times, 15 to 40 ms.
+
+- **Read in place.** Each thread decodes about 256K rows of row groups and
+  writes them to their place in one array (`PhysicalParquetScan._read_numbers`):
+  number and naive timestamp columns of files read whole, from 1M rows. Peak memory
+  of such a read halves.
+- **Results that are ours are not copied.** What a plan over files returns is
+  copied only where columns share memory, cannot be written to or are a small part
+  of a larger block (`convert._alone_in_memory`), and then on all threads.
+- **File facts are kept** between queries (`backends/parquet_files.kept`): footer,
+  schema, statistics, dataset. They are read again if the file's inode, size or times
+  change, and not kept for files changed in the last 2 seconds, directories or remote
+  paths.
+- **Unread columns.** Below a `reset_index`, `set_index` or grouped `head`, a scan
+  read all columns of the file even if a `select` in between took a few
+  (`ProjectionPruning`).
+
+Reads of whole columns, 20M ClickBench rows and TPC-H SF-10, ms:
+
+| | before | after | Arrow alone | Polars |
+| --- | --- | --- | --- | --- |
+| region, resolution width | 153 | 65 | 55 | 27 |
+| user ID | 154 | 53 | 49 | 28 |
+| ship date, quantity (60M) | 705 | 148 | 116 | 94 |
+| extended price (60M) | 561 | 243 | 254 | 168 |
+| customer key, total price (15M) | 252 | 132 | 113 | 83 |
+| URL | 757 | 657 | 536 | 334 |
+| ship mode (60M) | 578 | 446 | 317 | 70 |
+
+The smallest query over the line items (scan, five rows) 37 to 3 ms from the second
+on. Benchmarks, new code off and on in turn: TPC-H SF-10 33.5 to 28.1 s (q18 1.92 to
+1.18, q9 3.27 to 2.44, q17 2.73 to 1.96), ClickBench 26.7 to 25.3 s; no query slower.
+
+Tried, no gain: another memory allocator. Left: text columns read whole go through
+Arrow's chunks as before (ship mode is six times Polars). Group-bys and distincts read
+them as the codes of the file, so few queries meet it.
+
 ### The filter's columns first
 
 A filtered scan was read by Arrow's dataset scanner, which decodes every
@@ -1105,8 +1148,7 @@ In memory: region 175 to 52 ms, ship date 680 to 140, supplier 1,000 to 330.
 
 Keys with millions of values gain nothing from batches and are read whole as before:
 user 0.6 s (Polars 0.26), IP address 0.65 (0.2). For
-the shortest queries most of what is left is reading: two number columns of 20M rows
-take us 0.13 s, Arrow alone 0.06 and Polars 0.03.
+the shortest queries most of what is left is reading ("Numbers read in place").
 
 ### Sorts in the middle of a plan
 

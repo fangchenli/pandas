@@ -27,6 +27,8 @@ import pyarrow.parquet as pq
 
 from pandas._config import is_nan_na
 
+from pandas._libs.tslibs import iNaT
+
 from pandas.lazy.backends.array_eval import (
     ArrayEvaluator,
     arrow_nan_to_null,
@@ -45,6 +47,10 @@ from pandas.lazy.backends.convert import (
     selection_mask,
     selection_to_arrow,
     selection_to_numpy,
+)
+from pandas.lazy.backends.parquet_files import (
+    footer,
+    kept,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -138,19 +144,12 @@ def _masked_arrow_type(dt: LazyDtype) -> pa.DataType | None:
     return pa.from_numpy_dtype(np.dtype(dt.numpy_dtype))
 
 
-def _plain_values(
-    column: pa.Array | pa.ChunkedArray, dt: LazyDtype | None
-) -> np.ndarray | None:
-    """The values of a scanned number or naive timestamp column that eager
-    reads as NumPy of the same layout, where they lie if they are in one piece;
-    None for another column, one with missing values, or memory that must not be
-    written to (kernels take writable arrays)."""
+def _plain_dtype(kind: pa.DataType, dt: LazyDtype | None) -> np.dtype | None:
+    """The dtype of a number or naive timestamp column of the Arrow type ``kind``
+    that eager reads as NumPy of the same layout; None for another column."""
     if dt is None or dt.numpy_dtype is None or dt.arrow_type is not None:
         return None
-    if dt.na_semantics == "na" or column.null_count:
-        return None
-    kind = column.type
-    if not (
+    if dt.na_semantics == "na" or not (
         pa.types.is_integer(kind)
         or pa.types.is_floating(kind)
         or (pa.types.is_timestamp(kind) and kind.tz is None)
@@ -160,6 +159,19 @@ def _plain_values(
     if np.dtype(kind.to_pandas_dtype()).newbyteorder("=") != dtype and not (
         pa.types.is_timestamp(kind) and dtype == np.dtype(f"M8[{kind.unit}]")
     ):
+        return None
+    return dtype
+
+
+def _plain_values(
+    column: pa.Array | pa.ChunkedArray, dt: LazyDtype | None
+) -> np.ndarray | None:
+    """The values of a scanned number or naive timestamp column that eager
+    reads as NumPy of the same layout, where they lie if they are in one piece;
+    None for another column, one with missing values, or memory that must not be
+    written to (kernels take writable arrays)."""
+    dtype = _plain_dtype(column.type, dt)
+    if dtype is None or column.null_count:
         return None
     column = one_chunk(column)
     values = column.buffers()[1]
@@ -291,6 +303,9 @@ def _index_if_read(arrays: ArrayDict, context: ExecutionContext) -> ArrayDict:
 # the task the batches wait on starts another
 _READ_AHEAD = 2
 
+# With more files than these, one is closed after each task
+_FILES_KEPT_OPEN = 32
+
 # A read of a file's row groups: (file fragment, row group ids, the number
 # in the whole scan of each row group's first row).
 _Task = tuple["ds.ParquetFileFragment", list[int], list[int]]
@@ -311,16 +326,28 @@ def _read_in_order(
         if fragment.path not in metadata:
             metadata[fragment.path] = fragment.metadata
 
+    # Files that no thread reads at the moment. (Opening one takes 1 to 3 ms, a
+    # tenth of reading a task; one reader serves one thread at a time.)
+    idle: dict[tuple[str, tuple[str, ...]], list[pq.ParquetFile]] = {}
+
     def read(task: _Task) -> ArrayDict | None:
         fragment = task[0]
-        file = pq.ParquetFile(
-            fragment.path,
-            filesystem=fragment.filesystem,
-            metadata=metadata[fragment.path],
-            read_dictionary=coded(task),
-            pre_buffer=False,
-        )
-        return read_task(file, task, few)
+        names = coded(task) or []
+        files = idle.setdefault((fragment.path, tuple(names)), [])
+        try:
+            file = files.pop()
+        except IndexError:
+            file = pq.ParquetFile(
+                fragment.path,
+                filesystem=fragment.filesystem,
+                metadata=metadata[fragment.path],
+                read_dictionary=names,
+                pre_buffer=False,
+            )
+        arrays = read_task(file, task, few)
+        if len(metadata) <= _FILES_KEPT_OPEN:
+            files.append(file)
+        return arrays
 
     width = max(thread_count(), 1)
     few = len(tasks) < width and arrow_use_threads()
@@ -397,6 +424,34 @@ def _empty_scanned(schema: Schema) -> ArrayDict:
     arrays = empty_schema_arrays(schema)
     arrays[INDEX_COL_NAME] = np.array([], dtype=np.int64)
     return arrays
+
+
+# Rows of the row groups that a thread decodes at once for ``_read_numbers``: more
+# do not stay in its cache. (Below as many rows as the second, there is little to
+# gain.)
+_PLACED_ROWS = 1 << 18
+_PLACED_MIN_ROWS = 1 << 20
+
+
+def _put_values(column: pa.ChunkedArray, out: np.ndarray, start: int) -> bool:
+    """Write a column of ``_plain_dtype`` to ``out`` from the row ``start``, a missing
+    value as NaN or NaT. False if a missing one has no such value."""
+    if column.null_count and out.dtype.kind in "iu":
+        return False
+    for chunk in column.chunks:
+        n, values = len(chunk), chunk.buffers()[1]
+        place = out[start : start + n]
+        if values is not None:
+            offset = chunk.offset * out.dtype.itemsize
+            place[:] = np.frombuffer(values, out.dtype, n, offset)
+        if chunk.null_count:
+            missing = chunk.is_null().to_numpy(zero_copy_only=False)
+            if out.dtype.kind == "f":
+                place[missing] = np.nan
+            else:
+                place.view(np.int64)[missing] = iNaT
+        start += n
+    return True
 
 
 _Rows = TypeVar("_Rows", pa.Table, pa.RecordBatch)
@@ -593,15 +648,17 @@ class PhysicalParquetScan(PhysicalPlan):
     def _open(self) -> ds.Dataset:
         if self.pieces is not None:
             return self.pieces.dataset()
-        dataset = ds.dataset(resolve_paths(self.path), format="parquet")
-        if has_view_types(dataset.schema):
-            # read view columns as plain large strings (see without_view_types)
-            dataset = ds.dataset(
-                resolve_paths(self.path),
-                format="parquet",
-                schema=without_view_types(dataset.schema),
-            )
-        return dataset
+        paths = resolve_paths(self.path)
+
+        def opened() -> ds.Dataset:
+            dataset = ds.dataset(paths, format="parquet")
+            if has_view_types(dataset.schema):
+                # read view columns as plain large strings (see without_view_types)
+                schema = without_view_types(dataset.schema)
+                dataset = ds.dataset(paths, format="parquet", schema=schema)
+            return dataset
+
+        return kept("dataset", [paths] if isinstance(paths, str) else paths, opened)
 
     def codable(self, names: set[str], limit: int | None) -> dict[str, pa.DataType]:
         """The text columns of ``names`` to read as codes, by their type in
@@ -686,7 +743,7 @@ class PhysicalParquetScan(PhysicalPlan):
             return
         paths = resolve_paths(self.path)
         for path in [paths] if isinstance(paths, str) else paths:
-            yield pq.ParquetFile(path), None
+            yield pq.ParquetFile(path, metadata=footer(path)), None
 
     def decoded_size(self) -> int:
         """About the bytes the scanned columns decode to (before the
@@ -1420,6 +1477,18 @@ class PhysicalParquetScan(PhysicalPlan):
                 if not parts:
                     return _empty_scanned(self.schema)
                 return _concat_scanned(parts)
+        placed = self._read_numbers(dataset) if self.predicate is None else {}
+        if placed:
+            names = list(self.columns) if self.columns else dataset.schema.names
+            rest = tuple(name for name in names if name not in placed)
+            arrays = placed
+            if rest:
+                others = replace(self, columns=rest)._read_whole(context)
+                arrays = {n: placed[n] if n in placed else others[n] for n in names}
+            if context.source_index_read:
+                n = len(next(iter(placed.values())))
+                arrays[INDEX_COL_NAME] = np.arange(n, dtype=np.int64)
+            return arrays
         scanner, left_over = self._dataset_scanner(
             dataset,
             context.batch_size
@@ -1449,6 +1518,68 @@ class PhysicalParquetScan(PhysicalPlan):
             if isinstance(arr, pa.ChunkedArray):
                 arrays[name] = one_chunk(arr)
         return arrays
+
+    def _read_numbers(self, dataset: ds.Dataset) -> ArrayDict:
+        """The number and timestamp columns that eager reads as NumPy, all row
+        groups. Each thread decodes some rows and writes them to their place in
+        the result: the decoded columns are never held whole beside it, and are
+        copied while they are in the cache. Empty where that is not done: small
+        files, or a column without any."""
+        if (
+            self.pieces is not None
+            or self.dtype_backend is not None
+            or not isinstance(dataset, ds.FileSystemDataset)
+        ):
+            return {}
+        fragments = list(dataset.get_fragments())
+        schemas = [fragment.physical_schema for fragment in fragments]
+        out: ArrayDict = {}
+        kinds = {}
+        for name in self.columns or dataset.schema.names:
+            at = dataset.schema.get_field_index(name)
+            kind = None if at < 0 else dataset.schema.field(at).type
+            dtype = None
+            if kind is not None and name in self.schema:
+                dtype = _plain_dtype(kind, self.schema[name])
+            if dtype is not None and all(
+                schema.get_field_index(name) >= 0 and schema.field(name).type == kind
+                for schema in schemas
+            ):
+                kinds[name] = dtype
+        if not kinds:
+            return {}
+        tasks: list[_Task] = []
+        n = 0
+        for fragment in fragments:
+            groups: list[int] = []
+            start = n
+            for group in fragment.row_groups:
+                groups.append(group.id)
+                n += group.num_rows
+                if n - start >= _PLACED_ROWS:
+                    tasks.append((fragment, groups, [start]))
+                    groups, start = [], n
+            if groups:
+                tasks.append((fragment, groups, [start]))
+        if n < _PLACED_MIN_ROWS:
+            return {}
+        out = {name: np.empty(n, dtype) for name, dtype in kinds.items()}
+        names = list(kinds)
+        failed: list[str] = []
+
+        def read(file: pq.ParquetFile, task: _Task, use_threads: bool) -> None:
+            _, groups, (start,) = task
+            if failed:
+                return
+            table = file.read_row_groups(groups, names, use_threads=use_threads)
+            for name, column in zip(table.column_names, table.columns, strict=True):
+                if not _put_values(column, out[name], start):
+                    failed.append(name)
+
+        for _ in _read_in_order(tasks, read, lambda task: None):
+            pass
+        # (missing integers that the file's statistics do not tell of)
+        return {} if failed else out
 
     def _read_filtered_first(self, dataset: ds.Dataset) -> ArrayDict | None:
         """The scan read as the predicate's columns first and the other
@@ -1594,8 +1725,11 @@ class PhysicalParquetScan(PhysicalPlan):
             if self.pieces is not None:
                 cached = has_view_types(self.pieces.schema)
             else:
-                cached = has_view_types(
-                    ds.dataset(resolve_paths(self.path), format="parquet").schema
+                paths = resolve_paths(self.path)
+                cached = kept(
+                    "view types",
+                    [paths] if isinstance(paths, str) else paths,
+                    lambda: has_view_types(ds.dataset(paths, format="parquet").schema),
                 )
             object.__setattr__(self, "_view_types", cached)
         return cached

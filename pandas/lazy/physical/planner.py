@@ -1152,9 +1152,6 @@ def _execute_in(
         # several inputs: every NumPy column is a fresh np.concatenate
         isinstance(plan, PhysicalConcat) and len(plan.inputs) > 1
     )
-    if isinstance(plan, PhysicalJoinChain):
-        # (a table whose rows all match comes out as it went in)
-        materialized_output = _reads_files_once(plan)
     return arrays_to_dataframe(
         arrays,
         index_names=context.index_names,
@@ -1162,6 +1159,7 @@ def _execute_in(
         preserve_index=should_reconstruct_index,
         schema=plan.output_schema,
         materialized_output=materialized_output,
+        own_memory=_reads_files_once(plan),
     )
 
 

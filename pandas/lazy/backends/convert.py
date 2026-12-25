@@ -10,49 +10,63 @@ This module provides utilities for:
 
 from __future__ import annotations
 
-import datetime
-import json
-import sys
-import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import (
     dataclass,
     field,
 )
+import datetime
+import json
+import sys
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
     cast,
 )
+import warnings
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 from pyarrow import csv
+import pyarrow.compute as pc
 
 from pandas._libs.missing import NA
 from pandas._libs.tslibs import NaT
 from pandas.errors import PerformanceWarning
-from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_col
+
+from pandas.lazy.backends.types import (
+    INDEX_COL_NAME,
+    index_col_name,
+    is_index_col,
+)
+from pandas.lazy.threads import thread_count
 
 if TYPE_CHECKING:
     from collections.abc import (
         Hashable,
         Iterator,
+        Mapping,
     )
+
+    from pandas._typing import DtypeObj
 
     import pandas as pd
     from pandas import CategoricalDtype
-    from pandas._typing import DtypeObj
-    from pandas.api.extensions import ExtensionArray, ExtensionDtype
+    from pandas.api.extensions import (
+        ExtensionArray,
+        ExtensionDtype,
+    )
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
         PyArrowArray,
     )
-    from pandas.lazy.types import LazyDtype, Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 
 # =============================================================================
@@ -265,8 +279,9 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     """The Arrow type ``pd.concat`` gives parts of these types, or None when
     eager pandas would not keep the result in Arrow (e.g. int + string is
     object)."""
-    import pandas as pd
     from pandas.core.dtypes.cast import find_common_type
+
+    import pandas as pd
 
     if all(pa.types.is_string(t) or pa.types.is_large_string(t) for t in types):
         return pa.large_string()
@@ -280,6 +295,51 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
 # Bytes from which NumPy parts are joined on several threads: most of the
 # time goes to the output's fresh pages (900 MB of them: 0.35 s on one core)
 _PARALLEL_JOIN_MIN_BYTES = 1 << 24
+
+
+def _copied(values: Any) -> Any:
+    """``values.copy()``, a large NumPy array on several threads."""
+    if type(values) is not np.ndarray or values.nbytes < _PARALLEL_JOIN_MIN_BYTES:
+        return values.copy()
+    return _numpy_joined(np.array_split(values, max(thread_count(), 1)))
+
+
+def _alone_in_memory(columns: Mapping[str, object]) -> set[str]:
+    """The NumPy columns that can be handed out as they are: writable, with no other
+    column in their memory, and at least half of the memory that they keep."""
+    from pandas.core.arrays.arrow import ArrowExtensionArray
+
+    found: list[tuple[int, int, str]] = []
+    fit = set()
+    for name, values in columns.items():
+        if isinstance(values, np.ndarray):
+            low, high = np.lib.array_utils.byte_bounds(values)
+            found.append((low, high, name))
+            owner = values
+            while isinstance(owner.base, np.ndarray):
+                owner = owner.base
+            held = owner.nbytes
+            if owner.base is not None:
+                held = getattr(owner.base, "nbytes", getattr(owner.base, "size", 0))
+            if values.flags.writeable and held <= 2 * values.nbytes:
+                fit.add(name)
+        elif isinstance(values, ArrowExtensionArray):
+            found.extend(
+                (buffer.address, buffer.address + buffer.size, name)
+                for chunk in values._pa_array.chunks
+                for buffer in chunk.buffers()
+                if buffer is not None
+            )
+        else:
+            return set()  # (memory that is not known here)
+    found.sort()
+    end, last = -1, ""
+    for low, high, name in found:
+        if low < end and name != last:
+            fit -= {name, last}
+        if high > end:
+            end, last = high, name
+    return fit
 
 
 def _numpy_joined(parts: list[np.ndarray]) -> np.ndarray:
@@ -391,6 +451,7 @@ def eager_source_frame(table: Any, dtype_backend: str | None = None) -> pd.DataF
     stays a column, since the engine tracks its own row index.
     """
     from pandas._libs import lib
+
     from pandas.io._util import arrow_table_to_pandas
 
     if isinstance(table, pa.RecordBatch):
@@ -1511,6 +1572,7 @@ def arrays_to_dataframe(
     use_arrow_dtype: bool = True,
     schema: Schema | None = None,
     materialized_output: bool = False,
+    own_memory: bool = False,
 ) -> pd.DataFrame:
     """
     Convert ArrayDict back to pandas DataFrame with proper index.
@@ -1554,6 +1616,9 @@ def arrays_to_dataframe(
         Set only for pipeline-breaker roots (sort/groupby/join/distinct/
         topk). Leave False for projections, which may pass input columns
         through as views.
+    own_memory : bool, default False
+        If True, no column aliases user data, but two of them may share memory, as
+        may a column and one of the query that is left out: only these are copied.
 
     Returns
     -------
@@ -1648,9 +1713,10 @@ def arrays_to_dataframe(
     if not materialized_output:
         from pandas.core.arrays.arrow import ArrowExtensionArray
 
+        alone = _alone_in_memory(pandas_data) if own_memory else set()
         for name, values in pandas_data.items():
-            if not isinstance(values, ArrowExtensionArray):
-                pandas_data[name] = values.copy()
+            if name not in alone and not isinstance(values, ArrowExtensionArray):
+                pandas_data[name] = _copied(values)
     df = _frame_of_columns(pandas_data)
 
     if preserve_index and index_cols:
@@ -1673,8 +1739,9 @@ _COLUMN_INDEXES_MAX = 512
 
 def _column_index(names: tuple[Hashable, ...]) -> pd.Index:
     """``DataFrame(dict)``'s column Index of ``names``."""
-    import pandas as pd
     from pandas._config import using_string_dtype
+
+    import pandas as pd
     from pandas.core.indexes.base import maybe_sequence_to_range
 
     if not all(type(name) is str for name in names):
@@ -1699,8 +1766,8 @@ def _frame_of_columns(
     one length: no Series a column and no re-checking (2,000 rows by five
     columns: 115 -> 25 us)."""
     import pandas as pd
-    from pandas.core.construction import extract_array as as_block_array
     from pandas.api.extensions import ExtensionArray
+    from pandas.core.construction import extract_array as as_block_array
     from pandas.core.internals.construction import arrays_to_mgr
 
     arrays = [as_block_array(v, extract_numpy=True) for v in columns.values()]

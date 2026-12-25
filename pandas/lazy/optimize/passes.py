@@ -1053,7 +1053,11 @@ class ProjectionPruning(PlanVisitor):
                 return Concat(self._same_columns(plan, new_inputs))
             return plan
 
-        return plan
+        # any other node takes all that its input has, which need not be all that
+        # is read below it (a reset_index of a few columns of a file)
+        return with_inputs(
+            plan, lambda child: self._prune(child, set(child.resolve_schema().names))
+        )
 
     @staticmethod
     def _same_columns(

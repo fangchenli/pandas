@@ -7,9 +7,8 @@ and physical planning.
 
 from __future__ import annotations
 
-import copy
-import weakref
 from contextlib import nullcontext
+import copy
 from dataclasses import (
     dataclass,
     fields,
@@ -21,6 +20,7 @@ from typing import (
     Literal,
     TypeAlias,
 )
+import weakref
 
 import numpy as np
 
@@ -43,14 +43,19 @@ import os
 import zlib
 
 import pyarrow as pa
+from pyarrow import csv
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from pyarrow import csv
 
 from pandas.lazy.backends.convert import (
     csv_convert_options,
     eager_csv_nulls,
     eager_source_frame,
+)
+from pandas.lazy.backends.parquet_files import (
+    arrow_schema as arrow_schema_of,
+    footer,
+    kept,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_PREFIX,
@@ -475,7 +480,7 @@ def _parquet_null_columns(files: list[str]) -> frozenset[str]:
     (no data is read). A column without statistics is not included."""
     names: set[str] = set()
     for path in files:
-        meta = pq.ParquetFile(path).metadata
+        meta = footer(path)
         for rg in range(meta.num_row_groups):
             group = meta.row_group(rg)
             for c in range(group.num_columns):
@@ -484,6 +489,52 @@ def _parquet_null_columns(files: list[str]) -> frozenset[str]:
                 if stats is not None and stats.has_null_count and stats.null_count:
                     names.add(column.path_in_schema)
     return frozenset(names)
+
+
+def _parquet_statistics(
+    footers: Iterable[tuple[pq.FileMetaData, Iterable[int]]],
+) -> dict[str, ColumnStats]:
+    """Each column's statistics over the given row groups of files."""
+    from pandas.lazy.optimize.cardinality import ColumnStats
+
+    # Per column: running min/max (numeric only), summed null_count, and
+    # flags for whether every chunk supplied each statistic.
+    acc: dict[str, dict[str, Any]] = {}
+    total_rows = 0
+    try:
+        for md, row_groups in footers:
+            for rg_i in row_groups:
+                rg = md.row_group(rg_i)
+                total_rows += rg.num_rows
+                for j in range(md.num_columns):
+                    cc = rg.column(j)
+                    st = cc.statistics
+                    a = acc.setdefault(
+                        cc.path_in_schema,
+                        {"min": None, "max": None, "nulls": 0, "has_nulls": True},
+                    )
+                    if st is not None and st.has_min_max:
+                        lo, hi = st.min, st.max
+                        if isinstance(lo, (int, float)) and not isinstance(lo, bool):
+                            a["min"] = lo if a["min"] is None else min(a["min"], lo)
+                            a["max"] = hi if a["max"] is None else max(a["max"], hi)
+                    if st is not None and st.has_null_count:
+                        a["nulls"] += st.null_count
+                    else:
+                        a["has_nulls"] = False
+    except _ESTIMATE_ERRORS:
+        return {}
+
+    result: dict[str, ColumnStats] = {}
+    for nm, a in acc.items():
+        result[nm] = ColumnStats(
+            row_count=total_rows,
+            min_val=(float(a["min"]) if a["min"] is not None else None),
+            max_val=(float(a["max"]) if a["max"] is not None else None),
+            null_count=(a["nulls"] if a["has_nulls"] else None),
+            approximate=False,
+        )
+    return result
 
 
 @dataclass
@@ -559,7 +610,7 @@ class ParquetSource(LogicalPlan):
             files = glob.glob(path)
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
-            arrow_schema = pq.ParquetFile(files[0]).schema_arrow
+            arrow_schema = arrow_schema_of(files[0])
         elif os.path.isdir(path):
             # Directory of parquet files: ParquetFile rejects directories, so
             # use the directory-aware Dataset API (matching physical scanning).
@@ -567,11 +618,13 @@ class ParquetSource(LogicalPlan):
             arrow_schema = dataset.schema
             files = dataset.files
         else:
-            arrow_schema = pq.ParquetFile(path).schema_arrow
+            arrow_schema = arrow_schema_of(path)
             files = [path]
 
         null_columns = (
-            _parquet_null_columns(files) if self.dtype_backend is None else frozenset()
+            kept("nulls", files, lambda: _parquet_null_columns(files))
+            if self.dtype_backend is None
+            else frozenset()
         )
         schema = _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
         # An unnamed index that pandas stored (``__index_level_0__``) is no
@@ -594,8 +647,7 @@ class ParquetSource(LogicalPlan):
                 # Sum row counts from all files
                 total = 0
                 for f in files:
-                    pf = pq.ParquetFile(f)
-                    total += pf.metadata.num_rows
+                    total += footer(f).num_rows
                 return total
 
             if self.pieces is not None:
@@ -604,8 +656,7 @@ class ParquetSource(LogicalPlan):
                 # Directory: ParquetFile rejects it; count via the Dataset API.
                 row_count = ds.dataset(path, format="parquet").count_rows()
             else:
-                pf = pq.ParquetFile(path)
-                row_count = pf.metadata.num_rows
+                row_count = footer(path).num_rows
 
             # Apply predicate-aware selectivity to the pushed-down filter,
             # refined by row-group statistics where available (min/max for
@@ -635,58 +686,16 @@ class ParquetSource(LogicalPlan):
         return cache.get(name)
 
     def _read_column_statistics(self) -> dict[str, ColumnStats]:
-        from pandas.lazy.optimize.cardinality import ColumnStats
-
-        footers: Iterable[tuple[pq.FileMetaData, Iterable[int]]]
         if self.pieces is not None:
-            footers = self.pieces.metadata()
-        else:
-            files = glob.glob(self.path) if "*" in self.path else [self.path]
-            footers = (
-                (md, range(md.num_row_groups))
-                for md in (pq.ParquetFile(file).metadata for file in files)
-            )
-
-        # Per column: running min/max (numeric only), summed null_count, and
-        # flags for whether every chunk supplied each statistic.
-        acc: dict[str, dict[str, Any]] = {}
-        total_rows = 0
-        try:
-            for md, row_groups in footers:
-                for rg_i in row_groups:
-                    rg = md.row_group(rg_i)
-                    total_rows += rg.num_rows
-                    for j in range(md.num_columns):
-                        cc = rg.column(j)
-                        st = cc.statistics
-                        a = acc.setdefault(
-                            cc.path_in_schema,
-                            {"min": None, "max": None, "nulls": 0, "has_nulls": True},
-                        )
-                        if st is not None and st.has_min_max:
-                            lo, hi = st.min, st.max
-                            if isinstance(lo, (int, float)) and not isinstance(
-                                lo, bool
-                            ):
-                                a["min"] = lo if a["min"] is None else min(a["min"], lo)
-                                a["max"] = hi if a["max"] is None else max(a["max"], hi)
-                        if st is not None and st.has_null_count:
-                            a["nulls"] += st.null_count
-                        else:
-                            a["has_nulls"] = False
-        except _ESTIMATE_ERRORS:
-            return {}
-
-        result: dict[str, ColumnStats] = {}
-        for nm, a in acc.items():
-            result[nm] = ColumnStats(
-                row_count=total_rows,
-                min_val=(float(a["min"]) if a["min"] is not None else None),
-                max_val=(float(a["max"]) if a["max"] is not None else None),
-                null_count=(a["nulls"] if a["has_nulls"] else None),
-                approximate=False,
-            )
-        return result
+            return _parquet_statistics(self.pieces.metadata())
+        files = glob.glob(self.path) if "*" in self.path else [self.path]
+        return kept(
+            "statistics",
+            files,
+            lambda: _parquet_statistics(
+                (md, range(md.num_row_groups)) for md in map(footer, files)
+            ),
+        )
 
     def __repr__(self) -> str:
         parts = [f"path={self.path!r}"]
