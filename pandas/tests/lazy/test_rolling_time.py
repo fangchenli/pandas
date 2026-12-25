@@ -155,3 +155,19 @@ def test_invalid_arguments():
         lazy_frame.rolling("t", period="1h").agg(col("k").max().alias("s"))
     with pytest.raises(ValueError, match="duplicate output name"):
         windows.agg(col("v").sum().alias("k"))
+
+
+def test_statistic_of_the_group_key():
+    frame = pd.DataFrame(
+        {
+            "j": [1, 1, 2],
+            "d": pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03"]),
+        }
+    )
+    query = frame.lazy().rolling("d", period="2D", by="j")
+    query = query.agg(col("j").count().alias("n"), col("j").sum().alias("s"))
+    for options in ({}, {"optimize": False, "use_physical_planner": False}):
+        result = query.collect(**options)
+        assert result["n"].tolist() == [1, 2, 1]
+        assert result["s"].tolist() == [1, 2, 2]
+        assert result["j"].tolist() == [1, 1, 2]

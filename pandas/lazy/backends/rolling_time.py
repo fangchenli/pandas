@@ -11,9 +11,12 @@ from typing import (
     TypeAlias,
 )
 
+from pandas.lazy.naming import fresh_name
+
 if TYPE_CHECKING:
-    from pandas import DataFrame
     from pandas._typing import DtypeObj
+
+    from pandas import DataFrame
     from pandas.lazy.backends.types import AggSpec
 
 RollingClosed: TypeAlias = Literal["right", "left", "both", "neither"]
@@ -52,7 +55,14 @@ def rolling_in_pandas(
     df = df.reset_index(drop=True)
     columns = {name: df[name] for name in (*spec.by, spec.index_column)}
     inputs = list(dict.fromkeys(column for _, column, _ in spec.aggregates))
+    labels = {}
     if spec.by:
+        # (eager's groups leave out their keys: a copy of one that is read as well)
+        for column in inputs:
+            if column in spec.by:
+                labels[column] = fresh_name(f"{column}_values", df.columns)
+                df[labels[column]] = df[column]
+        inputs = [labels.get(column, column) for column in inputs]
         windows = df.groupby(list(spec.by), sort=False)[
             [spec.index_column, *inputs]
         ].rolling(spec.period, on=spec.index_column, closed=spec.closed)
@@ -68,7 +78,7 @@ def rolling_in_pandas(
                 # grouped rows come group by group: back to the input order
                 result = result.droplevel(list(range(len(spec.by)))).sort_index()
             computed[func] = result
-        values = computed[func][column]
+        values = computed[func][labels.get(column, column)]
         planned = dtypes[name]
         columns[name] = values if values.dtype == planned else values.astype(planned)
     out = DataFrame(columns)

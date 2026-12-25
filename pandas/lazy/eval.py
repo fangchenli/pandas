@@ -35,6 +35,10 @@ from pandas.lazy.backends.grouped import (
     float32_as_float64,
     one_zero,
 )
+from pandas.lazy.equivalents import (
+    filled_in_common_type,
+    shifted_in_groups,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -72,13 +76,11 @@ if TYPE_CHECKING:
     )
 
 
-def _exact_shift_input(series: Series, node: Call) -> Series:
-    """A NumPy 64-bit int column as its masked type before a lag / lead
-    with no default: pandas shifts it through float64, rounding values
-    past 2**53 (the physical engine shifts the ints themselves)."""
+def _exact_shift_input(series: Series) -> Series:
+    """A NumPy 64-bit int column as its masked type before a lag / lead:
+    pandas shifts it through float64, rounding values past 2**53 (the
+    physical engine shifts the ints themselves)."""
     dtype = series.dtype
-    if node.kwargs.get("default") is not None:
-        return series
     if isinstance(dtype, np.dtype) and dtype.kind in "iu" and dtype.itemsize == 8:
         return series.astype("Int64" if dtype.kind == "i" else "UInt64")
     return series
@@ -323,6 +325,8 @@ class Evaluator:
 
     def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node."""
+        if node.function in ("fill_null", "coalesce"):
+            node = filled_in_common_type(node, self._columns())
         args = [self.evaluate(arg) for arg in node.args]
         if node.function in _WIDENED_ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
@@ -472,6 +476,9 @@ class Evaluator:
         # Get the inner function to apply
         if not isinstance(inner_node, Call):
             raise ValueError("Window function requires an aggregation or window op")
+        shifted = shifted_in_groups(node, self._columns())
+        if shifted is not None:
+            return self.evaluate(shifted)
 
         # Evaluate the column we're aggregating
         col_series: Any
@@ -489,11 +496,15 @@ class Evaluator:
             return self._global_window(node, inner_node, col_series)
         return self._partitioned_window(inner_node, col_series, partition_by)
 
-    def _planned(self, node: IRNode) -> LazyDtype:
-        """The planned type of ``node``."""
+    def _columns(self) -> Schema:
+        """The types of the frame's columns."""
         if self._schema is None:
             self._schema = Schema.from_dataframe(self._df)
-        return infer_expr_dtype(node, self._schema)
+        return self._schema
+
+    def _planned(self, node: IRNode) -> LazyDtype:
+        """The planned type of ``node``."""
+        return infer_expr_dtype(node, self._columns())
 
     def _repeated(self, node: IRNode, value: object) -> pd.Series:
         """The single value of ``node`` in each row, as a column of the planned type."""
@@ -509,15 +520,28 @@ class Evaluator:
         except (TypeError, ValueError):  # (such as a missing value for a NumPy int)
             return Series(value, index=self._df.index)
 
-    def _shifted(
-        self, shifted: pd.Series, inner_node: Call, original_dtype: DtypeObj
+    def _lagged(
+        self, node: Call, values: pd.Series, keys: list[pd.Series] | None
     ) -> ExtensionArray | pd.Series:
-        """A lag/lead result with its gaps filled by the default, or (with
-        no default) as the nullable dtype that can hold them."""
-        default_node = inner_node.kwargs.get("default")
-        if default_node is not None:
-            return shifted.fillna(self.evaluate(default_node))
-        return _convert_series_to_nullable(shifted, original_dtype)
+        """``lag`` or ``lead``, within groups of equal ``keys`` if given. Rows without
+        a row before (or after) take the default; without one they are missing, in the
+        nullable type that can hold it."""
+        from pandas import Series
+
+        n = node.kwargs.get("n", 1)
+        n = n if node.function == "lag" else -n
+
+        def moved(column: pd.Series) -> pd.Series:
+            grouped = column if keys is None else column.groupby(keys, sort=False)
+            return cast("pd.Series", grouped.shift(n))
+
+        shifted = moved(_exact_shift_input(values))
+        default = node.kwargs.get("default")
+        if default is None:
+            return _convert_series_to_nullable(shifted, values.dtype)
+        found = moved(Series(1.0, index=values.index)).notna()
+        filled = shifted.where(found, self.evaluate(default))
+        return filled.astype(values.dtype)
 
     def _global_window(
         self, node: Call, inner_node: Call, col_series: pd.Series
@@ -539,12 +563,7 @@ class Evaluator:
         if func_name == "row_number":
             return Series(range(1, len(self._df) + 1), index=self._df.index)
         if func_name in ("lag", "lead"):
-            n = inner_node.kwargs.get("n", 1)
-            original_dtype = col_series.dtype
-            shifted: Any = _exact_shift_input(col_series, inner_node).shift(
-                n if func_name == "lag" else -n
-            )
-            return self._shifted(shifted, inner_node, original_dtype)
+            return self._lagged(inner_node, col_series, None)
         if func_name in _WINDOW_CUMULATIVE:
             # the same rule as the function without ``over()``
             method = _WINDOW_CUMULATIVE[func_name]
@@ -670,7 +689,17 @@ class Evaluator:
             from pandas import ArrowDtype
 
             tie, ascending = _rank_options(inner_node)
-            ranks = column_groups().rank(method=tie, ascending=ascending)
+            groups = column_groups()
+            if (
+                isinstance(col_series.dtype, ArrowDtype)
+                and col_series.dtype.type is str
+            ):
+                # (eager has no grouped rank of Arrow text)
+                keys = [
+                    self._df[c] if isinstance(c, str) else c for c in partition_cols
+                ]
+                groups = col_series.astype("str").groupby(keys, sort=False)
+            ranks = groups.rank(method=tie, ascending=ascending)
             if isinstance(col_series.dtype, ArrowDtype) and ranks.dtype == np.float64:
                 # eager's grouped rank of an Arrow timestamp is NumPy; its
                 # whole-column rank and every other Arrow type stay Arrow
@@ -680,19 +709,8 @@ class Evaluator:
             # Row number within each group
             return grouped.cumcount() + 1
         if func_name in ("lag", "lead"):
-            n = inner_node.kwargs.get("n", 1)
-            original_dtype = col_series.dtype
-            exact = _exact_shift_input(col_series, inner_node)
-            groups = (
-                column_groups()
-                if exact is col_series
-                else exact.groupby(
-                    [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                    sort=False,
-                )
-            )
-            shifted = groups.shift(n if func_name == "lag" else -n)
-            return self._shifted(shifted, inner_node, original_dtype)
+            keys = [self._df[c] if isinstance(c, str) else c for c in partition_cols]
+            return self._lagged(inner_node, col_series, keys)
         if func_name in _WINDOW_CUMULATIVE:
             return getattr(column_groups(), _WINDOW_CUMULATIVE[func_name])()
         if func_name == "cum_mean":
@@ -998,27 +1016,7 @@ def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
 
 def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd.Series:
-    n = node.kwargs.get("n", 1)
-    default_node = node.kwargs.get("default")
-    original_dtype = args[0].dtype
-    shifted = cast("pd.Series", _exact_shift_input(args[0], node).shift(n))
-    if default_node is not None:
-        return shifted.fillna(ev.evaluate(default_node))
-    # the nullable dtype of the original type
-    return _convert_series_to_nullable(shifted, original_dtype)
-
-
-def _call_lead(
-    ev: Evaluator, node: Call, args: list[Any]
-) -> ExtensionArray | pd.Series:
-    n = node.kwargs.get("n", 1)
-    default_node = node.kwargs.get("default")
-    original_dtype = args[0].dtype
-    shifted = cast("pd.Series", _exact_shift_input(args[0], node).shift(-n))
-    if default_node is not None:
-        return shifted.fillna(ev.evaluate(default_node))
-    # the nullable dtype of the original type
-    return _convert_series_to_nullable(shifted, original_dtype)
+    return ev._lagged(node, args[0], None)
 
 
 def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
@@ -1414,7 +1412,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "row_number": _call_row_number,
     "row_index": _call_row_index,
     "lag": _call_lag,
-    "lead": _call_lead,
+    "lead": _call_lag,
     "shift": _call_shift,
     "clip": _call_clip,
     "diff": _call_diff,

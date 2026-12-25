@@ -743,6 +743,14 @@ def _dtype_date(node: Call, schema: Schema) -> LazyDtype:
     return _OBJECT
 
 
+def _number_kind(dtype: LazyDtype) -> str | None:
+    """ "integer", "float" or None for the type of anything else."""
+    kind = None if dtype.numpy_dtype is None else np.dtype(dtype.numpy_dtype).kind
+    if kind is None or not dtype.is_numeric():
+        return None
+    return "float" if kind == "f" else "integer" if kind in "iu" else None
+
+
 def _dtype_fill(node: Call, schema: Schema) -> LazyDtype:
     """fill_null and coalesce."""
     if not node.args:
@@ -754,6 +762,14 @@ def _dtype_fill(node: Call, schema: Schema) -> LazyDtype:
     columns = [
         infer_expr_dtype(a, schema) for a in node.args if not isinstance(a, Literal)
     ]
+    if node.function == "coalesce" or (len(columns) > 1 and first.nullable):
+        values = [infer_expr_dtype(a, schema) for a in node.args]
+        if {_number_kind(d) for d in values} == {"integer", "float"}:
+            # integers beside fractions are floats, as in ``when()``
+            unified = _unified_value_dtype(values)
+            if unified is not None and all(d.na_semantics == "na" for d in columns):
+                unified = replace(unified, na_semantics="na")
+            return unified or first
     if first.arrow_type is None and _arrow_operand(node, schema):
         unified = _unified_value_dtype(columns)
         if unified is not None:
