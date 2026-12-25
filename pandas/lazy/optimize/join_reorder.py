@@ -1,431 +1,478 @@
 """
-Cost-based join reordering.
+The order in which the tables of several inner joins are joined.
 
-A maximal block of inner equi-joins is commutative and associative, so its
-relations may be joined in any order without changing the result (column order
-is normalized downstream by name-based references). Picking a good order is
-what keeps intermediate results small — the single biggest lever for multi-join
-pipelines (a measured ~5x on a star join, enough to overtake Polars, which does
-not cost-reorder multi-way joins at all).
+Inner joins can be done in any order as long as no one sees the order of the rows
+(``row_order.joins_in_any_order``) and no column changes its name. The joins next to one
+another in a plan, also with filters between them, are taken as one block: tables (any
+subplans), and classes of columns that the joins make equal. If ``a = b`` and ``b = c``
+then ``a`` can be joined with ``c`` too.
 
-Approach (greedy left-deep, System-R cardinality):
+From each table one order is followed that takes, at each step, the table that leaves
+the fewest rows of those that a key ties to the ones before. Of these orders and the
+written one the cheapest is kept, and the written one unless another is clearly cheaper:
+the numbers of rows are estimates (from samples, or from the footers of files), and an
+order that someone wrote is often a good one.
 
-1. Flatten a connected block of inner joins into relations + join-graph edges.
-2. Greedily build a left-deep tree: start from the smallest relation, then
-   repeatedly add the *connected* relation whose join yields the smallest
-   estimated output (``|L join R| = |L||R| / max(NDV_L, NDV_R)``).
-3. Never introduce a cross product (only connected relations are candidates);
-   bail to the original order on any ambiguity.
-
-**On by default** (``compute.lazy.join_reorder``), behind a strict confidence
-gate. Per Leis et al. (VLDB 2015) the estimate quality dominates, and the
-sampled-NDV model here can *under*estimate a fact column's NDV, so a rewrite
-only happens when the greedy order's estimated cost is under ``_CONFIDENCE``
-of the written order's. Greedy runs from every start relation (not only the
-smallest), and a multi-key lookup into a smaller relation counts its key
-combination as unique-ish (partsupp's composite primary key). Correctness is
-never at risk — inner joins are commutative/associative and the block is left
-in its original order whenever a guard trips — only runtime can regress.
-Closing the remaining gap needs reliable distinct-count estimation
-(HyperLogLog-class) and bushy enumeration (GOO); see ROADMAP.md.
-
-The model is conservative within those limits: floors at 1 row, NDV capped at
-the relation's row count, and the least-selective single key per edge.
+What a join costs is the rows that it leaves, and, several times as dear, the rows that
+go into a table of keys to look up: those of the right side that match (the others are
+filtered first, see semijoin.py).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections import Counter
+from dataclasses import (
+    dataclass,
+    field,
+    replace,
+)
+import math
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
-from pandas.lazy.expr_props import is_order_transparent
-from pandas.lazy.ir import Alias, FieldRef
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.row_order import joins_in_any_order
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
-    Aggregate,
+    CSVSource,
     Filter,
     Join,
-    LogicalPlan,
+    ParquetSource,
     Project,
-    Sort,
-    TopK,
+    join_merged_keys,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from pandas.lazy.expr import Expr
+    from pandas.lazy.optimize.cardinality import ColumnStats
+    from pandas.lazy.plan import LogicalPlan
 
-
-# Fallback relation size when a source cannot be estimated.
+# The rows of a table that cannot be estimated.
 _DEFAULT_ROWS = 10_000
 
-# Skip reordering (and its cardinality sampling) unless some relation is at
-# least this large — below it the joins are cheap and the planning cost of
-# estimating NDVs would not pay for itself.
+# Smaller tables are joined as written: the joins take less time than the estimates.
 _MIN_REORDER_ROWS = 50_000
 
-# Rewrite only when the greedy order's estimated total intermediate size is
-# below this fraction of the input order's. Measured on TPC-H SF-1: the
-# rewrites at <= 0.09 (q2, q7, q11) win 25-47%; those at 0.33 and 0.48 (q8,
-# q20) lose 30-40%, as the sampled estimates are only reliable for gross
-# differences.
-_CONFIDENCE = 0.2
+# Another order must cost less than this share of what the written one does.
+_CONFIDENCE = 0.9
+
+# A row in a table of keys costs as much as this number of rows that a join leaves.
+_COST_OF_BUILDING = 3.0
+
+# An order that starts with another table than the largest costs this much more.
+# The rows of the first table go through all joins in batches, on all threads and
+# without a table of keys; a large table on the right has to be held.
+_LARGEST_NOT_FIRST = 2.0
+
+# The counts of distinct values come from a sample: a join that is estimated to keep
+# more than this share of the rows is taken to keep them all.
+_KEEPS_ALL = 0.8
+
+# The order that was written: a table, or the two sides of a join.
+_Tree: TypeAlias = "int | tuple[_Tree, _Tree]"
 
 
-def _order_free_joins(plan: LogicalPlan) -> set[int]:
-    """ids of top joins whose output row order cannot reach the result:
-    each feeds (through filters and projections) an aggregate whose groups
-    are then fully ordered by a sort or top-k on all of its group keys
-    (TPC-H q7). Group order otherwise follows first appearance, which a
-    different join order would change."""
+@dataclass
+class _Block:
+    """Inner joins next to one another, as tables and the columns made equal."""
 
-    def name(e: Expr) -> str | None:
-        ir = e._ir.arg if isinstance(e._ir, Alias) else e._ir
-        return ir.name if isinstance(ir, FieldRef) else None
+    tables: list[LogicalPlan] = field(default_factory=list)
+    # columns that are equal in the result, as (table, column)
+    classes: list[set[tuple[int, str]]] = field(default_factory=list)
+    names: list[frozenset[str]] = field(default_factory=list)
+    # conditions between the joins, on columns of several tables
+    filters: list[Expr] = field(default_factory=list)
 
-    out: set[int] = set()
-    stack = [plan]
-    seen: set[int] = set()
-    while stack:
-        node = stack.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        stack.extend(node.children())
-        if not isinstance(node, (Sort, TopK)):
-            continue
-        sort_keys = {name(e) for e in node.by}
-        # what sees the order of the groups or of the join's rows
-        above = list(node.by)
-        agg = node.input
-        while isinstance(agg, (Filter, Project)):
-            above.extend(agg.exprs if isinstance(agg, Project) else (agg.predicate,))
-            agg = agg.input
-        if not isinstance(agg, Aggregate) or not agg.group_by:
-            continue
-        group_keys = {name(e) for e in agg.group_by}
-        if None in group_keys or not group_keys <= sort_keys:
-            continue
-        # first/last and the like read the join's row order
-        if not all(is_order_transparent(e._ir) for e in (*above, *agg.agg_exprs)):
-            continue
-        child = agg.input
-        transparent = True
-        while isinstance(child, (Filter, Project)):
-            exprs = child.exprs if isinstance(child, Project) else (child.predicate,)
-            transparent = transparent and all(
-                is_order_transparent(e._ir) for e in exprs
-            )
-            child = child.input
-        if transparent and isinstance(child, Join):
-            out.add(id(child))
-    return out
+    def add(self, table: LogicalPlan) -> int:
+        self.tables.append(table)
+        self.names.append(frozenset(table.resolve_schema().names))
+        return len(self.tables) - 1
+
+    def equate(self, left: Iterable[int], a: str, right: Iterable[int], b: str) -> bool:
+        """Make column ``a`` of the tables ``left`` equal to ``b`` of ``right``. False
+        if there is none (a join gave the column another name)."""
+        here = {(i, a) for i in left if a in self.names[i]}
+        there = {(i, b) for i in right if b in self.names[i]}
+        if not here or not there:
+            return False
+        members = here | there
+        apart = []
+        for known in self.classes:
+            if known & members:
+                members |= known
+            else:
+                apart.append(known)
+        self.classes = [*apart, members]
+        return True
+
+    def is_free(self) -> bool:
+        """Whether every order gives the same columns, and keys can be joined with
+        all others of their class."""
+        home: dict[str, int] = {}
+        for k, members in enumerate(self.classes):
+            types = {self.tables[i].resolve_schema()[name] for i, name in members}
+            if len({table for table, _ in members}) < len(members) or len(types) > 1:
+                return False
+            for _, name in members:
+                if home.setdefault(name, k) != k:
+                    return False
+        seen: set[str] = set()
+        for names in self.names:
+            others = names - home.keys()
+            if others & seen:
+                return False
+            seen |= others
+        # a name of a key is also not the name of another table's other column
+        return all(
+            (i, name) in self.classes[k]
+            for name, k in home.items()
+            for i, names in enumerate(self.names)
+            if name in names
+        )
+
+
+class _Estimates:
+    """Rows and costs of the joins of a block."""
+
+    def __init__(self, block: _Block) -> None:
+        self.block = block
+        self.rows = [_rows(table) for table in block.tables]
+        self._growths: dict[tuple[int, tuple[tuple[int, str], ...]], float] = {}
+        self._known: dict[tuple[int, str], ColumnStats | None] = {}
+        # for each table its keys, with the class of each
+        self._keys: list[list[tuple[str, int]]] = [[] for _ in block.tables]
+        for k, members in enumerate(block.classes):
+            for table, name in sorted(members):
+                self._keys[table].append((name, k))
+
+    def pairs(self, joined: Iterable[int], table: int) -> list[tuple[int, str, str]]:
+        """The keys that tie ``table`` to those ``joined``: (table, column there,
+        column here)."""
+        found = {}
+        for name, k in self._keys[table]:
+            there = [m for m in self.block.classes[k] if m[0] in joined]
+            if there:
+                found[name] = there
+        # a table that has all keys is better than one for each: their combinations
+        # are those of its rows
+        shared = Counter(i for there in found.values() for i, _ in there)
+        out = []
+        for name, there in found.items():
+            # (a column of the same name, if there is one, becomes one with it)
+            i, other = min(there, key=lambda m: (m[1] != name, -shared[m[0]], m))
+            out.append((i, other, name))
+        return out
+
+    def growth(self, joined: Iterable[int], table: int) -> float | None:
+        """Rows after joining ``table`` for each row before; None without a key."""
+        pairs = self.pairs(joined, table)
+        if not pairs:
+            return None
+        key = (table, tuple((i, name) for i, name, _ in pairs))
+        if key not in self._growths:
+            self._growths[key] = self._estimate(table, pairs)
+        return self._growths[key]
+
+    def _estimate(self, table: int, pairs: list[tuple[int, str, str]]) -> float:
+        most, here, there = 1, 1, 1
+        rows = self.rows[table]
+        homes = set()
+        for i, other, name in pairs:
+            a, b = self._distinct(i, other), self._distinct(table, name)
+            in_a, in_b = self._shares_in_common(i, other, table, name)
+            a, b = max(1, int(a * in_a)), max(1, int(b * in_b))
+            rows = min(rows, self._rows_in_range(table, name, in_b))
+            most, here, there = max(most, a, b), here * b, there * a
+            homes.add(i)
+        if len(pairs) > 1:
+            # no more combinations than a table has rows
+            here = min(here, self._all_rows(table, pairs[0][2]))
+            if len(homes) == 1:
+                there = min(there, self._all_rows(homes.pop(), pairs[0][1]))
+            # (if each row of the smaller table has a combination of its own, the
+            # larger one may repeat them, or have others: between both)
+            most = max(most, round(math.sqrt(here * there)))
+        growth = rows / most
+        return 1.0 if _KEEPS_ALL < growth < 1 / _KEEPS_ALL else growth
+
+    def _statistics(self, table: int, name: str) -> ColumnStats | None:
+        key = (table, name)
+        if key not in self._known:
+            self._known[key] = self.block.tables[table].column_statistics(name)
+        return self._known[key]
+
+    def _distinct(self, table: int, name: str) -> int:
+        """The number of distinct values of a column before any filter."""
+        stats = self._statistics(table, name)
+        # a guess where it is not known: each value ten times
+        guess = max(1, self._all_rows(table, name) // 10)
+        return (stats.ndv if stats is not None else None) or guess
+
+    def _rows_in_range(self, table: int, name: str, share: float) -> int:
+        """The rows of ``table`` whose key is among the ``share`` of its values that
+        the other side has too. If a filter leaves few rows, those may be spread over
+        all values or all be among them (the days of one year): the geometric mean of
+        both is taken."""
+        everything = self._all_rows(table, name) * share
+        rows = self.rows[table]
+        return max(1, round(math.sqrt(min(rows, everything) * rows * share)))
+
+    def _all_rows(self, table: int, name: str) -> int:
+        """The rows of ``table`` before any filter."""
+        stats = self._statistics(table, name)
+        if stats is not None and stats.row_count:
+            return stats.row_count
+        return _all_rows(self.block.tables[table])
+
+    def _shares_in_common(self, i: int, a: str, j: int, b: str) -> tuple[float, float]:
+        """The shares of the values of two columns that lie in the range of both: a
+        table of all dates has many outside the years of the sales."""
+        ranges = []
+        for table, name in ((i, a), (j, b)):
+            stats = self._statistics(table, name)
+            if stats is None or stats.min_val is None or stats.max_val is None:
+                return 1.0, 1.0
+            ranges.append((stats.min_val, stats.max_val))
+        (low, high), (other_low, other_high) = ranges
+        width = min(high, other_high) - max(low, other_low) + 1
+        if width < 1:
+            return 1.0, 1.0
+        return width / (high - low + 1), width / (other_high - other_low + 1)
+
+    def from_table(self, first: int) -> tuple[list[int], float] | None:
+        """The order that starts with ``first`` and its cost; None if the tables are
+        not all tied by keys."""
+        order, joined = [first], {first}
+        left = set(range(len(self.rows))) - joined
+        rows, cost = float(self.rows[first]), 0.0
+        while left:
+            best = None
+            for table in left:
+                growth = self.growth(joined, table)
+                if growth is None:
+                    continue
+                candidate = (growth, self.rows[table], table)
+                if best is None or candidate < best:
+                    best = candidate
+            if best is None:
+                return None
+            growth, size, table = best
+            rows = max(1.0, rows * growth)
+            cost += _cost(rows, size)
+            order.append(table)
+            joined.add(table)
+            left.remove(table)
+        return order, cost
+
+    def of_tree(self, tree: _Tree) -> tuple[set[int], float, float]:
+        """The tables, rows and cost of the joins as they were written."""
+        if isinstance(tree, int):
+            return {tree}, float(self.rows[tree]), 0.0
+        (tables, rows, cost), (others, size, more) = map(self.of_tree, tree)
+        growths = [(self.growth(tables, table), table) for table in others]
+        tied = [(growth, table) for growth, table in growths if growth is not None]
+        # (a key of several tables on the right is counted once, for the smallest)
+        used: set[int] = set()
+        rows *= size
+        for growth, table in sorted(tied):
+            classes = {k for _, k in self._keys[table]}
+            if not classes <= used:
+                rows *= growth / self.rows[table]
+            used |= classes
+        rows = max(1.0, rows)
+        return tables | others, rows, cost + more + _cost(rows, size)
+
+
+def _cost(rows: float, size: float) -> float:
+    """What a join costs that leaves ``rows``, with ``size`` rows on its right."""
+    return rows + _COST_OF_BUILDING * min(rows, size)
+
+
+def _rows(plan: LogicalPlan) -> int:
+    return max(1, plan.estimate_row_count() or _DEFAULT_ROWS)
+
+
+def _all_rows(plan: LogicalPlan) -> int:
+    """The rows of ``plan`` before any filter."""
+    while isinstance(plan, (Filter, Project)):
+        plan = plan.input
+    if isinstance(plan, (ParquetSource, CSVSource)) and plan.predicate is not None:
+        plan = replace(plan, predicate=None)
+    return _rows(plan)
 
 
 class JoinReorder(PlanVisitor):
-    """Reorder maximal inner-join blocks by estimated cardinality."""
+    """Put blocks of inner joins in the order that is estimated to cost least."""
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
         self._visit_memo = {}
-        # Per-run schema cache keyed by id() — reset each call so reused object
-        # ids from a previous plan can never return stale column sets.
-        self._COLS_CACHE = {}
-        self._order_free = _order_free_joins(plan)
+        self._in_any_order = joins_in_any_order(plan)
+        # joins that are part of the block of another
+        self._as_written: set[int] = set()
+        self._readers = _readers(plan)
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        # A new join order changes the row order (eager's is the written
-        # left-deep cascade), so only blocks whose order nothing observes
-        # are reordered.
-        if plan.how == "inner" and id(plan) in self._order_free:
-            block = self._collect_block(plan)
-            if block is not None:
-                relations, edges = block
-                if len(relations) >= 3:
-                    rebuilt = self._reorder(relations, edges)
-                    if rebuilt is not None:
-                        return rebuilt
-        # Not a reorderable block (or a guard tripped): default recursion so
-        # nested blocks and non-join inputs are still optimized.
+        free = id(plan) in self._in_any_order and id(plan) not in self._as_written
+        if plan.how == "inner" and free:
+            block = _Block()
+            tree = self._collect_join(plan, block)
+            if tree is not None and len(block.tables) > 2 and block.is_free():
+                order = _best_order(block, tree)
+                if order is not None:
+                    return _joined(block, order)
         return super().visit_join(plan)
 
-    # -- block extraction ---------------------------------------------------
-    def _join_keys(self, node: Join) -> list[tuple[str, str]] | None:
-        """(left_col, right_col) pairs for a simple equi-join, else None."""
-        if node.on is not None:
-            return [(c, c) for c in node.on]
-        if node.left_on is not None and node.right_on is not None:
-            if len(node.left_on) != len(node.right_on):
-                return None
-            return list(zip(node.left_on, node.right_on, strict=True))
-        return None
-
-    def _collect_block(
-        self, node: LogicalPlan
-    ) -> tuple[list[LogicalPlan], list[tuple[int, int, str, str]]] | None:
-        """Flatten a connected inner-join block.
-
-        Returns ``(relations, edges)`` where ``relations`` is a list of leaf
-        subplans (each already optimized) and ``edges`` is a list of
-        ``(left_rel_idx, right_rel_idx, left_col, right_col)``. Returns ``None``
-        to signal "bail" (keep the original order).
-        """
-        if not (isinstance(node, Join) and node.how == "inner"):
-            # Leaf relation — optimize its internals (may reorder nested blocks).
-            return [self.visit(node)], []
-
-        keys = self._join_keys(node)
-        if keys is None:
-            return [self.visit(node)], []
-
-        left = self._collect_block(node.left)
-        right = self._collect_block(node.right)
-        if left is None or right is None:
-            return None
-        lrels, ledges = left
-        rrels, redges = right
-        offset = len(lrels)
-
-        new_edges = []
-        for lk, rk in keys:
-            li = self._find_rel(lrels, lk)
-            ri = self._find_rel(rrels, rk)
-            if li is None or ri is None:
-                return None  # key not attributable to exactly one relation
-            new_edges.append((li, offset + ri, lk, rk))
-
-        relations = lrels + rrels
-        edges = (
-            list(ledges)
-            + [(i + offset, j + offset, a, b) for (i, j, a, b) in redges]
-            + new_edges
-        )
-        return relations, edges
-
-    def _find_rel(self, relations: list[LogicalPlan], col: str) -> int | None:
-        """Index of the single relation whose schema has ``col``; else None."""
-        hits = [i for i, r in enumerate(relations) if col in self._cols(r)]
-        return hits[0] if len(hits) == 1 else None
-
-    _COLS_CACHE: dict[Any, Any] = {}
-
-    def _cols(self, rel: LogicalPlan) -> frozenset[str]:
-        key = id(rel)
-        cached = self._COLS_CACHE.get(key)
-        if cached is None:
-            cached = frozenset(rel.resolve_schema().names)
-            self._COLS_CACHE[key] = cached
-        return cached
-
-    # -- cardinality --------------------------------------------------------
-    def _rows(self, rel: LogicalPlan) -> int:
-        n = rel.estimate_row_count()
-        return max(1, n if n else _DEFAULT_ROWS)
-
-    def _ndv(self, rel: LogicalPlan, col: str, rows: int) -> int:
-        """NDV of ``col`` in ``rel``, capped at the relation's row count."""
-        stats = rel.column_statistics(col)
-        ndv = stats.ndv if stats is not None and stats.ndv else None
-        if not ndv:
-            # Unknown: assume moderately selective but never below 1 row.
-            return max(1, min(rows, max(1, rows // 10)))
-        return max(1, min(int(ndv), rows))
-
-    def _join_card(self, left_rows: int, right_rows: int, key_divisor: int) -> int:
-        return max(1, int(left_rows * right_rows / max(1, key_divisor)))
-
-    def _edges_between(
-        self, joined: set[int], j: int, edges: list[tuple[int, int, str, str]]
-    ) -> list[tuple[str, str]]:
-        """Key pairs (left_col_on_joined_side, right_col_on_j) linking j to the
-        already-joined set."""
-        pairs = []
-        for a, b, lk, rk in edges:
-            if a in joined and b == j:
-                pairs.append((lk, rk))
-            elif b in joined and a == j:
-                pairs.append((rk, lk))
-        return pairs
-
-    # -- greedy reorder -----------------------------------------------------
-    def _reorder(
-        self, relations: list[LogicalPlan], edges: list[tuple[int, int, str, str]]
-    ) -> LogicalPlan | None:
-        n = len(relations)
-
-        # Guard: every non-key column must belong to exactly one relation, or
-        # suffix assignment (_x/_y) could change with order. Bail otherwise.
-        key_cols = set()
-        for _, _, lk, rk in edges:
-            key_cols.add(lk)
-            key_cols.add(rk)
-        seen: dict[str, int] = {}
-        for r in relations:
-            for c in self._cols(r):
-                if c in key_cols:
-                    continue
-                seen[c] = seen.get(c, 0) + 1
-                if seen[c] > 1:
-                    return None
-
-        rows = [self._rows(r) for r in relations]
-
-        # Gate: only worth the cardinality-sampling cost when a big relation is
-        # involved (small joins are fast regardless of order).
-        if max(rows) < _MIN_REORDER_ROWS:
-            return None
-
-        # Greedy left-deep from every start relation; keep the cheapest
-        # order under the same total-intermediate-size model (starting from
-        # the smallest relation alone walks q9 from nation through all of
-        # lineitem before the selective part filter).
-        order = None
-        best_cost = float("inf")
-        for start in range(n):
-            cand = self._greedy_from(relations, edges, rows, start)
-            if cand is None:
+    def _collect(self, plan: LogicalPlan, block: _Block) -> _Tree | None:
+        """Add the tables and keys below ``plan`` to ``block``."""
+        # (a join that others read as well is done once, and is a table here)
+        filters: list[Expr] = []
+        node = plan
+        while self._readers[id(node)] < 2:
+            if isinstance(node, Filter) and is_row_wise(node.predicate._ir):
+                filters.append(node.predicate)
+                node = node.input
                 continue
-            cost = self._order_cost(relations, edges, rows, cand)
-            if cost < best_cost:
-                order, best_cost = cand, cost
-        if order is None:
-            return None  # disconnected block; don't synthesize a cross join
+            if isinstance(node, Join) and node.how == "inner":
+                block.filters.extend(filters)
+                return self._collect_join(node, block)
+            break
+        return block.add(self.visit(plan))
 
-        # If greedy reproduced the input order exactly, no point rewriting.
-        if order == list(range(n)):
+    def _collect_join(self, plan: Join, block: _Block) -> _Tree | None:
+        self._as_written.add(id(plan))
+        keys = _key_pairs(plan)
+        first = len(block.tables)
+        left = self._collect(plan.left, block)
+        middle = len(block.tables)
+        right = self._collect(plan.right, block)
+        if keys is None or left is None or right is None:
             return None
-
-        # Confidence gate: greedy is left-deep and myopic, so it can pick an
-        # order whose *total* estimated cost is actually worse than the input's
-        # (it gets forced down a chain that blows up — e.g. a restrictive
-        # filtered dimension that wants to stay a small separate subtree, which
-        # only bushy plans capture). Evaluate both orders with the same model
-        # and only rewrite when greedy is *confidently* cheaper, so estimate
-        # noise can't trigger a regression on an already-good hand-written order.
-        greedy_cost = self._order_cost(relations, edges, rows, order)
-        input_cost = self._order_cost(relations, edges, rows, list(range(n)))
-        if greedy_cost >= input_cost * _CONFIDENCE:
-            return None
-
-        return self._build_left_deep(relations, edges, order)
-
-    def _greedy_from(
-        self,
-        relations: list[LogicalPlan],
-        edges: list[tuple[int, int, str, str]],
-        rows: list[int],
-        start: int,
-    ) -> list[int] | None:
-        """Left-deep order growing from ``start`` by the smallest next join
-        output; None when the block is disconnected."""
-        n = len(relations)
-        joined = {start}
-        order = [start]
-        cur_rows = rows[start]
-        while len(joined) < n:
-            best = None  # (j, est)
-            for j in range(n):
-                if j in joined:
-                    continue
-                kps = self._edges_between(joined, j, edges)
-                if not kps:
-                    continue  # not connected -> would be a cross product
-                est = self._join_card(
-                    cur_rows,
-                    rows[j],
-                    self._divisor(relations, joined, j, kps, cur_rows, rows),
-                )
-                if best is None or est < best[1]:
-                    best = (j, est)
-            if best is None:
+        for a, b in keys:
+            end = len(block.tables)
+            if not block.equate(range(first, middle), a, range(middle, end), b):
                 return None
-            j, est = best
-            joined.add(j)
-            order.append(j)
-            cur_rows = est
-        return order
+        return left, right
 
-    def _divisor(
-        self,
-        relations: list[LogicalPlan],
-        joined: set[int],
-        j: int,
-        kps: list[tuple[str, str]],
-        cur_rows: int,
-        rows: list[int],
-    ) -> int:
-        """Join-size divisor: the largest key NDV on either side. With
-        several keys (partsupp's (partkey, suppkey)) the new relation's key
-        combination is taken as the product of its NDVs, capped at its rows,
-        rather than the least selective single key, which made a composite
-        primary-key join look like a 4x fan-out. Only when the new relation
-        is the smaller side, as a key it is looked up by."""
-        divisor = 1
-        combo = 1
-        for lk, rk in kps:
-            # NDV of the joined-side key: from whichever joined relation
-            # provides it (capped at the current intermediate size).
-            lndv = self._key_ndv(relations, joined, lk, cur_rows)
-            rndv = self._ndv(relations[j], rk, rows[j])
-            divisor = max(divisor, lndv, rndv)
-            combo *= max(1, rndv)
-        if len(kps) > 1 and rows[j] <= cur_rows:
-            # only for a lookup into the smaller side: a larger side (the
-            # lineitem fact) may repeat each key combination many times
-            divisor = max(divisor, min(combo, rows[j]))
-        return divisor
 
-    def _order_cost(
-        self,
-        relations: list[LogicalPlan],
-        edges: list[tuple[int, int, str, str]],
-        rows: list[int],
-        order: list[int],
-    ) -> float:
-        """Total estimated intermediate size for a left-deep ``order`` (sum of
-        each join's output rows). ``inf`` if the order is disconnected."""
-        joined = {order[0]}
-        cur = rows[order[0]]
-        total = 0.0
-        for j in order[1:]:
-            pairs = self._edges_between(joined, j, edges)
-            if not pairs:
-                return float("inf")
-            divisor = self._divisor(relations, joined, j, pairs, cur, rows)
-            cur = self._join_card(cur, rows[j], divisor)
-            total += cur
-            joined.add(j)
-        return total
+class SemiJoinsLater(PlanVisitor):
+    """A semi or anti join below an inner join that keeps fewer rows, above it instead.
 
-    def _key_ndv(
-        self, relations: list[LogicalPlan], joined: set[int], col: str, cur_rows: int
-    ) -> int:
-        for i in joined:
-            if col in self._cols(relations[i]):
-                return self._ndv(relations[i], col, cur_rows)
-        return max(1, cur_rows // 10)
+    Both keep the rows of the left side in their order, so the result is the same.
+    """
 
-    def _build_left_deep(
-        self,
-        relations: list[LogicalPlan],
-        edges: list[tuple[int, int, str, str]],
-        order: list[int],
-    ) -> LogicalPlan:
-        built = {order[0]}
-        tree: LogicalPlan = relations[order[0]]
-        for j in order[1:]:
-            pairs = self._edges_between(built, j, edges)
-            left_keys = tuple(lk for lk, _ in pairs)
-            right_keys = tuple(rk for _, rk in pairs)
-            # Preserve `on`-style when every key has the same name on both sides
-            # (keeps a single key column, matching the original schema).
-            if left_keys == right_keys:
-                tree = Join(tree, relations[j], on=left_keys, how="inner")
-            else:
-                tree = Join(
-                    tree,
-                    relations[j],
-                    left_on=left_keys,
-                    right_on=right_keys,
-                    how="inner",
-                )
-            built.add(j)
-        return tree
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        self._visit_memo = {}
+        self._readers = _readers(plan)
+        return self.visit(plan)
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        shared = self._readers[id(plan.left)] > 1
+        visited = super().visit_join(plan)
+        if (
+            shared
+            or not isinstance(visited, Join)
+            or visited.how != "inner"
+            or not isinstance(visited.left, Join)
+            or visited.left.how not in ("semi", "anti")
+        ):
+            return visited
+        semi = visited.left
+        keys = {name for name, _ in _key_pairs(semi) or ()}
+        renamed = keys & set(visited.right.resolve_schema().names)
+        if renamed - set(join_merged_keys(visited)) or not _keeps_fewer(visited, semi):
+            return visited
+        return replace(semi, left=replace(visited, left=semi.left))
+
+
+def _keeps_fewer(inner: Join, semi: Join) -> bool:
+    """Whether the rows of ``semi.left`` that match in ``inner`` are clearly fewer than
+    those that ``semi`` keeps."""
+    if _all_rows(semi.left) < _MIN_REORDER_ROWS:
+        return False
+    shares = []
+    for join in (inner, semi):
+        block = _Block()
+        block.add(semi.left)
+        block.add(join.right)
+        for a, b in _key_pairs(join) or ():
+            if not block.equate([0], a, [1], b):
+                return False
+        shares.append(_Estimates(block).growth([0], 1))
+    matched, found = shares
+    if matched is None or found is None:
+        return False
+    found = min(1.0, found)
+    return matched < _CONFIDENCE * (found if semi.how == "semi" else 1.0 - found)
+
+
+def _readers(plan: LogicalPlan) -> Counter[int]:
+    """How many nodes read each node below ``plan``."""
+    readers: Counter[int] = Counter()
+    stack = [plan]
+    while stack:
+        for child in stack.pop().children():
+            readers[id(child)] += 1
+            if readers[id(child)] == 1:
+                stack.append(child)
+    return readers
+
+
+def _key_pairs(plan: Join) -> list[tuple[str, str]] | None:
+    if plan.on is not None:
+        return [(name, name) for name in plan.on]
+    if plan.left_on is None or plan.right_on is None:
+        return None
+    return list(zip(plan.left_on, plan.right_on, strict=True))
+
+
+def _best_order(block: _Block, tree: _Tree) -> list[int] | None:
+    """The order of the tables that costs clearly less than ``tree``, if any does."""
+    if max(_all_rows(table) for table in block.tables) < _MIN_REORDER_ROWS:
+        return None
+    estimates = _Estimates(block)
+    orders = [estimates.from_table(i) for i in range(len(block.tables))]
+    found = [order for order in orders if order is not None]
+    if not found:
+        return None
+    largest = max(estimates.rows)
+
+    def weighed(first: int, cost: float) -> float:
+        return cost * (1 if estimates.rows[first] == largest else _LARGEST_NOT_FIRST)
+
+    cost, order = min((weighed(order[0], cost), order) for order, cost in found)
+    _, _, written = estimates.of_tree(tree)
+    first = tree
+    while not isinstance(first, int):
+        first = first[0]
+    return order if cost < _CONFIDENCE * weighed(first, written) else None
+
+
+def _joined(block: _Block, order: list[int]) -> LogicalPlan:
+    """The tables joined in ``order``, each condition where its columns are there."""
+    estimates = _Estimates(block)
+    names = set(block.names[order[0]])
+    filters = [(get_referenced_columns(test), test) for test in block.filters]
+    plan = block.tables[order[0]]
+    for n, table in enumerate(order[1:], 1):
+        pairs = estimates.pairs(order[:n], table)
+        left_keys = tuple(name for _, name, _ in pairs)
+        right_keys = tuple(name for _, _, name in pairs)
+        right = block.tables[table]
+        if left_keys == right_keys:
+            plan = Join(plan, right, on=left_keys, how="inner")
+        else:
+            plan = Join(
+                plan, right, left_on=left_keys, right_on=right_keys, how="inner"
+            )
+        names |= block.names[table]
+        for read, test in filters:
+            if read <= names:
+                plan = Filter(plan, test)
+        filters = [each for each in filters if not each[0] <= names]
+    return plan

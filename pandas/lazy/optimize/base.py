@@ -13,6 +13,7 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pandas.lazy.plan import (
@@ -243,15 +244,7 @@ class PlanVisitor(OptimizationPass):
         new_left = self.visit(plan.left)
         new_right = self.visit(plan.right)
         if new_left is not plan.left or new_right is not plan.right:
-            return Join(
-                new_left,
-                new_right,
-                plan.on,
-                plan.left_on,
-                plan.right_on,
-                plan.how,
-                plan.suffix,
-            )
+            return replace(plan, left=new_left, right=new_right)
         return plan
 
     def visit_topk(self, plan: TopK) -> LogicalPlan:
@@ -336,7 +329,10 @@ class Optimizer:
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.find_missing import FindMissing
-        from pandas.lazy.optimize.join_reorder import JoinReorder
+        from pandas.lazy.optimize.join_reorder import (
+            JoinReorder,
+            SemiJoinsLater,
+        )
         from pandas.lazy.optimize.key_sets import KeySets
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
@@ -376,7 +372,7 @@ class Optimizer:
         if join_reorder_enabled:
             # After pushdown (relation sizes reflect filters) and before pruning
             # (join tree still intact). Bails to the original order on ambiguity.
-            passes.append(JoinReorder())
+            passes += [JoinReorder(), SemiJoinsLater()]
         passes += [
             # joins that only repeat the keys of a semi join's right side
             KeySets(),

@@ -73,6 +73,11 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.ir import (
+    Alias,
+    Cast,
+    FieldRef,
+)
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.type_inference import (
     float_in_storage,
@@ -1141,6 +1146,13 @@ def _may_miss_by_value(exprs: tuple[Expr, ...], plan: LogicalPlan) -> bool:
     return any(may_miss_by_value(e._ir, schema) for e in exprs)
 
 
+def _is_number_cast(cast: Cast, plan: LogicalPlan) -> bool:
+    """Whether ``cast`` makes 64-bit floats of a column of numbers."""
+    if not isinstance(cast.arg, FieldRef) or str(cast.target_dtype) != "float64":
+        return False
+    return plan.resolve_schema()[cast.arg.name].is_numeric()
+
+
 @dataclass
 class Project(LogicalPlan):
     """Projection (column selection/computation)."""
@@ -1168,8 +1180,8 @@ class Project(LogicalPlan):
 
     def column_statistics(self, name: str) -> ColumnStats | None:
         # A column reaches the output unchanged only if it is projected by a
-        # plain column reference; computed columns have an unknown
-        # distribution. Delegate pass-throughs to the input.
+        # plain column reference, or cast to float; computed columns have an
+        # unknown distribution. Delegate pass-throughs to the input.
 
         for expr in self.exprs:
             try:
@@ -1178,7 +1190,10 @@ class Project(LogicalPlan):
                 continue
             if out_name != name:
                 continue
-            pair = renamed_column(expr)
+            node = expr._ir.arg if isinstance(expr._ir, Alias) else expr._ir
+            if isinstance(node, Cast) and _is_number_cast(node, self.input):
+                node = node.arg  # (the values are the same)
+            pair = renamed_column(node)
             if pair is not None:
                 return self.input.column_statistics(pair[1])
             return None  # computed column: distribution unknown
@@ -1509,6 +1524,8 @@ class Join(LogicalPlan):
     right_on: tuple[str, ...] | None = None  # Right join columns
     how: JoinHow = "inner"
     suffix: tuple[str, str] = ("_x", "_y")  # Suffixes for overlapping columns
+    # The rows of the result may come in any order, as they may in SQL
+    any_order: bool = False
 
     def __post_init__(self) -> None:
         self._cached_schema = None

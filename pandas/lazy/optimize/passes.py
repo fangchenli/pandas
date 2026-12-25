@@ -498,10 +498,36 @@ class FilterFusion(PlanVisitor):
 
 
 def _and_predicates(first: Expr | None, second: Expr) -> Expr:
-    """``first AND second``; ``second`` alone when there is no ``first``."""
+    """``first AND second``; ``second`` alone when there is no ``first``, and
+    ``first`` alone when it implies ``second``."""
     if first is None:
         return second
+    if _implies(first._ir, second._ir):
+        return first
     return Expr(Call("and_", (first._ir, second._ir)))
+
+
+def _implies(known: IRNode, test: IRNode) -> bool:
+    """Whether ``test``, an OR, holds wherever ``known`` does: one of the conditions
+    of ``known`` is an OR of which each part has all that a part of ``test`` asks for.
+    (What an OR above several joins implies for a table is found once at each join.)
+    """
+    wanted = _parts_of_or(test)
+    if len(wanted) < 2:
+        return False
+    for condition in split_conjuncts(known):
+        parts = _parts_of_or(condition)
+        if len(parts) > 1 and all(any(w <= p for w in wanted) for p in parts):
+            return True
+    return False
+
+
+def _parts_of_or(node: IRNode) -> list[set[str]]:
+    """The parts of an OR, each as the set of its conditions (as text)."""
+    parts = split_operands(node, "or_")
+    if len(parts) < 2:
+        return []
+    return [{repr(condition) for condition in split_conjuncts(p)} for p in parts]
 
 
 def _all_of(parts: list[IRNode]) -> Expr:
@@ -519,9 +545,7 @@ def _drops_rows(plan: LogicalPlan) -> bool:
 
 def _rejoin(join: Join, left: LogicalPlan, right: LogicalPlan) -> Join:
     """``join`` over new inputs."""
-    return Join(
-        left, right, join.on, join.left_on, join.right_on, join.how, join.suffix
-    )
+    return dataclasses.replace(join, left=left, right=right)
 
 
 class PredicatePushdown(PlanVisitor):
@@ -1014,15 +1038,7 @@ class ProjectionPruning(PlanVisitor):
             new_right = self._prune(plan.right, right_needed)
 
             if new_left is not plan.left or new_right is not plan.right:
-                return Join(
-                    new_left,
-                    new_right,
-                    plan.on,
-                    plan.left_on,
-                    plan.right_on,
-                    plan.how,
-                    plan.suffix,
-                )
+                return dataclasses.replace(plan, left=new_left, right=new_right)
             return plan
 
         elif isinstance(plan, Concat):

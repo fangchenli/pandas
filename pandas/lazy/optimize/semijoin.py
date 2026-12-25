@@ -370,15 +370,7 @@ def _push_through_joins(
             return None
         assert left is not None
         assert right is not None
-        new = Join(
-            left,
-            right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        )
+        new = replace(plan, left=left, right=right)
     else:
         return None
     if new is not None:
@@ -442,15 +434,7 @@ def _use_reduced(
         right = _use_reduced(right, replaced, other)
     if left is plan.left and right is plan.right:
         return plan
-    return Join(
-        left,
-        right,
-        on=plan.on,
-        left_on=plan.left_on,
-        right_on=plan.right_on,
-        how=plan.how,
-        suffix=plan.suffix,
-    )
+    return replace(plan, left=left, right=right)
 
 
 def _reduce_base(
@@ -538,15 +522,7 @@ def _reduce_semi_right(plan: Join) -> LogicalPlan:
     reduced = _semi_below_filters(right, rk, Project(rel, (Expr(FieldRef(c)),)), {rk})
     if reduced is None:
         return plan
-    return Join(
-        left,
-        reduced,
-        on=plan.on,
-        left_on=plan.left_on,
-        right_on=plan.right_on,
-        how=plan.how,
-        suffix=plan.suffix,
-    )
+    return replace(plan, left=left, right=reduced)
 
 
 class SemiJoinReduction(PlanVisitor):
@@ -601,12 +577,4 @@ class SemiJoinReduction(PlanVisitor):
             break
         if left is plan.left and right is plan.right:
             return plan
-        return Join(
-            left,
-            right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        )
+        return replace(plan, left=left, right=right)

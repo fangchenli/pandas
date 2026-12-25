@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -243,6 +244,10 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     if fn == "isin":
         values = (ir.kwargs or {}).get("values")
         k = len(values) if values is not None else 1
+        if stats is not None and ir.args and isinstance(ir.args[0], FieldRef):
+            st = stats(ir.args[0].name)
+            if st is not None and st.ndv:
+                return min(1.0, k / st.ndv)
         # k disjoint equalities, capped so a huge IN-list never exceeds !=.
         return min(SEL_NEQ, k * SEL_EQ)
 
@@ -281,13 +286,33 @@ def _categorical_stats(
     )
 
 
+def _distinct_of_sample(distinct: int, size: int, rows: int) -> int:
+    """The number of distinct values of a column of ``rows``, of which a sample of
+    ``size`` has ``distinct``.
+
+    If all values are equally frequent, a sample of ``size`` has
+    ``d * (1 - exp(-size / d))`` of the ``d`` values. A sample with hardly a value
+    twice says little: all values are taken to be different.
+    """
+    if size - distinct < 10:
+        return rows
+    low, high = float(distinct), float(rows)
+    for _ in range(40):
+        middle = (low + high) / 2
+        if middle * -math.expm1(-size / middle) < distinct:
+            low = middle
+        else:
+            high = middle
+    return min(rows, round(high))
+
+
 def compute_column_stats(
     series: Series, sample_size: int = STATS_SAMPLE_SIZE
 ) -> ColumnStats:
     """Sampled ``ColumnStats`` for an in-memory pandas Series.
 
-    NDV is from a random sample (exact for low cardinality; linearly
-    extrapolated when the sample saturates, i.e. a high-cardinality column).
+    NDV is from a random sample (exact for low cardinality, else what
+    ``_distinct_of_sample`` makes of it).
     min/max are exact for NumPy numeric dtypes (cheap, and ranges want the
     true span); the null fraction is sampled.
     """
@@ -329,12 +354,9 @@ def compute_column_stats(
     except (TypeError, ValueError):
         return ColumnStats(row_count=n)
 
-    # A saturated sample (distinct ~ sample size) means high cardinality;
-    # extrapolate linearly. Otherwise the sample saw every distinct value.
-    if sample_distinct >= sample_n * 0.95 and approximate:
-        ndv = min(n, int(sample_distinct * n / sample_n))
-    else:
-        ndv = sample_distinct
+    ndv = sample_distinct
+    if approximate:
+        ndv = _distinct_of_sample(sample_distinct, sample_n, n)
 
     min_val = max_val = None
     histogram = None

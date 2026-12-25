@@ -26,9 +26,11 @@ merged first, so every selection of a longer chain is lifted.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pandas.errors import MergeError
+
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     FieldRef,
@@ -97,15 +99,7 @@ class ProjectAboveJoin(PlanVisitor):
                 return lifted
         if left is plan.left and right is plan.right:
             return plan
-        return Join(
-            left,
-            right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        )
+        return replace(plan, left=left, right=right)
 
     def _lifted(
         self, plan: Join, left: LogicalPlan, right: LogicalPlan
@@ -130,24 +124,8 @@ class ProjectAboveJoin(PlanVisitor):
         if new_left is merged_left and new_right is merged_right:
             return None
 
-        wanted = Join(
-            left,
-            right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        ).resolve_schema()
-        widened = Join(
-            new_left,
-            new_right,
-            on=plan.on,
-            left_on=plan.left_on,
-            right_on=plan.right_on,
-            how=plan.how,
-            suffix=plan.suffix,
-        )
+        wanted = replace(plan, left=left, right=right).resolve_schema()
+        widened = replace(plan, left=new_left, right=new_right)
         try:
             wide = widened.resolve_schema()
         except (MergeError, ValueError):

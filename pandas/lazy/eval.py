@@ -86,6 +86,26 @@ def _exact_shift_input(series: Series) -> Series:
     return series
 
 
+def _times_in_arrow(args: list[Any]) -> list[Any]:
+    """The operands of a sum, with NumPy times beside an Arrow column in Arrow too:
+    eager hands NaT to Arrow as the smallest integer, not as missing."""
+    import pyarrow as pa
+
+    import pandas as pd
+
+    dtypes = [getattr(arg, "dtype", None) for arg in args]
+    if not any(isinstance(dtype, pd.ArrowDtype) for dtype in dtypes):
+        return args
+    return [
+        arg.astype(pd.ArrowDtype(pa.from_numpy_dtype(dtype)))
+        if isinstance(arg, pd.Series)
+        and isinstance(dtype, np.dtype)
+        and dtype.kind in "mM"
+        else arg
+        for arg, dtype in zip(args, dtypes, strict=True)
+    ]
+
+
 def _convert_series_to_nullable(
     series: Series, original_dtype: DtypeObj | None = None
 ) -> ExtensionArray | pd.Series:
@@ -330,6 +350,8 @@ class Evaluator:
         args = [self.evaluate(arg) for arg in node.args]
         if node.function in _WIDENED_ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
+        if node.function in ("add", "subtract"):
+            args = _times_in_arrow(args)
         rule = _CALLS.get(node.function)
         if rule is None:
             raise NotImplementedError(f"Function not implemented: {node.function}")
