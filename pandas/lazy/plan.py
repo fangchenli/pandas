@@ -52,6 +52,12 @@ from pandas.lazy.backends.convert import (
     eager_csv_nulls,
     eager_source_frame,
 )
+from pandas.lazy.backends.csv_reader import (
+    ColumnType,
+    SourceKey,
+    first_types,
+    known_types,
+)
 from pandas.lazy.backends.parquet_files import (
     arrow_schema as arrow_schema_of,
     footer,
@@ -62,6 +68,7 @@ from pandas.lazy.backends.types import (
     INDEX_COL_PREFIX,
     is_index_col,
 )
+from pandas.lazy.csv_pieces import CSVFormat
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -482,6 +489,17 @@ def _eager_scan_schema(
     return Schema(fields)
 
 
+def _csv_types_schema(
+    types: dict[str, ColumnType], dtype_backend: str | None
+) -> Schema:
+    """The lazy schema of a CSV file with columns of these types."""
+    schema = pa.schema([(name, type_.type) for name, type_ in types.items()])
+    missing = frozenset(name for name, type_ in types.items() if type_.missing)
+    return _eager_scan_schema(
+        eager_csv_nulls(schema, dtype_backend), dtype_backend, missing
+    )
+
+
 def _with_missing(dtype: LazyDtype) -> LazyDtype:
     """What eager pandas makes of NumPy integers or bools with a missing value."""
     wide = np.dtype("object" if dtype.is_boolean() else "float64")
@@ -822,6 +840,11 @@ class CSVSource(LogicalPlan):
 
     # Cached schema from CSV header/inference
     _csv_schema: Schema | None = None
+    # What it was made from: the types of all columns in the order of the file. None
+    # with ``pieces``, or if only Arrow can read the file.
+    _types: dict[str, ColumnType] | None = None
+    # Whether later rows have contradicted types that the query was planned with
+    _again: bool = False
 
     def __post_init__(self) -> None:
         self._cached_schema = None
@@ -855,8 +878,40 @@ class CSVSource(LogicalPlan):
         )
         return replace(self, pieces=pieces, _csv_schema=schema)
 
+    def key(self) -> SourceKey:
+        """What is read, and how, apart from the columns."""
+        # (the size of Arrow's blocks)
+        csv_format = CSVFormat(self.sep, self.header, self.skip_rows, 1 << 20)
+        return SourceKey(self.path, csv_format, self.dtype_backend)
+
+    def with_types(self, types: dict[str, ColumnType], again: bool = True) -> CSVSource:
+        """This source with other types for some of its columns."""
+        if self._types is None or not types:
+            return self
+        types = {**self._types, **types}
+        return replace(
+            self,
+            _types=types,
+            _csv_schema=_csv_types_schema(types, self.dtype_backend),
+            _again=again,
+        )
+
+    def with_missing_found(self) -> CSVSource:
+        """This source with the types that an earlier query found in later rows."""
+        if self._types is None or self._again:
+            return self
+        known = known_types(self.key())
+        new = {k: known[k] for k in known.keys() & self._types.keys()}
+        if all(self._types[k] == v for k, v in new.items()):
+            return self
+        return self.with_types(new, again=False)
+
     def _read_csv_schema(self) -> Schema:
         """Read schema from CSV file by scanning first rows."""
+        types = first_types(self.key())
+        if types is not None:
+            object.__setattr__(self, "_types", types)
+            return _csv_types_schema(types, self.dtype_backend)
         # Handle glob patterns
         path = self.path
         if "*" in path:

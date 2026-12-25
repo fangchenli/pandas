@@ -651,17 +651,8 @@ class PredicatePushdown(PlanVisitor):
 
         if isinstance(input_plan, CSVSource):
             # Push predicate into CSVSource for filtering after read
-            return CSVSource(
-                path=input_plan.path,
-                columns=input_plan.columns,
-                predicate=_and_predicates(input_plan.predicate, predicate),
-                sep=input_plan.sep,
-                header=input_plan.header,
-                skip_rows=input_plan.skip_rows,
-                n_rows=input_plan.n_rows,
-                dtype_backend=input_plan.dtype_backend,
-                pieces=input_plan.pieces,
-                _csv_schema=input_plan._csv_schema,
+            return dataclasses.replace(
+                input_plan, predicate=_and_predicates(input_plan.predicate, predicate)
             )
 
         if isinstance(input_plan, Concat):
@@ -985,18 +976,7 @@ class ProjectionPruning(PlanVisitor):
             # Only select columns that are actually needed
             columns_to_read = _columns_to_read(plan, needed)
             if columns_to_read and columns_to_read != plan.columns:
-                return CSVSource(
-                    path=plan.path,
-                    columns=columns_to_read,
-                    predicate=plan.predicate,
-                    sep=plan.sep,
-                    header=plan.header,
-                    skip_rows=plan.skip_rows,
-                    n_rows=plan.n_rows,
-                    dtype_backend=plan.dtype_backend,
-                    pieces=plan.pieces,
-                    _csv_schema=plan._csv_schema,
-                )
+                return dataclasses.replace(plan, columns=columns_to_read)
             return plan
 
         elif isinstance(plan, Project):

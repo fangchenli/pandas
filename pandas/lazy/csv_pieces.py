@@ -36,6 +36,7 @@ import pyarrow as pa
 from pyarrow import csv
 
 from pandas.lazy.backends.convert import csv_convert_options
+from pandas.lazy.backends.csv_reader import COMPRESSED
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -48,8 +49,6 @@ if TYPE_CHECKING:
 MIN_BYTES_TO_CUT = 1 << 20
 # larger parts are read block by block, which uses less memory and one core
 MAX_BYTES_AT_ONCE = 1 << 30
-# what pyarrow decompresses, by the end of the name
-_COMPRESSED = (".gz", ".bz2", ".lz4", ".zst")
 _CHUNK = 1 << 24
 
 
@@ -79,17 +78,28 @@ class CSVFormat:
     def read(self, file: str, columns: Columns) -> Iterator[Rows]:
         """The rows of a whole file."""
         if os.path.getsize(file) > MAX_BYTES_AT_ONCE:
-            yield from csv.open_csv(file, *self._options(columns, self.block_size))
+            yield from csv.open_csv(file, *self.options(columns, self.block_size))
         else:
-            yield csv.read_csv(file, *self._options(columns))
+            yield csv.read_csv(file, *self.options(columns))
 
-    def first_block(self, file: str, columns: Columns = None) -> pa.Table:
+    def first_block(self, file: str) -> pa.Table:
         """The rows of the first block, with the types they give the file."""
+        return self.first_rows(file, uneven=False)[1]
+
+    def first_rows(
+        self, file: str, columns: Columns = None, uneven: bool = True
+    ) -> tuple[int, pa.Table]:
+        """The bytes of the first block, and its rows. Rows with too few or too many
+        values are left out if ``uneven``, else they raise."""
         with pa.input_stream(file) as stream:
             block = stream.read(self.block_size)
         if len(block) == self.block_size:
             block = block[: block.rfind(b"\n") + 1] or block
-        return csv.read_csv(pa.BufferReader(block), *self._options(columns))
+        read, parse, convert = self.options(columns)
+        if uneven:
+            parse.invalid_row_handler = lambda row: "skip"
+        rows = csv.read_csv(pa.BufferReader(block), read, parse, convert)
+        return len(block), rows
 
     def read_part(
         self, part: FilePart, columns: Columns, schema: pa.Schema
@@ -99,7 +109,7 @@ class CSVFormat:
         assert part.start is not None and part.stop is not None
         line_breaks = _check_quotes(part.file, part.start, part.stop, self.sep)
         at_once = part.size <= MAX_BYTES_AT_ONCE
-        read, parse, convert = self._options(
+        read, parse, convert = self.options(
             columns, None if at_once else self.block_size
         )
         read.column_names = schema.names
@@ -113,8 +123,8 @@ class CSVFormat:
         else:
             yield from csv.open_csv(stream, read, parse, convert)
 
-    def _options(
-        self, columns: Columns, block_size: int | None = None
+    def options(
+        self, columns: Columns = None, block_size: int | None = None
     ) -> tuple[csv.ReadOptions, csv.ParseOptions, csv.ConvertOptions]:
         read = csv.ReadOptions(
             skip_rows=self.skip_rows,
@@ -178,7 +188,7 @@ class CSVPieces:
         before = 0
         for part in self.parts:
             size = part.size
-            if size < MIN_BYTES_TO_CUT or part.file.lower().endswith(_COMPRESSED):
+            if size < MIN_BYTES_TO_CUT or part.file.lower().endswith(COMPRESSED):
                 shares[min((2 * before + size) * n // (2 * total), n - 1)].append(part)
             else:
                 wanted = [total * i // n - before for i in range(n + 1)]

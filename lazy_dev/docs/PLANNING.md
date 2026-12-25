@@ -97,7 +97,7 @@ the physical node:
 |---|---|---|
 | `DataFrameSource` | `PhysicalScan` | array extraction, index → `__index__` cols |
 | `ParquetSource` | `PhysicalParquetScan` | pushed predicate → pyarrow filter expression, row-group statistics skipping, column subset |
-| `CSVSource` | `PhysicalCSVScan` | streaming-friendly batch reads |
+| `CSVSource` | `PhysicalCSVScan` | eager's parser, a part of the file per thread; Arrow for compressed and remote files |
 | `Project` | `PhysicalProject` | parallel expression evaluation above threshold |
 | `Filter` | `PhysicalFilter` | — (backend chosen at runtime, see below) |
 | `Aggregate` | `PhysicalHashAggregate` | input wrapped in `PhysicalMaterialize` |

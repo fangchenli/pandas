@@ -30,7 +30,7 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 8b | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key) → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind) |
-| 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics |
+| 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics. A CSV source gets the types that an earlier read found (`WithTypes` gives them to a query that starts again) |
 All 11 are in the default pipeline (`Optimizer._default_passes`). The former
 `EngineSelection` / `ConversionElimination` passes and `Convert` nodes were
 removed: storage decides, so the optimizer makes no backend decisions (see

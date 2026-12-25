@@ -652,6 +652,9 @@ class PhysicalPlanner:
             n_rows=node.n_rows,
             dtype_backend=node.dtype_backend,
             pieces=node.pieces,
+            key=node.key(),
+            types=node._types if node.pieces is None else None,
+            again=node._again,
         )
 
         # If there's a predicate, add a filter step after scanning

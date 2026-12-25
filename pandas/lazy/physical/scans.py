@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import closing
 from dataclasses import (
     dataclass,
     field,
@@ -48,6 +49,13 @@ from pandas.lazy.backends.convert import (
     selection_mask,
     selection_to_arrow,
     selection_to_numpy,
+)
+from pandas.lazy.backends.csv_reader import (
+    ColumnType,
+    CSVReader,
+    SourceKey,
+    column_names,
+    source_files,
 )
 from pandas.lazy.backends.parquet_files import (
     footer,
@@ -399,6 +407,21 @@ def _in_one_piece(arrays: ArrayDict) -> ArrayDict:
     for name, arr in arrays.items():
         if isinstance(arr, pa.ChunkedArray):
             arrays[name] = one_chunk(arr)
+    return arrays
+
+
+def through_operators(
+    operators: Sequence[PhysicalPlan], arrays: ArrayDict, context: ExecutionContext
+) -> ArrayDict:
+    """A batch run through ``operators``, which work row by row."""
+    from pandas.lazy.physical.base import PrecomputedInput
+    from pandas.lazy.physical.children import with_inputs
+
+    for op in operators:
+        child = op.children()[0]
+        arrays = with_inputs(
+            op, [PrecomputedInput(arrays=arrays, schema=child.output_schema)]
+        ).execute(context)
     return arrays
 
 
@@ -1315,18 +1338,11 @@ class PhysicalParquetScan(PhysicalPlan):
     ) -> Iterator[ArrayDict]:
         """The batches run through ``batch_ops``: on the reading threads
         where the row groups are read as tasks, else as they come."""
-        from pandas.lazy.physical.base import PrecomputedInput
-        from pandas.lazy.physical.children import with_inputs
 
         def through(arrays: ArrayDict | None) -> ArrayDict | None:
             if arrays is None:
                 return None
-            for op in self.batch_ops:
-                child = op.children()[0]
-                arrays = with_inputs(
-                    op, [PrecomputedInput(arrays=arrays, schema=child.output_schema)]
-                ).execute(context)
-            return arrays
+            return through_operators(self.batch_ops, arrays, context)
 
         plain = replace(self, batch_ops=())
         if self.stream_rows is not None and self.limit is None:
@@ -1987,6 +2003,10 @@ class PhysicalParquetScan(PhysicalPlan):
         return self.schema
 
 
+# A text of a CSV file is given as codes with at most so many values for each row
+_CODED_VALUES = 0.25
+
+
 @dataclass
 class PhysicalCSVScan(PhysicalPlan):
     """
@@ -1995,7 +2015,9 @@ class PhysicalCSVScan(PhysicalPlan):
     Supports projection pushdown to minimize I/O. Predicates are applied
     after reading since CSV doesn't support native predicate pushdown.
 
-    Uses PyArrow CSV reader for efficient batch processing.
+    Read by eager pandas' parser, a part of the file per thread
+    (backends/csv_reader.py), or by Arrow's where only that can: compressed and
+    remote files.
 
     Parameters
     ----------
@@ -2019,6 +2041,17 @@ class PhysicalCSVScan(PhysicalPlan):
         Maximum number of rows to read from source.
     pieces : CSVPieces | None
         The parts of the files to read instead of all of ``path``.
+    key : SourceKey | None
+        What is read, and how.
+    types : dict of str to ColumnType, or None
+        The types of all columns that the query is planned with; None if only Arrow
+        can read the files.
+    again : bool
+        Whether the query runs again, after rows that these types did not fit.
+    batch_ops : tuple of PhysicalPlan
+        Operators that work row by row, run on each batch on the thread that read it.
+    coded : dict of str to pyarrow.DataType
+        Text columns to give as dictionary codes, by the type of their values.
     """
 
     path: str
@@ -2032,6 +2065,11 @@ class PhysicalCSVScan(PhysicalPlan):
     n_rows: int | None = None
     dtype_backend: str | None = None
     pieces: CSVPieces | None = None
+    key: SourceKey | None = None
+    types: dict[str, ColumnType] | None = None
+    again: bool = False
+    batch_ops: tuple[PhysicalPlan, ...] = ()
+    coded: dict[str, pa.DataType] = field(default_factory=dict)
 
     @property
     def supports_streaming(self) -> bool:
@@ -2051,7 +2089,6 @@ class PhysicalCSVScan(PhysicalPlan):
         """
         Stream batches from CSV file(s).
 
-        Uses PyArrow's CSV streaming reader for efficient batch iteration.
         Supports early termination when a limit is set.
 
         Yields
@@ -2059,6 +2096,15 @@ class PhysicalCSVScan(PhysicalPlan):
         ArrayDict
             Batches of data from the CSV file(s).
         """
+        reader = self._reader()
+        if reader is not None:
+            yield from self._parsed_batches(reader, context)
+            return
+        for arrays in self._arrow_batches(context):
+            yield through_operators(self.batch_ops, arrays, context)
+
+    def _arrow_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The rows as Arrow reads them."""
         if self.pieces is not None:
             yield from self._piece_batches(self.pieces, context)
             return
@@ -2139,6 +2185,125 @@ class PhysicalCSVScan(PhysicalPlan):
                 if self.n_rows is not None and rows_yielded >= self.n_rows:
                     return
 
+    def _reader(self) -> CSVReader | None:
+        """The reader of the files; None where Arrow has to read them."""
+        if self.types is None or self.key is None or self.pieces is not None:
+            return None
+        files = source_files(self.key)
+        names = {file: column_names(self.key.format, file) for file in files}
+        columns = list(self.columns) if self.columns else list(self.types)
+        if not files or any(
+            found is None
+            or len(set(found)) < len(found)
+            or not set(columns) <= set(found)
+            for found in names.values()
+        ):
+            return None
+        types = {name: self.types[name] for name in columns}
+        return CSVReader(self.key, files, names, types, self.again)  # type: ignore[arg-type]
+
+    def _parsed_batches(
+        self, reader: CSVReader, context: ExecutionContext
+    ) -> Iterator[ArrayDict]:
+        """The rows of ``reader``, a batch for each part of a file."""
+
+        fields = self.schema.fields
+
+        def engine_arrays(columns: ArrayDict) -> tuple[int, ArrayDict]:
+            n = len(next(iter(columns.values())))
+            arrays: ArrayDict = {}
+            others: dict[str, pa.Array] = {}
+            for name, values in columns.items():
+                arrays[name] = values
+                if isinstance(values, np.ndarray):
+                    if fields[name].numpy_dtype != values.dtype:
+                        # (bools of a column that has missing values)
+                        arrays[name] = values.astype(fields[name].numpy_dtype)
+                elif name in self.coded:
+                    arrays[name] = pc.dictionary_encode(values)
+                elif fields[name].arrow_type != values.type or self.dtype_backend:
+                    others[name] = values
+            if others:
+                batch = pa.RecordBatch.from_pydict(others)
+                arrays.update(
+                    _scanned_arrays(
+                        eager_csv_nulls(batch, self.dtype_backend),
+                        self.dtype_backend,
+                        0,
+                        schema=self.schema,
+                        index=False,
+                    )
+                )
+            if n and self.batch_ops:
+                arrays = through_operators(self.batch_ops, arrays, context)
+            return n, arrays
+
+        left = min(
+            (n for n in (self.limit, self.n_rows) if n is not None), default=None
+        )
+        if left is not None and left <= 0:
+            return
+        row_offset = 0
+        few = left is not None or context.stop_early
+        with closing(reader.batches(engine_arrays, few)) as batches:
+            for n, arrays in batches:
+                if left is not None and n > left:
+                    n = left
+                    arrays = {name: arr[:n] for name, arr in arrays.items()}
+                if not n:
+                    continue
+                if context.source_index_read or not arrays:
+                    arrays[INDEX_COL_NAME] = np.arange(
+                        row_offset, row_offset + n, dtype=np.int64
+                    )
+                row_offset += n
+                context.index_is_multi = False
+                context.index_names = [None]
+                yield arrays
+                if left is not None:
+                    left -= n
+                    if not left:
+                        return
+
+    def decoded_size(self) -> int:
+        """About the bytes the scanned columns take in memory, judged by the first
+        block; 0 where Arrow reads the files."""
+        if self._reader() is None:
+            return 0
+        assert self.key is not None
+        files = source_files(self.key)
+        n_read, block = self.key.format.first_rows(files[0], self.columns)
+        size = sum(map(os.path.getsize, files))
+        return int(block.nbytes * size / max(n_read, 1))
+
+    def codable(self, names: set[str], limit: int | None) -> dict[str, pa.DataType]:
+        """The text columns of ``names`` to give as codes, by their type in the engine:
+        those whose values repeat in the first block. With a ``limit`` for the size of
+        their dictionaries none, as the file does not tell it."""
+        if limit is not None or self.types is None or self.key is None:
+            return {}
+        texts = [name for name in self.schema.names if name in names]
+        texts = [name for name in texts if self.types[name].type == pa.string()]
+        if not texts or self._reader() is None:
+            return {}
+        file = source_files(self.key)[0]
+        _, block = self.key.format.first_rows(file, tuple(texts))
+        coded = [
+            name
+            for name in texts
+            if pa.types.is_string(block.column(name).type)
+            and pc.count_distinct(block.column(name)).as_py()
+            <= _CODED_VALUES * block.num_rows
+        ]
+        empty = _scanned_arrays(
+            block.select(coded).slice(0, 0),
+            self.dtype_backend,
+            0,
+            schema=self.schema,
+            index=False,
+        )
+        return {name: empty[name].type for name in coded}  # type: ignore[union-attr]
+
     def _convert_options(self) -> csv.ConvertOptions:
         """read_csv's conversion, parsing only the columns the plan reads."""
         options = csv_convert_options()
@@ -2147,7 +2312,7 @@ class PhysicalCSVScan(PhysicalPlan):
         return options
 
     def reads_whole(self) -> bool:
-        """Whether the files are read in one piece: Arrow parses blocks of
+        """Whether Arrow reads the files in one piece: it parses blocks of
         a file on all cores (``csv.read_csv``), where the streaming reader
         parses one block at a time on one, and the result is converted
         once (a 230 MB file, a group-by of two columns: 1,170 ms -> 250).
@@ -2249,7 +2414,12 @@ class PhysicalCSVScan(PhysicalPlan):
         a single ArrayDict.
         """
 
-        if self.pieces is None and not context.stop_early and self.reads_whole():
+        if (
+            self.pieces is None
+            and self.types is None
+            and not context.stop_early
+            and self.reads_whole()
+        ):
             return self._read_whole(context)
 
         # Collect all batches

@@ -134,7 +134,8 @@ if TYPE_CHECKING:
 
 
 # Nodes that are pipeline sources (no plan inputs).
-SOURCE_TYPES = (PhysicalScan, PhysicalParquetScan, PhysicalCSVScan)
+_FILE_SCANS = (PhysicalParquetScan, PhysicalCSVScan)
+SOURCE_TYPES = (PhysicalScan, *_FILE_SCANS)
 
 
 def _scan_reads_whole(pipeline: Pipeline) -> bool:
@@ -142,12 +143,17 @@ def _scan_reads_whole(pipeline: Pipeline) -> bool:
     runs as a pipeline over an in-memory source does (morsel-parallel
     operators, partial aggregates): a Parquet scan that agrees to
     or CSV scan that agrees to (``reads_whole``) under operators that work row by
-    row. A limit among them wants the batches, to stop the read early."""
+    row. A limit among them wants the batches, to stop the read early, and a filter
+    those of a CSV file, which come one by one from the parser."""
     return (
-        isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
+        isinstance(pipeline.source_node, _FILE_SCANS)
         and all(
             isinstance(op, (PhysicalProject, PhysicalFilter))
             for op in pipeline.operators
+        )
+        and not (
+            isinstance(pipeline.source_node, PhysicalCSVScan)
+            and any(isinstance(op, _CUTS_ROWS) for op in pipeline.operators)
         )
         and pipeline.source_node.reads_whole()
     )
@@ -185,12 +191,15 @@ def _streamed_aggregate(
     if isinstance(node, PhysicalSort):
         return node
     budget = ctx.memory_budget
-    if budget is None or not isinstance(scan, PhysicalParquetScan):
+    if budget is None or not isinstance(scan, _FILE_SCANS):
         return node if isinstance(node, PhysicalHashAggregate) else None
     if budget.too_big_to_read_whole(
         budget.choice(scan, "scan_size", lambda: scan.decoded_size())
     ):
         return node
+    if isinstance(scan, PhysicalCSVScan):
+        # (its parts come from the parser, to join them is an extra step)
+        return node if isinstance(node, PhysicalHashAggregate) else None
     if isinstance(node, (PhysicalHashAggregate, PhysicalDistinct)) and budget.choice(
         node,
         "in_batches",
@@ -257,7 +266,9 @@ _CODES_SHARE = 0.005
 
 
 def _carried_codes(
-    pipeline: Pipeline, scan: PhysicalParquetScan, ctx: ExecutionContext
+    pipeline: Pipeline,
+    scan: PhysicalParquetScan | PhysicalCSVScan,
+    ctx: ExecutionContext,
 ) -> dict[str, pa.DataType]:
     """The text columns of a scan that the sort or distinct it feeds takes as
     codes (physical/text_codes.py)."""
@@ -559,7 +570,7 @@ def _feeds_concat(pipeline: Pipeline) -> bool:
 def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
     """Note which concats give their result in batches, those whose consumer
     takes them so (``NodeSink.gives_batches``), and for which of these the
-    Parquet scans they put together are too big to read whole
+    file scans they put together are too big to read whole
     (``NodeSink.scans_stream``). Also which outer joins do
     (``PhysicalHashJoin.gives_batches``), and which sorts of batches
     (``NodeSink.stream_out``): not those of a frame or a scan read whole, and none
@@ -574,7 +585,7 @@ def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
         source, scan, sink = pipeline.source_sink, pipeline.source_node, pipeline.sink
         if isinstance(sink, NodeSink) and id(sink) in sorts:
             sink.stream_out = scan is None or (
-                isinstance(scan, PhysicalParquetScan)
+                isinstance(scan, _FILE_SCANS)
                 and budget.too_big_to_read_whole(scan.decoded_size())
             )
         if isinstance(source, NodeSink) and isinstance(source.node, PhysicalSort):
@@ -593,7 +604,7 @@ def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
             source.scans_stream = _is_streamed_base(pipeline, ctx)
         elif isinstance(source, NodeSink) and isinstance(source.node, PhysicalHashJoin):
             source.node.gives_batches = _takes_batches(pipeline, ctx)
-        elif isinstance(scan, PhysicalParquetScan) and _feeds_concat(pipeline):
+        elif isinstance(scan, _FILE_SCANS) and _feeds_concat(pipeline):
             assert isinstance(sink, NodeSink)
             size = sizes.get(id(sink), 0) + scan.decoded_size()
             sizes[id(sink)] = size
@@ -601,13 +612,13 @@ def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
 
 
 def _streams_into_concat(pipeline: Pipeline) -> bool:
-    """Whether a pipeline that reads a Parquet scan hands its batches to a
+    """Whether a pipeline that reads a file scan hands its batches to a
     concat."""
     return (
         _feeds_concat(pipeline)
         and isinstance(pipeline.sink, NodeSink)
         and pipeline.sink.scans_stream
-        and isinstance(pipeline.source_node, PhysicalParquetScan)
+        and isinstance(pipeline.source_node, _FILE_SCANS)
         and all(map(_row_wise, pipeline.operators))
     )
 
@@ -629,7 +640,7 @@ def _window_stages(
     pipeline: Pipeline, ctx: ExecutionContext
 ) -> window_stream.WindowStages | None:
     """How a pipeline with windows over partitions runs part by part
-    (physical/window_stream.py): over a Parquet scan too big to read whole,
+    (physical/window_stream.py): over a file scan too big to read whole,
     or a join or distinct that gives its rows in batches."""
     budget = ctx.memory_budget
     if (
@@ -640,7 +651,7 @@ def _window_stages(
     ):
         return None
     scan, source = pipeline.source_node, pipeline.source_sink
-    if isinstance(scan, PhysicalParquetScan):
+    if isinstance(scan, _FILE_SCANS):
         if not budget.too_big_to_read_whole(
             budget.choice(scan, "scan_size", lambda: scan.decoded_size())
         ):
@@ -1366,7 +1377,7 @@ class PipelineExecutor:
             return
         if (
             pipeline.source_node is not None
-            and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
+            and isinstance(pipeline.source_node, _FILE_SCANS)
             and (
                 _streamed_aggregate(pipeline, ctx) is not None
                 or _streams_out(pipeline)
@@ -1383,26 +1394,29 @@ class PipelineExecutor:
                 streamed = pipeline.source_node
             ops = pipeline.operators
             coded: dict[str, pa.DataType] = {}
-            if streamed is not None and isinstance(node, PhysicalParquetScan):
+            if streamed is not None:
                 coded = _carried_codes(pipeline, node, ctx)
-                rows = stream_rows(ctx.memory_budget, node.output_schema)
-                if coded and isinstance(streamed, PhysicalHashAggregate):
-                    # (its texts are numbered on other threads as they are read)
-                    rows = min(rows, _NUMBERED_ROWS)
-                node = dataclasses.replace(node, stream_rows=rows, coded=coded)
-                if (
-                    not ctx.source_index_read
-                    and ops
-                    and all(_row_wise(op) for op in ops)
-                ):
-                    # each batch through them on the thread that read it
-                    node = dataclasses.replace(
-                        node,
-                        batch_ops=tuple(
-                            op for op in ops if not isinstance(op, PhysicalMaterialize)
-                        ),
-                    )
-                    ops = []
+                node = dataclasses.replace(node, coded=coded)
+                if isinstance(node, PhysicalParquetScan):
+                    rows = stream_rows(ctx.memory_budget, node.output_schema)
+                    if coded and isinstance(streamed, PhysicalHashAggregate):
+                        # (its texts are numbered on other threads as they are read)
+                        rows = min(rows, _NUMBERED_ROWS)
+                    node = dataclasses.replace(node, stream_rows=rows)
+            if (
+                (streamed is not None or isinstance(node, PhysicalCSVScan))
+                and not ctx.source_index_read
+                and ops
+                and all(_row_wise(op) for op in ops)
+            ):
+                # each batch through them on the thread that read it
+                node = dataclasses.replace(
+                    node,
+                    batch_ops=tuple(
+                        op for op in ops if not isinstance(op, PhysicalMaterialize)
+                    ),
+                )
+                ops = []
             for op in ops:
                 if streamed is not None and isinstance(op, PhysicalMaterialize):
                     # the group-by takes the batches unjoined
@@ -1427,8 +1441,8 @@ class PipelineExecutor:
             else:
                 # an empty result keeps its columns (a scan filtered to
                 # nothing, or a limit of 0)
-
-                arrays = empty_schema_arrays(node.output_schema)
+                last = [pipeline.source_node, *pipeline.operators][-1]
+                arrays = empty_schema_arrays(last.output_schema)
         else:
             if pipeline.source_node is not None:
                 if _takes_selection(pipeline):
@@ -1552,12 +1566,11 @@ class PipelineExecutor:
         """Run a pipeline with windows part by part of their keys, its
         result handed on in batches where the sink takes them."""
         scan = pipeline.source_node
-        if isinstance(scan, PhysicalParquetScan):
-            node = dataclasses.replace(
-                scan,
-                stream_rows=stream_rows(ctx.memory_budget, scan.output_schema),
-                batch_ops=tuple(windows.before),
-            )
+        if isinstance(scan, _FILE_SCANS):
+            node = dataclasses.replace(scan, batch_ops=tuple(windows.before))
+            if isinstance(node, PhysicalParquetScan):
+                rows = stream_rows(ctx.memory_budget, node.output_schema)
+                node = dataclasses.replace(node, stream_rows=rows)
             batches = read_ahead(node.execute_batches(ctx))
         else:
             source = pipeline.source_sink

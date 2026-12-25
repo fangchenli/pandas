@@ -914,8 +914,6 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
   convert <NA> ... to boolean`) when a masked boolean column with `pd.NA` is
   present in a grouped frame — the acero path can't ingest it. Pre-existing;
   needs a null-safe conversion in `_execute_arrow_table_groupby`.
-- **CSV limit pushdown** — Parquet scans got `ParquetSource.limit` + the
-  direct small-limit path; CSV scans have neither.
 - **JSON scanning** — `scan.py` accepts `format="json"` but raises
   `NotImplementedError`.
 - **Partition-aware execution** — parallel processing of pre-partitioned

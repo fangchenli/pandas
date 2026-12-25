@@ -11,11 +11,11 @@ here for that; everything else, and all encoding, is pyarrow's.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import queue
 import threading
-from collections import deque
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -293,33 +293,43 @@ def _open(path: Target) -> pa.NativeFile:
 class WiderTypes(Exception):
     """Raised by ``ParquetSink.write`` for floats in a column that the file has
     as whole numbers: a division is floats from the first batch on that has a
-    divisor of zero. ``schema``: that of the file with room for both, to write
-    it again from the start."""
+    divisor of zero. Also for the first values of a column of objects, which
+    has no type before. ``schema``: that of the file with room for both, to
+    write it again from the start."""
 
     def __init__(self, schema: pa.Schema) -> None:
-        super().__init__("a column of whole numbers has floats in a later batch")
+        super().__init__(
+            "a column of whole numbers has floats in a later batch, or one without a "
+            "value has the first"
+        )
         self.schema = schema
 
 
-def _with_floats(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
+def _with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
     """``schema`` with the columns of whole numbers that ``later`` has as
-    floats in a type for both."""
+    floats in a type for both, and those without a value in the type of
+    ``later``."""
     fields = list(schema)
     changed = {}
+    known = {}
+    if b"pandas" in (later.metadata or {}):
+        about = json.loads(later.metadata[b"pandas"])
+        known = {column["field_name"]: column for column in about["columns"]}
     for i, (field, other) in enumerate(zip(schema, later, strict=True)):
         if pa.types.is_integer(field.type) and pa.types.is_floating(other.type):
             both = np.result_type(
                 field.type.to_pandas_dtype(), other.type.to_pandas_dtype()
             )
             fields[i] = field.with_type(pa.from_numpy_dtype(both))
-            changed[field.name] = both.name
+            changed[field.name] = {"pandas_type": both.name, "numpy_type": both.name}
+        elif pa.types.is_null(field.type) and not pa.types.is_null(other.type):
+            fields[i] = other
+            changed[field.name] = known.get(field.name, {})
     metadata = dict(schema.metadata or {})
     if changed and b"pandas" in metadata:
         about = json.loads(metadata[b"pandas"])
         for column in about["columns"]:
-            if column["field_name"] in changed:
-                name = changed[column["field_name"]]
-                column["pandas_type"] = column["numpy_type"] = name
+            column.update(changed.get(column["field_name"], {}))
         metadata[b"pandas"] = json.dumps(about).encode()
     return pa.schema(fields, metadata)
 
@@ -401,8 +411,8 @@ class ParquetSink:
         if schema != self.schema:
             try:
                 table = _in_types(table, self.schema)
-            except pa.ArrowInvalid:
-                wider = _with_floats(self.schema, schema)
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                wider = _with_room(self.schema, schema)
                 if wider.equals(self.schema):
                     raise
                 raise WiderTypes(wider) from None

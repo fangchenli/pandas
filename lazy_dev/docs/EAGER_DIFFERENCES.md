@@ -93,3 +93,11 @@ decision.
   `rolling_argmax` (no eager counterpart) follow the same rule, count from
   the window's start and take the first of equal values in every
   evaluator, with or without Bottleneck.
+- CSV files: a date column holds dates (`datetime.date` objects, or Arrow
+  dates), as with `read_csv(engine="pyarrow")`; eager's default leaves text. A row
+  with too few values is filled with missing ones, and one with too many raises
+  `ParserError`, as in eager (a compressed or remote file, which Arrow reads, raises
+  for both). A first row longer than the header raises; eager makes an index of
+  the first column. A column's type is planned from the first block, so
+  `LazyDataFrame.schema` can differ from the result until a query has read the
+  rest, and `head` gives the types of the rows it read.

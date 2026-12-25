@@ -1,5 +1,4 @@
-"""A CSV scan reads its files in one piece (``PhysicalCSVScan.reads_whole``,
-parsed on all cores) and parses only the columns the plan reads; the
+"""A CSV scan parses only the columns the plan reads; the
 schema comes from the first file the scan reads, and an integer column
 with a missing value in the first block is planned float64, as read_csv
 reads it."""
@@ -104,14 +103,14 @@ def test_glob_same_whole_or_batches(files, mode, name, monkeypatch):
 def test_reads_only_planned_columns(files, monkeypatch):
     path, _ = files
     seen = []
-    real = scans.PhysicalCSVScan._convert_options
+    real = scans.PhysicalCSVScan._reader
 
     def spy(self):
-        options = real(self)
-        seen.append(list(options.include_columns))
-        return options
+        reader = real(self)
+        seen.append(list(reader.types))
+        return reader
 
-    monkeypatch.setattr(scans.PhysicalCSVScan, "_convert_options", spy)
+    monkeypatch.setattr(scans.PhysicalCSVScan, "_reader", spy)
     scan(str(path / "*.csv")).select("k").collect(use_physical_planner=True)
     assert seen and all(cols == ["k"] for cols in seen)
 

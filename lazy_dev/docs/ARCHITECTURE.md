@@ -333,7 +333,7 @@ eager.
 | Format | Status | Pushdown |
 |--------|--------|----------|
 | Parquet | Implemented | Predicate (incl. row-group statistics skipping) + projection |
-| CSV | Implemented | Projection; streaming-friendly |
+| CSV | Implemented | Projection, limit; read in batches by eager's parser (`backends/csv_reader.py`) |
 | JSON | Not yet implemented | — |
 
 Paths may be local files, glob patterns (`data/*.parquet`), or fsspec URLs

@@ -1,0 +1,563 @@
+"""
+CSV files read by eager pandas' parser, a part of a file per thread.
+
+``read_csv`` splits a large file at line ends and parses the parts on several threads.
+Here the parts come out one by one, in the order of the file, so that a query can filter
+or group each on the thread that read it, and holds no whole file.
+
+A query is planned with the types that the first block of the first file shows. A part
+that does not fit them raises ``OtherTypes``, and the query starts again with types that
+fit (``LazyDataFrame._with_types_of``). They are remembered while the file stays as it
+is.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from functools import partial
+import glob
+import io
+import mmap
+import os
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+)
+
+import numpy as np
+import pyarrow as pa
+from pyarrow import csv
+import pyarrow.compute as pc
+
+from pandas._libs import lib
+from pandas.errors import ParserError
+
+from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.parquet_files import kept
+from pandas.lazy.threads import (
+    READ_PREFIX,
+    LazyPool,
+    thread_count,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Generator,
+        Iterator,
+    )
+    from concurrent.futures import Future
+
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
+    from pandas.lazy.csv_pieces import CSVFormat
+
+# The bytes a thread parses at once. A first part is smaller where the first rows may
+# do (a limit), and the next ones grow.
+PART_BYTES = 1 << 23
+_FIRST_PART_BYTES = 1 << 16
+_LAST_PART_BYTES = 1 << 20
+# Parts read beyond one per thread, so that no thread waits for the oldest
+_READ_AHEAD = 2
+
+# What Arrow decompresses, by the end of the name
+COMPRESSED = (".gz", ".bz2", ".lz4", ".zst")
+
+# The types that the parser itself finds
+_PLAIN = (pa.int64(), pa.float64(), pa.bool_(), pa.null())
+# What a text may be besides text, in the order in which Arrow tries it
+_TIME = pa.time32("s")
+_IN_TEXT = (
+    pa.date32(),
+    _TIME,
+    pa.timestamp("s"),
+    pa.timestamp("ns"),
+)
+
+
+class ColumnType(NamedTuple):
+    """The type of a column's values, and whether one is missing."""
+
+    type: pa.DataType
+    missing: bool = False
+
+
+class SourceKey(NamedTuple):
+    """What a source reads, and how."""
+
+    path: str
+    format: CSVFormat
+    dtype_backend: str | None
+
+
+class OtherTypes(Exception):
+    """Columns with a value that is not of the type they were planned with."""
+
+    def __init__(self, key: SourceKey, types: dict[str, ColumnType]) -> None:
+        super().__init__(key, types)
+        self.key = key
+        self.types = types
+
+
+def source_files(key: SourceKey) -> list[str]:
+    """The files that Arrow need not open: local and not compressed. Empty when it has
+    to."""
+    path = key.path
+    files = sorted(glob.glob(path)) if "*" in path else [path]
+    if all(map(os.path.isfile, files)) and not any(
+        file.lower().endswith(COMPRESSED) for file in files
+    ):
+        return files
+    return []
+
+
+def first_types(key: SourceKey) -> dict[str, ColumnType] | None:
+    """The columns of a source, with the types that the first block of its first file
+    shows. None when only Arrow can read it, or say what is wrong with it."""
+    files = source_files(key)
+    if not files or not (
+        len(key.format.sep) == 1
+        and key.format.sep.isascii()
+        and key.format.sep not in '"\r\n '
+    ):
+        return None
+
+    def read() -> dict[str, ColumnType] | None:
+        try:
+            _, block = key.format.first_rows(files[0])
+        except (pa.ArrowInvalid, OSError):
+            return None
+        names = block.schema.names
+        types = {
+            name: ColumnType(column.type, bool(column.null_count))
+            for name, column in zip(names, block.columns, strict=True)
+        }
+        if (
+            not names
+            or len(types) < len(names)
+            or column_names(key.format, files[0]) != names
+            or not all(t.type in _PLAIN or _is_text(t.type) for t in types.values())
+        ):
+            return None
+        return types
+
+    return kept(f"first types {key.format}", files[:1], read)
+
+
+def column_names(format: CSVFormat, file: str) -> list[str] | None:
+    """The names of the columns of a file. None if its header is of several lines, or
+    shorter than the first row (which eager pandas takes for an index)."""
+    with open(file, "rb") as lines:
+        start = lines.read(format.first_values(file))
+        if start.count(b'"') % 2:
+            return None
+        # (a value of the first row may have line breaks)
+        row = lines.readline()
+        while row and not row.strip(b"\r\n"):
+            row = lines.readline()
+        while row.count(b'"') % 2 and (more := lines.readline()):
+            row += more
+
+    def uneven(row: csv.InvalidRow) -> str:
+        return "error" if row.actual_columns > row.expected_columns else "skip"
+
+    read, parse, convert = format.options()
+    parse.invalid_row_handler = uneven
+    try:
+        rows = csv.open_csv(pa.BufferReader(start + row), read, parse, convert)
+    except pa.ArrowInvalid:
+        return None
+    return rows.schema.names
+
+
+def known_types(key: SourceKey) -> dict[str, ColumnType]:
+    """The types that later rows of a source have shown to be needed."""
+    return _known_types(key).copy()
+
+
+def remember_types(key: SourceKey, types: dict[str, ColumnType]) -> None:
+    _known_types(key).update(types)
+
+
+def _known_types(key: SourceKey) -> dict[str, ColumnType]:
+    return kept(f"types {key}", source_files(key), dict)
+
+
+class _Part(NamedTuple):
+    """The lines of ``file`` between two offsets."""
+
+    file: str
+    start: int
+    stop: int
+
+
+class CSVReader:
+    """Reads ``columns`` of CSV files with the same column ``names``.
+
+    Parameters
+    ----------
+    key : SourceKey
+    files : list of str
+    names : dict of str to list of str
+        The names of all columns of each file, in its order.
+    types : dict of str to ColumnType
+        What the columns to read are planned as.
+    all_types : bool
+        Whether ``OtherTypes`` comes after a look at all rows, with what fits them all.
+    """
+
+    def __init__(
+        self,
+        key: SourceKey,
+        files: list[str],
+        names: dict[str, list[str]],
+        types: dict[str, ColumnType],
+        all_types: bool = False,
+    ) -> None:
+        self.key = key
+        self.files = files
+        self.format = key.format
+        self.names = names
+        self.types = types
+        self.nullable = key.dtype_backend is not None
+        self.all_types = all_types
+        # parsers no thread uses at the moment, with their buffers
+        self._idle: dict[tuple[str, ...], list[_Parser]] = {}
+
+    def batches[T](
+        self, then: Callable[[ArrayDict], T], few: bool = False
+    ) -> Generator[T]:
+        """``then`` of the rows of each part, computed on the thread that read it, in
+        order. ``few``: the first rows may be enough."""
+        width = max(thread_count(), 1)
+        parts = self._parts(few)
+        pending: deque[tuple[_Part, Future[T]]] = deque()
+
+        def read(part: _Part) -> T:
+            return then(self._read(part))
+
+        def upcoming() -> tuple[_Part, Future[T]] | None:
+            while len(pending) < width + _READ_AHEAD:
+                part = next(parts, None)
+                if part is None:
+                    break
+                pending.append((part, pool.submit(read, part)))
+            return pending[0] if pending else None
+
+        def read_on(part: _Part, error: _InsideQuotes) -> T:
+            # Joined with the following parts, up to one that ends outside of quotes.
+            # What was read of those is thrown away
+            n = 1
+            while True:
+                stop = part.stop
+                for _ in range(n):
+                    after = upcoming()
+                    if after is None or after[0].file != part.file:
+                        break
+                    pending.popleft()[1].cancel()
+                    part = part._replace(stop=after[0].stop)
+                if part.stop == stop:
+                    raise self._in_file(part, error)
+                try:
+                    return read(part)
+                except _InsideQuotes:
+                    n *= 2
+
+        with LazyPool(max_workers=width, thread_name_prefix=READ_PREFIX) as pool:
+            other: dict[str, ColumnType] = {}
+            try:
+                while (first := upcoming()) is not None:
+                    pending.popleft()
+                    try:
+                        try:
+                            out = first[1].result()
+                        except _InsideQuotes as error:
+                            out = read_on(first[0], error)
+                    except OtherTypes as error:
+                        if not self.all_types:
+                            raise
+                        for name, type_ in error.types.items():
+                            other[name] = _for_both(other.get(name, type_), type_)
+                    if not other:
+                        yield out
+                if other:
+                    raise OtherTypes(self.key, other)
+            finally:
+                for _, future in pending:
+                    future.cancel()
+
+    def _parts(self, few: bool) -> Iterator[_Part]:
+        size = _FIRST_PART_BYTES if few else PART_BYTES
+        for file in self.files:
+            start = self.format.first_values(file)
+            with open(file, "rb") as lines:
+                end = lines.seek(0, os.SEEK_END)
+                while start < end:
+                    stop = end
+                    # (short ones at the end, for the threads to finish together)
+                    share = max((end - start) // (2 * thread_count()), _LAST_PART_BYTES)
+                    if end - start > min(size, share):
+                        lines.seek(start + min(size, share) - 1)
+                        lines.readline()
+                        stop = lines.tell()
+                    yield _Part(file, start, stop)
+                    start = stop
+                    size = min(2 * size, PART_BYTES)
+
+    def _read(self, part: _Part) -> ArrayDict:
+        names = tuple(self.names[part.file])
+        idle = self._idle.setdefault(names, [])
+        try:
+            parser = idle.pop()
+        except IndexError:
+            parser = _Parser(names, self.types, self.format.sep, self.nullable)
+        try:
+            columns = parser.read(part)
+        except _InsideQuotes:
+            raise
+        except ParserError as error:
+            raise self._in_file(part, error) from None
+        idle.append(parser)
+        other: dict[str, ColumnType] = {}
+        for name, planned in self.types.items():
+            fitting = _as_planned(columns[name], planned, self.nullable)
+            if isinstance(fitting, ColumnType):
+                other[name] = fitting
+            else:
+                columns[name] = fitting
+        if other:
+            raise OtherTypes(self.key, other)
+        return {name: columns[name] for name in self.types}
+
+    @staticmethod
+    def _in_file(part: _Part, error: ParserError) -> ParserError:
+        """``error``, which counts lines from the start of ``part``, with where that
+        is."""
+        n_lines = 0
+        with open(part.file, "rb") as lines:
+            left = part.start
+            while left and (chunk := lines.read(min(left, 1 << 24))):
+                n_lines += chunk.count(b"\n")
+                left -= len(chunk)
+        return ParserError(f"{part.file}, from line {n_lines + 1} on: {error}")
+
+
+class _InsideQuotes(ParserError):
+    """A part that ends inside of a quoted value."""
+
+
+class _Parser:
+    """Eager pandas' parser of one thread, which keeps its buffers.
+
+    It gives texts (also dates and times) as Arrow strings, the others in the type that
+    it finds for them.
+    """
+
+    def __init__(
+        self,
+        names: tuple[str, ...],
+        types: dict[str, ColumnType],
+        sep: str,
+        nullable: bool,
+    ) -> None:
+        texts = [name for name, type_ in types.items() if _is_text(type_.type)]
+        self._make = partial(
+            _text_reader, names=list(names), sep=sep, nullable=nullable
+        )
+        self._new_reader = partial(self._make, columns=list(types), texts=texts)
+        self._reader = self._new_reader()
+        self._columns = list(types)
+        self._names = list(names)
+
+    def read(self, part: _Part) -> dict[str, ArrayLike]:
+        # (mapped, not read: copying it takes a fifth of the time of parsing. The parser
+        # lets go of it with the next part)
+        before = part.start % mmap.ALLOCATIONGRANULARITY
+        size = part.stop - part.start
+        with open(part.file, "rb") as file:
+            pages = mmap.mmap(
+                file.fileno(),
+                before + size,
+                access=mmap.ACCESS_READ,
+                offset=part.start - before,
+            )
+        data = memoryview(pages)[before:]
+        as_text = self._columns
+        try:
+            columns = self._parsed(self._reader, data, part)
+        except (OverflowError, ParserError) as error:
+            if isinstance(error, ParserError):
+                if "Too many columns specified" not in str(error):
+                    raise
+                # no row reaches some column: an error for a choice of columns only
+                as_text = self._names
+            columns = None
+            # (this one keeps the rows it failed on, and would give them again)
+            self._reader = self._new_reader()
+        if columns is None:
+            # (or whole numbers that no integer type holds)
+            reader = self._make(columns=as_text, texts=as_text)
+            columns = self._parsed(reader, data, part)
+            assert columns is not None
+        return columns
+
+    @staticmethod
+    def _parsed(
+        reader: Any, data: memoryview, part: _Part
+    ) -> dict[str, ArrayLike] | None:
+        engine = reader._engine
+        engine._reader.load_buffer(data, strip_bom=part.start == 0)
+        engine._first_chunk = True
+        try:
+            _, _, columns = engine._read_arrays()
+        except ParserError as error:
+            if "EOF inside string" in str(error):
+                raise _InsideQuotes(str(error)) from None
+            raise
+        if engine._reader.na_left_literal:
+            engine._reader.na_left_literal = False
+            return None
+        out: dict[str, ArrayLike] = {}
+        for name, values in columns.items():
+            if not isinstance(values, np.ndarray):
+                out[name] = one_chunk(values._pa_array)
+            elif values.dtype != object:
+                out[name] = values
+            elif lib.infer_dtype(values, skipna=True) in ("boolean", "empty"):
+                out[name] = pa.array(values, type=pa.bool_(), from_pandas=True)
+            else:
+                return None
+        return out
+
+
+def _text_reader(
+    names: list[str],
+    sep: str,
+    nullable: bool,
+    columns: list[str],
+    texts: list[str],
+) -> Any:
+    from pandas.core.dtypes.dtypes import ArrowDtype
+
+    from pandas.io.parsers.readers import TextFileReader
+
+    text = ArrowDtype(pa.large_string())
+    reader: Any = TextFileReader(
+        io.BytesIO(b""),
+        engine="c",
+        delimiter=sep,
+        header=None,
+        names=names,
+        usecols=columns if len(columns) < len(names) else None,
+        index_col=False,
+        dtype=dict.fromkeys(texts, text),
+        dtype_backend="pyarrow" if nullable else lib.no_default,
+        low_memory=False,
+    )
+    # (the buffers serve the next part)
+    reader._engine._reader.trim_after_read = False
+    reader._engine._reader.block_workers = thread_count()
+    return reader
+
+
+def _is_text(type_: pa.DataType) -> bool:
+    return type_ == pa.string() or type_ in _IN_TEXT
+
+
+def _as_planned(
+    values: ArrayLike, planned: ColumnType, nullable: bool
+) -> ArrayLike | ColumnType:
+    """``values`` in the type they are planned as, or one that would fit them."""
+    wanted = planned.type
+    if isinstance(values, np.ndarray):
+        return _numbers_as_planned(values, planned)
+    n, read, missing = len(values), values.type, values.null_count
+    if missing == n and (
+        nullable or planned.missing or wanted in (pa.float64(), pa.null())
+    ):
+        return pa.nulls(n, wanted)
+    if pa.types.is_string(read) or pa.types.is_large_string(read):
+        if wanted == pa.string():
+            return values.cast(wanted) if nullable else values
+        return _from_text(values, wanted)
+    if read == wanted:
+        if read == pa.bool_() and missing and not nullable and not planned.missing:
+            return _BOOL_OR_MISSING
+        return values
+    if wanted == pa.null():
+        return ColumnType(read, planned.missing or bool(missing))
+    if read == pa.bool_() or wanted == pa.bool_():
+        return _TEXT
+    if wanted == pa.float64():
+        return values.cast(wanted, safe=False)
+    return ColumnType(pa.float64())
+
+
+def _numbers_as_planned(
+    values: np.ndarray, planned: ColumnType
+) -> ArrayLike | ColumnType:
+    """``_as_planned`` for NumPy numbers and bools, where NaN is a missing value."""
+    wanted, kind = planned.type, values.dtype.kind
+    if kind == "b":
+        if wanted == pa.bool_():
+            return values
+        return ColumnType(pa.bool_(), planned.missing) if wanted == pa.null() else _TEXT
+    if wanted == pa.bool_():
+        if kind != "f" or not np.isnan(values).all():
+            return _TEXT
+        # (nothing but missing values)
+        return pa.nulls(len(values), wanted) if planned.missing else _BOOL_OR_MISSING
+    if wanted == pa.null() and not planned.missing and kind in "iu" and len(values):
+        # (the first rows are of another file, which has none)
+        return ColumnType(pa.int64())
+    if wanted in (pa.float64(), pa.null()):
+        return values.astype(np.float64, copy=False)
+    return values if values.dtype == np.int64 else ColumnType(pa.float64())
+
+
+_TEXT = ColumnType(pa.string())
+_BOOL_OR_MISSING = ColumnType(pa.bool_(), True)
+
+
+def _from_text(values: pa.Array, wanted: pa.DataType) -> pa.Array | ColumnType:
+    """Texts as ``wanted``, or the first type after it that fits them all."""
+    if wanted == pa.null():
+        types: tuple[pa.DataType, ...] = (*_IN_TEXT, pa.float64())
+    elif wanted in _IN_TEXT:
+        types = _IN_TEXT[_IN_TEXT.index(wanted) :]
+    else:
+        types = (wanted, pa.float64())
+    for type_ in types:
+        try:
+            out = _time_of_day(values) if type_ == _TIME else values.cast(type_)
+        except pa.ArrowInvalid:
+            continue
+        return out if type_ == wanted else ColumnType(type_)
+    return _TEXT
+
+
+def _time_of_day(values: pa.Array) -> pa.Array:
+    """Texts as ``HH:MM`` or ``HH:MM:SS`` (Arrow casts them only with a date)."""
+    shortest = pc.min(pc.binary_length(values)).as_py()
+    if shortest is not None and shortest < 5:
+        raise pa.ArrowInvalid("no time of day")
+    day = pa.scalar("1970-01-01", values.type)
+    texts = pc.binary_join_element_wise(day, values, pa.scalar(" ", values.type))
+    return texts.cast(pa.timestamp("s")).cast(_TIME)
+
+
+def _for_both(one: ColumnType, other: ColumnType) -> ColumnType:
+    """What holds the values of two types."""
+    types = {one.type, other.type}
+    missing = one.missing or other.missing
+    if len(types) == 1:
+        return ColumnType(one.type, missing)
+    if types <= {pa.int64(), pa.float64()}:
+        return ColumnType(pa.float64(), missing)
+    dates = {pa.date32(), pa.timestamp("s"), pa.timestamp("ns")}
+    if types <= dates:
+        return ColumnType(max(types, key=_IN_TEXT.index), missing)
+    return ColumnType(pa.string(), missing)

@@ -61,6 +61,10 @@ from pandas.lazy.backends.convert import (
     fallback_warnings,
     record_fallback,
 )
+from pandas.lazy.backends.csv_reader import (
+    OtherTypes,
+    remember_types,
+)
 from pandas.lazy.backends.rolling_time import (
     ROLLING_FUNCTIONS,
     RollingClosed,
@@ -83,6 +87,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
+from pandas.lazy.optimize.find_missing import WithTypes
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -90,6 +95,7 @@ from pandas.lazy.physical import (
     execute_physical_plan,
     write_physical_plan,
 )
+from pandas.lazy.physical.late import n_rows
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -1878,15 +1884,33 @@ class LazyDataFrame:
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
-        with _strict_scope(strict):
-            return execute_physical_plan(
-                physical_plan,
-                strict=strict,
-                preserve_index=preserve_index,
-                order_relaxed=order_relaxed,
-                spill_config=spill_config,
-                memory_budget=memory_budget,
-            )
+        try:
+            with _strict_scope(strict):
+                return execute_physical_plan(
+                    physical_plan,
+                    strict=strict,
+                    preserve_index=preserve_index,
+                    order_relaxed=order_relaxed,
+                    spill_config=spill_config,
+                    memory_budget=memory_budget,
+                )
+        except OtherTypes as error:
+            other = error
+        return self._with_types_of(other)._collect_physical(
+            optimize=optimize,
+            strict=strict,
+            preserve_index=preserve_index,
+            order_relaxed=order_relaxed,
+            spill_config=spill_config,
+            memory_budget=memory_budget,
+        )
+
+    def _with_types_of(self, error: OtherTypes) -> LazyDataFrame:
+        """The query with types for the columns of a CSV source that later rows of it
+        showed to be needed."""
+        remember_types(error.key, error.types)
+        plan = WithTypes(error.key, error.types).optimize(self._plan)
+        return LazyDataFrame(plan, plan.resolve_schema())
 
     def sink_parquet(
         self,
@@ -1947,6 +1971,7 @@ class LazyDataFrame:
 
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
+        query = self
         plan = self._get_optimized_plan() if optimize else self._plan
         types: pa.Schema | None = None
         while True:
@@ -1962,6 +1987,15 @@ class LazyDataFrame:
                 if hasattr(path, "write"):
                     raise
                 types = wider.schema
+            except OtherTypes as error:
+                if hasattr(path, "write"):
+                    raise ValueError(
+                        f"later rows of {error.key.path} do not have the types of the "
+                        "first ones, and a file object cannot be written anew. Write "
+                        "to a path."
+                    ) from error
+                query = query._with_types_of(error)
+                plan = query._get_optimized_plan() if optimize else query._plan
             finally:
                 if budget is not None and budget is not memory_budget:
                     budget.close()
@@ -1973,6 +2007,7 @@ class LazyDataFrame:
         batch_size: int = 65536,
         preserve_index: bool = False,
         spill_config: SpillConfig | None = None,
+        skip: int = 0,
     ) -> Iterator[DataFrame]:
         """
         Execute the query and stream results as batches of DataFrames.
@@ -1994,6 +2029,10 @@ class LazyDataFrame:
             If True, preserve the original DataFrame index.
         spill_config : SpillConfig or None, default None
             Configuration for disk spilling under memory pressure.
+
+        skip : int, default 0
+            The first rows not to yield: those that came before a later one did not fit
+            the types of a CSV file, and the query began anew.
 
         Yields
         ------
@@ -2022,12 +2061,25 @@ class LazyDataFrame:
         # Stream batches. The strict scope covers each batch's execution only,
         # not the caller's code between batches.
         output_schema = physical_plan.output_schema
+        done = skip
         batches = physical_plan.execute_batches(context)
         while True:
-            with _strict_scope(strict):
-                batch = next(batches, None)
+            try:
+                with _strict_scope(strict):
+                    batch = next(batches, None)
+            except OtherTypes as error:
+                other = error
+                break
             if batch is None:
                 return
+            n = n_rows(batch)
+            if skip and n <= skip:
+                skip -= n
+                continue
+            if skip:
+                batch = {name: arr[skip:] for name, arr in batch.items()}
+            done += n - skip
+            skip = 0
             yield arrays_to_dataframe(
                 batch,
                 index_names=context.index_names,
@@ -2035,6 +2087,14 @@ class LazyDataFrame:
                 preserve_index=preserve_index,
                 schema=output_schema,
             )
+        yield from self._with_types_of(other)._collect_streaming(
+            optimize=optimize,
+            strict=strict,
+            batch_size=batch_size,
+            preserve_index=preserve_index,
+            spill_config=spill_config,
+            skip=done,
+        )
 
     def explain(
         self,

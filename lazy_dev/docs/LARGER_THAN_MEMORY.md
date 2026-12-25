@@ -1378,7 +1378,7 @@ table of a left join, both tables of an outer join in order whose keys are not
 integers or text, and windows that need the whole column or the
 rows after it: `x - x.mean()`, `.over()` without partition columns, negative
 shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
-over inputs with categorical or nested columns, and scans of CSV files.
+over inputs with categorical or nested columns, and the CSV files of a join.
 
 Decimals, dates, time zones and binary columns of a file that pandas did not
 write are read as objects, as `read_parquet` does, and operators over objects
@@ -1472,6 +1472,45 @@ whose missing values come late. What was wrong:
 
 Arrow leaves the codes of missing values unset in what its group-by returns, and
 `unify_dictionaries` follows them: never join the dictionaries of such tables.
+
+### CSV files
+
+A CSV file was read by Arrow in one piece, and what followed did not use all
+threads or see the budget. Now `backends/csv_reader.py` gives it in batches, with
+the parser of eager `read_csv`: eager cuts a file at line ends and parses the parts
+on several threads, and Arrow's reader takes about 1.4 times as long. Each part of 8
+MB is parsed, filtered and projected on one thread.
+
+448 MB, 8M rows (an integer, a float, a text and a date column), best of three
+runs on 4 cores, seconds / peak memory:
+
+| | before | now | eager | Polars |
+|---|---|---|---|---|
+| group by number | 0.46 / 1.3 GB | 0.31 / 0.3 | 0.38 / 0.9 | 0.20 / 0.6 |
+| group by text | 1.15 / 1.5 | 0.36 / 0.4 | 0.45 / 1.0 | 0.26 / 0.6 |
+| filter that keeps 1% | 0.44 / 1.3 | 0.26 / 0.3 | 0.24 / 1.0 | 0.20 / 0.6 |
+| sum of a column | 0.38 / 1.2 | 0.23 / 0.3 | 0.21 / 0.8 | 0.16 / 0.6 |
+| first ten rows | 2.91 / 0.9 | 0.02 / 0.2 | 0.001 / 0.1 | 0.02 / 0.5 |
+| all rows, without the dates | 0.60 / 1.6 | 0.42 / 0.9 | 0.35 / 1.1 | 0.27 / 0.9 |
+| all rows | 0.92 / 2.2 | 0.80 / 1.3 | 0.36 / 1.3 | 0.34 / 1.1 |
+
+All rows take longer than in eager pandas. Most of the difference is the date column,
+which eager leaves as text and the lazy engine makes dates.
+
+- **Types.** They are planned from the first block (1 MB, Arrow's inference). A part
+  with a value of another type raises `OtherTypes`, and the query starts again with
+  a type that holds both (from the second time on all rows are looked at first).
+  The types found are kept for the file while it does not change. A query that
+  writes to a file object cannot start again and raises.
+- **Quotes.** A part that ends inside of quotes is joined with the next ones.
+- **Dates and times** are parsed as text and cast by Arrow: five to ten times faster
+  than the parser's own conversion.
+- **Arrow still reads** compressed and remote files, the parts of a distributed
+  read, separators of several characters and headers of several lines.
+- **The budget** now holds for group-bys, sorts, distincts, windows, concats and
+  copies to Parquet. At 200 MB, seconds / peak: distinct on two columns 0.52 / 273
+  MB, sort to Parquet 2.7 / 328 MB, copy 0.97 / 314 MB, window 0.61 / 202 MB. A
+  join holds the columns it reads of a CSV file.
 
 ### A warning when a join will not fit
 

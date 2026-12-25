@@ -291,7 +291,7 @@ The `scan()` function enables lazy reading of files with optimization pushdown.
 | Format | Status | Pushdown Support |
 |--------|--------|------------------|
 | Parquet | ✅ Implemented | Predicate (incl. row-group statistics) + Projection |
-| CSV | ✅ Implemented | Projection |
+| CSV | ✅ Implemented | Projection, limit |
 | JSON | 🚧 Planned | Projection only |
 
 ### Path Types
