@@ -26,11 +26,16 @@ large filtered table and the left side a small, selective one: only right
 rows whose key the left has can decide anything, so they are kept first and
 the right side's filters test only those (`_reduce_semi_right`).
 
+The tables are frames or Parquet files; a file whose row groups hold ranges of the key
+is left alone (``_can_filter``).
+
 Only plain integer keys qualify: pd.merge matches missing keys to each other
 and a semi-join need not, and integers have none.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
@@ -49,8 +54,11 @@ from pandas.lazy.plan import (
     Filter,
     Join,
     LogicalPlan,
+    ParquetSource,
     Project,
 )
+
+_TABLES = (DataFrameSource, ParquetSource)
 
 # Rewrite only when the reducing side is estimated this much smaller than
 # the input it filters: a semi-join over every row costs a few percent of
@@ -115,6 +123,24 @@ def _key_sources(
                 _key_sources(plan.left, lk, out)
 
 
+def _can_filter(plan: LogicalPlan, name: str) -> bool:
+    """Whether a semi join on column ``name`` of a table may pay off: a plain integer,
+    and not one that the row groups of a file hold in ranges. Such a file is grouped a
+    piece at a time, about as fast as each row's key is looked up."""
+    if not is_plain_int_key(plan, name):
+        return False
+    node = plan
+    while isinstance(node, Filter) or _is_selection(node):
+        if isinstance(node, Project):
+            sources = (renamed_column(e) for e in node.exprs)
+            name = next((f[1] for f in sources if f is not None and f[0] == name), name)
+        node = node.input  # type: ignore[attr-defined]
+    if not isinstance(node, ParquetSource):
+        return True
+    stats = node.column_statistics(name)
+    return stats is None or not stats.in_ranges
+
+
 def _kept_fraction(rel: LogicalPlan) -> float:
     """Estimated share of its source's rows a filtered relation keeps (1.0
     when it is not filters and projections over one source). A key filtered
@@ -123,7 +149,9 @@ def _kept_fraction(rel: LogicalPlan) -> float:
     node = rel
     while isinstance(node, (Filter, Project)):
         node = node.input
-    if not isinstance(node, DataFrameSource) or node is rel:
+    if isinstance(node, ParquetSource) and node.limit is None:
+        node = replace(node, predicate=None)  # (its filters are in the scan)
+    elif not isinstance(node, DataFrameSource) or node is rel:
         return 1.0
     total = node.estimate_row_count()
     rows = rel.estimate_row_count()
@@ -205,7 +233,7 @@ def _reduce(
         return None
     best = None
     for name, other in down.items():
-        if not is_plain_int_key(target, name):
+        if not _can_filter(target, name):
             continue
         other_rows = other.estimate_row_count()
         if other_rows is None or other_rows * _RATIO > rows:
@@ -281,7 +309,7 @@ def _is_table(plan: LogicalPlan) -> bool:
     """Filters and column selections over one source."""
     while isinstance(plan, Filter) or _is_selection(plan):
         plan = plan.input  # type: ignore[attr-defined]
-    return isinstance(plan, DataFrameSource)
+    return isinstance(plan, _TABLES)
 
 
 def _push_through_joins(
@@ -307,7 +335,7 @@ def _push_through_joins(
             rows < _MIN_ROWS
             or other_rows is None
             or other_rows * _RATIO > rows
-            or not is_plain_int_key(plan, name)
+            or not _can_filter(plan, name)
         ):
             return None
         new = _semi_below_filters(plan, name, other, set(plan.resolve_schema().names))
@@ -441,7 +469,7 @@ def _reduce_base(
     node = dst
     while isinstance(node, (Filter, Project)):
         node = node.input
-    if not isinstance(node, DataFrameSource):
+    if not isinstance(node, _TABLES):
         return None
     rows = dst.estimate_row_count() or 0
     if rows < _MIN_ROWS:
@@ -456,7 +484,7 @@ def _reduce_base(
     best = None
     for name, other in keys.items():
         rel = other.input  # Project(rel, key)
-        if id(rel) in direct or not is_plain_int_key(dst, name):
+        if id(rel) in direct or not _can_filter(dst, name):
             continue
         other_rows = other.estimate_row_count()
         if other_rows is None or other_rows * _RATIO > rows:
@@ -494,9 +522,7 @@ def _reduce_semi_right(plan: Join) -> LogicalPlan:
         return plan
     ((lk, rk),) = pairs
     left, right = plan.left, plan.right
-    if not (
-        _is_table(right) and is_plain_int_key(left, lk) and is_plain_int_key(right, rk)
-    ):
+    if not (_is_table(right) and is_plain_int_key(left, lk) and _can_filter(right, rk)):
         return plan
     rows = right.estimate_row_count() or 0
     if rows < _MIN_ROWS:

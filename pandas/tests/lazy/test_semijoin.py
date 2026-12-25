@@ -9,7 +9,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    scan,
+)
 from pandas.lazy.optimize.base import Optimizer
 from pandas.lazy.optimize.eager_agg import EagerCountAggregation
 from pandas.lazy.optimize.semijoin import SemiJoinReduction
@@ -30,6 +33,8 @@ def _nodes(plan):
 
 def _without(monkeypatch, cls, query):
     """``query`` collected with the optimizer pass ``cls`` turned off."""
+    # (a frame keeps its optimized plan)
+    query = type(query)(query._plan, query._schema)
     with monkeypatch.context() as m:
         m.setattr(cls, "optimize", lambda self, plan: plan)
         return query.collect(use_physical_planner=True)
@@ -762,3 +767,62 @@ def test_reduced_below_other_joins(monkeypatch, how):
     )
     expected = expected[["p", "shop"]].rename(columns={"shop": "n"})
     _check(monkeypatch, SemiJoinReduction, query, expected, ["p"])
+
+
+@pytest.mark.parametrize("how", ["inner", "semi"])
+@pytest.mark.parametrize("sorted_file", [False, True])
+def test_reduced_scan_of_a_parquet_file(tmp_path, monkeypatch, how, sorted_file):
+    # not where the row groups hold ranges of the key: grouping is cheap there
+    rng = np.random.default_rng(0)
+    parts = pd.DataFrame({"p": np.arange(20_000), "size": np.arange(20_000) % 100})
+    sales = pd.DataFrame(
+        {"lp": rng.integers(0, 20_000, 400_000), "day": rng.integers(0, 9, 400_000)}
+    )
+    if sorted_file:
+        sales = sales.sort_values("lp", ignore_index=True)
+    stock = pd.DataFrame({"sp": np.repeat(np.arange(20_000), 2)})
+    scans = []
+    for name, frame in (("parts", parts), ("sales", sales), ("stock", stock)):
+        path = str(tmp_path / f"{name}.parquet")
+        frame.to_parquet(path, row_group_size=50_000)
+        scans.append(scan(path))
+    keys = scans[0].filter(col("size") < 2).select("p")
+    sold = (
+        scans[1]
+        .filter(col("day") > 3)
+        .group_by("lp")
+        .agg(col("day").sum().alias("day"))
+    )
+    query = (
+        scans[2]
+        .join(keys, left_on="sp", right_on="p", how=how)
+        .join(sold, left_on="sp", right_on="lp")
+        .select("sp", "day")
+    )
+    assert len(_semi_joins(query)) == (how == "semi") + (not sorted_file)
+    expected = stock[stock["sp"] % 100 < 2].merge(
+        sales[sales["day"] > 3].groupby("lp", as_index=False)["day"].sum(),
+        left_on="sp",
+        right_on="lp",
+    )[["sp", "day"]]
+    _check(monkeypatch, SemiJoinReduction, query, expected, ["sp"])
+
+
+def test_row_groups_in_ranges(tmp_path):
+    values = np.random.default_rng(0).permutation(1000)
+    frame = pd.DataFrame(
+        {
+            "sorted": np.arange(1000),
+            "pieces": np.concatenate(
+                [values[values // 250 == i] for i in (2, 0, 3, 1)]
+            ),
+            "mixed": values,
+            "text": "a",
+        }
+    )
+    path = str(tmp_path / "a.parquet")
+    for size, expected in ((250, ["sorted", "pieces"]), (1000, [])):
+        frame.to_parquet(path, row_group_size=size)
+        source = scan(path)._plan
+        found = [n for n in frame if source.column_statistics(n).in_ranges]
+        assert found == expected

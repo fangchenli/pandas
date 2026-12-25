@@ -566,14 +566,19 @@ def _parquet_null_columns(files: list[str]) -> tuple[frozenset[str], frozenset[s
     return frozenset(names), frozenset(unknown)
 
 
+# Row groups count as ranges of a column while they overlap by at most this much.
+_RANGES_OVERLAP = 1.1
+
+
 def _parquet_statistics(
     footers: Iterable[tuple[pq.FileMetaData, Iterable[int]]],
 ) -> dict[str, ColumnStats]:
     """Each column's statistics over the given row groups of files."""
     from pandas.lazy.optimize.cardinality import ColumnStats
 
-    # Per column: running min/max (numeric only), summed null_count, and
-    # flags for whether every chunk supplied each statistic.
+    # Per column: running min/max (numeric only), the summed widths of the row
+    # groups' ranges, summed null_count, and flags for whether every chunk
+    # supplied each statistic.
     acc: dict[str, dict[str, Any]] = {}
     total_rows = 0
     try:
@@ -586,13 +591,22 @@ def _parquet_statistics(
                     st = cc.statistics
                     a = acc.setdefault(
                         cc.path_in_schema,
-                        {"min": None, "max": None, "nulls": 0, "has_nulls": True},
+                        {
+                            "min": None,
+                            "max": None,
+                            "widths": 0,
+                            "ranges": 0,
+                            "nulls": 0,
+                            "has_nulls": True,
+                        },
                     )
                     if st is not None and st.has_min_max:
                         lo, hi = st.min, st.max
                         if isinstance(lo, (int, float)) and not isinstance(lo, bool):
                             a["min"] = lo if a["min"] is None else min(a["min"], lo)
                             a["max"] = hi if a["max"] is None else max(a["max"], hi)
+                            a["widths"] += hi - lo
+                            a["ranges"] += 1
                     if st is not None and st.has_null_count:
                         a["nulls"] += st.null_count
                     else:
@@ -608,6 +622,9 @@ def _parquet_statistics(
             max_val=(float(a["max"]) if a["max"] is not None else None),
             null_count=(a["nulls"] if a["has_nulls"] else None),
             approximate=False,
+            # (the widths of overlapping ranges add up to more than the whole)
+            in_ranges=a["ranges"] > 1
+            and a["widths"] <= _RANGES_OVERLAP * (a["max"] - a["min"]),
         )
     return result
 
