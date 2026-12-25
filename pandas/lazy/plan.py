@@ -598,6 +598,7 @@ def _parquet_statistics(
                             "ranges": 0,
                             "nulls": 0,
                             "has_nulls": True,
+                            "whole": True,
                         },
                     )
                     if st is not None and st.has_min_max:
@@ -607,6 +608,7 @@ def _parquet_statistics(
                             a["max"] = hi if a["max"] is None else max(a["max"], hi)
                             a["widths"] += hi - lo
                             a["ranges"] += 1
+                            a["whole"] &= isinstance(lo, int)
                     if st is not None and st.has_null_count:
                         a["nulls"] += st.null_count
                     else:
@@ -616,8 +618,15 @@ def _parquet_statistics(
 
     result: dict[str, ColumnStats] = {}
     for nm, a in acc.items():
+        ndv = None
+        if a["ranges"] and a["whole"]:
+            # Whole numbers in a range narrower than the table is long: about as many
+            # values as the range has. A file does not tell more.
+            span = int(a["max"]) - int(a["min"]) + 1
+            ndv = span if span <= total_rows else None
         result[nm] = ColumnStats(
             row_count=total_rows,
+            ndv=ndv,
             min_val=(float(a["min"]) if a["min"] is not None else None),
             max_val=(float(a["max"]) if a["max"] is not None else None),
             null_count=(a["nulls"] if a["has_nulls"] else None),
@@ -820,8 +829,9 @@ class ParquetSource(LogicalPlan):
 
         Min/max and null counts are aggregated across all row groups (and
         files for a glob) straight from the footer — no data is read. Parquet
-        does not carry a reliable cross-group distinct count, so ``ndv`` stays
-        None and equality predicates fall back to the constant model.
+        does not carry a reliable cross-group distinct count: ``ndv`` is the width
+        of the range of whole numbers where that is no more than the rows, else
+        None, and equality predicates fall back to the constant model.
         """
         cache = getattr(self, "_col_stats_cache", None)
         if cache is None:
@@ -1637,6 +1647,27 @@ class Join(LogicalPlan):
         # Default: use left count
         return left_count
 
+    def column_statistics(self, name: str) -> ColumnStats | None:
+        """Those of the column in the input it comes from. (A join leaves some of the
+        values or repeats them.)"""
+        if self.how in ("semi", "anti"):
+            return self.left.column_statistics(name)
+        from pandas.lazy.optimize.utils import build_join_column_mapping
+
+        origin = build_join_column_mapping(self)
+        if name in origin.left_columns:
+            stats = self.left.column_statistics(origin.left_columns[name])
+            filled = self.how in ("right", "outer")
+        elif name in origin.right_columns:
+            stats = self.right.column_statistics(origin.right_columns[name])
+            filled = self.how in ("left", "outer")
+        else:
+            return None
+        if stats is not None and filled:
+            # (rows without a match have a missing value)
+            stats = replace(stats, null_count=None)
+        return stats
+
     def __repr__(self) -> str:
         if self.on:
             return f"Join(on={list(self.on)}, how={self.how!r})"
@@ -1924,6 +1955,32 @@ class Concat(LogicalPlan):
                 return None
             total += count
         return total
+
+    def column_statistics(self, name: str) -> ColumnStats | None:
+        """The range of all inputs, and the most distinct values that one has: often
+        they are keys of the same table."""
+        from pandas.lazy.optimize.cardinality import ColumnStats
+
+        parts = [inp.column_statistics(name) for inp in self.inputs]
+        found = [part for part in parts if part is not None]
+        if len(found) < len(parts):
+            return None
+
+        def total(values: list[int | None]) -> int | None:
+            known = [value for value in values if value is not None]
+            return sum(known) if len(known) == len(values) else None
+
+        distinct = [part.ndv for part in found if part.ndv is not None]
+        lows = [part.min_val for part in found if part.min_val is not None]
+        highs = [part.max_val for part in found if part.max_val is not None]
+        return ColumnStats(
+            row_count=total([part.row_count for part in found]),
+            ndv=max(distinct) if len(distinct) == len(found) else None,
+            min_val=min(lows) if len(lows) == len(found) else None,
+            max_val=max(highs) if len(highs) == len(found) else None,
+            null_count=total([part.null_count for part in found]),
+            approximate=True,
+        )
 
     def __repr__(self) -> str:
         return f"Concat(inputs={len(self.inputs)})"

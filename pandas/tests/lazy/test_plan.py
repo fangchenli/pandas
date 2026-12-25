@@ -2,6 +2,7 @@
 Tests for pandas.lazy.plan module - Logical plan nodes.
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -382,6 +383,66 @@ class TestCardinalityEstimation:
         st = ParquetSource(path).column_statistics("r")
         assert st.min_val == 0.0 and st.max_val == float(n - 1)
         assert st.ndv is None
+
+    def test_distinct_values_of_whole_numbers_of_a_file(self, tmp_path):
+        # from their range: a file does not count its distinct values
+        pytest.importorskip("pyarrow")
+        from pandas.lazy import scan
+
+        frame = pd.DataFrame(
+            {
+                "few": np.arange(1000) % 7 + 100,
+                "key": np.arange(1000),
+                "wide": np.arange(1000) * 5,
+                "text": ["a"] * 1000,
+                "none": pd.array([None] * 1000, dtype="Int64"),
+            }
+        )
+        frame.to_parquet(tmp_path / "t.parquet")
+        plan = scan(str(tmp_path / "t.parquet"))._plan
+        found = {name: plan.column_statistics(name) for name in frame}
+        assert found["few"].ndv == 7
+        assert found["key"].ndv == 1000
+        assert [found[n].ndv for n in ("wide", "text", "none")] == [None] * 3
+        assert plan.estimate_row_count() == 1000
+
+    @pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "semi"])
+    def test_statistics_through_a_join(self, how, tmp_path):
+        pytest.importorskip("pyarrow")
+        from pandas.lazy import scan
+
+        left = pd.DataFrame({"k": np.arange(1000), "g": np.arange(1000) % 7, "v": 1})
+        right = pd.DataFrame({"k": np.arange(50), "h": np.arange(50) % 5, "v": 2})
+        left.to_parquet(tmp_path / "left.parquet")
+        right.to_parquet(tmp_path / "right.parquet")
+        tables = [scan(str(tmp_path / f"{side}.parquet")) for side in ("left", "right")]
+        plan = tables[0].join(tables[1], on="k", how=how)._plan
+        stats = plan.column_statistics("g")
+        assert stats.ndv == 7
+        assert (stats.null_count is None) == (how in ("right", "outer"))
+        assert plan.column_statistics("k").ndv == 1000
+        assert plan.column_statistics("missing") is None
+        if how == "semi":
+            assert plan.column_statistics("h") is None
+            return
+        stats = plan.column_statistics("h")
+        assert stats.ndv == 5
+        assert (stats.null_count is None) == (how in ("left", "outer"))
+        assert plan.column_statistics("v_x").max_val == 1
+        assert plan.column_statistics("v_y").max_val == 2
+
+    def test_statistics_through_a_concat(self):
+        from pandas.lazy import concat
+
+        a = pd.DataFrame({"k": np.arange(100) % 7, "t": ["a"] * 100})
+        b = pd.DataFrame({"k": np.arange(100) % 20 - 3, "t": ["b"] * 100})
+        plan = concat([a.lazy(), b.lazy()])._plan
+        stats = plan.column_statistics("k")
+        assert (stats.row_count, stats.ndv) == (200, 20)
+        assert (stats.min_val, stats.max_val) == (-3, 16)
+        # (computed in one input)
+        halves = concat([a.lazy(), b.lazy().with_columns((col("k") * 2).alias("k"))])
+        assert halves._plan.column_statistics("k") is None
 
 
 class TestResetIndexSchema:

@@ -154,6 +154,16 @@ a share of the memory budget; batches are not kept.
 TPC-H over Parquet at scale 10: q21 3.1 to 2.0 s (peak 4.4 to 3.3 GB), q17 1.4 to
 0.9 s (2.7 to 1.7 GB), q18 1.2 to 0.9 s.
 
+### Estimates
+
+`column_statistics(name)` tells about how many distinct values a column has, its
+range and its missing values. A frame in memory is sampled. A Parquet file answers
+from its footers, which do not count distinct values: whole numbers are taken to
+have as many as their range is wide, if that is no more than the rows. Joins and
+concats pass the statistics of their inputs on. They only choose between plans that
+give the same rows: SQL joins the tables of TPC-DS q72 in another order with them
+(over 13 GB before, 0.9 GB now, from files at scale 1).
+
 ### Backends
 
 The optimizer makes no backend decisions. At execution each column runs on
