@@ -58,7 +58,10 @@ from pandas.lazy.backends.memory_pool import (
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
-from pandas.lazy.eval import Evaluator
+from pandas.lazy.eval import (
+    Evaluator,
+    reads_a_column,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -626,6 +629,18 @@ class _EagerError(Exception):
 _EAGER_ERROR_CLASSES: dict[type, type] = {}
 
 
+def _arrow_scalar(value: object) -> pa.Scalar:
+    """An Arrow scalar of ``value``, ``pd.NA`` for the extreme of no values."""
+    import pandas as pd
+
+    return pa.scalar(None if value is pd.NA else value)
+
+
+def _is_one_value(arg: object) -> bool:
+    """Whether ``arg`` is a literal or a whole-column aggregate, not a column."""
+    return isinstance(arg, pa.Scalar) or np.ndim(arg) == 0  # type: ignore[arg-type]
+
+
 def _is_text_dtype(target: Dtype) -> bool:
     """Whether ``target`` is pandas' ``str`` or ``string`` type."""
     from pandas.core.dtypes.common import pandas_dtype
@@ -814,8 +829,8 @@ def _arrow_cast(arr: ArrayLike, dtype: object) -> PyArrowArray | None:
     """A cast to a type the engine holds in Arrow (``_arrow_cast_target``)
     done by Arrow's checked cast: of NumPy numbers or booleans (NaN
     missing, as eager's ``astype`` to a nullable type makes it), of Arrow
-    numbers, booleans or times, of Arrow text to text and of integers to
-    text (the digits eager writes). None where
+    numbers, booleans or times, of Arrow text to text and of integers and
+    dates to text (as eager writes them). None where
     eager decides (text to anything else, objects, a value the checked
     cast refuses: eager then raises or rounds as it does)."""
     target = _arrow_cast_target(dtype)
@@ -833,19 +848,18 @@ def _arrow_cast(arr: ArrayLike, dtype: object) -> PyArrowArray | None:
             if not text_target:
                 return None
         elif text_target:
-            if not pa.types.is_integer(t):
+            if not (pa.types.is_integer(t) or pa.types.is_date32(t)):
                 return None
         elif not (
             pa.types.is_integer(t)
             or pa.types.is_floating(t)
             or pa.types.is_boolean(t)
-            or pa.types.is_timestamp(t)
-            or pa.types.is_duration(t)
+            or pa.types.is_temporal(t)
         ):
             return None
     else:
         return None
-    timed = pa.types.is_timestamp(source.type) or pa.types.is_duration(source.type)
+    timed = pa.types.is_temporal(source.type) and not text_target
     if timed != (pa.types.is_timestamp(target) or pa.types.is_duration(target)):
         return None  # (eager refuses times to numbers and back)
     if source.type == target:
@@ -1130,6 +1144,19 @@ class ArrayEvaluator:
             raise err
         args = [self.evaluate(arg) for arg in node.args]
         return self._eager_call(node, args, f"kernel refused: {type(err).__name__}")
+
+    def _of_one_value(self, node: Call, args: list[object]) -> object:
+        """A function of a literal or a whole-column aggregate."""
+        value = self._eager_call(node, args, "a function of a single value")
+        planned = self._node_dtype(node)
+        if (
+            isinstance(value, (float, np.floating))
+            and np.isnan(value)
+            and planned is not None
+            and planned.arrow_type is not None
+        ):
+            return pa.scalar(None, planned.arrow_type)
+        return value
 
     def _eager_call(
         self, node: Call, args: list[Any], reason: str, kind: str = "coverage"
@@ -1431,6 +1458,8 @@ class ArrayEvaluator:
         reason = self._computed_by_pandas(node, args)
         if reason is not None:
             return self._eager_call(node, args, reason)
+        if args and _is_one_value(args[0]) and reads_a_column(func):
+            return self._of_one_value(node, args)
         if func in _ZERO_DIVISION_OPS and len(args) == 2:
             divided = _integers_divided_by_zero(func, args[0], args[1])
             if divided is not None:
@@ -1846,7 +1875,7 @@ class ArrayEvaluator:
         if not isinstance(otherwise, (np.ndarray, pa.Array, pa.ChunkedArray)):
             # Scalar - broadcast
             if backend == "arrow":
-                otherwise = pa.repeat(pa.scalar(otherwise), arr_len)
+                otherwise = pa.repeat(_arrow_scalar(otherwise), arr_len)
             else:
                 otherwise = _missing_beside(
                     otherwise, [v for _, v in evaluated], arr_len
@@ -1863,7 +1892,7 @@ class ArrayEvaluator:
                     condition = pc.fill_null(condition, False)
                 # Arrow if_else: if_else(condition, if_true, if_false)
                 if not isinstance(value, (pa.Array, pa.ChunkedArray)):
-                    value = pa.scalar(value)
+                    value = _arrow_scalar(value)
                 result = pc.if_else(condition, value, result)
             else:
                 # NumPy where — coerce a nullable-boolean condition so a null

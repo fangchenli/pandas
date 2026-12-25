@@ -11,13 +11,17 @@ import operator
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal as TypingLiteral,
     cast,
 )
-from typing import Literal as TypingLiteral
 
 import numpy as np
 
-from pandas.core.dtypes.generic import ABCExtensionArray
+from pandas.core.dtypes.generic import (
+    ABCExtensionArray,
+    ABCSeries,
+)
+from pandas.core.dtypes.missing import isna
 
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import (
@@ -46,13 +50,14 @@ from pandas.lazy.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pandas._libs.missing import NAType
+    from pandas._typing import DtypeObj
+
     import pandas as pd
     from pandas import (
         DataFrame,
         Series,
     )
-    from pandas._libs.missing import NAType
-    from pandas._typing import DtypeObj
     from pandas.api.extensions import ExtensionArray
     from pandas.lazy.ir import (
         IRNode,
@@ -167,8 +172,9 @@ def _arrow_or_eager(
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    import pandas as pd
     from pandas._config import is_nan_na
+
+    import pandas as pd
     from pandas.lazy.backends import dispatch_kernel
 
     def arrow(x: object) -> object:
@@ -315,6 +321,8 @@ class Evaluator:
         rule = _CALLS.get(node.function)
         if rule is None:
             raise NotImplementedError(f"Function not implemented: {node.function}")
+        if args and np.ndim(args[0]) == 0 and reads_a_column(node.function):
+            return self._of_one_value(rule, node, args)
         result = rule(self, node, args)
         if node.function in _ROLLING_FLOAT and args:
             # float64 in the column's storage (eager: always NumPy)
@@ -323,6 +331,21 @@ class Evaluator:
             if target and getattr(result, "dtype", None) == np.float64:
                 return result.astype(target)
         return result
+
+    def _of_one_value(
+        self, rule: Callable[..., object], node: Call, args: list[object]
+    ) -> object:
+        """A function of a single value (a literal or a whole-column aggregate): that
+        of a column of one row, unless another argument is a column."""
+        from pandas import Series
+
+        if any(isinstance(arg, ABCSeries) for arg in args):
+            column = Series(args[0], index=self._df.index)
+            return rule(self, node, [column, *args[1:]])
+        text = node.function.startswith("str_") and isna(args[0])
+        one = Series([args[0]], dtype="str" if text else None)
+        result = rule(self, node, [one, *args[1:]])
+        return result.iloc[0] if isinstance(result, ABCSeries) else result
 
     def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
         """NumPy integer columns narrower than the planned integer type cast
@@ -386,6 +409,9 @@ class Evaluator:
             # otherwise Series.mask/where would propagate or mistreat the NA.
             if hasattr(condition, "fillna"):
                 condition = condition.fillna(False).astype(bool)
+            else:
+                true = not isna(condition) and bool(condition)
+                condition = Series(true, index=self._df.index)
 
             # Use np.where or Series.where to apply the condition
             if hasattr(value, "__len__") and not isinstance(value, str):
@@ -973,7 +999,6 @@ def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     if isinstance(source, np.dtype) and source.kind in "iu":
         # exact where pandas' int64 difference wraps (2**62 - -2**62)
         from pandas import Series
-
         from pandas.lazy.backends.numpy.misc import numpy_diff
 
         values = args[0].to_numpy()
@@ -1169,6 +1194,19 @@ def _numpy_int_width(value: object) -> int:
 _WIDENED_ARITHMETIC = frozenset(
     {"add", "subtract", "multiply", "floor_divide", "modulo", "power"}
 )
+
+# Functions that take a single value as they take a column (or read no argument).
+_OF_VALUES = _WIDENED_ARITHMETIC | {
+    *("divide", "negate", "abs", "is_null", "is_not_null", "and_", "or_"),
+    *("equal", "not_equal", "less", "less_equal", "greater", "greater_equal"),
+    *("case_when", "coalesce", "window", "row_number", "row_index"),
+}
+
+
+def reads_a_column(function: str) -> bool:
+    """Whether ``function`` calls the methods of a column on its first argument."""
+    return function not in _OF_VALUES
+
 
 # How the pandas evaluator computes each function: ``rule(evaluator, node,
 # args)`` with ``args`` the evaluated arguments.
