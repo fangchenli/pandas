@@ -111,10 +111,9 @@ lazy_morsel_size_doc = """
 lazy_join_reorder_doc = """
 : bool
     Enable cost-based join reordering in the lazy optimizer (default True).
-    Reorders a maximal inner-join block by estimated cardinality, and only
-    when the new order's estimated intermediate size is under a fifth of the
-    written order's: the sampled NDV model is reliable for gross differences
-    (a filtered dimension joined after the fact table) but not fine ones.
+    Inner joins next to one another are done in the order that is estimated to
+    cost least, if no result shows the order of the rows. The written order is
+    kept unless another costs less than 0.9 of it.
     Valid values: True, False
 """
 

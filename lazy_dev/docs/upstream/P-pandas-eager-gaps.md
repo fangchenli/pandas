@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P43) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P44) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -78,7 +78,7 @@ NumPy 2.5.3.
 | P41 | A `dictionary[pyarrow]` column with a missing value cannot be sorted together with other columns or made categorical: `pd.DataFrame({"a": pd.array(["x", None], dtype=pd.ArrowDtype(pa.dictionary(pa.int8(), pa.string()))), "b": [1, 2]}).sort_values(["a", "b"])` raises `ArrowInvalid: Needed to copy 1 chunks`. `Categorical.__init__` calls `arr.indices.to_numpy()`, which has no way to give a missing code | error | 1 | not searched (found 2026-12-25 by random queries) |
 | P42 | A `datetime64` column with a missing value minus a `duration[pyarrow]` column fails: `pd.Series([pd.Timestamp("2020-01-31"), pd.NaT]) - pd.Series([pd.Timedelta("1D")] * 2, dtype="duration[us][pyarrow]")` raises `ArrowInvalid: overflow`. NaT goes to Arrow as the smallest integer and not as null. With the times as `timestamp[us][pyarrow]` it works | error | 1 | not searched (found 2026-12-25 by random SQL queries) |
 | P43 | `merge_asof` with an Arrow text `by` key fails if one side is `string` and the other `large_string` (`MergeError: incompatible merge keys`), and on a key column that has no chunks (`ArrowInvalid: cannot construct ChunkedArray from empty vector`) | error | 1 | not searched (found 2026-12-25 by random SQL queries) |
-| P40 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
+| P44 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
 
 ### Output
 
