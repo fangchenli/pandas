@@ -253,6 +253,7 @@ class PhysicalPlanner:
         _mark_coded_key_gathers(physical_plan)
         _mark_chain_projections(physical_plan)
         _mark_chain_partials(physical_plan)
+        _mark_table_keys(physical_plan)
         physical_plan = _push_group_filters(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
@@ -277,6 +278,7 @@ class PhysicalPlanner:
             _mark_coded_key_gathers(wrapper.inner)
             _mark_chain_projections(wrapper.inner)
             _mark_chain_partials(wrapper.inner)
+            _mark_table_keys(wrapper.inner)
 
         return physical_plan
 
@@ -1639,31 +1641,21 @@ def _mark_chain_projections(plan: PhysicalPlan) -> None:
             consumer.input = dataclasses.replace(chain, projection=levels)
 
 
-def _mark_chain_partials(plan: PhysicalPlan) -> None:
-    """Tell a join chain whose projection (``PhysicalJoinChain.projection``)
-    is read only by a grouped aggregate made of sums to reduce its morsels
-    for that aggregate (``PhysicalJoinChain.partial``). Runs after
-    ``_mark_chain_projections``."""
-
-    parents: dict[int, int] = {}
-    nodes = []
-    seen: set[int] = set()
-    stack = [plan]
-    while stack:
-        node = stack.pop()
-        if id(node) in seen:
+def _mark_table_keys(plan: PhysicalPlan) -> None:
+    """Tell a join chain whose projection is read only by a grouped aggregate which
+    of the outputs it groups by (``PhysicalJoinChain.group_keys``). Runs after
+    ``_mark_chain_partials``."""
+    parents = _parent_counts(plan)
+    for node, _ in parents.values():
+        if not isinstance(node, PhysicalHashAggregate) or len(node.group_by) < 2:
             continue
-        seen.add(id(node))
-        nodes.append(node)
-        for child in node.children():
-            parents[id(child)] = parents.get(id(child), 0) + 1
-            stack.append(child)
-    for node in nodes:
-        if not isinstance(node, PhysicalHashAggregate):
+        if node.dependent_keys or not all(
+            isinstance(e._ir, FieldRef) for e in node.group_by
+        ):
             continue
         consumer: Any = node.input
         while isinstance(consumer, PhysicalMaterialize):
-            if parents.get(id(consumer), 0) != 1:
+            if parents[id(consumer)][1] != 1:
                 break
             consumer = consumer.input
         chain = getattr(consumer, "input", None)
@@ -1672,8 +1664,58 @@ def _mark_chain_partials(plan: PhysicalPlan) -> None:
             or not chain.projection
             or chain.partial is not None
             or chain.deferred
-            or parents.get(id(consumer), 0) != 1
-            or parents.get(id(chain), 0) != 1
+            or parents[id(consumer)][1] != 1
+            or parents[id(chain)][1] != 1
+        ):
+            continue
+        read = {name for e in node.agg_exprs for name in get_referenced_columns(e)}
+        names = (extract_output_name(e) for e in node.group_by)
+        keys = tuple(name for name in names if name not in read)
+        if len(keys) < 2:
+            continue
+        if not chain.number:
+            chain.number = next(_CHAINS)
+        chain.group_keys = keys
+        node.table_keys = True
+        node.chain_number = chain.number
+
+
+def _parent_counts(plan: PhysicalPlan) -> dict[int, tuple[PhysicalPlan, int]]:
+    """The nodes of ``plan`` by id, each with how many others read it."""
+    found: dict[int, tuple[PhysicalPlan, int]] = {id(plan): (plan, 0)}
+    stack = [plan]
+    while stack:
+        for child in stack.pop().children():
+            _, count = found.get(id(child), (child, 0))
+            if not count:
+                stack.append(child)
+            found[id(child)] = child, count + 1
+    return found
+
+
+def _mark_chain_partials(plan: PhysicalPlan) -> None:
+    """Tell a join chain whose projection (``PhysicalJoinChain.projection``)
+    is read only by a grouped aggregate made of sums to reduce its morsels
+    for that aggregate (``PhysicalJoinChain.partial``). Runs after
+    ``_mark_chain_projections``."""
+
+    parents = _parent_counts(plan)
+    for node, _ in parents.values():
+        if not isinstance(node, PhysicalHashAggregate):
+            continue
+        consumer: Any = node.input
+        while isinstance(consumer, PhysicalMaterialize):
+            if parents[id(consumer)][1] != 1:
+                break
+            consumer = consumer.input
+        chain = getattr(consumer, "input", None)
+        if (
+            not isinstance(chain, PhysicalJoinChain)
+            or not chain.projection
+            or chain.partial is not None
+            or chain.deferred
+            or parents[id(consumer)][1] != 1
+            or parents[id(chain)][1] != 1
         ):
             continue
         spec = partial_sums(node)

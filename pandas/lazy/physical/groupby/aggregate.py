@@ -108,12 +108,17 @@ from pandas.lazy.physical.late import (
     BlankedText,
     LateColumn,
     late_source,
+    raw_items,
     with_late,
 )
 from pandas.lazy.physical.string_keys import decode_group_keys
 from pandas.lazy.threads import (
     on_engine_thread,
     thread_count,
+)
+from pandas.lazy.types import (
+    LazyDtype,
+    Schema,
 )
 
 if TYPE_CHECKING:
@@ -124,8 +129,8 @@ if TYPE_CHECKING:
 
     import pandas as pd
     from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.physical.join.table_keys import TableKeys
     from pandas.lazy.physical.late import LateColumns
-    from pandas.lazy.types import Schema
 
 
 # =============================================================================
@@ -230,6 +235,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     # int codes (PhysicalJoinChain.coded); a key whose dictionary is in the
     # context after the input ran is decoded in the result.
     coded_keys: tuple[tuple[str, str], ...] = ()
+    # The join chain below may hand over keys as the rows of their tables
+    # (PhysicalJoinChain.group_keys, join/table_keys.py)
+    table_keys: bool = False
     # The number of that join chain, 0 for none
     chain_number: int = 0
     # A filter on the aggregates' outputs that sat right above (moved here
@@ -426,12 +434,16 @@ class PhysicalHashAggregate(PhysicalPlan):
             self.input.supports_streaming
             and not self.deferred_keys
             and not self.coded_keys
+            and not self.table_keys
             and acero_batches.takes_batches(self, group_cols, agg_specs)
         ):
             return acero_batches.group_batches(self, group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
 
+        if self.table_keys and self.chain_number in context.table_keys:
+            found = context.table_keys.pop(self.chain_number)
+            return self._over_table_keys(input_arrays, found, context)
         if isinstance(input_arrays, SelectedArrays):
             # a shared filter's columns in place plus its kept rows
             grouped = self._execute_selected(
@@ -515,6 +527,52 @@ class PhysicalHashAggregate(PhysicalPlan):
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
         )
+
+    def _over_table_keys(
+        self,
+        input_arrays: ArrayDict,
+        tables: list[TableKeys],
+        context: ExecutionContext,
+    ) -> ArrayDict:
+        """Group by the row that keys have in their table, and take them from there."""
+        first = {table.names[0]: table for table in tables}
+        others = {name for table in tables for name in table.names[1:]}
+        row = LazyDtype("numeric", np.dtype(np.int64), None, False)
+
+        def with_rows(schema: Schema) -> Schema:
+            fields = {n: t for n, t in schema.fields.items() if n not in others}
+            return Schema({**fields, **dict.fromkeys(first, row)})
+
+        below = self.input.output_schema
+        numbered = dataclasses.replace(
+            self,
+            input=PrecomputedInput(
+                input_arrays, schema=None if below is None else with_rows(below)
+            ),
+            group_by=tuple(
+                e for e in self.group_by if extract_output_name(e) not in others
+            ),
+            coded_keys=(),
+            table_keys=False,
+            having=None,
+            keys_only=False,
+            top_groups=None,
+            schema=with_rows(self.schema),
+        )
+        result = numbered._execute(context)
+        kept = np.ones(len(next(iter(dict.values(result)))), dtype=bool)
+        for name in first:
+            # (a group with a missing key is dropped)
+            kept &= np.asarray(result[name]) >= 0
+        if not kept.all():
+            result = take_all_columns(result, np.flatnonzero(kept))
+        keys: ArrayDict = {}
+        for name, table in first.items():
+            keys.update(raw_items(table.at(np.asarray(result[name], dtype=np.intp))))
+        ordered = [extract_output_name(e) for e in self.group_by]
+        ordered += [name for name in result if name not in ordered]
+        raw = dict.__getitem__  # (late columns stay late)
+        return with_late({n: raw(keys if n in keys else result, n) for n in ordered})
 
     def _group_blanked(
         self,

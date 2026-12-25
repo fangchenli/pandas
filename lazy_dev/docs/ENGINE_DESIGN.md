@@ -399,6 +399,13 @@ the sketch above:
   receives one row per group and morsel. The decision to reduce a morsel
   depends only on that morsel's rows, so a query adds the same numbers
   in the same order on every run.
+- **Group keys of one table.** When an aggregate groups by several columns of
+  one joined table, or by values computed from them, the chain computes them
+  on the table and gives each of its rows the number of the first row with the
+  same keys. The aggregate groups by that one integer and takes the keys from
+  the table (`physical/join/table_keys.py`). This needs a table of at most
+  half the joined rows. TPC-DS q11 (14 keys of 100K customers, 2.7M sales):
+  1.18 to 0.47 s, q22 0.67 to 0.12 s; the 99 queries 17.6 to 14.8 s.
 - **Only where order is unobservable.** A chain takes this path when the
   decision layer has marked its output order free; everything else runs
   as before. `compute.lazy.morsel_pipelines` turns it off.
