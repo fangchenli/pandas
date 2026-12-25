@@ -137,3 +137,17 @@ def test_corr_of_one_value_is_missing(value):
     line = pd.DataFrame({"g": 1, "x": [0.1, 0.2, 0.3], "y": [0.3, 0.6, 0.9]})
     result = line.lazy().group_by("g").agg(col("x").corr(col("y")).alias("r"))
     assert 1 - 1e-12 < result.collect()["r"].item() <= 1
+
+
+@pytest.mark.parametrize("engine", [True, False])
+@pytest.mark.parametrize("dtype", ["Int64", "UInt8", "int64[pyarrow]"])
+def test_fraction_beside_nullable_integers_in_a_nested_when(dtype, engine):
+    # raised: the column of integers was to take the fraction
+    frame = pd.DataFrame({"i": [1, 2, 3]})
+    frame["m"] = pd.array([1, None, 3], dtype=dtype)
+    inner = when(col("i") == 2).then(0.5).otherwise(col("m"))
+    nested = when(col("i") == 3).then(col("m") / 4).otherwise(inner)
+    query = frame.lazy().select(inner.alias("x"), nested.alias("y"))
+    result = query.collect() if engine else _reference(query)
+    assert result["x"].tolist() == [1, 0.5, 3]
+    assert result["y"].tolist() == [1, 0.5, 0.75]
