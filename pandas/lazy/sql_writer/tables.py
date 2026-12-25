@@ -23,6 +23,7 @@ from pandas.lazy.plan import (
     Project,
 )
 from pandas.lazy.sql_frontend.tables import may_miss
+from pandas.lazy.sql_writer.errors import UnnamedTable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -66,10 +67,6 @@ def _columns(
     if unknown:
         raise ValueError(f"{what} names unknown tables: {sorted(unknown)}")
     return {k: [v] if isinstance(v, str) else list(v) for k, v in given.items()}
-
-
-class UnnamedTable(ValueError):
-    """A source of the plan is none of the tables that were given."""
 
 
 class Tables:

@@ -43,8 +43,10 @@ from pandas.lazy.capture.values import (
 )
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.sql_writer.api import writer_for
-from pandas.lazy.sql_writer.errors import SQLWriteError
-from pandas.lazy.sql_writer.tables import UnnamedTable
+from pandas.lazy.sql_writer.errors import (
+    SQLWriteError,
+    UnnamedTable,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
