@@ -835,7 +835,11 @@ _TIME_PARTS = frozenset(
     }
 )
 _TIME_ROUNDING_FUNCTIONS = frozenset({"dt_floor", "dt_ceil", "dt_round"})
-_ROUNDED_TIMES = _TIME_ROUNDING_FUNCTIONS | {"dt_normalize"}
+_ROUNDED_TIMES = _TIME_ROUNDING_FUNCTIONS | {
+    "dt_normalize",
+    "dt_truncate",
+    "dt_month_end",
+}
 # functions of what the clock of a zone shows
 _OF_LOCAL_TIMES = (
     _TIME_PARTS
