@@ -37,7 +37,7 @@ from pandas.lazy.sql_frontend.functions import (
     to_nearest,
     rounded,
 )
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Val,
@@ -47,8 +47,10 @@ from pandas.lazy.sql_frontend.windows import named
 
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
-    from pandas.lazy.sql_frontend.values import (
+    from pandas.lazy.sql_frontend.kinds import (
         Value,
+    )
+    from pandas.lazy.sql_frontend.values import (
         Values,
     )
 

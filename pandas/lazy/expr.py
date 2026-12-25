@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal as OneOf,
 )
 
 from pandas.lazy.ir import (
@@ -2721,6 +2722,78 @@ class ExprDatetimeAccessor:
         >>> col("timestamp").dt.strftime("%Y-%m-%d")
         """
         return Expr(Call("dt_strftime", (self._expr._node,), {"format": format}))
+
+    def tz_convert(self, tz: str | None) -> Expr:
+        """
+        Show times that have a time zone in another one.
+
+        Parameters
+        ----------
+        tz : str or None
+            Name of the time zone. None gives the times in UTC, without a zone.
+
+        Returns
+        -------
+        Expr
+            Expression with the same moments in the other zone.
+
+        See Also
+        --------
+        tz_localize : Give times without a zone one, or take it away.
+
+        Examples
+        --------
+        >>> col("timestamp").dt.tz_convert("Europe/Berlin")
+        """
+        return Expr(Call("dt_tz_convert", (self._expr._node,), {"tz": tz}))
+
+    def tz_localize(
+        self,
+        tz: str | None,
+        ambiguous: bool | OneOf["raise"] = "raise",
+        nonexistent: OneOf["raise", "shift_forward", "shift_backward"] = "raise",
+    ) -> Expr:
+        """
+        Give times without a time zone one, or take it away.
+
+        Parameters
+        ----------
+        tz : str or None
+            Name of the time zone that the times are in. None gives the local times
+            of a column that has a zone, without the zone.
+        ambiguous : bool or "raise", default "raise"
+            What a time means that a clock shows twice, when it is set back: True for
+            the first one (daylight saving time), False for the second one.
+        nonexistent : {"raise", "shift_forward", "shift_backward"}, default "raise"
+            What a time becomes that no clock shows, when it is set forward: the first
+            time after the gap or the last one before it.
+
+        Returns
+        -------
+        Expr
+            Expression with the same local times.
+
+        See Also
+        --------
+        tz_convert : Show times that have a zone in another one.
+
+        Examples
+        --------
+        >>> col("timestamp").dt.tz_localize("Europe/Berlin")
+        """
+        if not (ambiguous == "raise" or isinstance(ambiguous, bool)):
+            raise ValueError("ambiguous must be True, False or 'raise'")
+        if nonexistent not in ("raise", "shift_forward", "shift_backward"):
+            raise ValueError(
+                "nonexistent must be 'raise', 'shift_forward' or 'shift_backward'"
+            )
+        return Expr(
+            Call(
+                "dt_tz_localize",
+                (self._expr._node,),
+                {"tz": tz, "ambiguous": ambiguous, "nonexistent": nonexistent},
+            )
+        )
 
 
 # =============================================================================

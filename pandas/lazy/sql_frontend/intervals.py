@@ -28,12 +28,21 @@ if TYPE_CHECKING:
     from sqlglot import exp
 
 
+_DAY = Timedelta(days=1)
+_NOTHING = Timedelta(0)
+
+
 @dataclass(frozen=True)
 class Interval:
-    """An INTERVAL constant."""
+    """An INTERVAL constant.
+
+    ``clock`` is the part of ``rest`` that was given in hours or less. The other part is
+    days, which are not always 24 hours where the clocks change.
+    """
 
     months: int
     rest: Timedelta
+    clock: Timedelta = _NOTHING
 
     @property
     def length(self) -> Timedelta:
@@ -41,12 +50,23 @@ class Interval:
         return self.rest + self.months * Timedelta(days=30)
 
     def __neg__(self) -> Interval:
-        return Interval(-self.months, -self.rest)
+        return Interval(-self.months, -self.rest, -self.clock)
+
+    def __add__(self, other: Interval) -> Interval:
+        return Interval(
+            self.months + other.months,
+            self.rest + other.rest,
+            self.clock + other.clock,
+        )
 
     def times(self, number: int | float | Decimal, node: exp.Expr) -> Interval:
         if self.months and number != int(number):
             raise unsupported(node, "a fraction of a month")
-        return Interval(self.months * int(number), self.rest * float(number))
+        rest = self.rest * float(number)
+        # (half a day is 12 hours)
+        days = (self.rest - self.clock) * float(number)
+        whole = Timedelta(days=int(days / _DAY))
+        return Interval(self.months * int(number), rest, rest - whole)
 
 
 # units of a fixed length, as Timedelta names them
@@ -78,7 +98,10 @@ def make_interval(number: str, unit: str, node: exp.Expr) -> Interval:
         raise unsupported(node, f"the unit {unit}")
     size = Timedelta(float(amount), unit=_UNITS[unit])
     assert isinstance(size, Timedelta)
-    return Interval(0, size)
+    clock = size
+    if unit in ("day", "week"):
+        clock = size - Timedelta(days=int(size / _DAY))
+    return Interval(0, size, clock)
 
 
 def days_moved[Whole: (int, Expr)](

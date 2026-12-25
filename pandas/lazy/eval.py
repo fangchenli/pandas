@@ -948,6 +948,20 @@ def _call_str_zfill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return args[0].str.zfill(width)
 
 
+def _call_tz_localize(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    import pandas as pd
+
+    times = args[0]
+    if isinstance(times.dtype, pd.ArrowDtype) and node.kwargs["ambiguous"] != "raise":
+        # (eager pandas has no choice between the two times for Arrow columns)
+        from pandas.lazy.backends.arrow.datetime import arrow_dt_tz_localize
+
+        moments = arrow_dt_tz_localize(times.array._pa_array, **node.kwargs)
+        array = pd.arrays.ArrowExtensionArray(moments)
+        return pd.Series(array, index=times.index, name=times.name)
+    return times.dt.tz_localize(**node.kwargs)
+
+
 def _call_str_count(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     return args[0].str.count(pattern)
@@ -1416,6 +1430,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "dt_round": lambda ev, node, args: args[0].dt.round(node.kwargs["unit"]),
     "dt_normalize": lambda ev, node, args: args[0].dt.normalize(),
     "dt_strftime": lambda ev, node, args: args[0].dt.strftime(node.kwargs["format"]),
+    "dt_tz_convert": lambda ev, node, args: args[0].dt.tz_convert(node.kwargs["tz"]),
+    "dt_tz_localize": _call_tz_localize,
     # Conditional operations
     "case_when": lambda ev, node, args: ev._evaluate_case_when(node),
     # Null handling

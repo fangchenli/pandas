@@ -1710,6 +1710,11 @@ class ArrayEvaluator:
             # a timezone-aware datetime, period or interval column travels
             # as Python objects, which no kernel computes on
             return "extension dtype operand"
+        if func in ("dt_tz_convert", "dt_tz_localize") and not isinstance(
+            args[0], (pa.Array, pa.ChunkedArray)
+        ):
+            # (NumPy has no times with a zone)
+            return "a time zone in NumPy storage"
         if outside_kernel_domain(func, args, node.kwargs):
             # operands the kernel is not written for: pandas computes the
             # call by its own rules, or raises its own error for it

@@ -131,6 +131,7 @@ def _interval_of(unit: str, args: list[exp.Expr]) -> exp.Interval:
 _FUNCTIONS: dict[str, Any] = {
     "mean": lambda args: exp.Avg(this=args[0]),
     "now": lambda args: exp.CurrentTimestamp(),
+    "timezone": lambda args: exp.AtTimeZone(this=args[1], zone=args[0]),
     "today": lambda args: exp.CurrentDate(),
     "iff": lambda args: exp.If(
         this=args[0], true=args[1], false=args[2] if len(args) > 2 else None

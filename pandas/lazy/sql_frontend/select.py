@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
 from typing import (
@@ -56,12 +56,14 @@ from pandas.lazy.sql_frontend.sources import (
     factored,
 )
 from pandas.lazy.sql_frontend.subqueries import keep_rows
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Val,
-    Values,
     null_like,
+)
+from pandas.lazy.sql_frontend.values import (
+    Values,
 )
 from pandas.lazy.sql_frontend.windows import (
     SortKey,
@@ -72,6 +74,10 @@ from pandas.lazy.sql_frontend.windows import (
     named_like,
     sort_key,
     windows_in,
+)
+from pandas.lazy.sql_frontend.zones import (
+    in_zone,
+    zone_of,
 )
 
 if TYPE_CHECKING:
@@ -84,7 +90,9 @@ if TYPE_CHECKING:
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Statement
     from pandas.lazy.sql_frontend.names import Names
-    from pandas.lazy.sql_frontend.values import Value
+    from pandas.lazy.sql_frontend.kinds import (
+        Value,
+    )
 
 
 def run_query(
@@ -614,7 +622,7 @@ class SelectBuilder:
             )
             if any(name == seen for seen, _, _ in columns):
                 # two keys that are the same column
-                known[key] = Val(col(name), value.may_miss, value.is_date)
+                known[key] = replace(value, expr=col(name))
                 continue
             by = group_columns(values, value) if value.missing else []
             if not by:
@@ -624,7 +632,7 @@ class SelectBuilder:
             if value.is_date:
                 names.dates.add(name)
             columns.append((name, value, by))
-            known[key] = Val(col(name), value.may_miss, value.is_date)
+            known[key] = replace(value, expr=col(name))
         if not columns and not always_a_row:
             # keys that are constants: still no group where there is no row
             name = names.fresh("one", False)
@@ -720,7 +728,7 @@ class SelectBuilder:
                 value = values.value(key.node)
                 if isinstance(value, Val):
                     name = named(values, value, "order")
-                    value = Val(col(name), value.may_miss, value.is_date)
+                    value = replace(value, expr=col(name))
                     made[key.node] = value
                 by.append((value, key.descending, key.nulls_first))
             values.known.update(made)
@@ -744,7 +752,7 @@ class SelectBuilder:
             if isinstance(value, Val):
                 name = named(values, value, "value")
                 if not isinstance(value, _TypedNull):
-                    values.known[node] = Val(col(name), value.may_miss, value.is_date)
+                    values.known[node] = replace(value, expr=col(name))
                 needed.append(name)
         return needed or values.relation.frame.columns[:1]
 
@@ -889,17 +897,39 @@ _TOGETHER = (
 )
 
 
+def _common_zone(outputs: list[Output], columns: list[str], names: Names) -> str | None:
+    """The time zone that a column of a set operation gets, if some of the times that
+    go into it have none or another one."""
+    zones = [
+        zone_of(
+            Values(Relation(output.frame, []), names, {}),
+            Val(col(name), names.may_miss(name)),
+        )
+        for output, name in zip(outputs, columns, strict=True)
+        if name not in output.untyped
+    ]
+    if len(set(zones)) < 2:
+        return None
+    return next(zone for zone in zones if zone is not None)
+
+
 def _alike(outputs: list[Output], names: Names) -> list[Output]:
     """The results with a NULL column typed as the others have it, and each with
     columns of its own."""
     for columns_ in zip(*(output.columns for output in outputs), strict=True):
         _check_alike(outputs, [name for _, name in columns_], names)
+    zones = [
+        _common_zone(outputs, [name for _, name in columns_], names)
+        for columns_ in zip(*(output.columns for output in outputs), strict=True)
+    ]
     result = []
     used: set[str] = set()
     for output in outputs:
+        values = Values(Relation(output.frame, []), names, {})
         exprs, columns = [], []
         for i, (label, name) in enumerate(output.columns):
             expr = col(name)
+            zone = zones[i]
             if name in output.untyped:
                 typed = next(
                     (
@@ -910,13 +940,18 @@ def _alike(outputs: list[Output], names: Names) -> list[Output]:
                     None,
                 )
                 expr = null_like(typed)
+                zone = None
             new = name
             if name in used or name in output.untyped:
                 new = names.again(label, name)
+            if zone is not None:
+                moment = Val(col(name), names.may_miss(name))
+                expr = values.expr(in_zone(values, moment, zone))
+                new = names.fresh(label, moment.may_miss)
             used.add(new)
             exprs.append(expr.alias(new))
             columns.append((label, new))
-        result.append(Output(output.frame.select(*exprs), columns))
+        result.append(Output(values.relation.frame.select(*exprs), columns))
     return result
 
 

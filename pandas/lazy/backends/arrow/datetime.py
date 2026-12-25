@@ -4,6 +4,8 @@ Arrow Datetime kernel implementations.
 This module contains datetime extraction and manipulation operations.
 """
 
+from typing import Literal
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -291,6 +293,74 @@ def arrow_dt_strftime(arr: PyArrowArray, format: str) -> PyArrowArray:
         String array of formatted datetimes.
     """
     return pc.strftime(arr, format=format)
+
+
+# =============================================================================
+# Time Zones
+# =============================================================================
+
+
+@register_kernel("dt_tz_convert", "arrow")
+def arrow_dt_tz_convert(arr: PyArrowArray, tz: str | None) -> PyArrowArray:
+    """
+    The same moments in another time zone.
+
+    Parameters
+    ----------
+    arr : PyArrowArray
+        Input datetime array, with a time zone.
+    tz : str or None
+        Name of the zone, or None for times in UTC without a zone.
+
+    Returns
+    -------
+    PyArrowArray
+        Datetime array in the zone.
+    """
+    if arr.type.tz is None:
+        raise TypeError(
+            "Cannot convert tz-naive timestamps, use tz_localize to localize"
+        )
+    return arr.cast(pa.timestamp(arr.type.unit, tz))
+
+
+@register_kernel("dt_tz_localize", "arrow")
+def arrow_dt_tz_localize(
+    arr: PyArrowArray,
+    tz: str | None,
+    ambiguous: bool | Literal["raise"] = "raise",
+    nonexistent: str = "raise",
+) -> PyArrowArray:
+    """
+    The same local times with a time zone, or without theirs.
+
+    Parameters
+    ----------
+    arr : PyArrowArray
+        Input datetime array.
+    tz : str or None
+        Name of the zone, or None for the local times without a zone.
+    ambiguous : bool or "raise", default "raise"
+        Whether a time that a clock shows twice is the first of the two.
+    nonexistent : {"raise", "shift_forward", "shift_backward"}, default "raise"
+        What a time becomes that no clock shows.
+
+    Returns
+    -------
+    PyArrowArray
+        Datetime array with the same local times.
+    """
+    if tz is None:
+        return arr if arr.type.tz is None else pc.local_timestamp(arr)
+    if arr.type.tz is not None:
+        raise TypeError("Already tz-aware, use tz_convert to convert.")
+    twice: bool | str = ambiguous
+    if ambiguous != "raise":
+        twice = "earliest" if ambiguous else "latest"
+    gaps = {"shift_forward": "latest", "shift_backward": "earliest"}
+    return pc.assume_timezone(
+        arr, tz, ambiguous=twice, nonexistent=gaps.get(nonexistent, "raise")
+    )
 
 
 # =============================================================================
