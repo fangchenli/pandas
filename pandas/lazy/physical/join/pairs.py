@@ -30,6 +30,7 @@ from pandas.lazy.backends.numpy.join import (
 )
 from pandas.lazy.physical.gather import (
     chunks_of,
+    is_arrow,
     parallel_index,
     stable_row_order,
     take_column,
@@ -248,6 +249,50 @@ def _from_either(
     both = pa.chunked_array([*chunks_of(left), *chunks_of(right)], type=left.type)
     rows = np.where(there, left_rows, right_rows + len(left))
     return take_column(both, rows)
+
+
+_UNITS = ("s", "ms", "us", "ns")
+
+
+def _bool_or_time(key: ArrayLike, other: ArrayLike) -> PyArrowArray | None:
+    """A key of booleans, times or durations as an Arrow array, else None."""
+    types = pa.types
+    if isinstance(key, np.ndarray):
+        if key.dtype == object:
+            # (times with a zone are Timestamp objects in the engine)
+            if isinstance(other, np.ndarray) or not types.is_timestamp(other.type):
+                return None
+            import pandas as pd
+
+            key = pd.array(key)
+        if getattr(key.dtype, "kind", "") not in ("b", "m", "M"):
+            return None
+        key = pa.array(key, from_pandas=True)
+    of = key.type
+    known = types.is_boolean(of) or types.is_timestamp(of) or types.is_duration(of)
+    return key if known else None
+
+
+def in_one_storage(left: ArrayLike, right: ArrayLike) -> tuple[ArrayLike, ArrayLike]:
+    """A pair of keys as Arrow arrays of one type if they are booleans or times in
+    different storage or units (which pandas and Arrow refuse to join, or never
+    find equal); other keys as they are."""
+    if not (is_arrow(left) or is_arrow(right)):
+        return left, right
+    a, b = _bool_or_time(left, right), _bool_or_time(right, left)
+    if a is None or b is None:
+        return left, right
+    if a.type != b.type and not pa.types.is_boolean(a.type):
+        if type(a.type) is not type(b.type) or (
+            pa.types.is_timestamp(a.type) and (a.type.tz is None) != (b.type.tz is None)
+        ):
+            return left, right
+        finer = max(a.type, b.type, key=lambda t: _UNITS.index(t.unit))
+        try:
+            return a.cast(finer), b.cast(finer)
+        except pa.ArrowInvalid:
+            pass  # (a time that the finer unit cannot hold)
+    return a, b
 
 
 def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:

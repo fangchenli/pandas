@@ -58,6 +58,7 @@ from pandas.lazy.physical.join.pairs import (
     _one_key,
     _order_by,
     _without_missing_keys,
+    in_one_storage,
     inner_pairs,
     same_type,
     with_unmatched,
@@ -98,17 +99,18 @@ def _index_columns(arrays: ArrayDict) -> ArrayDict:
     return {n: a for n, a in arrays.items() if is_index_col(n)}
 
 
-def _data_storage(*sides: ArrayDict) -> str:
-    """'arrow' / 'numpy' / 'mixed' over the data (non-index) columns."""
-    kinds = {
-        "arrow" if is_arrow(arr) else "numpy"
-        for side in sides
-        for name, arr in side.items()
-        if not is_index_col(name)
-    }
-    if len(kinds) == 1:
-        return kinds.pop()
-    return "mixed" if kinds else "numpy"
+def _storage(arrays: list[ArrayLike]) -> str:
+    """'arrow' / 'numpy' / 'mixed'."""
+    kinds = {"arrow" if is_arrow(arr) else "numpy" for arr in arrays}
+    return kinds.pop() if len(kinds) == 1 else "mixed"
+
+
+def _chunked(arr: ArrayLike) -> pa.ChunkedArray:
+    """An Arrow column with at least one chunk (pandas' merge cannot tell the type
+    of none)."""
+    if not isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array([arr])
+    return arr if arr.num_chunks else pa.chunked_array([pa.array([], type=arr.type)])
 
 
 @dataclass
@@ -298,8 +300,11 @@ class PhysicalHashJoin(PhysicalPlan):
 
         # The rows to keep are found from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
-        left_keys, right_keys = [*lk.values()], [*rk.values()]
-        key_storage = _data_storage(lk, rk)
+        pairs = [
+            in_one_storage(a, b) for a, b in zip(lk.values(), rk.values(), strict=True)
+        ]
+        left_keys, right_keys = [a for a, _ in pairs], [b for _, b in pairs]
+        key_storage = _storage([*left_keys, *right_keys])
         if key_storage == "arrow":
             member = dispatch_kernel(
                 "semi_join", "arrow", *_without_missing_keys(left_keys, right_keys)
@@ -686,11 +691,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 if is_index_col(name) and not keep_index:
                     continue
                 if is_arrow(arr):
-                    ca = (
-                        arr
-                        if isinstance(arr, pa.ChunkedArray)
-                        else pa.chunked_array([arr])
-                    )
+                    ca = _chunked(arr)
                     # int32-offset string/binary columns overflow past 2 GB
                     # inside merge's pyarrow take (SEGFAULT, not a clean
                     # raise — TPC-H q2/q18 at SF-100). Upcast to 64-bit
@@ -705,7 +706,8 @@ class PhysicalHashJoin(PhysicalPlan):
                         # from an Arrow dictionary of numbers
                         cols[name] = ca.to_pandas().array
                         continue
-                    cols[name] = ArrowExtensionArray(ca)
+                    # (a cast of no rows leaves no chunk)
+                    cols[name] = ArrowExtensionArray(_chunked(ca))
                 else:
                     cols[name] = arr
             return DataFrame(cols, copy=False)
@@ -720,6 +722,12 @@ class PhysicalHashJoin(PhysicalPlan):
                 left_df[a] = _masked_integers(la)
             elif is_arrow_i64_key(ra) and left_df[a].dtype.kind == "f":
                 right_df[b] = _masked_integers(ra)
+            elif is_arrow(la) != is_arrow(ra):
+                same = in_one_storage(la, ra)
+                if same[0] is not la:
+                    left_df[a] = ArrowExtensionArray(_chunked(same[0]))
+                if same[1] is not ra:
+                    right_df[b] = ArrowExtensionArray(_chunked(same[1]))
         if self.on is not None:
             merged = pd.merge(
                 left_df,
