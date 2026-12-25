@@ -145,17 +145,17 @@ The package is `pandas/lazy/sql_frontend/`:
 | `kinds.py` | constants, columns and the kinds of values |
 | `zones.py` | times with a time zone |
 | `intervals.py` | intervals, and dates a number of months later |
-| `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
+| `sources.py`, `matching.py` | `FROM`: which tables a condition ties together, where conditions go |
 | `asof.py` | `ASOF JOIN` |
 | `subqueries.py` | subqueries as joins |
 | `select.py`, `aggregates.py`, `rollup.py` | the clauses of a `SELECT` |
 | `windows.py`, `frames.py` | window functions, and which rows they read |
 | `recursion.py` | `WITH RECURSIVE` |
 
-Rows have no order in SQL, so the inner joins of a query with a large table are not
-made in the order they are written: next comes the table that leaves the fewest rows,
-estimated from the rows of the tables and the distinct values of the keys. The coarser
-sets of a `ROLLUP` are made from the groups of the finer ones where the aggregates
+Rows have no order in SQL, so the inner joins are marked as free in order
+(`Join.any_order`), and the optimizer puts them in the order that costs least
+([OPTIMIZER.md](OPTIMIZER.md), "Join Order"). Tables that no equality ties together are
+joined last. The coarser sets of a `ROLLUP` are made from the groups of the finer ones where the aggregates
 allow it (sums, counts, means, smallest and largest values).
 
 A recursive query is a source of rows in the plan. When the plan runs, the source

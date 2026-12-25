@@ -6,11 +6,10 @@ found first, and only they are.
 
 from __future__ import annotations
 
+import re
 from typing import (
     TYPE_CHECKING,
 )
-
-import re
 
 import numpy as np
 from sqlglot import exp
@@ -32,17 +31,16 @@ from pandas.lazy.sql_frontend.functions import (
     TEXTS,
     TIMES,
     cast,
+    rounded,
     to_float,
     to_integer,
     to_nearest,
-    rounded,
 )
 from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Val,
 )
-
 from pandas.lazy.sql_frontend.windows import named
 
 if TYPE_CHECKING:

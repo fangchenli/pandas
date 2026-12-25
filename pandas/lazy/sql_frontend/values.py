@@ -11,14 +11,14 @@ is true, or the rows where it is false, and an unknown one is in neither.
 from __future__ import annotations
 
 import datetime
-from functools import partial
-import math
-import operator
 from decimal import (
     Decimal,
     InvalidOperation,
     localcontext,
 )
+from functools import partial
+import math
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -57,8 +57,8 @@ from pandas.lazy.sql_frontend.intervals import (
     make_interval,
 )
 from pandas.lazy.sql_frontend.kinds import (
-    Const,
     NULL,
+    Const,
     Span,
     Truth,
     Unit,

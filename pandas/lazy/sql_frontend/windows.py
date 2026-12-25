@@ -62,12 +62,12 @@ if TYPE_CHECKING:
         Frame,
         Part,
     )
+    from pandas.lazy.sql_frontend.kinds import (
+        Value,
+    )
     from pandas.lazy.sql_frontend.names import (
         Missing,
         Names,
-    )
-    from pandas.lazy.sql_frontend.kinds import (
-        Value,
     )
     from pandas.lazy.sql_frontend.values import (
         Values,

@@ -19,6 +19,7 @@ from pandas.lazy import (
     col,
     sql,
 )
+from pandas.lazy.optimize import Optimizer
 from pandas.lazy.plan import Join
 
 pytest.importorskip("pyarrow")
@@ -474,10 +475,10 @@ class TestPlans:
             WHERE month = 1
         """
         result = sql(query, sales=sales, stock=stock, days=days)
-        node, joins = result._plan, []
+        node, joins = Optimizer().optimize(result._plan), []
         while node.children():
             if isinstance(node, Join):
-                joins.append(node.left_on)
+                joins.append(node.on or node.left_on)
             node = node.children()[0]
         # (from the last to the first)
         assert joins == [("item",), ("day",)]

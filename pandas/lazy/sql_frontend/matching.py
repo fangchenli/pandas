@@ -6,7 +6,10 @@ it matches nothing, so the rows without a key are left out of one side first.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,10 +33,10 @@ from pandas.lazy.sql_frontend.errors import (
     UnsupportedSQLError,
     text_of,
 )
-from pandas.lazy.sql_frontend.names import Relation
 from pandas.lazy.sql_frontend.kinds import (
     Val,
 )
+from pandas.lazy.sql_frontend.names import Relation
 from pandas.lazy.sql_frontend.values import Values
 from pandas.lazy.sql_frontend.zones import in_one_type
 
@@ -186,6 +189,10 @@ class Matcher:
             frame = self.left.frame.join(
                 right, left_on=self.left_keys, right_on=self.right_keys
             )
+            join = frame._plan
+            assert isinstance(join, Join)
+            # (the rows have no order in SQL, so the optimizer orders the joins)
+            frame = LazyDataFrame(replace(join, any_order=True), frame._schema)
         else:
             frame = self.left.frame.join(right, how="cross")
         joined = Relation(frame, [*self.left.columns, *self.right.columns])

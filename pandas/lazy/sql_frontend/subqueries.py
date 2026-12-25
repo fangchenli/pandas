@@ -24,15 +24,15 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
-from pandas.lazy.sql_frontend.matching import (
-    Matcher,
-    split_condition,
-)
 from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Truth,
     Val,
+)
+from pandas.lazy.sql_frontend.matching import (
+    Matcher,
+    split_condition,
 )
 from pandas.lazy.sql_frontend.values import (
     Values,
@@ -42,14 +42,14 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Binder
+    from pandas.lazy.sql_frontend.kinds import (
+        Value,
+    )
     from pandas.lazy.sql_frontend.names import (
         Output,
         Relation,
     )
     from pandas.lazy.sql_frontend.select import SelectBuilder
-    from pandas.lazy.sql_frontend.kinds import (
-        Value,
-    )
 
 
 def make_subquery(

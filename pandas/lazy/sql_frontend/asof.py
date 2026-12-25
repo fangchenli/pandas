@@ -16,6 +16,9 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.kinds import (
+    Val,
+)
 from pandas.lazy.sql_frontend.matching import (
     SWAPPED,
     Condition,
@@ -24,9 +27,6 @@ from pandas.lazy.sql_frontend.matching import (
     split_condition,
 )
 from pandas.lazy.sql_frontend.names import Relation
-from pandas.lazy.sql_frontend.kinds import (
-    Val,
-)
 
 if TYPE_CHECKING:
     from typing import Literal
