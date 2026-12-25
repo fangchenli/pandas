@@ -34,17 +34,19 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.intervals import (
+    Interval,
+    make_interval,
+)
 from pandas.lazy.sql_frontend.values import (
     NULL,
     Const,
-    Interval,
     Truth,
     Val,
     _constant_for,
     _has_zone,
     any_missing,
     as_time,
-    make_interval,
     stored_as,
 )
 
@@ -804,20 +806,28 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
     return Val(result, missing)
 
 
+def _to_days(values: Values, node: exp.ToDays) -> Value:
+    only(node, "this")
+    return values.value(exp.Interval(this=node.this, unit=exp.var("day")))
+
+
 def _date_add(values: Values, node: exp.DateAdd | exp.DateSub) -> Value:
     only(node, "this", "expression", "unit")
     sign = -1 if isinstance(node, (exp.DateSub, exp.TimestampSub)) else 1
     amount = values.value(node.expression)
-    if isinstance(amount, Const) and isinstance(amount.value, int):
+    value = _time_arg(values, node.this)
+    if NULL in (value, amount):
+        return NULL
+    if values.kind(amount) == "int":
         unit = node.args.get("unit")
         name = unit.name if unit is not None else "day"
-        amount = Const(make_interval(str(amount.value), name, node))
-    if not isinstance(amount, Const) or not isinstance(amount.value, Interval):
-        raise unsupported(node, "an interval that is not constant")
-    value = _time_arg(values, node.this)
-    if value == NULL:
-        return NULL
-    return values.shifted(value, amount.value, sign, node)
+        if isinstance(amount, Const):
+            amount = Const(make_interval(str(amount.value), name, node))
+        else:
+            amount = values.interval_of(amount, name, node)
+    if values.kind(amount) != "duration":
+        raise unsupported(node, "an interval of another kind")
+    return values.shifted(value, amount, sign, node)
 
 
 def _strftime(values: Values, node: exp.TimeToStr) -> Value:
@@ -1048,6 +1058,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.DateSub: _date_add,
     exp.TimestampAdd: _date_add,
     exp.TimestampSub: _date_add,
+    exp.ToDays: _to_days,
     exp.DateDiff: _date_diff,
     exp.TimestampDiff: _date_diff,
     exp.DateTrunc: _truncate,

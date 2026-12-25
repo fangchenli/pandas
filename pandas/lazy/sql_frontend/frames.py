@@ -17,7 +17,7 @@ from pandas.lazy.sql_frontend.errors import (
     only,
     unsupported,
 )
-from pandas.lazy.sql_frontend.values import Interval
+from pandas.lazy.sql_frontend.intervals import Interval
 
 if TYPE_CHECKING:
     from pandas.lazy.sql_frontend.values import Values

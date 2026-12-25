@@ -7,6 +7,7 @@ same are equal (``SELECT t.a + 1 ... GROUP BY a + 1``).
 
 from __future__ import annotations
 
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -122,6 +123,10 @@ def _name_in(node: exp.Expr) -> str:
     return node.name
 
 
+def _interval_of(unit: str, args: list[exp.Expr]) -> exp.Interval:
+    return exp.Interval(this=args[0], unit=exp.var(unit))
+
+
 # Functions the parser does not know, or knows by another name
 _FUNCTIONS: dict[str, Any] = {
     "mean": lambda args: exp.Avg(this=args[0]),
@@ -136,6 +141,12 @@ _FUNCTIONS: dict[str, Any] = {
     "prefix": lambda args: exp.StartsWith(this=args[0], expression=args[1]),
     "octet_length": lambda args: exp.ByteLength(this=args[0]),
     "strlen": lambda args: exp.ByteLength(this=args[0]),
+    **{
+        f"to_{unit}s": partial(_interval_of, unit)
+        for unit in ("year", "quarter", "month", "week", "hour", "minute", "second")
+    },
+    "to_milliseconds": partial(_interval_of, "millisecond"),
+    "to_microseconds": partial(_interval_of, "microsecond"),
     "suffix": lambda args: exp.EndsWith(this=args[0], expression=args[1]),
 }
 
