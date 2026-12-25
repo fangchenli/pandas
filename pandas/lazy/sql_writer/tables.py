@@ -14,11 +14,13 @@ from sqlglot import (
 )
 
 from pandas import DataFrame
+from pandas.lazy.ir import FieldRef
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,
     LogicalPlan,
     ParquetSource,
+    Project,
 )
 from pandas.lazy.sql_frontend.tables import may_miss
 
@@ -35,8 +37,15 @@ def _plan_of(name: str, table: object) -> LogicalPlan | DataFrame:
 
     if isinstance(table, DataFrame):
         return table
-    if isinstance(table, LazyDataFrame) and isinstance(table._plan, Source):
-        return table._plan
+    if isinstance(table, LazyDataFrame):
+        plan = table._plan
+        # (``df.lazy()`` picks every column)
+        while isinstance(plan, Project) and all(
+            isinstance(e._ir, FieldRef) for e in plan.exprs
+        ):
+            plan = plan.input
+        if isinstance(plan, Source):
+            return plan
     raise TypeError(
         f"table {name!r} must be a DataFrame, or a lazy frame of one or of a file "
         f"without other steps, got {type(table).__name__}"
@@ -57,6 +66,10 @@ def _columns(
     if unknown:
         raise ValueError(f"{what} names unknown tables: {sorted(unknown)}")
     return {k: [v] if isinstance(v, str) else list(v) for k, v in given.items()}
+
+
+class UnnamedTable(ValueError):
+    """A source of the plan is none of the tables that were given."""
 
 
 class Tables:
@@ -99,7 +112,7 @@ class Tables:
             self.plans["self"] = node.df
             return "self", None
         columns = ", ".join(node.resolve_schema().names[:4])
-        raise ValueError(
+        raise UnnamedTable(
             f"the query reads a table that has no name (columns {columns}, ...). "
             "Name each one: to_query(orders=orders, customers=customers)"
         )

@@ -29,6 +29,7 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.capture.values import (
     dtype_of,
 )
@@ -69,6 +70,11 @@ class Accessor:
                     if name == "total_seconds":
                         return lambda: series._with(parts, series.name)
                     return series._with(parts, series.name)
+            if UNRUN.get() and name == "strftime" and dtype.is_datetime():
+                times = series._expr.dt
+                return lambda date_format: series._with(
+                    times.strftime(date_format), series.name
+                )
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
             if name == "to_period" and dtype.is_datetime():

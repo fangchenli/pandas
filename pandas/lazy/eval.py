@@ -1415,6 +1415,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "lead": _call_lag,
     "shift": _call_shift,
     "clip": _call_clip,
+    "round": lambda ev, node, args: args[0].round(node.kwargs["decimals"]),
     "diff": _call_diff,
     "pct_change": _call_pct_change,
     "cum_sum": lambda ev, node, args: _arrow_bool_as_int(args[0]).cumsum(),

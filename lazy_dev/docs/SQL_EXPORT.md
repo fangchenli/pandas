@@ -1,4 +1,4 @@
-# Lazy queries as SQL
+# Lazy queries and eager code as SQL
 
 `LazyDataFrame.to_query` writes a lazy query as one `SELECT`, for a database that
 holds the same tables. It is the way back from [`pandas.lazy.sql`](SQL.md).
@@ -21,6 +21,8 @@ print(query.to_query(orders=orders, customers=customers, dialect="postgres"))
 The frames are given by the name of their table in the database. `sqlglot` writes
 the text of each dialect. DuckDB and PostgreSQL are tested; other dialects are
 written by the same rules and not run.
+
+Eager pandas code can be written too, see [Eager code](#eager-code).
 
 ## What the text promises
 
@@ -74,6 +76,61 @@ the less common functions of texts and times. Regular expressions are written fo
 DuckDB and PostgreSQL only, without look-around, `\b` or back references.
 PostgreSQL has no `ffill`, `bfill`, or `//` and `%` of fractions here.
 
+## Eager code
+
+`pandas.lazy.capture.to_query` writes a function of eager pandas code. The function
+is called with stand-ins for its frames, as `capture` does, and they note a plan:
+
+```python
+from pandas.lazy.capture import to_query
+
+def above_average(orders):
+    large = orders[orders["price"] > orders["price"].mean()]
+    return large.groupby("city")["price"].sum()
+
+print(to_query(above_average, orders, not_null="data"))
+```
+
+A frame stands for the table that has the name of its parameter. A dict of frames
+names several tables. The options are those of the method, and all that is said
+above holds.
+
+**Nothing is run, and no value is looked at.** Frames without rows, but with the
+right columns and types, give the same text. What a look at the rows had decided
+would be wrong for other rows, so the code cannot depend on it:
+
+- The total of a column, `shape[0]`, `quantile` and `iloc[0]` of a column are
+  subqueries. Arithmetic with them, and comparing columns to them, adds to the text.
+- `if`, `len`, `int`, `float`, `round` and `print` of such a value raise
+  `SQLWriteError`, as does all that capture would leave to eager pandas. The error
+  names the line of the code. `except` in the code does not catch it.
+
+**The result** may be a frame, a Series or a single value (a column `value`), or
+several totals in a dict or in a frame of one row. Group keys and other labels with
+a meaning become the first columns. Row numbers are left out.
+
+**The order of rows** is what it is for a lazy query: `head`, `cumsum`, `shift` or
+`drop_duplicates(subset)` need a sort before them, or `row_order=`. Eager code often
+counts on the order of the file, and the error then asks for it.
+
+Differences from running the code, beside those above:
+
+- Text becomes a time by the rules of the database, and only if it is in ISO form.
+  A text that is no time or number is an error of the database.
+- `astype` of a missing value to an integer gives NULL, where pandas raises.
+- `iloc[0]` and `item()` of a column without rows give NULL, where pandas raises.
+
+`np.where` and `np.select` are written if all choices are of one kind. Their result
+can only go to the frame that it was made of. The function gets another `pd` and
+`np` for this, and so do the functions of the same module that it calls. Functions
+of other modules do not.
+
+Not written, beside what capture itself does not plan: steps whose columns depend on
+the rows (`pivot_table`, `unstack`, `get_dummies`), bins whose edges do (`cut` with a
+number, `qcut`, `resample`), `map` with a Series, and code that returns several
+frames. Four of the 32 typical scripts of `lazy_dev/capture` can be written, and all
+22 TPC-H queries.
+
 ## How it works
 
 The package is `pandas/lazy/sql_writer/`:
@@ -86,6 +143,7 @@ The package is `pandas/lazy/sql_writer/`:
 | `plans.py` | the steps of a plan |
 | `values.py` | expressions, aggregates and windows |
 | `pieces.py` | small parts of SQL |
+| `totals.py` | a value that a plan of its own gives, in an expression |
 
 Each step adds its clause to the `SELECT` so far. SQL applies the clauses in one
 order, so a step that comes too late for its clause closes the `SELECT` as a CTE
@@ -96,10 +154,16 @@ output does not hold it. A step with windows passes its row numbers on
 (`__place_1`), so that the windows of a later step see ties in the same order.
 Hidden columns that nothing reads are left out at the end.
 
+For eager code, `capture/writing.py` calls the function and hands over the plan.
+`capture/unrun.py` has the switch that keeps capture from running anything, and the
+stand-in for a total, whose expression holds the plan of the total.
+
 ## Checks
 
 - `pandas/tests/lazy/test_to_query.py`: texts, options, errors.
 - `pandas/tests/lazy/test_to_query_duckdb.py`: random plans, their row order, and
   the queries of the SQL tests written back as SQL, all against DuckDB.
   `LAZY_SQL_SEEDS=2500` runs more.
+- `test_capture_to_query.py` and `test_capture_to_query_duckdb.py`: the same for
+  eager code, with random programs. `CAPTURE_SEEDS=2500` runs more.
 - `lazy_dev/sql_export/`: TPC-H, TPC-DS, ClickBench, and PostgreSQL.

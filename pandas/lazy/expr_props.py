@@ -59,6 +59,7 @@ ROW_WISE_FUNCTIONS = frozenset(
         "negate",
         "abs",
         "clip",
+        "round",
         # comparison / logic
         "equal",
         "not_equal",

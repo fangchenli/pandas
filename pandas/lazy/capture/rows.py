@@ -78,6 +78,11 @@ from pandas.lazy.capture.top_rows import (
     Groups,
     Resorted,
 )
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    Unknown,
+    check_may_run,
+)
 from pandas.lazy.expr import (
     Expr,
     lit,
@@ -95,6 +100,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.optimize.shifted_sums import _shifted as shifted
 from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
@@ -678,7 +684,7 @@ class Rows:
             return self.labelled, index
         if self._numbered is None:
             name = index.columns[0]
-            if self._source is None:
+            if self._source is None or UNRUN.get():
                 self._numbered = self.labelled.with_row_index(name)
             else:
                 # Numbering the rows in the plan would keep filters above it.
@@ -717,6 +723,7 @@ class Rows:
 
     def collect(self, columns: dict[Hashable, Expr]) -> DataFrame:
         """The rows as a DataFrame of ``columns``, with eager's index."""
+        check_may_run("this step")
         labels = [] if self._index is not None else list(self.index.columns)
         if not labels:
             ready = self._put_together(columns)
@@ -764,6 +771,7 @@ class Rows:
 
     def labels(self) -> Index:
         """The index alone."""
+        check_may_run("the index")
         if self._index is None:
             if self.index.kind == "range":
                 return RangeIndex(self.count())
@@ -775,7 +783,7 @@ class Rows:
     @property
     def is_ready(self) -> bool:
         """Whether the labels are known, so that values can be put beside them."""
-        return self._index is not None
+        return self._index is not None and not UNRUN.get()
 
     def has_ready(self, expr: Expr) -> bool:
         """Whether ``expr`` is a column that takes no query."""
@@ -791,6 +799,8 @@ class Rows:
         For a caller that runs a step in eager pandas and is likely to go on
         with these rows. Asked one column at a time, the plan would run twice.
         """
+        if UNRUN.get():
+            return
         labels = self.index.columns
         plan = self.plain._plan
         in_use = self.in_use(plan) - {*labels}
@@ -843,6 +853,7 @@ class Rows:
         A value asked for before is not computed again, nor is one that follows
         from known ones (see ``_FromOthers``).
         """
+        check_may_run("this step")
         others = [_share_missing(expr) or self._shifted_sum(expr) for expr in exprs]
         parts = [
             [expr] if other is None else other.parts
@@ -905,7 +916,25 @@ class Rows:
 
         return _FromOthers([base.sum(), base.count()], combine)
 
+    def unknown(self, reduced: Expr) -> Unknown:
+        """The value of an aggregate over the rows, for code that is not run."""
+        ldf = self.reading([reduced])
+        if isinstance(reduced._ir, FieldRef):  # rows of which there is one
+            ldf = ldf.select(reduced.alias("value"))
+        else:
+            ldf = ldf.agg(reduced.alias("value"))
+        dtype = ldf.schema["value"]
+        return Unknown(Constant(Total(ldf._plan), dtype), dtype)
+
+    def unknown_count(self) -> Unknown:
+        one = f"{INDEX_PREFIX}one"
+        ldf = self.plain.with_columns(lit(1).alias(one))
+        ldf = ldf.agg(col(one).count().alias("value"))
+        dtype = ldf.schema["value"]
+        return Unknown(Constant(Total(ldf._plan), dtype), dtype)
+
     def count(self) -> int:
+        check_may_run("the number of rows")
         if self._count is None:
             for ldf in (self.plain, self._labelled):
                 slot = None if callable(ldf) else slot_of(ldf._plan)

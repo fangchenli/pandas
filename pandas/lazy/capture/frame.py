@@ -8,6 +8,7 @@ import functools
 import operator
 from typing import (
     TYPE_CHECKING,
+    cast,
 )
 
 import numpy as np
@@ -77,7 +78,12 @@ from pandas.lazy.capture.series import (
     Strict,
 )
 from pandas.lazy.capture.totals import total_of
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    ByPosition,
+)
 from pandas.lazy.capture.values import (
+    may_miss,
     DESCRIBED,
     QUANTILES,
     MissingColumn,
@@ -313,6 +319,8 @@ class CaptureFrame(Proxy):
 
     @property
     def shape(self) -> tuple[int, int]:
+        if UNRUN.get():
+            return cast("int", self._plan()[0].unknown_count()), len(self.columns)
         return len(self), len(self.columns)
 
     @property
@@ -444,6 +452,8 @@ class CaptureFrame(Proxy):
                 rows, columns = self._plan()
                 if not is_label(key):
                     raise Unsupported("a key that is not a column name")
+                if isinstance(value, ByPosition):
+                    value = value.beside(rows)
                 if isinstance(value, CaptureSeries) and value._rows is rows:
                     expr = value._plan()[1]
                 elif is_scalar(value):
@@ -466,7 +476,7 @@ class CaptureFrame(Proxy):
             return
         self._columns = {**columns, key: expr}
         self._eager = None
-        if key in columns and rows.n_added > _MAX_ADDED:
+        if key in columns and rows.n_added > _MAX_ADDED and not UNRUN.get():
             # a loop that writes one column again and again
             self._become(self.to_pandas())
 
@@ -688,6 +698,8 @@ class CaptureFrame(Proxy):
 
     @captured
     def round(self, decimals: Any = 0) -> Any:
+        if UNRUN.get():
+            return self._each("round", decimals)
         return self._row_by_row("round", decimals)
 
     @captured
@@ -852,6 +864,8 @@ class CaptureFrame(Proxy):
             with contextlib.suppress(Unsupported):
                 self._plan()  # for the totals to become a column of these rows
             only = {"numeric_only": True} if numeric_only else {}
+            if UNRUN.get() and name == "sum":
+                return self._sums_of_rows(numeric_only)
             return self._row_by_row(name, axis=1, **only)
         rows, columns = self._plan()
         if numeric_only:
@@ -878,6 +892,22 @@ class CaptureFrame(Proxy):
         return CaptureSeries(
             self._session, None, eager=Series(values, index=index, dtype=stored)
         )
+
+    def _sums_of_rows(self, numeric_only: bool) -> CaptureSeries:
+        """``sum(axis=1)`` as a plan: a missing value counts as 0."""
+        rows, columns = self._plan()
+        if numeric_only:
+            columns = numbers_only(rows, columns)
+        if not columns or not all(
+            holds_numbers(dtype_of(rows, expr)) for expr in columns.values()
+        ):
+            raise Unsupported("columns that are not numbers")
+        parts = [
+            expr.fill_null(0) if may_miss(dtype_of(rows, expr)) else expr
+            for expr in columns.values()
+        ]
+        total = functools.reduce(operator.add, parts)
+        return CaptureSeries(self._session, None, rows)._with(total, None)
 
     @captured
     def agg(self, func: Any) -> Any:

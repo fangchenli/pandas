@@ -5,7 +5,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import operator
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    cast,
+)
 
 import numpy as np
 
@@ -72,7 +75,13 @@ from pandas.lazy.capture.rows import (
     with_new_numbers,
 )
 from pandas.lazy.capture.totals import total_of
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    ListOfUnknowns,
+    Unknown,
+)
 from pandas.lazy.capture.values import (
+    is_whole,
     MAX_LISTED,
     MAX_MAPPED,
     can_store,
@@ -283,10 +292,12 @@ class CaptureSeries(Proxy):
 
     @property
     def shape(self) -> tuple[int]:
-        return (len(self),)
+        return (self.size,)
 
     @property
     def size(self) -> int:
+        if UNRUN.get():
+            return cast("int", self._plan()[0].unknown_count())
         return len(self)
 
     @property
@@ -411,7 +422,18 @@ class CaptureSeries(Proxy):
 
     @captured
     def round(self, decimals: int = 0) -> Any:
+        if UNRUN.get():
+            return self._rounded(decimals)
         return self._row_by_row("round", decimals)
+
+    def _rounded(self, decimals: object) -> CaptureSeries:
+        """``round`` as a plan."""
+        dtype = self._dtype()
+        if type(decimals) is not int or decimals < 0 or not holds_numbers(dtype):
+            raise Unsupported("a number of decimals below 0, or for each row")
+        if is_whole(dtype):
+            return self
+        return self._with(self._plan()[1].round(decimals), self.name)
 
     @captured
     def abs(self) -> Any:
@@ -430,12 +452,30 @@ class CaptureSeries(Proxy):
     isnull = isna
     notnull = notna
 
+    def unique(self) -> Any:
+        if UNRUN.get():
+            return ListOfUnknowns(self)
+        return self.__getattr__("unique")()
+
+    def tolist(self) -> Any:
+        if UNRUN.get():
+            return ListOfUnknowns(self)
+        return self.__getattr__("tolist")()
+
+    to_list = tolist
+
     @captured
     def isin(self, values: Any) -> Any:
+        if isinstance(values, ListOfUnknowns):
+            values = values.series
         if isinstance(values, (CaptureSeries, Series, Index, np.ndarray)):
             return self._is_among(values)
-        items = list(values) if isinstance(values, (list, tuple, set)) else None
-        if items is None or not all(fits(self._dtype(), item) for item in items):
+        items = list(values) if isinstance(values, (list, tuple, set, range)) else None
+        if (
+            items is None
+            or any(isinstance(item, Unknown) for item in items)
+            or not all(fits(self._dtype(), item) for item in items)
+        ):
             raise Unsupported("values that are not a list of the column's type")
         return self._with(self._plan()[1].isin(items), self.name)
 
@@ -455,7 +495,9 @@ class CaptureSeries(Proxy):
         if dtypes[0].to_pandas_dtype() != dtypes[1].to_pandas_dtype():
             raise Unsupported("values of another type")
         masked = isinstance(dtypes[0].to_pandas_dtype(), BaseMaskedDtype)
-        if not masked and all(may_miss(dtype) for dtype in dtypes):
+        # (SQL's text pairs missing keys, so there it takes no look)
+        missing_match = UNRUN.get() and not masked
+        if not missing_match and not masked and all(may_miss(dtype) for dtype in dtypes):
             # They match each other in eager, except in masked columns, and in
             # no join. Whether there are any takes a query.
             self._session._record("run", "Series.isin", "missing values among them?")
@@ -463,7 +505,7 @@ class CaptureSeries(Proxy):
                 raise Unsupported("missing values among the values")
         name = value._ir.name if isinstance(value._ir, FieldRef) else "value"
         plan = source.reading([value]).select(as_output(value, name))
-        if may_miss(dtypes[1]):
+        if may_miss(dtypes[1]) and not missing_match:
             # a left join, unlike a semi join, pairs missing keys
             plan = plan.filter(col(name).is_not_null())
         test = rows.member(expr, plan)
@@ -523,10 +565,10 @@ class CaptureSeries(Proxy):
                     raise Unsupported("a missing value of another type")
                 then = missing_value(stored)
             elif can_store(dtype, new):
-                then = lit(new)
+                then = literal(new)
             else:
                 raise Unsupported("a replacement of another type")
-            test = expr.is_null() if missing else expr == lit(old)
+            test = expr.is_null() if missing else expr == literal(old)
             chosen = (when if chosen is None else chosen.when)(test).then(then)
         if chosen is None:
             return self
@@ -573,16 +615,27 @@ class CaptureSeries(Proxy):
             return self._with(expr.fill_null(other), self.name)
         if not can_store(self._dtype(), value):
             raise Unsupported("a value of another type")
-        return self._with(expr.fill_null(value), self.name)
+        return self._with(expr.fill_null(literal(value)), self.name)
 
     @captured
     def clip(self, lower: Any = None, upper: Any = None) -> Any:
         for bound in (lower, upper):
             if bound is not None:
                 check_number(self._dtype(), bound)
+        if isinstance(lower, Unknown) or isinstance(upper, Unknown):
+            return self._clipped(lower, upper)
         if lower is not None and upper is not None and lower > upper:
             lower, upper = upper, lower  # as eager does
         return self._with(self._plan()[1].clip(lower, upper), self.name)
+
+    def _clipped(self, lower: Any, upper: Any) -> Any:
+        """``clip``, where only the database knows a bound."""
+        if lower is not None and upper is not None:
+            raise Unsupported("two bounds, of which either may be the lower one")
+        value = self._plan()[1]
+        bound = literal(upper if lower is None else lower)
+        beyond = value > bound if lower is None else value < bound
+        return self._with(when(beyond).then(bound).otherwise(value), self.name)
 
     @captured
     def where(self, cond: Any, other: Any = None) -> Any:
@@ -615,7 +668,7 @@ class CaptureSeries(Proxy):
                 raise Unsupported("a type without missing values")
             value = missing_value(stored)
         elif can_store(dtype, other):
-            value = lit(other)
+            value = literal(other)
         else:
             raise Unsupported("a replacement of another type")
         first, second = (expr, value) if keep else (value, expr)
@@ -707,6 +760,8 @@ class CaptureSeries(Proxy):
             if dtype in (int, float) or isinstance(dtype, (str, np.dtype))
             else None
         )
+        if UNRUN.get():
+            return self._cast_unrun(want, have, dtype)
         if want is not None and have.is_string():
             out = self._parsed("Series.astype", lambda s: parse.numbers(s, want))
             if out is not None:
@@ -719,6 +774,23 @@ class CaptureSeries(Proxy):
         if want.kind == "i" and (old.kind == "f" or old.itemsize > want.itemsize):
             # which can fail, and then has to at this line
             return self._row_by_row("astype", want)
+        return self._with(self._plan()[1].cast(want), self.name)
+
+    def _cast_unrun(self, want: Any, have: LazyDtype, dtype: Any) -> CaptureSeries:
+        """``astype`` as a plan. A value that cannot be cast is an error of the
+        database, or NULL."""
+        old = have.to_pandas_dtype()
+        if not isinstance(dtype, type) and dtype == old:
+            return self
+        numbers = isinstance(old, np.dtype) and old.kind in "biuf"
+        if dtype is str or (isinstance(dtype, str) and dtype == "str"):
+            if have.is_string():
+                return self
+            if not numbers or old.kind not in "iu":
+                raise Unsupported(f"text of values of type {old}")
+            return self._with(self._plan()[1].cast("str"), self.name)
+        if want is None or want.kind not in "if" or not (numbers or have.is_string()):
+            raise Unsupported(f"astype({dtype!r}) from {old}")
         return self._with(self._plan()[1].cast(want), self.name)
 
     def rename(self, index: Any = None, **kwargs: Any) -> Any:
@@ -762,6 +834,16 @@ class CaptureSeries(Proxy):
             return self._quantiles([quantile_of(one, interpolation) for one in q])
         return self._value(quantile_of(q, interpolation))
 
+    @captured
+    def item(self) -> Any:
+        """The value of the one row; a database raises if there are more."""
+        rows, expr = self._plan()
+        if not UNRUN.get():
+            raise Unsupported("a value that is needed at once")
+        one = self._as_frame()._derived(lambda ldf: ldf)
+        rows, columns = one._plan()
+        return rows.unknown(columns["value"])
+
     def _quantiles(self, places: list[float]) -> CaptureSeries:
         rows, expr = self._plan()
         if self._dtype().to_pandas_dtype() not in (np.float64, np.int64):
@@ -775,6 +857,8 @@ class CaptureSeries(Proxy):
     def _value(self, func: builtins.str | float) -> Now:
         rows, expr = self._plan()
         reduced = reduce_by(rows, expr, func)
+        if UNRUN.get():
+            return Now(lambda: rows.unknown(reduced))
         name = "quantile" if isinstance(func, float) else func
         self._session._record("run", f"Series.{name}", "result needed")
         return Now(lambda: total_of(rows, reduced))

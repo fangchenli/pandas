@@ -24,6 +24,10 @@ from pandas.lazy.capture.rows import (
     REFUSALS,
     Unsupported,
 )
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+)
 from pandas.lazy.capture.values import (
     dtype_of,
     first_and_length,
@@ -137,6 +141,8 @@ class Indexer:
     def _read(self, key: Any) -> Any:
         """Rows that are few, or picked from a frame that is ready."""
         owner = self._owner
+        if UNRUN.get() and self._name in ("iloc", "iat") and type(key) is int:
+            return _one_unrun(owner, key)
         what = f"{owner._kind}.{self._name.strip('[]')}[]"
         owner._settle()
         if owner._eager is None and self._axis is None and not owner._picked:
@@ -223,6 +229,16 @@ def _rows_of(owner: Any, key: CaptureSeries) -> Any:
     out, named = picked(columns)
     columns = {name: named[name] for name in columns}
     return kinds.frame(owner._session, out, columns)
+
+
+def _one_unrun(owner: Any, place: int) -> Any:
+    """``series.iloc[0]`` in code that is not run."""
+    if not isinstance(owner, kinds.series):
+        raise NeedsRows("one row of a frame, by position, is not written as SQL")
+    frame = owner.to_frame("value")
+    one = frame._slice(place, 1) if place >= 0 else frame.tail(-place).head(1)
+    rows, columns = one._plan()
+    return rows.unknown(columns["value"])
 
 
 kinds.indexer = Indexer

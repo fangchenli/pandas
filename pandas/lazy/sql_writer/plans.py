@@ -16,6 +16,9 @@ from typing import (
 
 from sqlglot import exp
 
+from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import child_nodes
+from pandas.lazy.ir import Literal
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
     Aggregate,
@@ -57,13 +60,18 @@ from pandas.lazy.sql_writer.pieces import (
     strip,
     window,
 )
+from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.sql_writer.values import (
     Values,
     without_missing,
 )
 
+from pandas.lazy.types import Schema
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pandas.lazy.ir import IRNode
 
     from pandas.lazy.sql_writer.pieces import Order
     from pandas.lazy.sql_writer.tables import (
@@ -98,7 +106,9 @@ class PlanWriter:
 
     def write(self, plan: LogicalPlan) -> exp.Expr:
         self._count(plan)
-        query = self._select(self._visit(plan), last=True)
+        return self._with_ctes(self._select(self._visit(plan), last=True))
+
+    def _with_ctes(self, query: exp.Select) -> exp.Expr:
         self._drop_unread(query)
         if self._ctes:
             ctes = [
@@ -107,6 +117,31 @@ class PlanWriter:
             ]
             query.set("with_", exp.With(expressions=ctes))
         return query
+
+    def write_row(self, values: dict[str, IRNode]) -> exp.Expr:
+        """A query of one row, for expressions of ``Total``s."""
+        if len(values) == 1:
+            ((name, ir),) = values.items()
+            if isinstance(ir, Literal) and isinstance(ir.value, Total):
+                self._count(ir.value.plan)
+                block = self._visit(ir.value.plan)
+                (column,) = block.columns.values()
+                block.columns = {name: column}
+                return self._with_ctes(self._select(block, last=True))
+        for ir in values.values():
+            self._count_in(ir)
+        read = Values(self, Block({}, exp.Null()), Schema({}))
+        shown = [
+            exp.Alias(this=read.column(ir).sql, alias=self._name(name))
+            for name, ir in values.items()
+        ]
+        return self._with_ctes(exp.Select(expressions=shown))
+
+    def subquery(self, total: Total) -> Column:
+        block = self._visit(total.plan)
+        (column,) = block.columns.values()
+        query = self._select(block, last=True)
+        return Column(exp.Subquery(this=query), column.missing)
 
     def _drop_unread(self, query: exp.Expr) -> None:
         """Leave out the hidden columns that nothing reads."""
@@ -127,6 +162,17 @@ class PlanWriter:
         if self._uses[id(node)] == 1:
             for child in node.children():
                 self._count(child)
+            for value in vars(node).values():
+                for item in value if isinstance(value, (list, tuple)) else (value,):
+                    if isinstance(item, Expr):
+                        self._count_in(item._ir)
+
+    def _count_in(self, ir: IRNode) -> None:
+        """The plans of the totals that an expression has."""
+        if isinstance(ir, Literal) and isinstance(ir.value, Total):
+            self._count(ir.value.plan)
+        for child in child_nodes(ir) or ():
+            self._count_in(child)
 
     # --- names and CTEs ---
 
@@ -293,8 +339,8 @@ class PlanWriter:
         windows = any(map(has_window, irs.values()))
         reads = Counter(name for ir in irs.values() for name in fields(ir))
         if (
-            not block.is_open
-            or (windows and block.windows)
+            block.distinct
+            or (windows and (block.windows or not block.is_open))
             or any(n > 1 and block.columns[c].size > _LONG for c, n in reads.items())
         ):
             block = self._close(block)
@@ -335,6 +381,11 @@ class PlanWriter:
     def _aggregate(self, node: Aggregate) -> Block:
         block = self._visit(node.input)
         if not block.is_rows:
+            block = self._close(block)
+        elif any(
+            c.sql.find(exp.WithinGroup) is not None for c in block.columns.values()
+        ):
+            # a median of a column that has another in it: sqlglot confuses the two
             block = self._close(block)
         values = Values(self, block, node.input.resolve_schema())
         columns, group = {}, []
@@ -420,9 +471,13 @@ class PlanWriter:
         if node.subset and set(node.subset) != set(block.columns):
             self._needs_order(block, "distinct() by some of the columns")
             return self._first_rows(block, list(node.subset), 1)
+        shown = [c.sql for c in block.columns.values() if not c.error]
+        if any(sql not in shown for sql, _ in block.order):
+            # SQL cannot order distinct rows by what they do not show
+            return self._first_rows(block, list(block.columns), 1)
         if not block.is_rows:
             block = self._close(block)
-        block.distinct, block.order, block.places = True, [], {}
+        block.distinct, block.places = True, {}
         return block
 
     def _group_head(self, node: GroupByHead) -> Block:

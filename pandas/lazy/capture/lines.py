@@ -26,13 +26,16 @@ _TESTS = str(Path(_PANDAS) / "tests")
 _SHOWN = 72  # characters of a line in the report
 
 
+def in_pandas(file: str) -> bool:
+    return file.startswith(_PANDAS) and not file.startswith(_TESTS)
+
+
 def calling_line() -> Line:
     """The file and line of the code that called pandas."""
     frame = sys._getframe(1)
     while frame.f_back is not None:
         name = frame.f_code.co_filename
-        inside = name.startswith(_PANDAS) and not name.startswith(_TESTS)
-        if not inside and name != contextlib.__file__:
+        if not in_pandas(name) and name != contextlib.__file__:
             break
         frame = frame.f_back
     return frame.f_code.co_filename, frame.f_lineno

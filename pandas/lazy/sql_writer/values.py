@@ -38,6 +38,7 @@ from pandas.lazy.sql_writer.pieces import (
     strip,
     window,
 )
+from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
@@ -125,6 +126,7 @@ class Values:
     """Expressions over the columns of a block."""
 
     def __init__(self, writer: PlanWriter, block: Block, schema: Schema) -> None:
+        self.writer = writer
         self.dialect = writer.dialect
         self.block = block
         self.schema = schema
@@ -164,6 +166,8 @@ class Values:
         ir = strip(ir)
         if isinstance(ir, FieldRef):
             return self.block.columns[ir.name]
+        if isinstance(ir, Literal) and isinstance(ir.value, Total):
+            return self.writer.subquery(ir.value)
         if isinstance(ir, Literal):
             sql = constant(ir.value)
             return Column(sql, isinstance(sql, exp.Null))
@@ -270,7 +274,11 @@ class Values:
     def _divisor(self, ir: Call, b: Column) -> Column:
         """NULL for zero. Databases raise, or give NULL or infinity (as pandas)."""
         divisor = strip(ir.args[1])
-        if isinstance(divisor, Literal) and divisor.value != 0:
+        if (
+            isinstance(divisor, Literal)
+            and not isinstance(divisor.value, Total)
+            and divisor.value != 0
+        ):
             return b
         return Column(exp.Nullif(this=b.sql, expression=number(0)), True)
 
@@ -384,6 +392,30 @@ class Values:
                 # (``ignore_nulls``: what a NULL gives is said below)
                 out = kind(this=out, expressions=[bound], ignore_nulls=True)
         return Column(only_if(is_given(c.sql), out) if c.missing else out, c.missing)
+
+    def _round(self, ir: Call) -> Column:
+        """Halves go to the even digit, and what is a half is decided as NumPy does:
+        by the value times 10, 100, ..."""
+        (c,), (kind,) = self._numbers(ir)
+        decimals = ir.kwargs["decimals"]
+        if kind in "iu" and decimals >= 0:
+            return c
+        if kind != "f" or decimals < 0:
+            raise SQLWriteError(f"round({decimals}) of values of kind {kind}")
+        name = {"duckdb": "ROUND_EVEN", "postgres": "ROUND"}.get(self.dialect)
+        if name is None:
+            raise SQLWriteError(f"round() in the dialect {self.dialect}")
+        shift = number(f"{10**decimals}.0")
+        value = cast(c.sql, "DOUBLE")
+        args = [both(exp.Mul, value, shift) if decimals else value]
+        if self.dialect == "duckdb":
+            args.append(number(0))
+        out: exp.Expr = exp.Anonymous(this=name, expressions=args)
+        if decimals:
+            out = both(exp.Div, out, cast(shift.copy(), "DOUBLE"))
+            out.set("typed", False)
+            out.set("safe", False)
+        return Column(out, c.missing)
 
     def _case_when(self, ir: Call) -> Column:
         ifs, missing = [], False
@@ -536,8 +568,12 @@ class Values:
         if after == "f" and before in ("i", "u", "f", "b", "text"):
             sql = cast(c.sql, "INT") if before == "b" else c.sql
             return Column(cast(sql, "REAL" if width == 4 else "DOUBLE"), c.missing)
+        if after == "M" and before == "text":
+            return Column(cast(c.sql, "TIMESTAMP"), c.missing)
         if after == "i" and before in ("i", "u", "b", "text"):
-            return Column(cast(c.sql, _INTEGERS[width]), c.missing)
+            # (PostgreSQL has a cast from a boolean to INT only)
+            sql = cast(c.sql, "INT") if before == "b" and width != 4 else c.sql
+            return Column(cast(sql, _INTEGERS[width]), c.missing)
         if after == "i" and before == "f":
             # pandas cuts the fraction off, where SQL rounds
             return Column(cast(exp.Trunc(this=c.sql), _INTEGERS[width]), c.missing)
@@ -810,6 +846,7 @@ _RULES: dict[str, Callable[[Values, Call], Column]] = {
     "is_in": Values._isin,
     "between": Values._between,
     "clip": Values._clip,
+    "round": Values._round,
     "case_when": Values._case_when,
     "str_startswith": Values._affix,
     "str_endswith": Values._affix,

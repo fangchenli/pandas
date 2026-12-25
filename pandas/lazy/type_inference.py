@@ -1367,6 +1367,7 @@ _CALL_DTYPE_RULES = {
     **_by_function(_dtype_split, "str_split", "str_rsplit"),
     "dt_strftime": _dtype_strftime,
     "clip": _dtype_clip,
+    "round": lambda node, schema: infer_expr_dtype(node.args[0], schema),
     "diff": _dtype_diff,
     "pct_change": _dtype_pct_change,
     "case_when": _dtype_case_when,
