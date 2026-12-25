@@ -85,6 +85,7 @@ from pandas.lazy.physical.scans import (
     PhysicalParquetScan,
     PhysicalScan,
 )
+from pandas.lazy.physical.shared_reads import share_reads
 from pandas.lazy.physical.sort_limit import (
     PhysicalDistinct,
     PhysicalGroupByHead,
@@ -116,7 +117,10 @@ from pandas.lazy.plan import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     import pandas as pd
     from pandas import DataFrame
@@ -171,6 +175,7 @@ class PhysicalPlanner:
         self.keys_as_columns = keys_as_columns
         # what the query will run under (see ``collect``)
         self.memory_budget = memory_budget
+        self._parquet_scans: list[PhysicalParquetScan] = []
         # the caller reads the row index, which joins take from their left
         self.preserve_index = preserve_index
 
@@ -227,9 +232,11 @@ class PhysicalPlanner:
         # execute-once PhysicalCachedSubplan.
         self._shared_ids = self._find_shared_subplans(logical_plan)
         self._shared_wrappers: dict[int, PhysicalCachedSubplan] = {}
+        self._parquet_scans = []
         self._index_seen = self.preserve_index or _sets_index(logical_plan)
 
         physical_plan = self._plan_recursive(logical_plan)
+        share_reads(self._parquet_scans)
 
         if enable_fusion:
             physical_plan = self._apply_fusion(physical_plan)
@@ -626,7 +633,7 @@ class PhysicalPlanner:
 
     def _plan_parquet_scan(self, node: ParquetSource) -> PhysicalParquetScan:
         """Plan a ParquetSource."""
-        return PhysicalParquetScan(
+        scan = PhysicalParquetScan(
             path=node.path,
             schema=node.resolve_schema(),
             columns=node.columns,
@@ -635,6 +642,8 @@ class PhysicalPlanner:
             dtype_backend=node.dtype_backend,
             pieces=node.pieces,
         )
+        self._parquet_scans.append(scan)
+        return scan
 
     def _plan_csv_scan(self, node: CSVSource) -> PhysicalPlan:
         """Plan a CSVSource.
@@ -1157,9 +1166,10 @@ def _execute_in(
     # Convert ArrayDict back to DataFrame with proper index
     # Reconstruct index if preserve_index=True OR user explicitly called set_index()
     should_reconstruct_index = preserve_index or context.user_set_index
-    # Pipeline breakers materialize every output column from a fresh
+    # Pipeline breakers materialize their output columns with a fresh
     # take/aggregate, so the result can be assembled without the
-    # block-consolidation copy (no column aliases user data).
+    # block-consolidation copy. (Rows that all stay in place are handed
+    # through; these columns are found by their memory.)
     materialized_output = isinstance(
         plan,
         (
@@ -1181,6 +1191,7 @@ def _execute_in(
         schema=result_schema(plan, types),
         materialized_output=materialized_output,
         own_memory=_reads_files_once(plan),
+        sources=_source_frames(plan) if materialized_output else (),
     )
 
 
@@ -1192,10 +1203,22 @@ def result_schema(plan: PhysicalPlan, types: dict[str, LazyDtype]) -> Schema:
     return dataclasses.replace(schema, fields={**schema.fields, **types})
 
 
+def _source_frames(plan: PhysicalPlan) -> Iterator[DataFrame]:
+    """The frames in memory that ``plan`` reads."""
+    if isinstance(plan, PhysicalScan):
+        yield plan.df
+    elif isinstance(plan, PhysicalCachedSubplan):
+        yield from _source_frames(plan.inner)
+    for child in plan.children():
+        yield from _source_frames(child)
+
+
 def _reads_files_once(plan: PhysicalPlan) -> bool:
     """Whether every column under ``plan`` is this query's own: read from a
     file, by one reader."""
     if isinstance(plan, (PhysicalScan, PhysicalCachedSubplan)):
+        return False
+    if isinstance(plan, PhysicalParquetScan) and plan.shared is not None:
         return False
     return all(_reads_files_once(child) for child in plan.children())
 

@@ -95,7 +95,10 @@ from pandas.lazy.physical.base import (
     get_ordered_columns,
 )
 from pandas.lazy.physical.join.composite import SelectedArrays
-from pandas.lazy.physical.late import with_late
+from pandas.lazy.physical.late import (
+    raw_items,
+    with_late,
+)
 from pandas.lazy.physical.parquet_filter import (
     FilterFirst,
     coded_columns,
@@ -122,6 +125,7 @@ if TYPE_CHECKING:
     from pandas.lazy.ir import IRNode
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.physical.range_parts import KeySample
+    from pandas.lazy.physical.shared_reads import SharedRead
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -685,6 +689,8 @@ class PhysicalParquetScan(PhysicalPlan):
     coded: dict[str, pa.DataType] = field(
         default_factory=dict, compare=False, repr=False
     )
+    # The read that other scans of the query use too (set by the planner)
+    shared: SharedRead | None = field(default=None, compare=False, repr=False)
 
     @property
     def supports_streaming(self) -> bool:
@@ -1047,7 +1053,7 @@ class PhysicalParquetScan(PhysicalPlan):
             and self.stream_rows is None
             and self.reads_whole()
         ):
-            yield _index_if_read(self._read_whole(context), context)
+            yield self._read_or_share(context)
             return
 
         # Handles a single file, a list of files or a directory
@@ -1130,7 +1136,7 @@ class PhysicalParquetScan(PhysicalPlan):
         if context.source_index_read and self.predicate is not None:
             batches = list(self._numbered_batches(context))
         elif not context.stop_early and self.reads_whole():
-            return _index_if_read(self._read_whole(context), context)
+            return self._read_or_share(context)
         else:
             batches = list(self.execute_batches(context))
 
@@ -1517,6 +1523,19 @@ class PhysicalParquetScan(PhysicalPlan):
             if size > budget:
                 return False
         return True
+
+    def _read_or_share(self, context: ExecutionContext) -> ArrayDict:
+        """The scan read in one piece, by this scan or another one of the query."""
+        if (
+            self.shared is None
+            or context.source_index_read
+            or not self.shared.fits(context)
+        ):
+            return _index_if_read(self._read_whole(context), context)
+        arrays = self.shared.arrays(context)
+        context.index_is_multi = False
+        context.index_names = [None]
+        return with_late({n: a for n, a in raw_items(arrays) if n in self.schema.names})
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
         dataset = self.dataset()

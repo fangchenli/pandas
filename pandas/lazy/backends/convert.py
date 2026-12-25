@@ -37,6 +37,7 @@ from pandas._libs.missing import NA
 from pandas._libs.tslibs import NaT
 from pandas.errors import PerformanceWarning
 
+from pandas.core.dtypes.generic import ABCSeries
 from pandas.core.dtypes.missing import isna
 
 from pandas.lazy.backends.types import (
@@ -49,6 +50,7 @@ from pandas.lazy.threads import thread_count
 if TYPE_CHECKING:
     from collections.abc import (
         Hashable,
+        Iterable,
         Iterator,
         Mapping,
     )
@@ -343,6 +345,63 @@ def _alone_in_memory(columns: Mapping[str, object]) -> set[str]:
         if high > end:
             end, last = high, name
     return fit
+
+
+def _memory_of(values: object) -> list[tuple[int, int]] | None:
+    """The memory that writing to ``values`` changes, as (first, end) addresses; None
+    if it is not known or read-only. (Writing to an Arrow array makes a new one.)"""
+    from pandas.core.arrays import BaseMaskedArray
+    from pandas.core.arrays._mixins import NDArrayBackedExtensionArray
+    from pandas.core.arrays.arrow import ArrowExtensionArray
+
+    if isinstance(values, ABCSeries):
+        values = values.array
+    if isinstance(values, ArrowExtensionArray):
+        return []
+    if isinstance(values, NDArrayBackedExtensionArray):
+        parts = [values._ndarray]
+    elif isinstance(values, BaseMaskedArray):
+        parts = [values._data, values._mask]
+    elif isinstance(values, np.ndarray):
+        parts = [values]
+    else:
+        return None
+    if not all(part.flags.writeable for part in parts):
+        return None
+    return [np.lib.array_utils.byte_bounds(part) for part in parts if part.size]
+
+
+def _in_memory_of_others(
+    columns: Mapping[str, object], sources: Iterable[pd.DataFrame]
+) -> set[str]:
+    """The columns to copy so that each can be written to without a change to another
+    one, or to ``sources``."""
+    copied = set()
+    found: list[tuple[int, int, str | None]] = [
+        (low, high, None)
+        for df in sources
+        for block in df._mgr.blocks
+        for low, high in _memory_of(block.values) or ()
+    ]
+    for name, values in columns.items():
+        memory = _memory_of(values)
+        if memory is None:
+            copied.add(name)
+        else:
+            found.extend((low, high, name) for low, high in memory)
+    found.sort(key=lambda part: part[:2])
+    end = -1
+    last: str | None = None
+    for low, high, owner in found:
+        if low < end:
+            if owner is None:
+                if last is not None:
+                    copied.add(last)
+            elif owner != last:
+                copied.add(owner)
+        if high > end:
+            end, last = high, owner
+    return copied
 
 
 def _numpy_joined(parts: list[np.ndarray]) -> np.ndarray:
@@ -1659,6 +1718,7 @@ def arrays_to_dataframe(
     schema: Schema | None = None,
     materialized_output: bool = False,
     own_memory: bool = False,
+    sources: Iterable[pd.DataFrame] = (),
 ) -> pd.DataFrame:
     """
     Convert ArrayDict back to pandas DataFrame with proper index.
@@ -1705,6 +1765,10 @@ def arrays_to_dataframe(
     own_memory : bool, default False
         If True, no column aliases user data, but two of them may share memory, as
         may a column and one of the query that is left out: only these are copied.
+    sources : iterable of DataFrame, default ()
+        The frames the query reads. With ``materialized_output``, the columns that an
+        operator handed through (a left join that keeps all rows as they are) are
+        found by their memory and copied.
 
     Returns
     -------
@@ -1803,6 +1867,9 @@ def arrays_to_dataframe(
         for name, values in pandas_data.items():
             if name not in alone and not isinstance(values, ArrowExtensionArray):
                 pandas_data[name] = _copied(values)
+    else:
+        for name in _in_memory_of_others(pandas_data, sources):
+            pandas_data[name] = _copied(pandas_data[name])
     df = _frame_of_columns(pandas_data)
 
     if preserve_index and index_cols:
