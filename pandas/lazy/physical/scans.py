@@ -93,6 +93,7 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     get_ordered_columns,
 )
+from pandas.lazy.physical.join.composite import SelectedArrays
 from pandas.lazy.physical.late import with_late
 from pandas.lazy.physical.parquet_filter import (
     FilterFirst,
@@ -422,6 +423,9 @@ def through_operators(
         arrays = with_inputs(
             op, [PrecomputedInput(arrays=arrays, schema=child.output_schema)]
         ).execute(context)
+        if isinstance(arrays, SelectedArrays):
+            # (a filter below a join only marks its rows, for a table read whole)
+            arrays = arrays.materialize()
     return arrays
 
 

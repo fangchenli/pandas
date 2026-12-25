@@ -18,6 +18,7 @@ from pandas.lazy import (
 from pandas.lazy.backends import csv_reader
 from pandas.lazy.csv_pieces import CSVFormat
 from pandas.lazy.frame import LazyDataFrame
+from pandas.lazy.physical import fused
 
 N = 300
 
@@ -285,4 +286,31 @@ def test_queries(tmp_path, small_parts, name, memory_budget):
     check(big.with_columns(window), expected, sort=False)
     check(
         source.agg(col("x").sum().alias("s")), pd.DataFrame({"s": [frame["x"].sum()]})
+    )
+
+
+@pytest.mark.parametrize("memory_budget", [None, 100_000])
+def test_filters_below_a_chain_of_joins(
+    tmp_path, small_parts, monkeypatch, memory_budget
+):
+    # the filter of a chain's table only marked its rows, which were lost as the
+    # parts of the file were put together
+    monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 1)
+    n = 5000
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame(
+        {"id": np.arange(n), "x": rng.integers(0, 100, n), "y": rng.random(n)}
+    )
+    path = tmp_path / "a.csv"
+    df.to_csv(path, index=False)
+    table = scan(path)
+    result = (
+        table.select("id", "x")
+        .join(table.filter(col("x") < 5).select("id"), on="id")
+        .join(table.filter(col("y") < 0.5).select("id"), on="id")
+        .collect(memory_budget=memory_budget)
+    )
+    expected = df.loc[(df["x"] < 5) & (df["y"] < 0.5), ["id", "x"]]
+    tm.assert_frame_equal(
+        result.sort_values("id", ignore_index=True), expected.reset_index(drop=True)
     )
