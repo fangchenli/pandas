@@ -54,7 +54,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas._libs.missing import NAType
-    from pandas._typing import DtypeObj
+    from pandas._typing import (
+        Dtype,
+        DtypeObj,
+    )
 
     import pandas as pd
     from pandas import (
@@ -472,14 +475,15 @@ class Evaluator:
 
         if self._schema is None:
             self._schema = Schema.from_dataframe(self._df)
-        planned = infer_expr_dtype(node, self._schema).to_pandas_dtype()
-        if not (isinstance(value, str) and planned == "str"):
-            # (``str`` is in the storage that pandas is set to)
-            try:
-                return Series(value, index=self._df.index, dtype=planned)
-            except (TypeError, ValueError):  # (a missing value for a NumPy int)
-                pass
-        return Series(value, index=self._df.index)
+        dtype: Dtype = infer_expr_dtype(node, self._schema).to_pandas_dtype()
+        if dtype == "str":
+            dtype = "str"  # (in the storage that pandas is set to)
+        if value is None and dtype == object:
+            value = [None] * len(self._df)  # (a scalar None would be NaN)
+        try:
+            return Series(value, index=self._df.index, dtype=dtype)
+        except (TypeError, ValueError):  # (such as a missing value for a NumPy int)
+            return Series(value, index=self._df.index)
 
     def _shifted(
         self, shifted: pd.Series, inner_node: Call, original_dtype: DtypeObj
