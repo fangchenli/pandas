@@ -243,7 +243,8 @@ What the time went to, and what changed:
 - **Pieces or whole.** A group-by over a scan that fits in a quarter of
   the budget takes batches only when its groups are few: at most 1% of
   the rows of a sample of the file's first row group
-  (`PhysicalParquetScan.group_share`, `_few_groups`). Few groups shrink
+  (`PhysicalParquetScan.group_sample`, `_few_groups`), or some more, if other
+  row groups have the same ("Group-bys with few groups"). Few groups shrink
   each batch to a small partial table and reading and grouping overlap
   (TPC-H q1: 2.6 s against 4.7 read whole); many groups barely shrink, and
   the in-memory group-by over the whole input is faster (ClickBench q33,
@@ -1064,6 +1065,48 @@ Seconds and peak memory in GB, before, now and in Polars 2.2, 20M rows; the runs
 
 Other keys come in fewer runs or in none, and are read as before: region
 and URL 2.8 s (Polars 1.6), part and supplier of SF-10 2.9 s (2.6).
+
+### Group-bys with few groups
+
+Batches used to be read on several threads, handed to one, converted there to
+64-bit columns, and shared out again by ranges of the key. For a short key most of
+the time went into that. Now (December 25, 2026):
+
+- **A place for each combination of key values** (`groupby/places.py`,
+  `lazy_rows.aggregate_at_places`), at most 2**18 and one for every four rows.
+  Nothing is hashed and no row gets a number first: columns are read as they are
+  stored, and each thread adds its rows to places of its own, which are added up at
+  the end. Whole numbers and dates, for sums, counts, minimum, maximum and mean.
+  Dates count from day to day (the step is found from a sample).
+- **The thread that reads a batch also groups it** (`_batch_groups` in
+  `groupby/stream.py`), once the first batch shrinks to 1/16 of its rows or less.
+  When a later one keeps over a quarter, the rest goes the usual way. Text keys do
+  the same with their numbers.
+- **More files are read in batches** (`_few_groups` in `engine/pipeline.py`), from 8M
+  rows: a whole-number key with at most 2**17 possible values, by the statistics of
+  the file, and keys of which two other row groups show no new values.
+
+A partial table and a table of all groups must not take the rows of one group each:
+no table is begun once batches come as partial tables.
+
+Seconds and peak memory in GB, before, now and in Polars 2.2; 20M rows of
+ClickBench, 60M line items and 15M orders of SF-10, a count and a sum:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| region (6,088 groups) | 0.46 | 0.15 / 0.6 | 0.10 / 0.16 |
+| region and search engine (24,887) | 0.51 | 0.28 / 0.9 | 0.13 / 0.2 |
+| ship date (2,526) | 1.17 / 3.4 | 0.35 / 0.7 | 0.25 / 0.3 |
+| ship mode (7 texts) | 0.80 | 0.56 / 0.5 | 0.27 / 0.2 |
+| clerk (10,000 texts) | 0.46 | 0.27 / 0.6 | 0.26 / 0.3 |
+| supplier (100,000) | 1.14 / 3.1 | 0.91 / 0.6 | 0.85 / 0.8 |
+
+In memory: region 175 to 52 ms, ship date 680 to 140, supplier 1,000 to 330.
+
+Keys with millions of values gain nothing from batches and are read whole as before:
+user 0.6 s (Polars 0.26), IP address 0.65 (0.2). For
+the shortest queries most of what is left is reading: two number columns of 20M rows
+take us 0.13 s, Arrow alone 0.06 and Polars 0.03.
 
 ### Sorts in the middle of a plan
 

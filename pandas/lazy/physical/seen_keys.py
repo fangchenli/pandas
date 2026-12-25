@@ -29,6 +29,7 @@ from pandas._libs.lazy_rows import (
     enter_keys,
     pack_column,
     unseen_rows,
+    values_of_codes,
 )
 from pandas._libs.lazy_text_join import (
     TextColumn,
@@ -162,7 +163,9 @@ def text_numbers(
             indices = chunk.indices
             if indices.null_count:
                 indices = indices.cast(pa.int64()).fill_null(-1)
-            part[:] = of_value[indices.to_numpy(zero_copy_only=False)]
+                part[:] = of_value[indices.to_numpy(zero_copy_only=False)]
+            else:
+                values_of_codes(indices.to_numpy(), of_value, part)
     missing = (out < 0).view(np.uint8)
     return out, missing if missing.any() else None
 

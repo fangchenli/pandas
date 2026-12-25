@@ -88,6 +88,7 @@ def ways(monkeypatch):
 
     noted(numbered.NumberedKeys, "_numbered")
     noted(numbered.NumberedKeys, "with_texts")
+    noted(groupby_stream, "_batch_groups")
     noted(groupby_stream, "_partial_table")
     noted(groupby_stream, "_text_groups")
     noted(dense.DenseGroups, "add")
@@ -159,7 +160,7 @@ def test_written(frame, path, tmp_path, name, budget):
     [
         ("many", 10**9, {"_numbered", "with_texts", "add"}),
         # small partial tables, made on the threads that number the batches
-        ("few", 10**9, {"_numbered", "with_texts", "_partial_table"}),
+        ("few", 10**9, {"_numbered", "with_texts", "_batch_groups"}),
         # no memory for all texts
         (
             "many",
@@ -198,8 +199,11 @@ def test_texts_of_the_top_groups_only(path, ways):
     assert stats["rows"] - before <= 21
 
 
-@pytest.mark.parametrize("name", ["_text_groups", "_partial_table"])
-def test_an_error(path, monkeypatch, name):
+@pytest.mark.parametrize(
+    "name, query",
+    [("_text_groups", "many"), ("_partial_table", "many"), ("_batch_groups", "few")],
+)
+def test_an_error(path, monkeypatch, name, query):
     run, calls = getattr(groupby_stream, name), []
 
     def fail(*args):
@@ -211,7 +215,7 @@ def test_an_error(path, monkeypatch, name):
     monkeypatch.setattr(groupby_stream, name, fail)
     memory = MemoryBudget(200_000)
     with pytest.raises(RuntimeError, match="no luck"):
-        QUERIES["many"](scan(path)).collect(memory_budget=memory)
+        QUERIES[query](scan(path)).collect(memory_budget=memory)
     assert memory.used == 0
 
 

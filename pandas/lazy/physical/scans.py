@@ -639,34 +639,42 @@ class PhysicalParquetScan(PhysicalPlan):
             and (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type))
         }
 
-    def group_share(self, keys: list[str], rows: int) -> float | None:
-        """Groups of ``keys`` per row among the first ``rows`` rows of the
-        file's first row group (1.0 when there is nothing to sample); None
-        when a key is not a column of the file."""
+    def group_sample(
+        self, keys: list[str], rows: int, place: float = 0.0
+    ) -> tuple[pa.Table, int] | None:
+        """The groups of ``keys`` among the first ``rows`` rows of a row group, and
+        how many rows these are. The ``place`` is 0 for the first row group and 1
+        for the last. None when a key is not a column of the file, or there is
+        nothing to sample."""
         dataset = self.dataset()
-        if not set(keys) <= set(dataset.schema.names):
+        if (
+            not set(keys) <= set(dataset.schema.names)
+            or self.pieces is not None
+            or not isinstance(dataset, ds.FileSystemDataset)
+        ):
             return None
-        if self.pieces is not None or not isinstance(dataset, ds.FileSystemDataset):
-            return 1.0
-        fragment = next(iter(dataset.get_fragments()), None)
-        if fragment is None or not fragment.row_groups:
-            return 1.0
+        if place:
+            found = self.matching_groups()
+            if not found:
+                return None
+            fragment, group, _ = found[int(place * (len(found) - 1))]
+        else:
+            fragment = next(iter(dataset.get_fragments()), None)
+            if fragment is None or not fragment.row_groups:
+                return None
+            group = fragment.row_groups[0].id
         try:
-            file = pq.ParquetFile(fragment.path, filesystem=fragment.filesystem)
-            # (the first batch only: its pages, not the whole row group)
-            batch = next(
-                file.iter_batches(
-                    batch_size=rows,
-                    row_groups=[fragment.row_groups[0].id],
-                    columns=keys,
-                    use_threads=False,
-                )
+            file = pq.ParquetFile(
+                fragment.path,
+                filesystem=fragment.filesystem,
+                metadata=fragment.metadata,
             )
-            table = pa.Table.from_batches([batch])
-            groups = table.group_by(keys).aggregate([]).num_rows
+            # (the first batch only: its pages, not the whole row group)
+            batch = next(file.iter_batches(rows, [group], keys, use_threads=False))
+            groups = pa.Table.from_batches([batch]).group_by(keys).aggregate([])
         except (pa.ArrowException, OSError, StopIteration):
-            return 1.0
-        return groups / max(table.num_rows, 1)
+            return None
+        return groups, batch.num_rows
 
     def _limit_readers(self) -> Iterator[tuple[pq.ParquetFile, list[int] | None]]:
         """The files opened one after the other, each with the row groups to

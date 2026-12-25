@@ -121,9 +121,14 @@ class DenseGroups:
         return True
 
     def reach(
-        self, tables: list[ArrayDict], rows_seen: int, reserve: Callable[[int], bool]
+        self,
+        tables: list[ArrayDict],
+        specs: Sequence[AggSpec],
+        rows_seen: int,
+        reserve: Callable[[int], bool],
     ) -> bool:
-        """Have places for the keys of ``tables``, the first with input rows.
+        """Have places for the keys of ``tables``, the first of which is added by
+        ``specs``.
         False, with nothing changed, when the keys lie too far apart for the
         ``rows_seen`` or the places cannot be reserved."""
         ranges = [min_max(k) for t in tables if len(k := np.asarray(t[self.key]))]
@@ -154,7 +159,7 @@ class DenseGroups:
             return new
 
         self.rows = moved(self.rows if self.size else None, 0, np.int64)
-        for out, col, func in self.specs:
+        for (out, _, func), (_, col, _) in zip(self.specs, specs, strict=True):
             floats = is_float(tables[0][col])
             self.places[out] = moved(
                 self.places.get(out),

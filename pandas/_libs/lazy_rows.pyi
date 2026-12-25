@@ -47,6 +47,15 @@ def add_at_keys(
     selection: np.ndarray | None,
     steps: list[tuple[int, np.ndarray, np.ndarray | None]],
 ) -> None: ...
+def aggregate_at_places(
+    keys: list[tuple[np.ndarray, int, int, int, int]],
+    steps: list[tuple[int, np.ndarray, np.ndarray]],
+    lo: int,
+    hi: int,
+    selection: np.ndarray | None,
+    rows: np.ndarray,
+    first: np.ndarray,
+) -> bool: ...
 def pack_column(
     values: np.ndarray,
     missing: np.ndarray | None,
@@ -100,3 +109,4 @@ def move_groups(
 def read_field(
     region: np.ndarray, width: int, offset: int, at: np.ndarray, out: np.ndarray
 ) -> None: ...
+def values_of_codes(codes: np.ndarray, of_code: np.ndarray, out: np.ndarray) -> None: ...

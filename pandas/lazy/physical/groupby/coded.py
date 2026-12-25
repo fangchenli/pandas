@@ -53,6 +53,7 @@ from pandas.lazy.physical.groupby.keys import (
     known_first_rows,
     late_text_key_codes,
 )
+from pandas.lazy.physical.groupby.places import aggregates_by_place
 from pandas.lazy.physical.groupby.reduce import (
     _CODED_AGGS,
     _CODED_DISTINCT_AGGS,
@@ -685,6 +686,12 @@ def _coded_grouped_arrays(
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast
+    if not arguments and not any(
+        isinstance(_raw_column(input_arrays, k), LateColumn) for k in group_cols
+    ):
+        placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
+        if placed is not None:
+            return placed if top is None else _only_top(*placed, top)
     cols = _value_columns(input_arrays, agg_specs, arguments)
     if cols is None:
         return None
@@ -743,11 +750,15 @@ def _coded_grouped_arrays(
         return None
     if kept is not None:
         reps = kept[reps]  # (rows of the input)
-    if top is not None:
-        rows = _top_group_rows(out, reps, top)
-        out = take_all_columns(out, rows, late=False)
-        reps = reps[rows]
-    return out, reps
+    return (out, reps) if top is None else _only_top(out, reps, top)
+
+
+def _only_top(
+    out: ArrayDict, reps: np.ndarray, top: TopGroups
+) -> tuple[ArrayDict, np.ndarray]:
+    """The groups that ``top`` keeps, in its order."""
+    rows = _top_group_rows(out, reps, top)
+    return take_all_columns(out, rows, late=False), reps[rows]
 
 
 def part_aggregates(
@@ -764,6 +775,11 @@ def part_aggregates(
     all parts, not in this one, and a table for each key and one more for
     their pairs took most of the time. None for other keys, for a sorted one,
     whose runs are the groups, and for values without a kernel."""
+    if agg_specs and not arguments:
+        placed = aggregates_by_place(arrays, group_cols, agg_specs)
+        if placed is not None:
+            found, reps = placed
+            return {**{name: arrays[name][reps] for name in group_cols}, **found}
     keys = []
     for name in group_cols:
         key = arrays[name]

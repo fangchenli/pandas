@@ -44,6 +44,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.arrow.text_keys import is_text_type
@@ -122,7 +123,6 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    import pyarrow as pa
     import pyarrow.dataset as ds
 
     from pandas.lazy.backends.types import ArrayDict
@@ -280,13 +280,15 @@ def _carried_codes(
 def _few_groups(
     scan: PhysicalParquetScan, node: PhysicalHashAggregate | PhysicalDistinct
 ) -> bool:
-    """Whether a group-by or distinct over a scan has few groups, by those in the
-    file's first row group: then each batch shrinks to a small partial
-    table, and reading and grouping batch by batch, on all cores at once,
-    is faster than reading whole (TPC-H q1: 4 groups, 2.6 s against 4.7).
-    With many groups the batches barely shrink, and the in-memory group-by
-    over the whole input is faster (ClickBench q33: 1.2 s against 2.6).
-    A group-by without keys always has few."""
+    """Whether a group-by or distinct over a scan has few groups: then each batch
+    shrinks to a small partial table, and reading and grouping batch by batch, on
+    all cores at once, is faster than reading whole (TPC-H q1: 4 groups, 2.6 s
+    against 4.7). With many groups the batches barely shrink, and the in-memory
+    group-by over the whole input is faster (ClickBench q33: 1.2 s against 2.6).
+
+    The groups in the file's first row group tell. Where these are some more, so do
+    the range of the key and whether other row groups have the same. A group-by
+    without keys always has few."""
     if isinstance(node, PhysicalDistinct):
         keys = _compared(node)
         if scan.file_rows() < _DISTINCT_MIN_ROWS:
@@ -295,17 +297,41 @@ def _few_groups(
         keys = [extract_output_name(e) for e in node.group_by]
     if not keys:
         return True
-    share = scan.group_share(keys, _GROUP_SAMPLE_ROWS)
-    if share is None:
-        # keys computed on the way: no sample to go by
+    sample = scan.group_sample(keys, _GROUP_SAMPLE_ROWS)
+    if sample is None:
+        # (such as for keys computed on the way)
         return False
-    return share <= _FEW_GROUPS
+    groups, rows = sample
+    if groups.num_rows <= _FEW_GROUPS * rows:
+        return True
+    if scan.file_rows() < _SOME_GROUPS_MIN_ROWS:
+        return False
+    if len(keys) == 1 and isinstance(node, PhysicalHashAggregate):
+        ends = scan.key_range(keys[0])
+        if ends is not None and ends[1] - ends[0] < _SOME_VALUES:
+            return True
+    if groups.num_rows > _SOME_GROUPS * rows:
+        return False
+    for place in (1.0, 0.5):
+        sample = scan.group_sample(keys, _GROUP_SAMPLE_ROWS // 4, place)
+        if sample is None:
+            return False
+        others, rows = sample
+        both = pa.concat_tables([groups, others]).group_by(keys).aggregate([])
+        if both.num_rows - groups.num_rows > _FEW_GROUPS * rows:
+            return False
+    return True
 
 
 # A group-by or distinct takes the batches of a Parquet scan too big to read
 # whole (``MemoryBudget.too_big_to_read_whole``), and where its groups are few
 # (``_few_groups``): at most this share of a sample's rows.
 _FEW_GROUPS = 0.01
+# (up to this share, more samples tell, over files of so many rows)
+_SOME_GROUPS = 0.25
+_SOME_GROUPS_MIN_ROWS = 1 << 23
+# (a whole-number key with so many values at most has few groups in any case)
+_SOME_VALUES = 1 << 17
 # (over fewer rows a distinct is done at once, in batches or not)
 _DISTINCT_MIN_ROWS = 1 << 21
 _GROUP_SAMPLE_ROWS = 1 << 16

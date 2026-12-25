@@ -383,6 +383,9 @@ def test_deferral_still_applies_to_row_wise_projection():
             self.predicate = predicate
 
     class Fused:
+        class input:
+            output_schema = pd.DataFrame({"x": [1.0]}).lazy().schema
+
         def __init__(self, ops):
             self.operations = ops
 

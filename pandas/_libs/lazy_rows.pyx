@@ -18,9 +18,12 @@ cimport cython
 from cython cimport Py_ssize_t
 from libc.math cimport NAN
 from libc.stdint cimport (
+    int8_t,
+    int16_t,
     int32_t,
     int64_t,
     uint8_t,
+    uint16_t,
     uint32_t,
     uint64_t,
 )
@@ -1013,6 +1016,260 @@ def add_at_keys(
         free(todo)
 
 
+cdef enum:
+    # ``aggregate_at_places``: how the values of a column are stored
+    AS_INT8 = 0
+    AS_INT16 = 1
+    AS_INT32 = 2
+    AS_INT64 = 3
+    AS_UINT8 = 4
+    AS_UINT16 = 5
+    AS_UINT32 = 6
+    AS_DOUBLE = 7
+
+
+cdef struct Stored:
+    int kind
+    const char* data
+
+
+cdef struct PlacedKey:
+    Stored values
+    uint64_t low
+    uint64_t width
+    uint64_t unit
+    int64_t stride
+
+
+_STORED = {
+    "i1": AS_INT8, "i2": AS_INT16, "i4": AS_INT32, "i8": AS_INT64,
+    "u1": AS_UINT8, "u2": AS_UINT16, "u4": AS_UINT32, "u8": AS_INT64,
+    "b1": AS_UINT8, "f8": AS_DOUBLE, "M8": AS_INT64, "m8": AS_INT64,
+}
+
+
+cdef Stored _stored(cnp.ndarray values, Py_ssize_t n) except *:
+    cdef Stored out
+    if values.ndim != 1 or len(values) != n or not values.flags.c_contiguous:
+        raise ValueError("a column is not one piece with a value for each row")
+    out.kind = _STORED[f"{values.dtype.kind}{values.dtype.itemsize}"]
+    out.data = cnp.PyArray_BYTES(values)
+    return out
+
+
+ctypedef fused stored_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+    uint8_t
+    uint16_t
+    uint32_t
+
+
+ctypedef fused loaded_t:
+    int64_t
+    double
+
+
+cdef inline void _load_as(
+    const stored_t* values, Py_ssize_t m, loaded_t* out
+) noexcept nogil:
+    cdef Py_ssize_t j
+    for j in range(m):
+        out[j] = <loaded_t>values[j]
+
+
+cdef void _load(
+    Stored* column, Py_ssize_t start, Py_ssize_t m, loaded_t* out
+) noexcept nogil:
+    """The ``m`` values of a column from ``start`` on."""
+    if column.kind == AS_INT8:
+        _load_as(<const int8_t*>column.data + start, m, out)
+    elif column.kind == AS_INT16:
+        _load_as(<const int16_t*>column.data + start, m, out)
+    elif column.kind == AS_INT32:
+        _load_as(<const int32_t*>column.data + start, m, out)
+    elif column.kind == AS_INT64:
+        _load_as(<const int64_t*>column.data + start, m, out)
+    elif column.kind == AS_UINT8:
+        _load_as(<const uint8_t*>column.data + start, m, out)
+    elif column.kind == AS_UINT16:
+        _load_as(<const uint16_t*>column.data + start, m, out)
+    elif column.kind == AS_UINT32:
+        _load_as(<const uint32_t*>column.data + start, m, out)
+    elif loaded_t is double:
+        memcpy(out, <const double*>column.data + start, m * sizeof(double))
+
+
+@cython.cdivision(True)
+cdef bint _add_places(
+    PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at
+) noexcept nogil:
+    """Add to ``at`` what each value of ``key`` stands for; False when one has no
+    place."""
+    cdef:
+        int64_t values[PLACE_BLOCK]
+        uint64_t d, code
+        double share = 1.0 / <double>key.unit
+        bint fits = True
+        Py_ssize_t j
+    _load[int64_t](&key.values, start, m, values)
+    if key.unit == 1:
+        for j in range(m):
+            d = <uint64_t>values[j] - key.low
+            fits &= d < key.width
+            at[j] = <int64_t>(<uint64_t>at[j] + d * <uint64_t>key.stride)
+        return fits
+    for j in range(m):
+        d = <uint64_t>values[j] - key.low
+        # (exact for a multiple of ``unit``, which is all that has a place)
+        code = <uint64_t><int64_t>(<double><int64_t>d * share + 0.5)
+        fits &= (code < key.width) & (code * key.unit == d)
+        at[j] = <int64_t>(<uint64_t>at[j] + code * <uint64_t>key.stride)
+    return fits
+
+
+cdef void _apply(
+    int kind, void* into, const int64_t* at, Stored* column, Py_ssize_t start,
+    Py_ssize_t m
+) noexcept nogil:
+    """A step of ``add_at_keys`` for the ``m`` rows from ``start`` on."""
+    cdef:
+        int64_t v[PLACE_BLOCK]
+        double f[PLACE_BLOCK]
+        int64_t* whole = <int64_t*>into
+        double* real = <double*>into
+        Py_ssize_t j
+    if kind in (SUM_INT, MIN_INT, MAX_INT):
+        _load[int64_t](column, start, m, v)
+    else:
+        _load[double](column, start, m, f)
+    if kind == SUM_INT:
+        for j in range(m):
+            whole[at[j]] = <int64_t>(<uint64_t>whole[at[j]] + <uint64_t>v[j])
+    elif kind == MIN_INT:
+        for j in range(m):
+            if v[j] < whole[at[j]]:
+                whole[at[j]] = v[j]
+    elif kind == MAX_INT:
+        for j in range(m):
+            if v[j] > whole[at[j]]:
+                whole[at[j]] = v[j]
+    elif kind == SUM_FLOAT:
+        for j in range(m):
+            real[at[j]] += f[j] if f[j] == f[j] else 0.0
+    elif kind == COUNT_FLOAT:
+        for j in range(m):
+            whole[at[j]] += f[j] == f[j]
+    elif kind == MIN_FLOAT:
+        for j in range(m):
+            if f[j] == f[j] and not real[at[j]] <= f[j]:
+                real[at[j]] = f[j]
+    elif kind == MAX_FLOAT:
+        for j in range(m):
+            if f[j] == f[j] and not real[at[j]] >= f[j]:
+                real[at[j]] = f[j]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def aggregate_at_places(
+    list keys,
+    list steps,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const uint8_t[::1] selection,
+    int64_t[::1] rows,
+    int64_t[::1] first,
+):
+    """Add the rows ``lo:hi`` to the arrays of ``steps``, at a place for each
+    combination of the keys. A key is ``(values, low, width, unit, stride)``: the
+    value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. A step
+    is as for ``add_at_keys``, with the values as they are stored. ``rows`` gets
+    the rows of each place and ``first`` the first of them. All have one more
+    place than the keys, for the rows not in ``selection``. Returns False, with
+    the arrays of no use, when a row has no place."""
+    cdef:
+        Py_ssize_t i, j, m, n = len(keys[0][0]), n_keys = len(keys)
+        Py_ssize_t n_steps = len(steps), size = 1
+        PlacedKey* parts = NULL
+        Stored* columns = NULL
+        int* kinds = NULL
+        void** into = NULL
+        int64_t at[PLACE_BLOCK]
+        int64_t[::1] whole
+        double[::1] real
+        bint chosen = selection is not None, fits = True
+    if not 0 <= lo <= hi <= n or (chosen and selection.shape[0] != n):
+        raise ValueError("no such rows")
+    for _, _, width, unit, stride in keys:
+        if width < 1 or unit < 1 or stride != size:
+            raise ValueError("the keys do not fill the places")
+        size *= width
+    if rows.shape[0] != size + 1 or first.shape[0] != size + 1:
+        raise ValueError("not as many places as the keys have")
+    parts = <PlacedKey*>malloc(n_keys * sizeof(PlacedKey))
+    columns = <Stored*>malloc(max(n_steps, 1) * sizeof(Stored))
+    kinds = <int*>malloc(max(n_steps, 1) * sizeof(int))
+    into = <void**>malloc(max(n_steps, 1) * sizeof(void*))
+    try:
+        if parts == NULL or columns == NULL or kinds == NULL or into == NULL:
+            raise MemoryError()
+        for j, (values, low, width, unit, stride) in enumerate(keys):
+            parts[j].values = _stored(values, n)
+            if parts[j].values.kind == AS_DOUBLE:
+                raise TypeError("a key of floats")
+            parts[j].low = <uint64_t><int64_t>low
+            parts[j].width = width
+            parts[j].unit = unit
+            parts[j].stride = stride
+        for j, (kind, out, values) in enumerate(steps):
+            if kind not in (
+                SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT
+            ):
+                raise ValueError(f"no step {kind}")
+            kinds[j] = kind
+            columns[j] = _stored(values, n)
+            if len(out) != size + 1:
+                raise ValueError("not as many places as the keys have")
+            # (the views check the types; ``steps`` keeps the arrays alive)
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+                real = out
+                into[j] = &real[0]
+            else:
+                whole = out
+                into[j] = &whole[0]
+            if columns[j].kind == AS_DOUBLE and kind in (SUM_INT, MIN_INT, MAX_INT):
+                raise TypeError("floats as whole numbers")
+        with nogil:
+            i = lo
+            while i < hi and fits:
+                m = min(PLACE_BLOCK, hi - i)
+                memset(at, 0, m * sizeof(int64_t))
+                for j in range(n_keys):
+                    fits &= _add_places(&parts[j], i, m, at)
+                if not fits:
+                    break
+                if chosen:
+                    for j in range(m):
+                        if not selection[i + j]:
+                            at[j] = size
+                for j in range(m):
+                    if rows[at[j]] == 0:
+                        first[at[j]] = i + j
+                    rows[at[j]] += 1
+                for j in range(n_steps):
+                    _apply(kinds[j], into[j], at, &columns[j], i, m)
+                i += m
+    finally:
+        free(parts)
+        free(columns)
+        free(kinds)
+        free(into)
+    return bool(fits)
+
+
 # --------------------------------------------------------------------------
 # A table of the keys seen. A key is a row of one or two words, the first of which
 # is neither of the two below but for a row without one
@@ -1048,6 +1305,33 @@ ctypedef fused packed_t:
     uint64_t
     float
     double
+
+
+def values_of_codes(
+    codes: np.ndarray, const int64_t[::1] of_code, int64_t[::1] out
+) -> None:
+    """``of_code[codes]`` into ``out``; the ``codes`` are of any signed type."""
+    cdef:
+        Py_ssize_t n = len(codes), i
+        int64_t size = of_code.shape[0], code
+        const int32_t[::1] of_4
+        bint fits = True
+
+    if out.shape[0] != n:
+        raise ValueError("out must have a place for each code")
+    if codes.dtype == np.int32:
+        of_4 = codes
+        with nogil:
+            for i in range(n):
+                code = of_4[i]
+                if not 0 <= code < size:
+                    fits = False
+                    break
+                out[i] = of_code[code]
+    else:
+        np.asarray(out)[:] = np.asarray(of_code)[codes]
+    if not fits:
+        raise IndexError("a code has no value")
 
 
 @cython.boundscheck(False)

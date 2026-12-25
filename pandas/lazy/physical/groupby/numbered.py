@@ -94,9 +94,9 @@ class NumberedKeys:
         self._release = release
         self._make_room = make_room
         self._apart = apart
-        # makes the partial table of the rows of a batch, with their input rows, on
-        # the thread that numbers it; None: the caller takes the rows
-        self.partial: Callable[[ArrayDict], ArrayDict] | None = None
+        # makes the partial table of a batch, given its first input row, on the
+        # thread that numbers it; None: the caller takes the rows
+        self.partial: Callable[[ArrayDict, int], ArrayDict] | None = None
         self._ids = {name: TextIds() for name in kinds}
         self.nbytes = 0
         # rows of the batches so far
@@ -143,7 +143,7 @@ class NumberedKeys:
         self,
         arrays: ArrayDict,
         start: int,
-        partial: Callable[[ArrayDict], ArrayDict] | None,
+        partial: Callable[[ArrayDict, int], ArrayDict] | None,
     ) -> NumberedBatch:
         n = n_rows(arrays)
         rows = None  # (all count)
@@ -161,11 +161,11 @@ class NumberedKeys:
                 out[name] = np.zeros(n, dtype=np.int64)
                 np.asarray(out[name])[rows] = numbers[-1]
         least = functools.reduce(np.minimum, numbers)
-        least_all = least
+        counted = least >= 0
         if rows is not None:
-            least_all = np.full(n, _MISSING, dtype=np.int64)
-            least_all[rows] = least
-        out[SELECTION_COL] = least_all >= 0
+            counted, of_rows = np.zeros(n, dtype=bool), counted
+            counted[rows] = of_rows
+        out[SELECTION_COL] = counted
         others = None
         if self._closed and len(least) and least.min() == _NO_NUMBER:
             # (a row with a missing key is in no group)
@@ -184,11 +184,7 @@ class NumberedKeys:
                 others = self._apart({**plain, **codes, INPUT_ROW: at + start})
         if partial is None:
             return NumberedBatch(out, others)
-        counted = out.pop(SELECTION_COL)
-        out[INPUT_ROW] = np.arange(start, start + n, dtype=np.int64)
-        if not counted.all():
-            out = dict(take_all_columns(out, np.flatnonzero(counted), late=False))
-        return NumberedBatch(partial(out), others, grouped=True)
+        return NumberedBatch(partial(out, start), others, grouped=True)
 
     def let_go(self) -> None:
         """Give the memory back."""

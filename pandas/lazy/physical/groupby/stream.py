@@ -79,6 +79,7 @@ from pandas.lazy.physical.groupby.partials import (
     part_group_by,
     shaped,
 )
+from pandas.lazy.physical.groupby.places import aggregates_by_place
 from pandas.lazy.physical.groupby.sorted_run import SortedRun
 from pandas.lazy.physical.groupby.table import (
     MOST_ROWS,
@@ -162,6 +163,8 @@ _RAW_FINISH_FACTOR = 3
 # Batches are made partial tables, rather than added to a table of all groups, where
 # that leaves at most this share of the rows
 _LEAST_SHRUNK = 0.25
+# (and whatever else would do, where it leaves this)
+_FEW_GROUPS = 1 / 16
 
 # Kept rows become a partial table when it has at most this share of them
 _REGROUP_RATIO = 4
@@ -257,6 +260,8 @@ class _Streamed:
         self.new_share = 1.0
         # partial tables are split by key from the first on
         self.splits_partials = False
+        # there were more groups in a later batch than in the first
+        self.has_more_groups = False
         # the keys are the numbers of texts, given back at the end; the groups with
         # a text that has none, apart
         self.numbers: NumberedKeys | None = None
@@ -301,23 +306,31 @@ class _Streamed:
             at = np.asarray(arrays.pop(INPUT_ROW))
             self._hold(_Piece(arrays, 0, at))
             return
+        if self.may_be_dense and self.like:
+            if self._add_dense(arrays, None, None):
+                return
+            self._end_dense()
         self.n_partials += 1
         self._hold(_Piece(arrays))
 
     @property
     def has_few_groups(self) -> bool:
         """Whether each batch shrinks to a small partial table, by the first."""
-        return (
-            bool(self.like)
-            and self.plan.partial is not None
-            and not (self.may_be_dense or self.may_be_table)
+        if not self.like or self.plan.partial is None or self.table is not None:
+            return False
+        few = self.new_share <= _FEW_GROUPS or not (
+            self.may_be_dense or self.may_be_table
         )
+        return few and not self.has_more_groups
 
     def take_partials(self) -> bool:
         """Whether every batch to come is to be made a partial table, on the thread
         that has it, by the first: few groups, or many with their rows close
         together, as those of one visitor are."""
         if self.has_few_groups:
+            # (some batches still come as rows: a table of groups would not know
+            # those of the partial tables)
+            self.may_be_table = False
             return True
         if (
             not self.like
@@ -325,6 +338,7 @@ class _Streamed:
             or self.table is not None
             or self.plan.partial is None
             or self.new_share > _LEAST_SHRUNK
+            or self.has_more_groups
         ):
             return False
         self.may_be_table = False
@@ -378,10 +392,11 @@ class _Streamed:
         self._hold(_Piece(arrays, offset, rows))
 
     def _add_dense(
-        self, arrays: ArrayDict, selection: np.ndarray | None, offset: int
+        self, arrays: ArrayDict, selection: np.ndarray | None, offset: int | None
     ) -> bool:
         """Add a batch to the places of its keys, and what is held before it.
-        False when it has to go the usual way."""
+        False when it has to go the usual way. Without an ``offset`` it is a
+        partial table."""
         if self.parts is not None:
             # (the rows were split while there was no place for all keys yet)
             self.may_be_dense = False
@@ -389,12 +404,12 @@ class _Streamed:
         plan = self.partial_plan or self.plan
         partial, first_row = plan.partial, plan.first_row
         assert partial is not None and plan.merge is not None
-        arrays = _with_floats(arrays, self.floats)
-        if first_row is not None:
-            arrays = {
-                **arrays,
-                first_row: np.arange(offset, self.n_input, dtype=np.int64),
-            }
+        to_add = plan.merge if offset is None else partial
+        if offset is not None:
+            arrays = _with_floats(arrays, self.floats)
+            if first_row is not None:
+                at = np.arange(offset, self.n_input, dtype=np.int64)
+                arrays = {**arrays, first_row: at}
         dense = self.dense
         if dense is None:
             if self.run is not None or self.n_input < self.dense_from:
@@ -406,12 +421,12 @@ class _Streamed:
             ]
             dense = DenseGroups(plan.group_cols[0], partial, self.like)
             if not (
-                dense.takes(partial, arrays)
+                dense.takes(to_add, arrays)
                 and all(dense.takes(specs, rows) for rows in held)
             ):
                 self.may_be_dense = False
                 return False
-            if not dense.reach([arrays, *held], self.n_input, self._fits):
+            if not dense.reach([arrays, *held], to_add, self.n_input, self._fits):
                 self.dense_from = dense.pays_from
                 return False
             if not all(dense.takes(specs, rows) for rows in held):
@@ -425,11 +440,11 @@ class _Streamed:
             self.pending = []
             self.dense = dense
         elif not (
-            dense.takes(partial, arrays)
-            and dense.reach([arrays], self.n_input, self._fits)
+            dense.takes(to_add, arrays)
+            and dense.reach([arrays], to_add, self.n_input, self._fits)
         ):
             return False
-        dense.add(arrays, partial, selection)
+        dense.add(arrays, to_add, selection, merges=offset is None)
         return True
 
     def _end_dense(self) -> None:
@@ -1273,15 +1288,77 @@ def _run(
     if plan.first_row is None and group_cols:
         node.order_dropped.seen = True
     state = _Streamed(node, plan, context)
-    offset = 0
     try:
-        for batch in with_first(first, source):
-            state.add(batch, offset)
-            offset += n_rows(batch)
+        _add_batches(state, plan, with_first(first, source))
     except BaseException:
         state.let_go()
         raise
     return state
+
+
+def _add_batches(state: _Streamed, plan: _Plan, batches: Iterator[ArrayDict]) -> None:
+    """Add ``batches`` to ``state``, each as a partial table made on a thread of its
+    own once the batches prove to have few groups."""
+    offset = 0
+    limit = None if state.budget is None else state.budget.share(_PLACING_SHARE)
+
+    def groups_of(batch: ArrayDict, start: int) -> tuple[ArrayDict, int]:
+        return _batch_groups(state, plan, batch, start), start + n_rows(batch)
+
+    def tasks() -> Iterator[tuple[int, Callable[[], tuple[ArrayDict, int]]]]:
+        nonlocal offset
+        while not state.has_more_groups and (batch := next(batches, None)) is not None:
+            yield arrays_nbytes(batch), functools.partial(groups_of, batch, offset)
+            offset += n_rows(batch)
+
+    for batch in batches:
+        state.add(batch, offset)
+        offset += n_rows(batch)
+        may_be_table = state.may_be_table
+        if not state.take_partials():
+            continue
+        for groups, end in bounded_map(tasks(), limit):
+            state.has_more_groups |= n_rows(groups) > _LEAST_SHRUNK * (
+                end - state.n_input
+            )
+            state.n_input = end
+            state.add_apart(groups)
+        # (what is held can still go there)
+        state.may_be_table = may_be_table
+
+
+def _batch_groups(
+    state: _Streamed, plan: _Plan, batch: ArrayDict, offset: int
+) -> ArrayDict:
+    """The partial table of a batch whose first row is input row ``offset``, on one
+    thread."""
+    assert plan.partial is not None
+    n = n_rows(batch)
+    first_row = plan.first_row
+    read = [*plan.group_cols, *(c for _, c, _ in plan.specs)]
+    arrays: ArrayDict = {c: batch[c] for c in dict.fromkeys(read)}
+    selection = batch.get(SELECTION_COL)
+    if selection is not None:
+        selection = np.asarray(selection, dtype=bool)
+        if selection.all():
+            selection = None
+    placed = aggregates_by_place(
+        _with_floats(arrays, plan.floats),
+        plan.group_cols,
+        [spec for spec in plan.partial if spec[0] != first_row],
+        selection,
+    )
+    if placed is not None:
+        found, reps = placed
+        out = {name: np.asarray(arrays[name])[reps] for name in plan.group_cols}
+        out.update(found)
+        if first_row is not None:
+            out[first_row] = reps + offset
+        return out
+    arrays[INPUT_ROW] = np.arange(offset, offset + n, dtype=np.int64)
+    if selection is not None:
+        arrays = dict(take_all_columns(arrays, np.flatnonzero(selection), late=False))
+    return _partial_table(state, plan, arrays)
 
 
 def _run_numbered(
@@ -1355,7 +1432,7 @@ def _run_numbered(
             if sum(map(n_rows, held)) >= rows * 3 // 4:
                 add_held()
                 if numbers.partial is None and state.take_partials():
-                    numbers.partial = functools.partial(_partial_table, state, plan)
+                    numbers.partial = functools.partial(_batch_groups, state, plan)
         add_held()
         state.n_input = numbers.n_input
     except BaseException:

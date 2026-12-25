@@ -170,9 +170,11 @@ class TestGroupShare:
     def test_share_of_a_sample(self, pages):
         _, path = pages
         physical = PhysicalParquetScan(path=path, schema=scan(path)._schema)
-        assert physical.group_share(["phrase"], 10_000) == pytest.approx(3 / 10_000)
-        assert physical.group_share(["v"], 10_000) == pytest.approx(0.1, abs=0.01)
-        assert physical.group_share(["not a column"], 10_000) is None
+        groups, rows = physical.group_sample(["phrase"], 10_000)
+        assert (groups.num_rows, rows) == (3, 10_000)
+        groups, rows = physical.group_sample(["v"], 10_000, 1.0)
+        assert groups.num_rows / rows == pytest.approx(0.1, abs=0.01)
+        assert physical.group_sample(["not a column"], 10_000) is None
 
 
 class TestStreamedGroupBy:
