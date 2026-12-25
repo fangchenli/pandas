@@ -59,6 +59,10 @@ from pandas.lazy.backends.memory_pool import (
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
+from pandas.lazy.equivalents import (
+    filled_in_common_type,
+    shifted_in_groups,
+)
 from pandas.lazy.eval import (
     Evaluator,
     reads_a_column,
@@ -1122,6 +1126,10 @@ class ArrayEvaluator:
                 result = self._refused_call(node, err)
             if node.function in _TIME_PARTS and not isinstance(result, np.ndarray):
                 result = self._part_of_numpy_time(node, result)
+            if node.function in _ARITHMETIC and isinstance(
+                result, (pa.Array, pa.ChunkedArray)
+            ):
+                result = self._planned_timedelta(node, result)
             if (
                 node.function in _MISSING_IS_FALSE
                 and isinstance(result, (pa.Array, pa.ChunkedArray))
@@ -1188,6 +1196,18 @@ class ArrayEvaluator:
             except (KeyError, TypeError, ValueError):
                 self._dtype_cache[key] = None
         return self._dtype_cache[key]
+
+    def _planned_timedelta(self, node: Call, result: PyArrowArray) -> ArrayLike:
+        """A nullable number times a Timedelta, computed by Arrow, as the NumPy column
+        that is planned, with NaT where it is missing."""
+        if not pa.types.is_duration(result.type):
+            return result
+        planned = self._node_dtype(node)
+        if planned is None or planned.na_semantics != "nan":
+            return result
+        return result.to_numpy(zero_copy_only=False).astype(
+            planned.numpy_dtype, copy=False
+        )
 
     def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
         """Narrow NumPy integer columns of an arithmetic call with a scalar
@@ -1598,6 +1618,8 @@ class ArrayEvaluator:
             result = spread(coded[1], coded[0], isinstance(column, pa.ChunkedArray))
             if result is not None:
                 return result
+        if func in ("fill_null", "coalesce") and self._schema is not None:
+            node = filled_in_common_type(node, self._schema)
         args = [self.evaluate(arg) for arg in node.args]
         if func in _ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
@@ -2042,7 +2064,18 @@ class ArrayEvaluator:
                 # (a masked integer beside NaN is a float: missing is NaN)
                 return np.asarray(result.to_numpy(zero_copy_only=False))
             return result
-        return _numpy_case_when(otherwise, evaluated, known, arr_len)
+        if not any(getattr(v, "tzinfo", None) is not None for v in known):
+            # (NumPy has no times with a zone)
+            otherwise = _coerce_temporal_scalar(otherwise)
+            evaluated = [(c, _coerce_temporal_scalar(v)) for c, v in evaluated]
+            known = [_coerce_temporal_scalar(v) for v in known]
+        chosen = _numpy_case_when(otherwise, evaluated, known, arr_len)
+        if isinstance(chosen, np.ndarray) and chosen.dtype.kind in "mM":
+            # (a constant has a unit of its own)
+            planned = self._node_dtype(node)
+            if planned is not None and planned.numpy_dtype is not None:
+                return chosen.astype(planned.numpy_dtype, copy=False)
+        return chosen
 
     def _evaluate_window(self, node: Call) -> ArrayLike:
         """
@@ -2051,6 +2084,10 @@ class ArrayEvaluator:
         A rank within partitions runs here (``grouped_rank``, one sort);
         other window functions fall back to pandas.
         """
+        if self._schema is not None:
+            shifted = shifted_in_groups(node, self._schema)
+            if shifted is not None:
+                return self.evaluate(shifted)
         ranked = self._partitioned_rank(node)
         if ranked is not None:
             return ranked

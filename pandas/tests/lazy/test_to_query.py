@@ -127,6 +127,13 @@ def test_row_order(orders, make):
     assert query.to_query(orders=orders, row_order=order) == expected
 
 
+def test_default_of_lag_fills_rows_without_a_group(orders):
+    lag = col("count").lag(1, default=0).over("city").alias("before")
+    result = squeeze(orders.lazy().sort("id").with_columns(lag).to_query())
+    assert "LAG(self.count, 1, 0) OVER" in result.replace('"count"', "count")
+    assert "ELSE 0 END AS before" in result
+
+
 def test_unread_columns_of_the_order_are_left_out(orders):
     query = (
         orders.lazy()

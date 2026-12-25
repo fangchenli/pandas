@@ -49,9 +49,15 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
+    UnsupportedSQLError,
     only,
     text_of,
     unsupported,
+)
+from pandas.lazy.sql_frontend.intervals import (
+    Interval,
+    days_moved,
+    make_interval,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
@@ -68,24 +74,6 @@ if TYPE_CHECKING:
     )
     from pandas.lazy.sql_frontend.subqueries import Subquery
     from pandas.lazy.types import LazyDtype
-
-
-@dataclass(frozen=True)
-class Interval:
-    """An INTERVAL constant."""
-
-    months: int
-    rest: Timedelta
-
-    @property
-    def length(self) -> Timedelta:
-        """To compare by: a month is 30 days, as in other databases."""
-        return self.rest + self.months * Timedelta(days=30)
-
-    def times(self, number: int | float | Decimal, node: exp.Expr) -> Interval:
-        if self.months and number != int(number):
-            raise unsupported(node, "a fraction of a month")
-        return Interval(self.months * int(number), self.rest * float(number))
 
 
 @dataclass(frozen=True)
@@ -115,6 +103,25 @@ class Val:
     @property
     def missing(self) -> bool:
         return self.may_miss if isinstance(self.may_miss, bool) else self.may_miss()
+
+
+class Span(Val):
+    """An interval for each row with a number of months in it. No type of column holds
+    one, so it can only be added to a time: ``expr`` is an error."""
+
+    def __init__(self, months: int | Expr, rest: Timedelta | Expr, may_miss: Missing):
+        object.__setattr__(self, "months", months)
+        object.__setattr__(self, "rest", rest)
+        object.__setattr__(self, "may_miss", may_miss)
+
+    months: int | Expr
+    rest: Timedelta | Expr
+
+    @property
+    def expr(self) -> Expr:
+        raise UnsupportedSQLError(
+            "an interval of months for each row, other than to add it to a time"
+        )
 
 
 Value: TypeAlias = Const | Val
@@ -309,6 +316,8 @@ class Values:
         return infer_expr_dtype(expr._ir, self.relation.frame.schema)
 
     def kind(self, value: Value) -> str:
+        if isinstance(value, Span):
+            return "duration"
         if isinstance(value, Val):
             kind = kind_of(self.dtype(value.expr))
             if kind == "object":
@@ -337,7 +346,10 @@ class Values:
             constant = float(constant)
         if isinstance(constant, Interval):
             if constant.months:
-                raise SQLError("an interval of months can only be added to a constant")
+                raise UnsupportedSQLError(
+                    "an interval of months beside a column, other than to add it to a "
+                    "time"
+                )
             constant = constant.rest
         return lit(constant)
 
@@ -383,9 +395,16 @@ class Values:
         only(node, "this", "unit")
         amount = node.this
         text = amount.name if isinstance(amount, exp.Literal) else None
-        if text is None and amount is not None:
-            text = str(self.constant(amount, "the length of an interval", (int, str)))
         unit = node.args.get("unit")
+        if text is None and amount is not None:
+            given_ = self.value(amount)
+            if given_ == NULL:
+                return NULL
+            if isinstance(given_, Val):
+                if unit is None:
+                    raise unsupported(node, "an interval read from a column of text")
+                return self.interval_of(given_, unit.name, node)
+            text = str(self.constant(amount, "the length of an interval", (int, str)))
         if text is None:
             raise unsupported(node)
         if unit is None:
@@ -394,6 +413,74 @@ class Values:
         else:
             number, unit_name = text, unit.name
         return Const(make_interval(number, unit_name, node))
+
+    def interval_of(self, amount: Val, unit: str, node: exp.Expr) -> Value:
+        """An interval of a number of units for each row. Of a fraction the whole units
+        count, except for seconds and less, as in DuckDB."""
+        one = make_interval("1", unit, node)
+        if self.kind(amount) != "float" or one.length <= _SECOND:
+            return self._multiplied(Const(one), amount, node)
+        whole = Val(_towards_zero(amount.expr), amount.may_miss)
+        return self._multiplied(Const(one), whole, node, is_whole=True)
+
+    def _multiplied(
+        self, interval: Value, number: Value, node: exp.Expr, is_whole: bool = False
+    ) -> Value:
+        """An interval times a number, one of them for each row. ``is_whole``: the
+        number has no fraction, whatever its type."""
+        kind = self.kind(number)
+        if kind not in ("int", "float"):
+            raise SQLError(f"{text_of(node)} needs a number, not {kind}")
+        times: Any = self._wide(number, node)
+        if isinstance(number, Const):
+            is_whole = number.value == int(number.value)
+            times = int(number.value) if is_whole else float(number.value)
+        is_whole = is_whole or kind == "int"
+        missing = any_missing(interval, number)
+        months, rest = self._parts(interval)
+        if not isinstance(rest, Timedelta) or rest:
+            rest = self._times_length(rest, times, is_whole, node)
+        if isinstance(months, int) and not months:
+            assert isinstance(rest, Expr)
+            return Val(rest, missing)
+        months = months * times
+        if not is_whole:
+            # (a fraction of a month is one of 30 days)
+            whole = _towards_zero(months)
+            days = self._times_length(_DAY * 30, months - whole, False, node)
+            months, rest = whole, days + rest if isinstance(rest, Expr) else days
+        if self.dtype(months).arrow_type is not None:
+            months = months.cast("int64[pyarrow]")
+        return Span(months, rest, missing)
+
+    def _times_length(
+        self,
+        size: Timedelta | Expr,
+        times: int | float | Expr,
+        is_whole: bool,
+        node: exp.Expr,
+    ) -> Expr:
+        if not is_whole and not isinstance(size, Timedelta):
+            raise unsupported(node, "a fraction of an interval that differs by row")
+        if not isinstance(times, Expr) or self.dtype(times).arrow_type is None:
+            product = times * size
+            assert isinstance(product, Expr)
+            return product
+        # Arrow has no product of a fraction and a duration
+        if is_whole:
+            return times.cast("int64[pyarrow]") * size
+        assert isinstance(size, Timedelta)
+        micros = (times * (size / _MICROSECOND) + 0.5) // 1
+        return micros.cast("int64[pyarrow]") * _MICROSECOND
+
+    def _parts(self, value: Value) -> tuple[int | Expr, Timedelta | Expr]:
+        """The months of an interval, and the rest of it."""
+        if isinstance(value, Span):
+            return value.months, value.rest
+        if isinstance(value, Val):
+            return 0, value.expr
+        assert isinstance(value.value, Interval)
+        return value.value.months, value.value.rest
 
     def _negative(self, node: exp.Neg) -> Value:
         value = self.value(node.this)
@@ -404,6 +491,8 @@ class Values:
                 return Const(Interval(-value.value.months, -value.value.rest))
             self._number(value, node)
             return Const(-value.value)
+        if self.kind(value) == "duration":
+            return self._multiplied(value, Const(-1), node)
         return Val(-self._wide(value, node), value.may_miss)
 
     def _number(self, value: Value, node: exp.Expr) -> Value:
@@ -475,6 +564,10 @@ class Values:
             if float in (type(left.value), type(right.value)):
                 return Const(op(float(left.value), float(right.value)))
             return Const(op(left.value, right.value))
+        if isinstance(node, exp.Mul) and kinds.count("duration") == 1:
+            if kinds[0] != "duration":
+                left, right = right, left
+            return self._multiplied(left, right, node)
         missing = any_missing(left, right)
         return Val(op(self._wide(left, node), self._wide(right, node)), missing)
 
@@ -550,8 +643,10 @@ class Values:
                     f"cannot subtract a time from a duration: {text_of(node)}"
                 )
             left, right = right, left
-        if isinstance(right, Const) and isinstance(right.value, Interval):
-            return self.shifted(left, right.value, sign, node)
+        if self.kind(right) == "duration":
+            if self.kind(left) == "duration":
+                return self._sum_of_intervals(left, right, sign)
+            return self.shifted(left, right, sign, node)
         if self.kind(left) == "text" or self.kind(right) == "text":
             other = "time"
             left, right = (
@@ -580,27 +675,58 @@ class Values:
     def _is_date(self, value: Value) -> bool:
         return value.is_date or self.kind(value) == "date"
 
-    def shifted(self, value: Value, by: Interval, sign: int, node: exp.Expr) -> Value:
+    def _sum_of_intervals(self, left: Value, right: Value, sign: int) -> Value:
+        (months, rest), (more_months, more) = self._parts(left), self._parts(right)
+        months = months + sign * more_months
+        rest = rest + more if sign > 0 else rest - more
+        if isinstance(months, int) and isinstance(rest, Timedelta):
+            return Const(Interval(months, rest))
+        missing = any_missing(left, right)
+        if isinstance(months, int) and not months and not isinstance(rest, Timedelta):
+            return Val(rest, missing)
+        return Span(months, rest, missing)
+
+    def shifted(self, value: Value, by: Value, sign: int, node: exp.Expr) -> Value:
         """A time plus or minus an interval."""
+        if self.kind(value) not in _DATES | {"text"}:
+            raise SQLError(f"{text_of(node)} needs a time, not {self.kind(value)}")
+        months, rest = self._parts(by)
         if isinstance(value, Const):
-            start = value.value
-            if isinstance(start, Interval):
-                return Const(
-                    Interval(
-                        start.months + sign * by.months, start.rest + sign * by.rest
-                    )
-                )
-            start = as_time(start)
-            return Const(start + DateOffset(months=sign * by.months) + sign * by.rest)
-        if by.months:
-            raise unsupported(node, "adding months to a column")
-        if by.rest % Timedelta(days=1) == Timedelta(0) and _has_zone(
-            self.dtype(value.expr)
+            value = Const(as_time(value.value))
+            if isinstance(months, int) and isinstance(rest, Timedelta):
+                later = value.value + DateOffset(months=sign * months)
+                return Const(later + sign * rest)
+        elif _has_zone(self.dtype(value.expr)) and not (
+            isinstance(rest, Timedelta)
+            and rest % Timedelta(days=1)
+            and isinstance(months, int)
+            and not months
         ):
             # (a day there can have 23 or 25 hours)
             raise unsupported(node, "adding days to a time with a time zone")
         moved = self.moment(value)
-        return Val(moved + by.rest if sign > 0 else moved - by.rest, value.may_miss)
+        if not isinstance(months, int) or months:
+            moved = moved + self._days_moved(value, sign * months) * _DAY
+        if not isinstance(rest, Timedelta) or rest:
+            moved = moved + rest if sign > 0 else moved - rest
+        return Val(moved, any_missing(value, by))
+
+    def _days_moved(self, value: Value, months: int | Expr) -> Expr:
+        from pandas.lazy.sql_frontend.windows import named
+
+        def keep(expr: Expr) -> Expr:
+            return col(named(self, Val(expr, True), "number"))
+
+        if isinstance(value, Const):
+            time = value.value
+        else:
+            time = keep(self.moment(value)).dt
+        days = days_moved(time.year, time.month, time.day, months, keep)
+        if self.dtype(days).arrow_type is not None:
+            # (the year of a missing NumPy time is a NaN, and so a float; Arrow has no
+            # product of a float and a duration)
+            days = days.cast("int64[pyarrow]")
+        return days
 
     def end_of_text(self, expr: Expr) -> str:
         """The end of a text in a regular expression: Arrow's own columns go to
@@ -1059,6 +1185,9 @@ class Values:
         return Val(coalesce(*exprs), isinstance(last, Val) and last.missing)
 
 
+_DAY = Timedelta(days=1)
+_SECOND = Timedelta(seconds=1)
+_MICROSECOND = Timedelta(microseconds=1)
 _DATES = {"time", "date", "object"}
 # Kinds that one column can hold (a constant text is read as what it stands for)
 _ALIKE = (
@@ -1097,6 +1226,10 @@ _ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 _A_DATE = re.compile(r"\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}")
 # enough for the largest integers of any database
 _MANY_DIGITS = 100
+
+
+def _towards_zero(x: Expr) -> Expr:
+    return when(x < 0).then(-(-x // 1)).otherwise(x // 1)
 
 
 def _constant_for(constant: object, kind: str) -> object:
@@ -1140,37 +1273,6 @@ def as_time(constant: object) -> Timestamp:
     if not isinstance(time, Timestamp):
         raise SQLError(f"not a time: {constant!r}")
     return time
-
-
-# units of a fixed length, as Timedelta names them
-_UNITS: dict[str, Any] = {
-    "week": "W",
-    "day": "D",
-    "hour": "h",
-    "minute": "min",
-    "second": "s",
-    "millisecond": "ms",
-    "microsecond": "us",
-}
-
-
-def make_interval(number: str, unit: str, node: exp.Expr) -> Interval:
-    try:
-        amount = Decimal(number)
-    except InvalidOperation:
-        raise unsupported(node) from None
-    unit = unit.lower().rstrip("s")
-    months = {"month": 1, "mon": 1, "quarter": 3, "year": 12}.get(unit)
-    if months is not None:
-        if amount != int(amount):
-            raise unsupported(node, "a fraction of a month")
-        return Interval(int(amount) * months, Timedelta(0))
-    unit = {"min": "minute", "sec": "second"}.get(unit, unit)
-    if unit not in _UNITS:
-        raise unsupported(node, f"the unit {unit}")
-    size = Timedelta(float(amount), unit=_UNITS[unit])
-    assert isinstance(size, Timedelta)
-    return Interval(0, size)
 
 
 _VALUES: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {

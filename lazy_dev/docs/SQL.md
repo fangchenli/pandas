@@ -48,6 +48,11 @@ the compiled parser, about four times as fast.
   `ntile`, aggregates over a partition (also `DISTINCT` ones), running and moving
   aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 7 DAY
   PRECEDING`), also ones that look ahead (`FOLLOWING`).
+- Times plus and minus intervals, also ones whose length comes from a column:
+  `d + INTERVAL (n) DAY`, `d - n * INTERVAL 1 MONTH`, `to_years(n)`. A month ends
+  where the shorter month does: January 31 plus a month is the last of February.
+  `INTERVAL (x) DAY` counts the whole days of a fraction, `x * INTERVAL 1 DAY` the
+  fraction too, as in DuckDB.
 - `CASE`, `CAST`, `TRY_CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
   common functions of numbers, texts and times.
 - Tables are the frames that the caller names, or files by their path in quotes
@@ -60,6 +65,8 @@ A query with a part that is not supported raises `UnsupportedSQLError`; the
 translation never passes over a part. Not supported today: a full or
 right join after comma tables, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
 looks ahead, windows by a number of months or of groups, and columns of lists, structs or maps other than to select them.
+An interval of months that differs by row can only be added to a time, not selected or
+compared.
 
 ## Missing values are NULL
 
@@ -113,6 +120,7 @@ The package is `pandas/lazy/sql_frontend/`:
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |
+| `intervals.py` | intervals, and dates a number of months later |
 | `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
 | `asof.py` | `ASOF JOIN` |
 | `subqueries.py` | subqueries as joins |
