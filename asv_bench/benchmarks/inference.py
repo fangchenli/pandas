@@ -228,6 +228,7 @@ class ToDatetimeFormat:
         N = 100000
         self.s = Series(["19MAY11", "19MAY11:00:00:00"] * N)
         self.s2 = self.s.str.replace(":\\S+$", "", regex=True)
+        self.numeric = ["19/05/2011 13:45:30"] * N
 
         self.same_offset = ["10/11/2018 00:00:00.045-07:00"] * N
         self.diff_offset = [
@@ -239,6 +240,9 @@ class ToDatetimeFormat:
 
     def time_no_exact(self):
         to_datetime(self.s, format="%d%b%y", exact=False)
+
+    def time_numeric(self):
+        to_datetime(self.numeric, format="%d/%m/%Y %H:%M:%S", cache=False)
 
     def time_same_offset(self):
         to_datetime(self.same_offset, format="%m/%d/%Y %H:%M:%S.%f%z")

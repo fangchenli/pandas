@@ -106,3 +106,50 @@ class TestArrayStrptimeResolutionInference:
         fmt2 = "%b %d, %Y"
         res2, _ = array_strptime(vals2, fmt=fmt2, creso=creso_infer)
         tm.assert_numpy_array_equal(res2, expected2)
+
+    @pytest.mark.parametrize(
+        "val, fmt, expected",
+        [
+            ("31/12/2020", "%d/%m/%Y", "2020-12-31"),
+            ("1/2/2020", "%d/%m/%Y", "2020-02-01"),
+            ("29.02.2020 23:59:58", "%d.%m.%Y %H:%M:%S", "2020-02-29T23:59:58"),
+            ("2020年3月4日", "%Y年%m月%d日", "2020-03-04"),
+            ("01/02/68", "%m/%d/%y", "2068-01-02"),
+            ("01/02/69", "%m/%d/%y", "1969-01-02"),
+            ("4:05", "%H:%M", "1900-01-01T04:05"),
+            ("1/2/2020 .5", "%d/%m/%Y .%f", "2020-02-01T00:00:00.5"),
+            ("1/2/2020 .123456789", "%d/%m/%Y .%f", "2020-02-01T00:00:00.123456789"),
+            # accepted by the regular expression only
+            ("13/2020", "%m%d/%Y", "2020-01-03"),
+            ("1/2/2020   4", "%d/%m/%Y %H", "2020-02-01T04"),
+            ("1/2/2020 T4", "%d/%m/%Y t%H", "2020-02-01T04"),
+            ("1/2/2020 00:00:60", "%d/%m/%Y %H:%M:%S", "2020-02-01T00:01"),
+        ],
+    )
+    def test_array_strptime_numeric_format(self, val, fmt, expected):
+        vals = np.array([val], dtype=object)
+        unit = "ns" if val.endswith("789") else "us"
+        expected = np.array([expected], dtype=f"M8[{unit}]")
+        res, _ = array_strptime(vals, fmt=fmt, creso=creso_infer)
+        tm.assert_numpy_array_equal(res, expected)
+
+    @pytest.mark.parametrize(
+        "val, msg",
+        [
+            ("32/01/2020", "doesn't match format"),
+            ("29/02/2021", "must be in range|out of range"),
+            ("01/01/0000", "year"),
+            ("01/01/20201", "unconverted data remains"),
+            ("01/01/202", "doesn't match format"),
+            ("01-01-2020", "doesn't match format"),
+        ],
+    )
+    def test_array_strptime_numeric_format_invalid(self, val, msg):
+        vals = np.array([val], dtype=object)
+        with pytest.raises(ValueError, match=msg):
+            array_strptime(vals, fmt="%d/%m/%Y", creso=creso_infer)
+
+        res, _ = array_strptime(
+            vals, fmt="%d/%m/%Y", errors="coerce", creso=creso_infer
+        )
+        assert np.isnat(res[0])

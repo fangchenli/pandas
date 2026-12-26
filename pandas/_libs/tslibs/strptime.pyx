@@ -50,6 +50,7 @@ from numpy cimport (
 
 from pandas._libs.missing cimport checknull_with_nat_and_na
 from pandas._libs.portable cimport checked_sub
+from pandas._libs.tslibs.ccalendar cimport get_days_in_month
 from pandas._libs.tslibs.conversion cimport (
     get_datetime64_nanos,
     parse_pydatetime,
@@ -385,6 +386,7 @@ def array_strptime(
         bint is_coerce = errors=="coerce"
         tzinfo tz, tz_out = None
         bint iso_format = format_is_iso(fmt)
+        bint numeric_format = exact and _format_is_numeric(fmt)
         NPY_DATETIMEUNIT out_bestunit, item_reso
         int out_local = 0, out_tzoffset = 0
         int64_t value, ival, nsecs
@@ -558,12 +560,15 @@ def array_strptime(
             if not string_to_dts_succeeded and fmt == "ISO8601":
                 raise ValueError(f"Time data {val} is not ISO8601 format")
 
-            tz = _parse_with_format(
-                val, fmt, exact, format_regex, locale_time,
-                f_month_lookup, a_month_lookup,
-                f_weekday_lookup, a_weekday_lookup,
-                &dts, &item_reso
-            )
+            if numeric_format and _parse_numeric(val, fmt, &dts, &item_reso):
+                tz = None
+            else:
+                tz = _parse_with_format(
+                    val, fmt, exact, format_regex, locale_time,
+                    f_month_lookup, a_month_lookup,
+                    f_weekday_lookup, a_weekday_lookup,
+                    &dts, &item_reso
+                )
 
             if item_reso < NPY_DATETIMEUNIT.NPY_FR_us:
                 item_reso = NPY_DATETIMEUNIT.NPY_FR_us
@@ -668,6 +673,123 @@ def array_strptime(
             abbrev = npy_unit_to_abbrev(state.creso)
             result = iresult.base.view(f"M8[{abbrev}]")
     return result, tz_out
+
+
+cdef bint _format_is_numeric(str fmt):
+    """
+    Can _parse_numeric handle this format, e.g. "%d/%m/%Y %H:%M"?
+    """
+    cdef:
+        Py_ssize_t i = 0, n = len(fmt)
+        Py_UCS4 char
+
+    while i < n:
+        char = fmt[i]
+        if char == "%":
+            i += 1
+            if i == n or fmt[i] not in "dmYyHMSf":
+                return False
+        elif char.isdigit():
+            # could be confused with a digit of the field before it
+            return False
+        i += 1
+    return True
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
+cdef bint _parse_numeric(
+    str val, str fmt, npy_datetimestruct* dts, NPY_DATETIMEUNIT* item_reso
+) noexcept:
+    """
+    Parse a string with a format accepted by _format_is_numeric, without the
+    regular expression that _parse_with_format needs.
+
+    Returns False if the string is not a plain match. _parse_with_format then has
+    to decide, as it allows more (e.g. repeated spaces) and raises the errors.
+    """
+    cdef:
+        Py_ssize_t i = 0, pos = 0, start, n = len(val), n_fmt = len(fmt)
+        Py_UCS4 char
+        int year = 1900, month = 1, day = 1, hour = 0, minute = 0, second = 0
+        int number, digit, width, max_width
+        int nanos = 0
+        NPY_DATETIMEUNIT reso = NPY_DATETIMEUNIT.NPY_FR_s
+
+    while i < n_fmt:
+        char = fmt[i]
+        i += 1
+        if char != "%":
+            if pos == n or val[pos] != char:
+                return False
+            pos += 1
+            continue
+
+        char = fmt[i]
+        i += 1
+        max_width = 4 if char == "Y" else 9 if char == "f" else 2
+        number = 0
+        start = pos
+        while pos < n and pos - start < max_width:
+            digit = <int>val[pos] - c"0"
+            if not 0 <= digit <= 9:
+                break
+            number = number * 10 + digit
+            pos += 1
+        width = pos - start
+        if width == 0:
+            return False
+
+        if char == "Y":
+            if width != 4:
+                return False
+            year = number
+        elif char == "y":
+            if width != 2:
+                return False
+            year = number + (2000 if number <= 68 else 1900)
+        elif char == "m":
+            month = number
+        elif char == "d":
+            day = number
+        elif char == "H":
+            hour = number
+        elif char == "M":
+            minute = number
+        elif char == "S":
+            second = number
+        else:
+            if width <= 3:
+                reso = NPY_DATETIMEUNIT.NPY_FR_ms
+            elif width <= 6:
+                reso = NPY_DATETIMEUNIT.NPY_FR_us
+            else:
+                reso = NPY_FR_ns
+            for _ in range(9 - width):
+                number *= 10
+            nanos = number
+
+    if (
+        pos != n
+        or year < 1
+        or not 1 <= month <= 12
+        or not 1 <= day <= get_days_in_month(year, month)
+        or hour > 23
+        or minute > 59
+        or second > 59
+    ):
+        return False
+
+    dts.year = year
+    dts.month = month
+    dts.day = day
+    dts.hour = hour
+    dts.min = minute
+    dts.sec = second
+    dts.us = nanos // 1000
+    dts.ps = nanos % 1000 * 1000
+    item_reso[0] = reso
+    return True
 
 
 cdef tzinfo _parse_with_format(
