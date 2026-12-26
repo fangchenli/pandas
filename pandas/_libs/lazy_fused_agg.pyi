@@ -31,6 +31,7 @@ def fused_filter_group_aggs(
     key_bytes: list[np.ndarray] | None = ...,
     key_cards: np.ndarray | None = ...,
     key_luts: list[np.ndarray] | None = ...,
+    exact: bool = ...,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 def byte_histogram(values: np.ndarray) -> np.ndarray: ...  # const uint8_t[::1]
 def range_mask_i8(

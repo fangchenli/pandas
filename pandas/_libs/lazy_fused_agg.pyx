@@ -31,6 +31,8 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_sums cimport add_exactly
+
 cnp.import_array()
 
 # The header's int64_t is C's (long long on macOS, where NumPy's is long), so
@@ -348,6 +350,7 @@ def fused_filter_group_aggs(
     list key_bytes=None,
     object key_cards=None,
     list key_luts=None,
+    bint exact=False,
 ):
     """Grouped fused filter+aggregate over [start, end).
 
@@ -365,7 +368,8 @@ def fused_filter_group_aggs(
 
     A NaN among the kept rows of a summed column makes its group's sum
     NaN (nothing is skipped): callers that need skip-NaN sums check the
-    sums and fall back.
+    sums and fall back. ``exact``: make up for rounding, as eager pandas does
+    (q1 takes a quarter longer).
     """
     cdef Py_ssize_t n_i64 = len(i64_cols)
     cdef Py_ssize_t n_f64 = len(f64_cols)
@@ -443,6 +447,11 @@ def fused_filter_group_aggs(
     cdef cnp.ndarray[cnp.float64_t, ndim=2] out_v = out
     cdef cnp.ndarray[cnp.int64_t, ndim=2] cnt_v = counts
     cdef cnp.ndarray[cnp.float64_t, ndim=3] acc_v = acc
+    cdef cnp.ndarray[cnp.float64_t, ndim=3] lost_v
+    cdef double* losts = NULL
+    if exact:
+        lost_v = np.zeros_like(acc)
+        losts = <double*>lost_v.data
     first = np.full(n_groups + 1, -1, dtype=np.int64)
     cdef cnp.ndarray[cnp.int64_t, ndim=1] first_v = first
     try:
@@ -489,7 +498,7 @@ def fused_filter_group_aggs(
                 code_p, kb, kl, card_p, n_kb,
                 n_groups, start, end, <double*>out_v.data,
                 <cnp.int64_t*>cnt_v.data, <double*>acc_v.data, n_sums, lanes,
-                <cnp.int64_t*>first_v.data,
+                <cnp.int64_t*>first_v.data, losts,
             )
             if not failed:
                 # the lanes' tables, added up in lane order
@@ -497,7 +506,13 @@ def fused_filter_group_aggs(
                     for g in range(n_groups):
                         cnt_v[0, g] += cnt_v[lane, g]
                         for k in range(n_sums):
-                            acc_v[k, 0, g] += acc_v[k, lane, g]
+                            if exact:
+                                add_exactly(
+                                    &acc_v[k, 0, g], &lost_v[k, 0, g], acc_v[k, lane, g]
+                                )
+                                lost_v[k, 0, g] += lost_v[k, lane, g]
+                            else:
+                                acc_v[k, 0, g] += acc_v[k, lane, g]
                 s_at = 0
                 for k in range(n_aggs):
                     if agg_kinds[k] == 2:
@@ -506,6 +521,8 @@ def fused_filter_group_aggs(
                     elif agg_kinds[k] != 3 and agg_kinds[k] != 4:
                         for g in range(n_groups):
                             out_v[k, g] = acc_v[s_at, 0, g]
+                            if exact:
+                                out_v[k, g] -= lost_v[s_at, 0, g]
                         s_at += 1
         if failed == 1:
             raise MemoryError()
@@ -533,7 +550,7 @@ cdef int _run_grouped(
     Py_ssize_t n_kb,
     Py_ssize_t n_groups, Py_ssize_t start, Py_ssize_t end, double* out,
     cnp.int64_t* cnt, double* acc, Py_ssize_t n_sums, Py_ssize_t lanes,
-    cnp.int64_t* first,
+    cnp.int64_t* first, double* losts,
 ) noexcept nogil:
     """Returns 1 when the scratch buffers could not be had, 2 when a key
     byte is not below its cardinality (the sums are then meaningless), 0
@@ -546,7 +563,8 @@ cdef int _run_grouped(
     that wait was the kernel's whole cost (q1: 18 ns a row for a count and
     7 sums). So with few groups the tables exist ``lanes`` times and row
     ``i`` of a chunk uses copy ``i % lanes`` (the caller adds the copies
-    up): about 2x. The sums are then added in another order than row by
+    up): about 2x. ``losts`` (NULL: none) holds what rounding has added to
+    each of ``acc``. The sums are then added in another order than row by
     row, the same one on every run."""
     cdef cnp.uint8_t mask[CHUNK]
     cdef cnp.int64_t gid[CHUNK]
@@ -574,6 +592,8 @@ cdef int _run_grouped(
     # occur keep this above zero and the check below on for every chunk
     # (a predictable branch per row)
     cdef Py_ssize_t unseen = n_groups
+
+    cdef double* lost
 
     addends = <double*>malloc(CHUNK * sizeof(double))
     if addends == NULL:
@@ -674,8 +694,13 @@ cdef int _run_grouped(
                 for i in range(m):
                     buf[i] = acol[i] * (1.0 - bcol[i]) * (1.0 + ccol[i])
             row = acc + s * table
-            for i in range(m):
-                row[gid[i]] += buf[i]
+            if losts != NULL:
+                lost = losts + s * table
+                for i in range(m):
+                    add_exactly(&row[gid[i]], &lost[gid[i]], buf[i])
+            else:
+                for i in range(m):
+                    row[gid[i]] += buf[i]
             s += 1
     free(addends)
     return 0

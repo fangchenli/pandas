@@ -1498,7 +1498,12 @@ def _first_appearance_key_codes(
     numbers = numbers_of_key(arr)
     if numbers is not None:
         return _first_appearance_key_codes(numbers, ordered)
-    # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
+    if pa.types.is_float32(t) or pa.types.is_float64(t):
+        # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
+        if pc.any(pc.is_nan(arr)).as_py():
+            return None
+        numbers = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+        return _first_appearance_key_codes(numbers.to_numpy(), ordered)
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_string(t) or pa.types.is_large_string(t):

@@ -24,6 +24,7 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.physical.groupby.exact_sums import exact_total
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
     on_engine_thread,
@@ -169,7 +170,9 @@ def aggregates_by_place(
 
     def add(lo: int, hi: int) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
         into: list[np.ndarray] = [
-            np.full(size + 1, step.start, step.dtype) for step, _ in steps.values()
+            # (a float sum has as many again for what rounding has added)
+            np.full((size + 1) * (1 + (step is _SUM_FLOAT)), step.start, step.dtype)
+            for step, _ in steps.values()
         ]
         rows, first = np.zeros((2, size + 1), dtype=np.int64)
         for a, b in _within_pieces(piece_ends, lo, hi):
@@ -195,10 +198,14 @@ def aggregates_by_place(
     if len(done) < len(parts):
         return None
     places, rows, first = done[0]
-    for more, more_rows, more_first in done[1:]:
-        for i, (step, _) in enumerate(steps.values()):
-            with np.errstate(invalid="ignore"):
-                step.merge(places[i], more[i], out=places[i])
+    for i, (step, _) in enumerate(steps.values()):
+        some = [part[0][i] for part in done]
+        if step is _SUM_FLOAT:
+            places[i] = exact_total([part.reshape(2, -1) for part in some])
+            continue
+        for more in some[1:]:
+            step.merge(places[i], more, out=places[i])
+    for _, more_rows, more_first in done[1:]:
         first = np.where(rows == 0, more_first, first)
         rows += more_rows
     at = np.flatnonzero(rows[:size])

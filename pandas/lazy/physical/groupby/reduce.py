@@ -22,6 +22,7 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby.exact_sums import exact_total
 from pandas.lazy.physical.groupby.keys import (
     _EARLY_EXIT_SORT_CHECK,
     _SMALL_SPACE,
@@ -851,20 +852,31 @@ def _groups_dense(n_groups: int, n: int, nt: int) -> bool:
     return n_groups * 2 * nt >= n
 
 
+def _in_floats(g: np.ndarray, w: np.ndarray) -> bool:
+    return (
+        w.dtype == np.float64
+        and g.dtype == np.int64
+        and w.flags.c_contiguous
+        and g.flags.c_contiguous
+    )
+
+
 def _count_or_sum(g: np.ndarray, w: np.ndarray | None, n_groups: int) -> np.ndarray:
     """``np.bincount`` on one thread; floats with a kernel that does not hold
     the GIL, so that threads run side by side."""
-    if (
-        w is None
-        or w.dtype != np.float64
-        or g.dtype != np.int64
-        or not (w.flags.c_contiguous and g.flags.c_contiguous)
-    ):
+    if w is None or not _in_floats(g, w):
         return np.bincount(g, weights=w, minlength=n_groups)
+    return _float_sums(g, w, 0, len(g), n_groups)[0]
+
+
+def _float_sums(
+    g: np.ndarray, w: np.ndarray, lo: int, hi: int, n_groups: int
+) -> np.ndarray:
+    """The totals of the rows ``lo:hi`` and what they lost (``exact_total``)."""
     from pandas._libs.lazy_groupby import grouped_float_sum
 
-    out = np.zeros(n_groups, dtype=np.float64)
-    grouped_float_sum(g, w, 0, len(g), out)
+    out = np.zeros((2, n_groups), dtype=np.float64)
+    grouped_float_sum(g, w, lo, hi, out[0], out[1])
     return out
 
 
@@ -1109,11 +1121,17 @@ def _bincount_many(
         g, w = jobs[j]
         step = (len(g) + nt - 1) // nt
         lo, hi = i * step, min(len(g), (i + 1) * step)
+        if w is not None and _in_floats(g, w):
+            return _float_sums(g, w, lo, hi, n_groups)
         return _count_or_sum(g[lo:hi], None if w is None else w[lo:hi], n_groups)
 
     tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
     parts = list(groupby_pool().map(part, tasks))
-    return [_summed(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
+    totals = []
+    for j in range(len(jobs)):
+        some = parts[j * nt : (j + 1) * nt]
+        totals.append(exact_total(some) if some[0].ndim == 2 else _summed(some))
+    return totals
 
 
 _INCREASING_CHUNK_ROWS = 1_000_000

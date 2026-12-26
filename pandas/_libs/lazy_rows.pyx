@@ -51,6 +51,8 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_sums cimport add_exactly
+
 cnp.import_array()
 
 cdef extern from *:
@@ -1252,9 +1254,9 @@ cdef bint _add_places(
 
 cdef void _apply(
     int kind, void* into, const int64_t* at, Stored* column, Py_ssize_t start,
-    Py_ssize_t m
+    Py_ssize_t m, Py_ssize_t n_places
 ) noexcept nogil:
-    """A step of ``add_at_keys`` for the ``m`` rows from ``start`` on."""
+    """A step of ``aggregate_at_places`` for the ``m`` rows from ``start`` on."""
     cdef:
         int64_t v[PLACE_BLOCK]
         double f[PLACE_BLOCK]
@@ -1295,7 +1297,8 @@ cdef void _apply(
                 whole[at[j]] = v[j]
     elif kind == SUM_FLOAT:
         for j in range(m):
-            real[at[j]] += f[j] if f[j] == f[j] else 0.0
+            if f[j] == f[j]:
+                add_exactly(&real[at[j]], &real[n_places + at[j]], f[j])
     elif kind == COUNT_FLOAT:
         for j in range(m):
             whole[at[j]] += f[j] == f[j]
@@ -1371,7 +1374,9 @@ def aggregate_at_places(
     combination of the keys. A key is ``(values, valid, low, width, unit, stride)``:
     the value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. It
     may be of floats that are whole numbers, NaN where one is missing. A
-    step is as for ``add_at_keys``, with the values as they are stored and ``valid``.
+    step is as for ``add_at_keys``, with the values as they are stored and ``valid``;
+    the places of a float sum come twice, first the totals and then what rounding has
+    added to them (see ``add_exactly``).
     ``valid`` is None, or the bits of the rows that have a value and the place of the
     first (Arrow's). ``rows`` gets the rows of each place and ``first`` the first of
     them, counted from ``before``: the rows before those given. All have one more place than the keys, for the rows not in ``selection`` or
@@ -1419,7 +1424,7 @@ def aggregate_at_places(
                 raise ValueError(f"no step {kind}")
             kinds[j] = kind
             columns[j] = _stored(values, valid, n)
-            if len(out) != size + 1:
+            if len(out) != (size + 1) * (2 if kind == SUM_FLOAT else 1):
                 raise ValueError("not as many places as the keys have")
             # (the views check the types; ``steps`` keeps the arrays alive)
             if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
@@ -1452,7 +1457,7 @@ def aggregate_at_places(
                         first[at[j]] = before + i + j
                     rows[at[j]] += 1
                 for j in range(n_steps):
-                    _apply(kinds[j], into[j], at, &columns[j], i, m)
+                    _apply(kinds[j], into[j], at, &columns[j], i, m, size + 1)
                 i += m
     finally:
         free(parts)

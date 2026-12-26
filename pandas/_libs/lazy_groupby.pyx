@@ -50,6 +50,8 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_sums cimport add_exactly
+
 cnp.import_array()
 
 
@@ -1099,9 +1101,10 @@ def grouped_float_sum(
     Py_ssize_t lo,
     Py_ssize_t hi,
     double[::1] out,
+    double[::1] lost,
 ):
-    """As ``grouped_int_sum``, for floats, in the order of the rows (what
-    ``np.bincount`` gives, which holds the GIL for part of the time)."""
+    """As ``grouped_int_sum``, for floats, in the order of the rows. ``lost`` holds what
+    rounding has added to each of ``out`` (see ``add_exactly``)."""
     cdef:
         Py_ssize_t i
         uint64_t m = <uint64_t>out.shape[0]
@@ -1109,13 +1112,15 @@ def grouped_float_sum(
         bint bad = False
     if lo < 0 or hi > codes.shape[0] or hi > values.shape[0]:
         raise ValueError("rows do not fit the columns")
+    if lost.shape[0] != out.shape[0]:
+        raise ValueError("not as many slots for the digits lost")
     with nogil:
         for i in range(lo, hi):
             c = codes[i]
             if <uint64_t>c >= m:
                 bad = True
                 break
-            out[c] += values[i]
+            add_exactly(&out[c], &lost[c], values[i])
     if bad:
         raise ValueError("a code outside the output")
 
@@ -2294,19 +2299,20 @@ def runs_sum_f8(
     const int64_t[::1] starts,
     double[::1] out,
 ):
-    """``out[g]`` = sum of ``vals`` over run ``g``, added left to right as
-    ``np.add.reduceat`` does (same rounding). Returns True if any run's sum
+    """``out[g]`` = sum of ``vals`` over run ``g``, added left to right with
+    ``add_exactly``. Returns True if any run's sum
     is NaN (a NaN value, or inf - inf), so callers that must skip NaN can
     fall back without a separate ``isnan`` pass."""
     cdef Py_ssize_t g, i, hi, n = vals.shape[0], n_runs = starts.shape[0]
-    cdef double acc
+    cdef double acc, lost
     cdef bint nan = False
     with nogil:
         for g in range(n_runs):
             hi = starts[g + 1] if g + 1 < n_runs else n
             acc = vals[starts[g]]
+            lost = 0.0
             for i in range(starts[g] + 1, hi):
-                acc += vals[i]
+                add_exactly(&acc, &lost, vals[i])
             out[g] = acc
             if acc != acc:
                 nan = True

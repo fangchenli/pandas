@@ -1387,6 +1387,8 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             key_columns, key_luts = key_bytes
             key_cards = np.asarray(cards, dtype=np.int64)
 
+        alone = n < 1_000_000 or n_workers == 1
+
         def run(s: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             return fused_filter_group_aggs(
                 i64_cols,
@@ -1406,9 +1408,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 key_columns,
                 key_cards,
                 key_luts,
+                # (as eager's, where that costs under a millisecond or two)
+                exact=n < 1_000_000,
             )
 
-        if n < 1_000_000 or n_workers == 1:
+        if alone:
             out, counts, first = run((0, n))
         else:
             bounds = [

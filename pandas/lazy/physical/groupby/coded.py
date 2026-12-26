@@ -139,14 +139,20 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
 def _coded_beats_acero(
     input_arrays: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
 ) -> bool:
-    """Whether an all-Arrow group-by of many rows goes through the coded group-by
-    (keys numbered on all threads) rather than acero's hash group-by: on a text key
-    (ClickBench q29 as the eager capture writes it: 240 -> ~100 ms), or on whole
-    numbers with many groups (2.5M rows, 2.1M groups: 464 -> 172 ms). A distinct
-    count keeps the hybrid path."""
+    """Whether an all-Arrow group-by goes through the coded group-by (keys numbered
+    on all threads) rather than acero's hash group-by. Sums of floats do, as acero
+    does not make up for rounding (and is no faster, but for many float keys). With
+    many rows so do those on a text key (ClickBench q29 as the eager capture writes
+    it: 240 -> ~100 ms) or on whole numbers with many groups (2.5M rows, 2.1M groups:
+    464 -> 172 ms). A distinct count keeps the hybrid path."""
     if not group_cols or any(f in _CODED_DISTINCT_AGGS for _, _, f in agg_specs):
         return False
-    first = input_arrays.get(group_cols[0])
+    first = input_arrays[group_cols[0]]
+    if _sums_floats(input_arrays, agg_specs) and (
+        len(first) < _FLOAT_KEY_ROWS
+        or not any(_is_float(input_arrays[c]) for c in group_cols)
+    ):
+        return True
     if not isinstance(first, (pa.Array, pa.ChunkedArray)) or len(first) < (
         gates.PARALLEL_GROUPBY_MIN_ROWS
     ):
@@ -156,6 +162,20 @@ def _coded_beats_acero(
         return True
     return {f for _, _, f in agg_specs} <= _MANY_GROUP_AGGS and _many_groups(keys)
 
+
+def _sums_floats(input_arrays: ArrayDict, agg_specs: list[AggSpec]) -> bool:
+    return any(
+        func in ("sum", "mean") and _is_float(dict.get(input_arrays, name))
+        for _, name, func in agg_specs
+    )
+
+
+def _is_float(v: object) -> bool:
+    return isinstance(v, (pa.Array, pa.ChunkedArray)) and pa.types.is_floating(v.type)
+
+
+# Float keys (which only one thread numbers) stay in acero from this many rows on
+_FLOAT_KEY_ROWS = 500_000
 
 # Aggregates that are faster by codes than in acero with many groups, and the share
 # of a sample of rows that must have a key of its own for that

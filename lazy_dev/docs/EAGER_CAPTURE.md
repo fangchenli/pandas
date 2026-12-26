@@ -40,8 +40,9 @@ compared and the numbers of each round are in its git history (until
   [the list of eager's gaps](upstream/P-pandas-eager-gaps.md) (P26 to P37).
 - There is no size below which code runs in eager pandas, because the type of a
   result would then depend on the number of rows.
-- Float sums may differ in the last digit: eager compensates for rounding, the
-  engine does not.
+- Grouped float sums make up for rounding as eager's do. They may still differ in the
+  last digit where the engine adds up parts: files larger than a memory budget,
+  CSV files of many rows, several workers, a key of 500,000 or more Arrow floats.
 
 **It fails closed.** A method plans only the arguments it declares and the types
 it is known to be right for. For anything else it raises `Unsupported`, eager

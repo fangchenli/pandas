@@ -113,14 +113,18 @@ def test_grouped_float_sum():
     values = rng.normal(size=10_000) * 10.0 ** rng.integers(-9, 9, 10_000)
     values[:3] = [np.nan, np.inf, -0.0]
     out = np.zeros(41)
-    lg.grouped_float_sum(codes, values, 0, 10_000, out)
-    # (the same bits: added in the order of the rows)
-    expected = np.bincount(codes, weights=values, minlength=41)
-    tm.assert_numpy_array_equal(out, expected)
+    lg.grouped_float_sum(codes, values, 0, 10_000, out, np.zeros(len(out)))
+    # (the same bits as eager's, which also makes up for rounding)
+    expected = pd.Series(values).groupby(codes).sum(skipna=False).to_numpy()
+    tm.assert_numpy_array_equal(out, np.append(expected, 0.0))
     with pytest.raises(ValueError, match="outside"):
-        lg.grouped_float_sum(np.array([0, -1]), np.ones(2), 0, 2, out)
+        lg.grouped_float_sum(
+            np.array([0, -1]), np.ones(2), 0, 2, out, np.zeros(len(out))
+        )
     with pytest.raises(ValueError, match="fit"):
-        lg.grouped_float_sum(np.array([0, 1]), np.ones(2), 0, 3, out)
+        lg.grouped_float_sum(
+            np.array([0, 1]), np.ones(2), 0, 3, out, np.zeros(len(out))
+        )
 
 
 def test_grouped_int_sum_refuses_bad_codes():
