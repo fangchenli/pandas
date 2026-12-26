@@ -29,7 +29,7 @@ C_SUFFIXES = (".c", ".h", ".cpp", ".hpp")
 
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 CYTHON_HEADER = re.compile(
-    r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum))"
+    r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum)\b)"
     r"(?:\s+(?:inline\s+)?\([^)]*\))?"  # A tuple as the return type
     r"|(?:async\s+)?def\b)(?:\[[^\]]*\]|[^(=#\[])*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
 )
@@ -371,7 +371,7 @@ class CythonParts:
             self.classes[match[1]] = "\n".join([*decorators, text])
         is_import = re.match(r"(?:from\s+\S+\s+)?c?import\s", text)
         if not names or (self.is_template and not is_import):
-            self.nameless[text] += 1
+            self.nameless["\n".join([*decorators, text])] += 1
         for name in names:
             # Other names in the same import do not matter.
             origin = text.split("import", maxsplit=1)[0] if is_import else text
@@ -393,7 +393,9 @@ def changed_cython(old: str, new: str) -> set[str]:
     changed = {k for k, v in after.functions.items() if before.functions.get(k) != v}
     changed |= before.functions.keys() - after.functions.keys()
     values = {k for k, v in before.values.items() if after.values.get(k) != v}
-    return changed | {name for name in values if not name.startswith("__")}
+    # Operators can be assigned: __rand__ = __and__
+    values |= {k for k in after.values.keys() - before.values.keys() if k[:2] == "__"}
+    return changed | (values - {"__all__", "__doc__", "__module__", "__slots__"})
 
 
 def name_pattern(name: str) -> str:
@@ -408,7 +410,9 @@ class CythonSources:
         files = read_all(repo, commit, "pandas/")
         libs = {k: v for k, v in files.items() if k.startswith(LIBS)}
         self.text = {k: v for k, v in libs.items() if k.endswith(CYTHON_SUFFIXES)}
-        self.functions = {p: CythonParts(t).functions for p, t in self.text.items()}
+        parts = {path: CythonParts(text) for path, text in self.text.items()}
+        self.functions = {path: part.functions for path, part in parts.items()}
+        self.values = {path: part.values for path, part in parts.items()}
         self.c_text = {k: v for k, v in libs.items() if k.endswith(C_SUFFIXES)}
         self.meson = {k: v for k, v in libs.items() if k.endswith("/meson.build")}
         # What the Python code of pandas mentions, to tell what it may call
@@ -594,13 +598,20 @@ class CythonSources:
                 for other, body in self.functions[path].items()
                 if name_pattern(other) != name and uses.search(body)
             ]
+            # Operators can be made by a function: __add__ = _make_operator("+")
+            operators = [
+                (path, other)
+                for path in self.users(module, name)
+                for other, text in self.values[path].items()
+                if other.startswith("__") and uses.search(text)
+            ]
             if self.python_calls(module, name):
                 # Python calls it, so the watcher sees the calls that matter most.
                 # Going on would mark most of the time zone code.
                 if callers:
                     stopped.add(name)
-                continue
-            for path, other in callers:
+                callers = []
+            for path, other in callers + operators:
                 for target in self.modules(path):
                     item = (target, name_pattern(other))
                     if item not in seen:
