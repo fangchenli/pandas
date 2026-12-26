@@ -111,6 +111,18 @@ def _dense_membership_keep(
     return nonzero_rows(member)
 
 
+def _membership_keep(left: np.ndarray, right: np.ndarray, semi: bool) -> np.ndarray:
+    """``_dense_membership_keep`` of int64 keys in any range, by a hash table."""
+    from pandas import unique
+
+    found, _ = inner_pairs(left, unique(right))
+    if semi:
+        return found
+    alone = np.ones(len(left), dtype=bool)
+    alone[found] = False
+    return np.flatnonzero(alone)
+
+
 def same_type(a: ArrayLike, b: ArrayLike) -> bool:
     """Whether two columns have one dtype, in the same storage."""
     return getattr(a, "dtype", None) == getattr(b, "dtype", None) and (
@@ -293,6 +305,18 @@ def in_one_storage(left: ArrayLike, right: ArrayLike) -> tuple[ArrayLike, ArrayL
         except pa.ArrowInvalid:
             pass  # (a time that the finer unit cannot hold)
     return a, b
+
+
+def in_storage_of(key: ArrayLike, joined: ArrayLike) -> ArrayLike:
+    """``joined``, made of the times or booleans ``key`` by ``in_one_storage``, in the
+    storage and type of ``key``."""
+    if isinstance(joined, np.ndarray):
+        return joined
+    if not isinstance(key, np.ndarray):
+        return joined.cast(key.type)
+    if key.dtype.kind not in "mM":
+        return joined
+    return joined.to_numpy(zero_copy_only=False).astype(key.dtype)
 
 
 def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:

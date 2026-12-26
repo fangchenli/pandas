@@ -976,6 +976,10 @@ class PhysicalParquetScan(PhysicalPlan):
             )
             if index is None:
                 return None
+            kind = metadata.schema.column(index).logical_type.type
+            if kind not in ("NONE", "INT"):
+                # (reading a date of another age would raise)
+                return None
             for g in groups:
                 stats = metadata.row_group(g).column(index).statistics
                 if stats is None or not stats.has_min_max:

@@ -18,7 +18,10 @@ import numpy as np
 
 from pandas._libs.lazy_rows import aggregate_at_places
 
-from pandas.lazy.physical.groupby.keys import min_max
+from pandas.lazy.physical.groupby.keys import (
+    min_max,
+    numbers_of_key,
+)
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
@@ -219,7 +222,9 @@ def _placed_keys(
     keys = []
     for name in group_cols:
         values = arrays[name]
-        if not isinstance(values, np.ndarray) or not len(values):
+        if not isinstance(values, np.ndarray):
+            values = numbers_of_key(values)
+        if values is None or not len(values):
             return None
         if values.dtype.kind in "mM":
             values = values.view(np.int64)

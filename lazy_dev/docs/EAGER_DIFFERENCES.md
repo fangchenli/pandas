@@ -144,5 +144,7 @@ decision.
   functions and follows it.)
 - `shift`, `diff` and `pct_change` work with `over()`: in each group what they give for
   its rows alone.
+- An outer join on times in two units puts missing keys last, as with one unit (eager
+  puts them first).
 - Joins match booleans and times whatever holds them: NumPy, masked or Arrow, in any
   unit. `pd.merge` refuses a NumPy time beside an Arrow one, and `isin` finds none equal.

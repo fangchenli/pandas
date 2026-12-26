@@ -1312,6 +1312,21 @@ def _dictionary_key_codes(
     return raw, space
 
 
+def numbers_of_key(arr: ArrayLike) -> np.ndarray | None:
+    """An Arrow key of times or whole numbers as a NumPy column (in its memory if it is
+    one piece without missing values; else NaT for a missing time); None for others."""
+    if isinstance(arr, np.ndarray):
+        return None
+    t = arr.type
+    if pa.types.is_timestamp(t) or pa.types.is_duration(t):
+        return one_chunk(arr).to_numpy(zero_copy_only=False)
+    if not arr.null_count and (pa.types.is_integer(t) or pa.types.is_date32(t)):
+        if pa.types.is_date32(t):
+            arr = arr.cast(pa.int32())
+        return one_chunk(arr).to_numpy(zero_copy_only=False)
+    return None
+
+
 def _first_appearance_key_codes(
     arr: ArrayLike, ordered: bool = True
 ) -> tuple[np.ndarray, int] | None:
@@ -1371,6 +1386,9 @@ def _first_appearance_key_codes(
     t = arr.type
     if pa.types.is_dictionary(t):
         return _dictionary_key_codes(arr, ordered)
+    numbers = numbers_of_key(arr)
+    if numbers is not None:
+        return _first_appearance_key_codes(numbers, ordered)
     # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None

@@ -44,6 +44,7 @@ from pandas.lazy.backends.join_keys import (
     as_i8,
     int_values,
     is_arrow_i64,
+    kind_of_time,
 )
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
@@ -60,6 +61,7 @@ from pandas.lazy.physical.partitions import (
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.reshape import PhysicalConcat
 from pandas.lazy.physical.scans import PhysicalParquetScan
+from pandas.lazy.types import arrow_type_of_times
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -69,6 +71,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from pandas.lazy.backends.join_keys import TimeKind
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
@@ -214,6 +217,7 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
     return all(
         dt.arrow_type is not None
         or dt.na_semantics == "na"
+        or arrow_type_of_times(dt) is not None
         or (dt.numpy_dtype is not None and dt.numpy_dtype.kind in "iufmM")
         for dt in optional
     )
@@ -289,7 +293,7 @@ def _streamed_sides(
 
 def lookup_keys(join: PhysicalHashJoin) -> bool:
     """Whether each of the join's keys is one that lookups are built from:
-    integers on both sides (but uint64), or text on both."""
+    integers on both sides (but uint64), text on both, or times of one kind."""
     pairs = join.key_pairs()
     if not pairs:
         return False
@@ -298,9 +302,18 @@ def lookup_keys(join: PhysicalHashJoin) -> bool:
 
 
 def _joinable(left: LazyDtype, right: LazyDtype) -> bool:
-    return (_is_integer(left) and _is_integer(right)) or (
+    if (_is_integer(left) and _is_integer(right)) or (
         is_text_type(left.arrow_type) and is_text_type(right.arrow_type)
-    )
+    ):
+        return True
+    kind = _time_kind(left)
+    return kind is not None and kind == _time_kind(right)
+
+
+def _time_kind(dtype: LazyDtype) -> TimeKind | None:
+    if dtype.pandas_dtype is not None:
+        return kind_of_time(arrow_type_of_times(dtype))
+    return kind_of_time(dtype.arrow_type or dtype.numpy_dtype)
 
 
 def _is_integer(dtype: LazyDtype) -> bool:
@@ -482,7 +495,9 @@ def _storable(schema: Schema) -> bool:
                 dt.arrow_type
             ):
                 return False
-        elif dt.numpy_dtype is None or dt.numpy_dtype.kind not in "iufbmM":
+        elif arrow_type_of_times(dt) is None and (
+            dt.numpy_dtype is None or dt.numpy_dtype.kind not in "iufbmM"
+        ):
             return False
     return True
 
