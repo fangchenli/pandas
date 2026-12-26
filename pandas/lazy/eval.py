@@ -874,9 +874,23 @@ def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
 
 
 def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    import pandas as pd
+
     values = node.kwargs.get("values", [])
-    result = args[0].isin(values)
     dtype = getattr(args[0], "dtype", None)
+    if (
+        isinstance(dtype, pd.ArrowDtype)
+        and dtype.kind == "M"
+        and all(isinstance(value, pd.Timestamp) for value in values)
+    ):
+        # (eager drops the nanoseconds of a Timestamp)
+        from pandas.lazy.backends.arrow.core import arrow_isin
+
+        found = arrow_isin(args[0].array._pa_array, values=list(values))
+        return pd.Series(
+            pd.array(found, dtype="bool[pyarrow]"), args[0].index, name=args[0].name
+        )
+    result = args[0].isin(values)
     # a mask in the column's storage (eager: NumPy for an Arrow column)
     return result.astype(_storage_dtype(dtype, "bool", "boolean", "bool[pyarrow]"))
 

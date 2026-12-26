@@ -50,7 +50,10 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
 
     from pandas.lazy.backends.types import PyArrowArray
 
@@ -585,6 +588,18 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     return pa.chunked_array(chunks, type=results[0].type)
 
 
+def _to_the_nanosecond(
+    values: Sequence[object], stored: pa.DataType, inferred: pa.Array
+) -> pa.Array:
+    """The times that a column of type ``stored`` can hold. (Arrow infers
+    microseconds and drops the rest of a ``Timestamp``.)"""
+    if (stored.tz is None) != (inferred.type.tz is None):
+        return inferred
+    if stored.unit != "ns":
+        values = [value for value in values if not getattr(value, "nanosecond", 0)]
+    return pa.array(values, type=pa.timestamp("ns", stored.tz)).cast(stored)
+
+
 @register_kernel("isin", "arrow")
 def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     """
@@ -606,6 +621,9 @@ def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     # an empty list has no type of its own (Arrow infers null, which is_in
     # refuses against a typed column)
     value_set = pa.array(values) if len(values) else pa.array([], type=arr.type)
+    if pa.types.is_timestamp(value_set.type) and pa.types.is_timestamp(arr.type):
+        if any(getattr(value, "nanosecond", 0) for value in values):
+            value_set = _to_the_nanosecond(values, arr.type, value_set)
     return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 
 

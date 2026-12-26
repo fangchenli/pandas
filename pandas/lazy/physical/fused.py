@@ -30,7 +30,6 @@ from pandas.lazy.backends.arrow.core import string_literals_mask
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
     in_one_piece,
-    selection_mask,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.join import (
@@ -68,6 +67,7 @@ from pandas.lazy.physical.base import (
     PrecomputedInput,
     take_finished,
 )
+from pandas.lazy.physical.filter_tests import filter_mask
 from pandas.lazy.physical.gather import (
     parallel_index,
     parallel_take_many,
@@ -535,8 +535,7 @@ def _conjunct_mask(
     if m is None:
         m = _coded_mask(arrays, part, schema)
     if m is None:
-        value = ArrayEvaluator(arrays, schema=schema)
-        m = selection_mask(value.evaluate(part), n)
+        m = filter_mask(arrays, part, schema, n)
     return m
 
 
@@ -553,8 +552,7 @@ def _conjunct_rows(
         cols: set[str] = set()
         collect_columns(part, cols)
         sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
-        value = ArrayEvaluator(sub, schema=schema)
-        keep = selection_mask(value.evaluate(part), len(idx))
+        keep = filter_mask(sub, part, schema, len(idx))
     return idx[keep]
 
 
@@ -885,9 +883,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
                 )
                 if new_mask is None:
-                    evaluator = ArrayEvaluator(input_arrays, schema=schema)
-                    new_mask = selection_mask(
-                        evaluator.evaluate(ir), row_count(input_arrays)
+                    new_mask = filter_mask(
+                        input_arrays, ir, schema, row_count(input_arrays)
                     )
                     if mask is not None:
                         new_mask = mask & new_mask
@@ -1064,11 +1061,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 new_mask = np.zeros(n_rows, dtype=bool)
                 new_mask[rows] = True
         if new_mask is None:
-            evaluator = ArrayEvaluator(arrays, schema=schema)
-            # The mask is selection data (nulls -> False)
-            new_mask = selection_mask(
-                evaluator.evaluate(op.filter_ir), row_count(arrays)
-            )
+            new_mask = filter_mask(arrays, op.filter_ir, schema, row_count(arrays))
         return new_mask
 
     def _project(

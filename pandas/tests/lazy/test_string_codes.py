@@ -56,8 +56,13 @@ class TestColumnCodes:
         first = codes.column_codes(arr)
         assert codes.column_codes(arr) is first
         assert codes.column_codes(arr, peek=True) is first
-        two_chunks = pa.chunked_array([_strings(10), _strings(10)])
-        assert codes.column_codes(two_chunks) is None
+
+    def test_several_chunks(self, coded_everywhere):
+        empty = _strings(0)
+        arr = pa.chunked_array([_strings(300), empty, _strings(10).slice(3)])
+        coded = codes.column_codes(arr)
+        values = [*coded.dictionary.to_pylist(), *[None] * 256]
+        assert [values[code] for code in coded.codes] == arr.to_pylist()
 
     def test_column_is_encoded_on_its_second_test(self, monkeypatch):
         monkeypatch.setattr(codes, "_MIN_ROWS", 0)
@@ -198,18 +203,21 @@ class TestCodedPaths:
     def test_filter_runs_on_codes_and_matches_eager(
         self, coded_everywhere, monkeypatch
     ):
-        from pandas.lazy.physical import fused
+        from pandas.lazy.physical import (
+            filter_tests,
+            fused,
+        )
 
         monkeypatch.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
         df = _frame(20_000)
         calls = []
-        orig = codes.CodedColumn.lookup_table
+        orig = filter_tests.selection_table
 
-        def spy(self, table):
+        def spy(result, coded):
             calls.append(1)
-            return orig(self, table)
+            return orig(result, coded)
 
-        monkeypatch.setattr(codes.CodedColumn, "lookup_table", spy)
+        monkeypatch.setattr(filter_tests, "selection_table", spy)
         got = (
             df.lazy()
             .filter(

@@ -101,6 +101,7 @@ libs_sources = {
         'sources': ['join.pyx'],
         'deps': _khash_primitive_helper_dep,
     },
+    'lazy_filter': {'sources': ['lazy_filter.pyx']},
     'lazy_fused_agg': {
         'sources': ['lazy_fused_agg.pyx'],
         'deps': [lazy_select_dep],

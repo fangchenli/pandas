@@ -20,19 +20,32 @@ that lives for one query) is never encoded.
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+import weakref
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.ir import Call, FieldRef, Literal
-from pandas.lazy.threads import elementwise_pool, on_elementwise_thread
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+    Literal,
+)
+from pandas.lazy.threads import (
+    elementwise_pool,
+    on_elementwise_thread,
+)
 
 if TYPE_CHECKING:
-    from pandas.lazy.backends.types import ArrayLike, PyArrowArray
+    from pandas.lazy.backends.types import (
+        ArrayLike,
+        PyArrowArray,
+    )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.threads import LazyPool
 
@@ -113,37 +126,29 @@ def _enabled() -> bool:
     return bool(get_option("compute.lazy.string_code_cache"))
 
 
-def _plain_strings(arr: PyArrowArray) -> pa.Array | None:
-    """The single chunk of a plain string array; None for anything else."""
-    if isinstance(arr, pa.ChunkedArray):
-        if arr.num_chunks != 1:
-            return None
-        arr = arr.chunk(0)
-    if isinstance(arr, pa.Array) and (
-        pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)
-    ):
-        return arr
-    return None
-
-
-def _encode(values: pa.Array) -> CodedColumn | None:
-    """Codes of ``values``; None when it holds too many distinct values."""
+def _encode(values: PyArrowArray) -> CodedColumn | None:
+    """Codes of a text column; None when it holds too many distinct values."""
     n = len(values)
+    chunks = values.chunks if isinstance(values, pa.ChunkedArray) else [values]
+    chunks = [chunk for chunk in chunks if len(chunk)] or [pa.array([], values.type)]
     if n > _SAMPLE:
-        sample = values.take(pa.array(np.arange(0, n, n // _SAMPLE)))
-        if len(pc.unique(sample)) > _MAX_VALUES + 1:
+        step = n // _SAMPLE
+        samples = [
+            chunk.take(pa.array(np.arange(0, len(chunk), step))) for chunk in chunks
+        ]
+        if len(pc.unique(pa.chunked_array(samples))) > _MAX_VALUES + 1:
             return None
     if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
         pool = _pool()
         step = -(-n // pool._max_workers)
-        parts = list(
-            pool.map(
-                lambda lo: pc.dictionary_encode(values.slice(lo, step)),
-                range(0, n, step),
-            )
-        )
+        slices = [
+            chunk.slice(lo, step)
+            for chunk in chunks
+            for lo in range(0, len(chunk), step)
+        ]
+        parts = list(pool.map(pc.dictionary_encode, slices))
     else:
-        parts = [pc.dictionary_encode(values)]
+        parts = [pc.dictionary_encode(chunk) for chunk in chunks]
     if any(len(p.dictionary) > _MAX_VALUES for p in parts):
         return None
     if len(parts) == 1:
@@ -193,13 +198,12 @@ def column_codes(arr: ArrayLike | None, *, peek: bool = False) -> CodedColumn | 
         return state if _enabled() else None
     if state is False or peek or not _enabled():
         return None
-    values = _plain_strings(arr)
-    if values is None:
+    if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
         return None
     seen = state + 1
     result: object
     if seen >= _ENCODE_AT_TEST:
-        coded = _encode(values)
+        coded = _encode(arr)
         result = coded if coded is not None else False
     else:
         coded = None

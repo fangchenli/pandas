@@ -211,7 +211,10 @@ def _low_gates(mp):
     mp.setattr(first_of_groups, "FIRST_MIN_ROWS", 0)
     mp.setattr(first_of_groups, "FIRST_MIN_TIMES", 0)
     mp.setattr(grouped_rank, "_PARALLEL_MIN_ROWS", 0)
-    from pandas.lazy.physical import range_mask
+    from pandas.lazy.physical import (
+        filter_tests,
+        range_mask,
+    )
 
     # filters hand over kept rows (to join chains, and shared ones to
     # aggregates); column-against-column filters write rows directly
@@ -235,6 +238,7 @@ def _low_gates(mp):
                 "_EVAL_MIN_ROWS",
             ),
         ),
+        (filter_tests, ("_PARALLEL_MIN_TESTS",)),
         (range_mask, ("_COMPARE_KEEP_PARALLEL_MIN_ROWS", "_PARALLEL_RANGE_MIN_ROWS")),
         (
             njoin,
