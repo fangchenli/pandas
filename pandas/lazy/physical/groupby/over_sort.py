@@ -32,6 +32,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -64,7 +65,6 @@ from pandas.lazy.physical.groupby.partials import (
     takes_batches,
 )
 from pandas.lazy.physical.join.memory import base_scan
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     key_hashes,
     storable,

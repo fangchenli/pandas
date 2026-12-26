@@ -32,11 +32,11 @@ from pandas._libs.lazy_rows import (
     rows_by_region,
 )
 
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.groupby.dense import (
     is_float,
     is_whole,
 )
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.seen_keys import (
     key_words,
     pack_plan,

@@ -5,10 +5,17 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    lit,
+    when,
+)
+from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical import late
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import (
+    ComputedColumn,
     LateColumn,
     LateColumns,
 )
@@ -73,8 +80,40 @@ class TestLateColumns:
         d = _columns()
         assert isinstance(d.raw_get("s"), LateColumn)
         assert isinstance(dict(d.raw_items())["s"], LateColumn)
-        assert late.n_rows(d) == 4 and "s" in d and list(d) == ["x", "s"]
+        assert n_rows(d) == 4 and "s" in d and list(d) == ["x", "s"]
         assert counted["gathered"] == 0
+
+    @pytest.mark.parametrize(
+        "expr, texts",
+        [
+            (when(col("x") > 1).then(col("x")).otherwise(lit(0)), 0),
+            (when(col("x") > 1).then(col("s")).otherwise(lit(None)), 1),
+            (lit(1).cast("int64"), 0),
+            (col("x").cast("float64") * 2, 0),
+            (col("x").rolling_mean(2), 0),
+            (col("s").str.upper(), 1),
+        ],
+        ids=str,
+    )
+    def test_expression_gathers_what_it_reads(self, counted, expr, texts):
+        columns = _columns()
+        source, rows = pa.array(["u", "v", "w"]), np.array([0, 1, 2, 2])
+        dict.__setitem__(columns, "unread", LateColumn(source, rows))
+        ArrayEvaluator(columns).evaluate(expr._ir)
+        assert counted["gathered"] == texts
+        assert "unread" in columns.late_names()
+
+    def test_computed_column(self, counted):
+        source, seen = np.array([5, 6, 7]), []
+        column = ComputedColumn(
+            lambda rows: seen.append(len(rows)) or source[rows] * 2,
+            np.array([2, 0, 0, 1]),
+        )
+        out = take_all_columns(LateColumns(a=np.arange(4), c=column), np.array([0, 3]))
+        assert len(column) == 4 and out.late_names() == ["c"]
+        assert column.take(pa.array([1])).gather().tolist() == [10]
+        assert out["c"].tolist() == [14, 12]
+        assert seen == [1, 2]
 
     def test_missing_names(self):
         d = _columns()
@@ -192,6 +231,24 @@ class TestQueries:
         j = fact.merge(dim, on="k")
         want = j[j["v"] > 0.97][["name", "city", "v"]].reset_index(drop=True)
         tm.assert_frame_equal(got.reset_index(drop=True), want, check_dtype=False)
+
+    def test_projection_passes_late_columns_on(self, rng, counted):
+        # filter, projection and top rows above a join, run as one pipeline
+        left = pd.DataFrame({"k": rng.integers(0, 50, 5_000), "v": rng.random(5_000)})
+        names = pd.Series([f"name {i}" for i in range(50)], dtype="str")
+        right = pd.DataFrame({"k": np.arange(50), "name": names, "other": names})
+        query = (
+            left.lazy()
+            .join(right.lazy(), on="k")
+            .filter(col("v") > 0.5)
+            .select((col("v") * 2).alias("double"), col("name").alias("n"), "other")
+            .filter(col("double") < 1.01)
+            .select("double", "n")
+        )
+        result = query.collect()
+        expected = query.collect(optimize=False, use_physical_planner=False)
+        tm.assert_frame_equal(result, expected)
+        assert counted["rows"] <= len(result)
 
     @pytest.mark.parametrize("missing", [False, True])
     def test_dependent_group_keys_under_top_k(self, rng, counted, missing):

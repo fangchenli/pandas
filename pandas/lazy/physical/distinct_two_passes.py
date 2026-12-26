@@ -24,9 +24,9 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.batching import with_first
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     STATE_SHARE,
     bounded_map,

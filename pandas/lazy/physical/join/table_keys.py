@@ -11,17 +11,31 @@ from the table (``PhysicalHashAggregate._over_table_keys``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import (
+    dataclass,
+    field,
+)
+import threading
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    FieldRef,
+    Literal,
+)
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical.base import PrecomputedInput
 from pandas.lazy.physical.fused import (
+    has_no_missing,
     projected_schema,
     runs_on_dropped_rows,
 )
@@ -33,8 +47,10 @@ from pandas.lazy.physical.groupby.keys import (
     _combine_key_codes,
     _first_appearance_key_codes,
     _first_rows_of_ordered_codes,
+    _keep,
 )
 from pandas.lazy.physical.late import (
+    ComputedColumn,
     LateColumn,
     late_source,
     raw_items,
@@ -47,6 +63,8 @@ from pandas.lazy.physical.projection_plan import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
@@ -60,10 +78,17 @@ if TYPE_CHECKING:
 
 pa = import_optional_dependency("pyarrow")
 
+# Values that tell whether a key may be different in each row of its table
+_SAMPLE = 1000
 # Numbering pays for this many joined rows and more ...
 _MIN_ROWS = 50_000
 # ... if each row of the table is among them this many times.
 _MIN_REPEATS = 2
+
+# Columns -> whether no two rows are equal
+_DIFFERENT: dict[Any, tuple[ArrayLike, bool]] = {}
+_DIFFERENT_SIZE = 32
+_DIFFERENT_LOCK = threading.Lock()
 
 
 @dataclass
@@ -73,18 +98,21 @@ class TableKeys:
     # The keys. The column of the first one has the row numbers (-1 where a key is
     # missing), the others are not there.
     names: tuple[str, ...]
-    # Their values on the table
+    # Their values on the table, those that are there
     values: ArrayDict
+    # What computes the others for some of its rows, when somebody reads them
+    computed: dict[str, Callable[[np.ndarray], ArrayLike]] = field(default_factory=dict)
 
     def at(self, rows: np.ndarray) -> ArrayDict:
         """The keys of the table's rows ``rows``; texts are gathered when read."""
-        late = {
+        late: dict[str, LateColumn] = {
             name: LateColumn(values, rows)
-            for name, values in self.values.items()
+            for name, values in raw_items(self.values)
             if late_source(values)
         }
-        rest = {n: v for n, v in self.values.items() if n not in late}
+        rest = {n: v for n, v in raw_items(self.values) if n not in late}
         found = take_all_columns(rest, rows) if rest else {}
+        late.update({n: ComputedColumn(f, rows) for n, f in self.computed.items()})
         return with_late({name: late.get(name, found.get(name)) for name in self.names})
 
 
@@ -227,6 +255,17 @@ def keys_of_joined_rows(
         columns = with_late(
             {name: arr for name, arr in raw_items(arrays) if name in table.inputs}
         )
+        if _rows_are_different(table, columns):
+            passed = passed_through(table.levels, set(columns))
+            return {table.keys[0]: rows}, TableKeys(
+                table.keys,
+                with_late({n: dict.__getitem__(columns, c) for n, c in passed.items()}),
+                {
+                    name: _computed_at_rows(table.levels, name, columns, schema)
+                    for name in table.keys
+                    if name not in passed
+                },
+            )
         values = evaluated(table.levels, columns, schema, context)
         numbers = first_equal_rows([values[name] for name in table.keys], n_rows)
         if numbers is not None:
@@ -234,6 +273,82 @@ def keys_of_joined_rows(
             return {table.keys[0]: parallel_index(numbers, rows)}, found
     columns = comp.gather(table.inputs, late=True)
     return evaluated(table.levels, columns, schema, context), None
+
+
+def _computed_at_rows(
+    levels: ProjectionLevels, name: str, columns: ArrayDict, schema: Schema
+) -> Callable[[np.ndarray], ArrayLike]:
+    """What computes the output ``name`` for some rows of ``columns``."""
+    plan = plan_projection(_only(levels, {name}), schema, set(columns))
+    assert plan is not None
+    read = {n: dict.__getitem__(columns, n) for n in plan.inputs}
+
+    def compute(rows: np.ndarray) -> ArrayLike:
+        return plan.evaluate(take_all_columns(read, rows), len(rows))[name]
+
+    return compute
+
+
+def _rows_are_different(table: _Table, columns: ArrayDict) -> bool:
+    """Whether one of the keys has another value in each row of the table, and no key
+    is missing."""
+    unique = False
+    passed = passed_through(table.levels, set(columns))
+    for name in table.keys:
+        if name not in passed:
+            if not _is_filled(table.levels, name):
+                return False
+            continue
+        values = columns[passed[name]]
+        if not _can_be_numbered(values) or not has_no_missing(values):
+            return False
+        unique = unique or _all_different(values)
+    return unique
+
+
+def _is_filled(levels: ProjectionLevels, name: str) -> bool:
+    """Whether the output ``name`` is never missing for how it is computed: SQL makes
+    ``fill_null(k, 0), is_null(k)`` of a key ``k``."""
+    for exprs in reversed(levels):
+        node = next(e._ir for e in exprs if extract_output_name(e) == name)
+        while isinstance(node, Alias):
+            node = node.arg
+        if isinstance(node, FieldRef):
+            name = node.name
+            continue
+        if not isinstance(node, Call):
+            return False
+        if node.function == "fill_null" and not node.kwargs:
+            value = node.args[1]
+            return isinstance(value, Literal) and isinstance(value.value, (int, str))
+        return node.function in ("is_null", "is_not_null")
+    return False
+
+
+def _all_different(arr: ArrayLike) -> bool:
+    """Whether no two rows of a column without missing values are equal; of an Arrow
+    column, which never changes, it is found once."""
+    if isinstance(arr, np.ndarray):
+        return _has_different_rows(arr)
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    key = tuple(
+        (c.offset, len(c), *(b and b.address for b in c.buffers())) for c in chunks
+    )
+    # (the joins of a query that share a table run side by side)
+    with _DIFFERENT_LOCK:
+        if key not in _DIFFERENT:
+            # (the entry holds the column, so that no other gets its addresses)
+            _keep(_DIFFERENT, key, (arr, _has_different_rows(arr)), _DIFFERENT_SIZE)
+        return _DIFFERENT[key][1]
+
+
+def _has_different_rows(arr: ArrayLike) -> bool:
+    n = len(arr)
+    some = np.asarray(arr[:: max(n // _SAMPLE, 1)])
+    if len(set(some.tolist())) < len(some):
+        return False
+    coded = _first_appearance_key_codes(arr)
+    return coded is not None and coded[1] == n
 
 
 def first_equal_rows(columns: list[ArrayLike], n: int) -> np.ndarray | None:

@@ -140,7 +140,7 @@ def test_selection_mask_keeps_arrays():
 
 
 def test_row_count_of_no_columns():
-    assert fused._row_count({}) == 0
+    assert fused.row_count({}) == 0
 
 
 RENAMED_KEYS = {

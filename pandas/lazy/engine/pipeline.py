@@ -49,6 +49,7 @@ import pyarrow as pa
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.arrow.text_keys import is_text_type
+from pandas.lazy.backends.types import n_rows
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -110,7 +111,6 @@ from pandas.lazy.physical.join import (
 )
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns

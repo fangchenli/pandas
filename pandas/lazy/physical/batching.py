@@ -14,8 +14,8 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import grouped
 
 if TYPE_CHECKING:

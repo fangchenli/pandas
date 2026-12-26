@@ -409,7 +409,13 @@ the sketch above:
   One key is enough if it holds Python dates, which are slow to compare (sales
   by day: 208 to 77 ms). A condition on the aggregates right above (`HAVING`)
   runs before the keys are taken, so only the kept groups gather theirs, and
-  counting a key counts the row numbers.
+  counting a key counts the row numbers. If one of the keys is different in each row
+  of the table (found once for an Arrow column) and none is missing, the row itself is
+  the number: no key is compared, and those that are computed (SQL makes
+  `fill_null(k, ""), is_null(k)` of a key) are computed when something reads them, for
+  the rows that are left (`late.ComputedColumn`). TPC-DS q4 (December 26, 2026, with
+  the filter below its nested union and without gathers that nobody reads): 456 to
+  240 ms, q11 226 to 156 ms, q74 173 to 134 ms; DuckDB takes 164, 116 and 67.
 - **Only where order is unobservable.** A chain takes this path when the
   decision layer has marked its output order free; everything else runs
   as before. `compute.lazy.morsel_pipelines` turns it off.

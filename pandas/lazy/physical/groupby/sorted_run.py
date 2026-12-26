@@ -17,8 +17,8 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.late import n_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable

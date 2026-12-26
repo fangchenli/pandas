@@ -37,9 +37,9 @@ from pandas.lazy.backends.raw_file import (
     RawFile,
     as_bytes,
 )
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,

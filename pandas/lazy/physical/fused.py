@@ -40,6 +40,7 @@ from pandas.lazy.backends.numpy.join import (
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
+    n_rows as row_count,
 )
 from pandas.lazy.expr import (
     Expr,
@@ -81,7 +82,13 @@ from pandas.lazy.physical.join.composite import (
     SelectedArrays,
     selected_rows,
 )
-from pandas.lazy.physical.late import BlankedText
+from pandas.lazy.physical.late import (
+    BlankedText,
+    LateColumns,
+    passed_late,
+    raw_items,
+    with_late,
+)
 from pandas.lazy.physical.range_mask import (
     as_range,
     compare_keep_rows,
@@ -132,7 +139,7 @@ _GroupCodes: TypeAlias = tuple[
 ]
 
 
-def _has_no_missing(arr: ArrayLike | None) -> bool:
+def has_no_missing(arr: ArrayLike | None) -> bool:
     """Whether ``arr`` provably holds no missing value (null, NaN, NaT, None)."""
     if arr is None:
         return False
@@ -258,11 +265,6 @@ def _is_dense(mask: np.ndarray) -> bool:
         mask.dtype == bool
         and np.count_nonzero(mask) >= DEFER_SELECTION_MIN_FRACTION * len(mask)
     )
-
-
-def _row_count(arrays: ArrayDict) -> int:
-    """Rows in a batch of columns (0 for a batch with no columns)."""
-    return len(next(iter(arrays.values()))) if arrays else 0
 
 
 def nonzero_rows(mask: np.ndarray) -> np.ndarray:
@@ -585,7 +587,7 @@ def _conjunctive_mask(
     parts = split_conjuncts(ir)
     if not arrays:
         return None
-    n = len(next(iter(arrays.values())))
+    n = row_count(arrays)
     if initial is None and (len(parts) < 2 or n < _CONJUNCT_MIN_ROWS):
         return None
     if not all(is_row_wise(p) for p in parts):
@@ -727,7 +729,7 @@ def _narrowest(arrays: ArrayDict) -> tuple[str, ArrayLike]:
         fixed = isinstance(arr, np.ndarray) and arr.dtype != object
         return arr.dtype.itemsize if fixed else math.inf
 
-    return min(arrays.items(), key=width)
+    return min(raw_items(arrays), key=width)
 
 
 @dataclass
@@ -853,7 +855,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         small to matter."""
         if not input_arrays:
             return None
-        n = len(next(iter(input_arrays.values())))
+        n = row_count(input_arrays)
         if n < _CHAIN_SELECTION_MIN_ROWS:
             return None
         names = list(input_arrays)
@@ -885,7 +887,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 if new_mask is None:
                     evaluator = ArrayEvaluator(input_arrays, schema=schema)
                     new_mask = selection_mask(
-                        evaluator.evaluate(ir), _row_count(input_arrays)
+                        evaluator.evaluate(ir), row_count(input_arrays)
                     )
                     if mask is not None:
                         new_mask = mask & new_mask
@@ -930,8 +932,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             result = self._execute_fused(batch, context, remaining=remaining)
 
             if result:
-                first_arr = next(iter(result.values()))
-                batch_len = len(first_arr)
+                batch_len = row_count(result)
                 if batch_len > 0:
                     yield result
                     rows_yielded += batch_len
@@ -1018,10 +1019,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 if remaining is not None:
                     limit_n = min(limit_n, remaining)
 
-                if current_arrays:
-                    first_arr = next(iter(current_arrays.values()))
-                    if len(first_arr) > limit_n:
-                        current_arrays = self._slice_arrays(current_arrays, 0, limit_n)
+                if row_count(current_arrays) > limit_n:
+                    current_arrays = self._slice_arrays(current_arrays, 0, limit_n)
 
         if self.defer_selection:
             return self._with_selection_column(current_arrays, current_mask)
@@ -1058,7 +1057,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         if new_mask is None:
             new_mask = _conjunctive_mask(arrays, op.filter_ir, schema, rows_ok=rows_ok)
         if new_mask is not None and new_mask.dtype != bool and self.defer_selection:
-            n_rows = len(next(iter(arrays.values())))
+            n_rows = row_count(arrays)
             if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
                 # the sample was wrong: back to a mask
                 rows = new_mask
@@ -1068,7 +1067,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             evaluator = ArrayEvaluator(arrays, schema=schema)
             # The mask is selection data (nulls -> False)
             new_mask = selection_mask(
-                evaluator.evaluate(op.filter_ir), _row_count(arrays)
+                evaluator.evaluate(op.filter_ir), row_count(arrays)
             )
         return new_mask
 
@@ -1102,11 +1101,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 for expr in op.exprs:
                     needed |= get_referenced_columns(expr)
                 if needed.issubset(current_arrays.keys()):
-                    read = {
-                        name: arr
-                        for name, arr in current_arrays.items()
-                        if name in needed or is_index_col(name)
-                    }
+                    read = with_late(
+                        {
+                            name: arr
+                            for name, arr in raw_items(current_arrays)
+                            if name in needed or is_index_col(name)
+                        }
+                    )
                     # (a row number or a literal reads no column, but there
                     # are as many as rows)
                     current_arrays = read or dict([_narrowest(current_arrays)])
@@ -1118,16 +1119,19 @@ class PhysicalFusedPipeline(PhysicalPlan):
         evaluator = ArrayEvaluator(current_arrays, schema=schema)
         # Keep index columns
         result: ArrayDict = {
-            name: arr for name, arr in current_arrays.items() if is_index_col(name)
+            name: arr for name, arr in raw_items(current_arrays) if is_index_col(name)
         }
-        if current_arrays:
-            arr_len = len(next(iter(current_arrays.values())))
-        else:
-            arr_len = 0
+        arr_len = row_count(current_arrays)
         out_schema = projected_schema(op.projection, schema)
+        passed = {}
+        if isinstance(current_arrays, LateColumns) and current_mask is None:
+            passed = passed_late(op.projection, current_arrays)
         blanking = current_mask is not None and bool(self.blanked_text)
         for expr in op.projection:
             name = extract_output_name(expr)
+            if id(expr) in passed:
+                result[name] = passed[id(expr)][1]
+                continue
             if blanking and name in self.blanked_text:
                 blanked = _blanked_text(evaluator, expr._ir, current_arrays, arr_len)
                 if blanked is not None:
@@ -1141,7 +1145,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     out_schema.fields.get(name) if out_schema else None,
                 )
             result[name] = value
-        return result, current_mask, out_schema
+        # (blanked texts are the group-by's: it reads the dict itself)
+        return with_late(result) if passed else result, current_mask, out_schema
 
     def _hands_on(self, mask: np.ndarray) -> bool:
         """Whether a deferring pipeline passes ``mask`` downstream rather
@@ -1168,12 +1173,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
             # every batch alike (morsel results are concatenated)
             kept = {k: v for k, v in dict.items(arrays) if k in reads}
             if kept:
-                arrays = kept
+                late = isinstance(arrays, LateColumns)
+                arrays = with_late(kept) if late else kept
         if mask is not None and self._hands_on(mask):
             return {**arrays, SELECTION_COL: mask}
         if mask is not None:
             arrays = self._apply_mask(arrays, mask)
-        n = len(next(iter(arrays.values()))) if arrays else 0
+        n = row_count(arrays)
         return {**arrays, SELECTION_COL: np.ones(n, dtype=bool)}
 
     def _apply_mask(self, arrays: ArrayDict, mask: np.ndarray) -> ArrayDict:
@@ -1454,7 +1460,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return self.fallback.execute(context)
 
         inputs = _kernel_inputs(arrays, spec)
-        n = len(next(iter(arrays.values()))) if arrays else 0
+        n = row_count(arrays)
         if inputs is None or n == 0:
             return self.fallback.execute(context)
         n_workers = thread_count()
@@ -1620,7 +1626,7 @@ def _kernel_inputs(arrays: ArrayDict, spec: FusedAggSpec) -> _FusedInputs | None
                 and isinstance(counted, np.ndarray)
                 and counted.dtype == np.float64
             )
-            if ca is not None and not late and not _has_no_missing(counted):
+            if ca is not None and not late and not has_no_missing(counted):
                 return None
             cols: list[np.ndarray | None] = [None, None, None]
         else:

@@ -30,6 +30,7 @@ import numpy as np
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
@@ -45,7 +46,6 @@ from pandas.lazy.physical.join.memory import (
     batch_rows,
     probes_from,
 )
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     PART_BITS,
     PARTS,

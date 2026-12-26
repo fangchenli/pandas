@@ -34,15 +34,23 @@ from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.types import is_index_col
+from pandas.lazy.naming import (
+    extract_output_name,
+    renamed_column,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import (
+        Callable,
+        Hashable,
+    )
 
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
         PyArrowArray,
     )
+    from pandas.lazy.expr import Expr
 
 
 pa = import_optional_dependency("pyarrow")
@@ -134,6 +142,28 @@ class BlankedText(LateColumn):
         if self.rows is not None:
             values = take_all_columns({"c": values}, self.rows, late=False)["c"]
         return pc.if_else(self.keep, values, pa.scalar("", self.source.type))
+
+
+class ComputedColumn(LateColumn):
+    """What ``compute`` makes of the rows ``rows`` of a table, not computed yet."""
+
+    __slots__ = ("compute",)
+
+    def __init__(
+        self, compute: Callable[[np.ndarray], ArrayLike], rows: np.ndarray
+    ) -> None:
+        super().__init__(None, rows)
+        self.compute = compute
+
+    def take(self, idx: ArrayLike) -> ComputedColumn:
+        if not isinstance(idx, np.ndarray):
+            idx = selection_to_numpy(idx)
+        return ComputedColumn(self.compute, self.rows.take(idx))
+
+    def gather(self) -> ArrayLike:
+        stats["gathered"] += 1
+        stats["rows"] += len(self.rows)
+        return self.compute(self.rows)
 
 
 def late_source(arr: ArrayLike) -> bool:
@@ -253,13 +283,6 @@ def raw_items(arrays: ArrayDict) -> Any:
     return arrays.items()
 
 
-def n_rows(arrays: ArrayDict) -> int:
-    """Row count of an ``ArrayDict`` without gathering anything."""
-    for arr in dict.values(arrays):
-        return len(arr)
-    return 0
-
-
 def with_late(arrays: dict[str, LateColumn | ArrayLike]) -> ArrayDict:
     """``arrays`` as ``LateColumns`` when it holds a late column."""
     if any(isinstance(a, LateColumn) for a in dict.values(arrays)):
@@ -274,6 +297,27 @@ def raw_update(
     result must be handed on through ``with_late``."""
     for name, arr in raw_items(other):
         dict.__setitem__(out, name, arr)
+
+
+def passed_late(
+    exprs: tuple[Expr, ...], input_arrays: LateColumns
+) -> dict[int, tuple[str, LateColumn]]:
+    """The expressions of ``exprs`` that pass a late column of
+    ``input_arrays`` through unchanged, as ``{id(expr): (output name,
+    LateColumn)}``; empty when another expression gives the same output
+    name."""
+
+    passed = {}
+    names = [extract_output_name(e) for e in exprs]
+    for e, name in zip(exprs, names, strict=True):
+        pair = renamed_column(e)
+        if pair is not None:
+            column = input_arrays.raw_get(pair[1])
+            if isinstance(column, LateColumn):
+                passed[id(e)] = (name, column)
+    if len(set(names)) != len(names):
+        return {}
+    return passed
 
 
 def without_index(arrays: ArrayDict) -> ArrayDict:

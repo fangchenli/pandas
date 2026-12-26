@@ -40,6 +40,7 @@ from pandas.lazy.backends.spill import ExternalSorter
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
+    n_rows,
 )
 from pandas.lazy.cost import (
     ARROW_MULTIKEY_SORT_MIN_ROWS,
@@ -1104,8 +1105,7 @@ class PhysicalTopK(PhysicalPlan):
             return result
 
         # Get array length
-        first_arr = next(iter(input_arrays.values()))
-        arr_len = len(first_arr)
+        arr_len = n_rows(input_arrays)
 
         if self.k >= arr_len:
             # Need full sort - delegate to sort behavior
@@ -1360,8 +1360,7 @@ class PhysicalLimit(PhysicalPlan):
     def _execute_tail(self, context: ExecutionContext) -> ArrayDict:
         """Execute tail operation (needs all data)."""
         input_arrays = self.input.execute(context)
-        first_arr = next(iter(input_arrays.values()))
-        arr_len = len(first_arr)
+        arr_len = n_rows(input_arrays)
 
         start = max(0, arr_len - self.n)
         end = arr_len
@@ -1371,8 +1370,7 @@ class PhysicalLimit(PhysicalPlan):
     def _execute_slice(self, context: ExecutionContext) -> ArrayDict:
         """Execute as a simple slice on materialized data."""
         input_arrays = self.input.execute(context)
-        first_arr = next(iter(input_arrays.values()))
-        arr_len = len(first_arr)
+        arr_len = n_rows(input_arrays)
 
         if self.offset > 0:
             start = self.offset

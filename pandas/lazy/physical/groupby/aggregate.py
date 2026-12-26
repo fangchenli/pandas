@@ -196,7 +196,7 @@ _PANDAS_AGG_NAMES = {
 }
 
 
-def _has_no_missing(column: ArrayLike) -> bool:
+def has_no_missing(column: ArrayLike) -> bool:
     """Whether a column is known to be complete, after a look at floats."""
     if isinstance(column, (pa.Array, pa.ChunkedArray)):
         return column.null_count == 0 and not pa.types.is_floating(column.type)
@@ -707,7 +707,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # (a group with a missing dependent key is dropped below, so only when
         # there can be none are the top groups known here)
         complete = all(
-            _has_no_missing(deferred[c][0] if c in deferred else input_arrays[c])
+            has_no_missing(deferred[c][0] if c in deferred else input_arrays[c])
             for c in self.dependent_keys
         )
         coded = _coded_grouped_arrays(

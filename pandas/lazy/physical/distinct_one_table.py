@@ -23,9 +23,9 @@ import pyarrow as pa
 from pandas._libs.lazy_rows import unseen_rows
 
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.by_parts import INPUT_ROW
 from pandas.lazy.physical.distinct_two_passes import Memory
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import bounded_map
 from pandas.lazy.physical.seen_keys import (
     PAYS,

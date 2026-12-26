@@ -560,7 +560,7 @@ def keeps_nothing(plan: LogicalPlan) -> bool:
         if isinstance(plan, Filter) and is_never_true(plan.predicate):
             return True
         plan = plan.input
-    return False
+    return isinstance(plan, Concat) and all(keeps_nothing(x) for x in plan.inputs)
 
 
 def folded(predicate: IRNode) -> Expr:

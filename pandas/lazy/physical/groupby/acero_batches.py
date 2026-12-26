@@ -20,6 +20,7 @@ from pandas.lazy.backends.convert import (
     mask_nan_to_null,
     to_arrow,
 )
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -40,7 +41,6 @@ from pandas.lazy.physical.groupby.acero import (
 )
 from pandas.lazy.physical.groupby.partials import merged
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
-from pandas.lazy.physical.late import n_rows
 
 if TYPE_CHECKING:
     from collections.abc import (

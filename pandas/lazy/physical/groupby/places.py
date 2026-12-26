@@ -41,11 +41,16 @@ if TYPE_CHECKING:
         ArrayLike,
     )
 
-# At most so many places, and rows for each of them on a thread
+# At most so many places, and rows for each of them: on the one thread there is, on
+# several together (which other ways to group use as well) and on each of these
 _MOST_PLACES = 1 << 18
 _ROWS_PER_PLACE = 4
+_SHARED_ROWS_PER_PLACE = 8
+_ROWS_PER_SHARED_PLACE = 2
 # Rows from which several threads add them
 _SHARED_ROWS = 1 << 18
+# Fewer groups for the rows than this are sorted by their first row
+_ROWS_PER_SORTED_GROUP = 50
 # Values that tell the step between those of a key that are far apart
 _STEP_SAMPLE = 64
 
@@ -105,11 +110,16 @@ def aggregates_by_place(
         return None
     steps, outputs = planned
     n = len(arrays[group_cols[0]])
-    n_threads = 1 if n < _SHARED_ROWS or on_engine_thread() else thread_count()
-    keys = _placed_keys(arrays, group_cols, n // (_ROWS_PER_PLACE * n_threads))
+    shared = n >= _SHARED_ROWS and not on_engine_thread()
+    per_place = _SHARED_ROWS_PER_PLACE if shared else _ROWS_PER_PLACE
+    keys = _placed_keys(arrays, group_cols, int(n / per_place))
     if keys is None:
         return None
     size = math.prod(key.width for key in keys)
+    n_threads = 1
+    if shared:
+        n_threads = int(n / (_ROWS_PER_SHARED_PLACE * size))
+        n_threads = max(1, min(n_threads, thread_count()))
     strided = []
     stride = 1
     for key in keys:
@@ -147,11 +157,25 @@ def aggregates_by_place(
     at = np.flatnonzero(rows[:size])
     reps = first[at]
     if not (reps[1:] > reps[:-1]).all():
-        order = np.argsort(reps)
-        at, reps = at[order], reps[order]
+        at, reps = _in_row_order(at, reps, n)
     found = {name: values[at] for name, values in zip(steps, places, strict=True)}
     found[_ROWS] = rows[at]
     return {out: make(found) for out, make in outputs.items()}, reps
+
+
+def _in_row_order(
+    at: np.ndarray, reps: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The places ``at`` and their first rows ``reps``, in the order of these."""
+    if n > _ROWS_PER_SORTED_GROUP * len(reps):
+        order = np.argsort(reps)
+        return at[order], reps[order]
+    is_first = np.zeros(n, dtype=bool)
+    is_first[reps] = True
+    place = np.empty(n, dtype=np.int64)
+    place[reps] = at
+    reps = np.flatnonzero(is_first)
+    return place[reps], reps
 
 
 def _may_have_places(key: object) -> bool:

@@ -74,6 +74,7 @@ from pandas.lazy.backends.rolling_time import (
     RollingClosed,
     TimeRollingSpec,
 )
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.engine import render_pipelines
 from pandas.lazy.eval_plan import evaluate_plan
 from pandas.lazy.expr import (
@@ -100,7 +101,6 @@ from pandas.lazy.physical import (
     execute_physical_plan,
     write_physical_plan,
 )
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.planner import result_schema
 from pandas.lazy.plan import (
     Aggregate,

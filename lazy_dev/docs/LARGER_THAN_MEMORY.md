@@ -1146,7 +1146,9 @@ Batches used to be read on several threads, handed to one, converted there to
 the time went into that. Now (December 25, 2026):
 
 - **A place for each combination of key values** (`groupby/places.py`,
-  `lazy_rows.aggregate_at_places`), at most 2**18 and one for every four rows.
+  `lazy_rows.aggregate_at_places`), at most 2**18 and one for every four rows (eight
+  where several threads could group in other ways, each of which gets two rows or
+  more for a place).
   Nothing is hashed and no row gets a number first: columns are read as they are
   stored, and each thread adds its rows to places of its own, which are added up at
   the end. Whole numbers and dates, for sums, counts, minimum, maximum and mean.

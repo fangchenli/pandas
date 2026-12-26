@@ -38,8 +38,8 @@ from pandas._libs.lazy_text_join import (
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import text_column
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import (
     shared_pool,
     thread_count,

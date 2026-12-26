@@ -31,7 +31,10 @@ from pandas.lazy.backends.arrow.text_keys import is_text
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import concat_parts
 from pandas.lazy.backends.numpy.distinct import first_rows
-from pandas.lazy.backends.types import is_index_col
+from pandas.lazy.backends.types import (
+    is_index_col,
+    n_rows,
+)
 from pandas.lazy.naming import fresh_name
 from pandas.lazy.physical.base import (
     Again,
@@ -49,7 +52,6 @@ from pandas.lazy.physical.distinct_one_table import (
 )
 from pandas.lazy.physical.distinct_two_passes import distinct_in_two_passes
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     key_hashes,
     storable,

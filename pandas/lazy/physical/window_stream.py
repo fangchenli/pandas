@@ -23,6 +23,7 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     child_nodes,
@@ -57,7 +58,6 @@ from pandas.lazy.physical.fused import (
     projected_schema,
 )
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     key_hashes,
     storable,

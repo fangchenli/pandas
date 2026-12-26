@@ -24,10 +24,12 @@ from typing import (
 import numpy as np
 
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.backends.types import INDEX_COL_PREFIX
+from pandas.lazy.backends.types import (
+    INDEX_COL_PREFIX,
+    n_rows,
+)
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,

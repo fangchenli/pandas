@@ -21,6 +21,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import concat_parts
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     is_row_wise,
@@ -43,7 +44,6 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.fused import projected_schema
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,

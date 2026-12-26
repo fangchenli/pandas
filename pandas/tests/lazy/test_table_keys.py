@@ -239,3 +239,96 @@ def test_keys_of_the_kept_groups_only(numbered, backend, monkeypatch):
         _check(totals.filter(col("n") > 10**6))
         taken.clear()
         numbered.clear()
+
+
+FILLED = [
+    "id",
+    col("city").fill_null("").alias("filled"),
+    col("city").is_null().alias("none"),
+    (col("age").fill_null(0)).alias("age"),
+    "shop",
+]
+
+
+@pytest.fixture
+def compared(monkeypatch):
+    """The columns that were looked at for equal rows."""
+    found = []
+    different = table_keys._has_different_rows
+    monkeypatch.setattr(table_keys, "_DIFFERENT", {})
+    monkeypatch.setattr(
+        table_keys,
+        "_has_different_rows",
+        lambda arr: found.append(different(arr)) or found[-1],
+    )
+    return found
+
+
+def _filled_totals(tables):
+    return (
+        _joined(tables)
+        .select(*FILLED, "price")
+        .group_by("id", "filled", "none", "age", "shop")
+        .agg(col("price").sum().alias("total"), col("price").first().alias("first"))
+    )
+
+
+@pytest.mark.parametrize("backend", [None, "pyarrow", "numpy_nullable"])
+def test_row_of_a_table_with_a_unique_key(numbered, compared, backend, monkeypatch):
+    # no key is compared or computed for all rows of the table
+    combined = []
+    monkeypatch.setattr(table_keys, "first_equal_rows", lambda *a: combined.append(a))
+    totals = _filled_totals(_tables(backend))
+    assert len(_check(totals)) == 900
+    _check(totals.filter(col("filled") == "c3"))
+    _check(totals.filter(col("total") > 300).select("filled", "total"))
+    _check(totals.join(totals.select("id").distinct(), on="id"))
+    assert numbered and compared[0]
+    assert not combined
+    assert len(compared) < len(numbered)
+
+
+@pytest.mark.parametrize("backend", [None, "pyarrow"])
+def test_nearly_unique_key(numbered, compared, backend, monkeypatch):
+    monkeypatch.setattr(table_keys, "_SAMPLE", 7)
+    sales, customers, days = _tables(backend)
+    frame = customers.collect()
+    for change in ("equal", "missing"):
+        frame.loc[5, "id"] = "id6" if change == "equal" else None
+        frame.loc[5, ["city", "age"]] = frame.loc[6, ["city", "age"]].to_numpy()
+        result = _check(_filled_totals([sales, frame.lazy(), days]))
+        assert len(result) == 897
+    assert not any(compared)
+    assert len(numbered) == 2
+
+
+def test_key_computed_when_read(numbered, compared, monkeypatch):
+    computed = []
+    at_rows = table_keys._computed_at_rows
+
+    def noted(levels, name, *args):
+        compute = at_rows(levels, name, *args)
+        return lambda rows: computed.append((name, len(rows))) or compute(rows)
+
+    monkeypatch.setattr(table_keys, "_computed_at_rows", noted)
+    totals = _filled_totals(_tables())
+    _check(totals.filter(col("shop") == 1).select("id", "none", "total"))
+    assert computed == [("none", 300)]
+
+
+def test_different_rows_of_a_column(compared):
+    texts = pd.array([f"t{i}" for i in range(2_500)], dtype="str")._pa_array
+    pieces = pytest.importorskip("pyarrow").chunked_array(
+        [*texts.slice(0, 1200).chunks, *texts.slice(1200).chunks]
+    )
+    for arr in (texts, texts, pieces, pieces, texts.slice(3)):
+        assert table_keys._all_different(arr)
+    assert compared == [True] * 3
+    assert not table_keys._all_different(
+        pytest.importorskip("pyarrow").chunked_array([*texts.chunks, *texts.chunks])
+    )
+    # (a NumPy column may change)
+    numbers = np.arange(5_000)
+    assert table_keys._all_different(numbers)
+    numbers[17] = 18
+    assert not table_keys._all_different(numbers)

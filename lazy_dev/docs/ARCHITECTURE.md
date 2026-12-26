@@ -77,7 +77,8 @@ Signatures name what they take: `IRNode` (or the one node class a function
 is written for), `LogicalPlan`, `PhysicalPlan`, `Schema`, `LazyDtype`, and
 the aliases of `backends/types.py`: `ArrayLike` (a NumPy or Arrow column),
 `PyArrowArray`, `ArrayDict` (name to column; `LateColumns` and
-`SelectedArrays` are dicts too) and `AggSpec` (output name, input column,
+`SelectedArrays` are dicts too; ask `backends.types.n_rows` for the number of rows,
+since `arrays.values()` gathers every late column) and `AggSpec` (output name, input column,
 function). `plan.JoinHow` is the join kinds; `physical.base.ProjectionLevels`
 is the projections stacked above a node, each as (expressions, backend). A bare `Any` is left for a
 value of any scalar type (a literal, a fill value, the other operand of an

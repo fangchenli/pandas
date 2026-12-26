@@ -161,6 +161,28 @@ def test_filter_that_keeps_nothing(tables, how):
     assert len(query.collect()) == len(expected) == (2_000 if how == "left" else 0)
 
 
+def test_nested_union_without_rows(tables):
+    # (TPC-DS q4: the sales of a union of three shops, by shop and year)
+    totals = [
+        table.group_by("t", "k")
+        .agg(col(x).sum().alias("total"))
+        .with_columns(lit(i).alias("shop"))
+        for i, (table, x) in enumerate([(tables[0], "v"), (tables[1], "w")] * 2)
+    ]
+    union = concat([concat(totals[:2]), concat(totals[2:])])
+    query = concat(
+        [
+            union.filter((col("shop") == shop) & (col("k") == key)).select("t", "total")
+            for shop, key in ((0, 3), (3, 5))
+        ]
+    )
+    plan = _check(query)
+    # ... of the group-bys only two are left, each of the rows with one key
+    aggregates = _nodes(plan, Aggregate)
+    assert len(aggregates) == 2
+    assert all(_nodes(node, Filter) for node in aggregates)
+
+
 @pytest.mark.parametrize("tested", ["w", "r", "r2"])
 def test_anti_join_on_two_keys(tables, tested):
     a, b = tables

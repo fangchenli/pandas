@@ -47,6 +47,7 @@ from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.numpy.core import _argsort
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -87,7 +88,6 @@ from pandas.lazy.physical.groupby.table import (
     GroupTable,
     estimated_groups,
 )
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,

@@ -22,19 +22,24 @@ from pandas.lazy.backends.convert import (
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
+    n_rows as row_count,
 )
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.naming import renamed_column
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
     take_finished,
 )
-from pandas.lazy.physical.late import LateColumn, LateColumns, raw_items
+from pandas.lazy.physical.late import (
+    LateColumns,
+    passed_late,
+    raw_items,
+)
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -59,27 +64,6 @@ if TYPE_CHECKING:
 # (ClickBench q30 projects 90 sums of a one-row aggregate: 15 ms on the
 # pool, 1 ms in turn).
 _PARALLEL_PROJECT_MIN_ROWS = 10_000
-
-
-def passed_late(
-    exprs: tuple[Expr, ...], input_arrays: LateColumns
-) -> dict[int, tuple[str, LateColumn]]:
-    """The expressions of ``exprs`` that pass a late column of
-    ``input_arrays`` through unchanged, as ``{id(expr): (output name,
-    LateColumn)}``; empty when another expression gives the same output
-    name."""
-
-    passed = {}
-    names = [extract_output_name(e) for e in exprs]
-    for e, name in zip(exprs, names, strict=True):
-        pair = renamed_column(e)
-        if pair is not None:
-            column = input_arrays.raw_get(pair[1])
-            if isinstance(column, LateColumn):
-                passed[id(e)] = (name, column)
-    if len(set(names)) != len(names):
-        return {}
-    return passed
 
 
 @dataclass
@@ -164,7 +148,7 @@ class PhysicalProject(PhysicalPlan):
 
         # Determine if we should parallelize
         n_exprs = len(self.exprs)
-        n_rows = len(next(iter(dict.values(input_arrays)))) if input_arrays else 0
+        n_rows = row_count(input_arrays)
         use_parallel = (
             n_exprs >= context.parallel_threshold
             and n_rows >= _PARALLEL_PROJECT_MIN_ROWS
@@ -202,7 +186,7 @@ class PhysicalProject(PhysicalPlan):
         evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
 
         result: ArrayDict = {}
-        arr_len = len(next(iter(dict.values(input_arrays)))) if input_arrays else 0
+        arr_len = row_count(input_arrays)
 
         for expr in self.exprs:
             name = extract_output_name(expr)
@@ -223,7 +207,10 @@ class PhysicalProject(PhysicalPlan):
     ) -> ArrayDict:
         """Evaluate expressions in parallel using ThreadPoolExecutor."""
 
-        arr_len = len(next(iter(input_arrays.values()))) if input_arrays else 0
+        arr_len = row_count(input_arrays)
+        for read in {n for e in self.exprs for n in get_referenced_columns(e)}:
+            # (a late column that several expressions read is gathered once)
+            input_arrays.get(read)
 
         def evaluate_expr(expr: Expr) -> tuple[str, ArrayLike]:
             """Evaluate a single expression (thread worker function)."""
@@ -311,10 +298,8 @@ class PhysicalFilter(PhysicalPlan):
         for batch in self.input.execute_batches(context):
             filtered = self._filter_batch(batch, context)
             # Skip empty batches
-            if filtered:
-                first_arr = next(iter(filtered.values()))
-                if len(first_arr) > 0:
-                    yield filtered
+            if row_count(filtered) > 0:
+                yield filtered
 
     def _filter_batch(
         self, input_arrays: ArrayDict, context: ExecutionContext

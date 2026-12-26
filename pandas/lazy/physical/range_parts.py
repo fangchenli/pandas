@@ -30,9 +30,9 @@ from pandas.lazy.backends.join_keys import (
     int_values,
 )
 from pandas.lazy.backends.numpy.join import by_slices
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.join.composite import materialized
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     InTurn,
     Partitions,

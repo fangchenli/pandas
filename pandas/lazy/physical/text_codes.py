@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.coded_text import texts_of
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.ir import (
     Alias,
     FieldRef,
@@ -30,7 +31,6 @@ from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import PhysicalMaterialize
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,

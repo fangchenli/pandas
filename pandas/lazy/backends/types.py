@@ -78,6 +78,14 @@ def index_col_name(level: int | None = None) -> str:
     return f"__index_{level}__"
 
 
+def n_rows(arrays: ArrayDict) -> int:
+    """The rows of ``arrays`` (0 without columns), without gathering a late column
+    (physical/late.py)."""
+    for arr in dict.values(arrays):
+        return len(arr)
+    return 0
+
+
 def is_index_col(name: str) -> bool:
     """
     Check if a column name is an index column.

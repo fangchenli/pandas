@@ -30,6 +30,7 @@ from pandas.lazy.backends.types import (
     ArrayDict,
     index_col_name,
     is_index_col,
+    n_rows,
 )
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -222,10 +223,10 @@ class PhysicalResetIndex(PhysicalPlan):
                 # (e.g. the output of an aggregate or join). Eager pandas
                 # inserts it as a leading integer column; synthesize it so the
                 # physical result matches (name mirrors _fresh_range_index_fields).
-                n_rows = len(next(iter(input_arrays.values()))) if input_arrays else 0
+                count = n_rows(input_arrays)
                 data_names = {c for c in input_arrays if not is_index_col(c)}
                 col_name = "index" if "index" not in data_names else "level_0"
-                result[col_name] = np.arange(n_rows)
+                result[col_name] = np.arange(count)
 
         # Copy all non-index columns
         for name, arr in input_arrays.items():

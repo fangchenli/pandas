@@ -62,6 +62,7 @@ from pandas.lazy.backends.memory_pool import (
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.equivalents import (
     filled_in_common_type,
     shifted_in_groups,
@@ -1179,7 +1180,7 @@ class ArrayEvaluator:
             if not isinstance(result, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 # a literal or a whole-column aggregate: a column of it, whose
                 # type is then the wanted one
-                length = len(next(iter(self._arrays.values()), ()))
+                length = n_rows(self._arrays)
                 if isinstance(result, str) and _is_text_dtype(node.target_dtype):
                     # text to text: Arrow from the start (a NumPy column of
                     # it is parsed into Arrow string by string, 70 ms a
@@ -2161,7 +2162,7 @@ class ArrayEvaluator:
         otherwise_node: Any = node.kwargs.get("otherwise")
 
         # Get array length from first array in context
-        arr_len = len(next(iter(self._arrays.values())))
+        arr_len = n_rows(self._arrays)
 
         otherwise = self.evaluate(otherwise_node)
         evaluated = [
@@ -2292,7 +2293,7 @@ class ArrayEvaluator:
         if isinstance(node, FieldRef):
             return self._arrays.get(node.name)
         found = self.evaluate(node)
-        n = len(next(iter(self._arrays.values()), ()))
+        n = n_rows(self._arrays)
         if isinstance(found, (np.ndarray, pa.Array, pa.ChunkedArray)):
             return found if len(found) == n else None
         if _is_one_value(found):  # (it is there in every row)
@@ -2349,9 +2350,10 @@ class ArrayEvaluator:
         if read is None or not read & self._arrays.keys():
             read = set(self._arrays)
         columns = {}
-        for name, arr in self._arrays.items():
+        for name in self._arrays:
             if name not in read:
                 continue
+            arr = self._arrays[name]
             dtype = fields.get(name)
             if dtype is not None and dtype.is_string():
                 arr = _decoded(arr)
@@ -2373,8 +2375,7 @@ class ArrayEvaluator:
         if not self._arrays:
             return np.array([], dtype=np.int64)
 
-        first_arr = next(iter(self._arrays.values()))
-        length = len(first_arr)
+        length = n_rows(self._arrays)
         return np.arange(offset, offset + length, dtype=np.int64)
 
     def _evaluate_cumulative(self, arr: ArrayLike, agg: str) -> ArrayLike:
@@ -2460,7 +2461,7 @@ class ArrayEvaluator:
         # Storage decides: NumExpr only ever sees NumPy columns. A mixed frame
         # can still fuse an expression over its NumPy columns;
         # can_fuse_expression rejects any FieldRef that is not NumPy.
-        return any(isinstance(arr, np.ndarray) for arr in self._arrays.values())
+        return any(isinstance(arr, np.ndarray) for arr in dict.values(self._arrays))
 
     def _try_numexpr_fusion(self, node: Call) -> ArrayLike | None:
         """

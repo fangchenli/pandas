@@ -43,9 +43,9 @@ from pandas.lazy.backends.spill import (
     _spill_table,
     _unspill_table,
 )
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     in_one_piece,
 )

@@ -25,6 +25,8 @@ AGGS = ["sum", "count", "mean", "min", "max"]
 def low_gates(request, monkeypatch):
     monkeypatch.setattr(places, "_SHARED_ROWS", request.param)
     monkeypatch.setattr(places, "_ROWS_PER_PLACE", 0.01)
+    monkeypatch.setattr(places, "_SHARED_ROWS_PER_PLACE", 0.01)
+    monkeypatch.setattr(places, "_ROWS_PER_SHARED_PLACE", 0.01)
     monkeypatch.setattr(gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
 
 
