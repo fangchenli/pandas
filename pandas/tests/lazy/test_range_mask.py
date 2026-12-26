@@ -367,6 +367,69 @@ class TestRangeRows:
         tm.assert_frame_equal(got, want.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("parallel", [True, False])
+@pytest.mark.parametrize("missing", [0, 0.2, 1])
+@pytest.mark.parametrize("dtype", ["int64", "float64"])
+class TestArrowColumns:
+    """Ranges of a column in pieces, read in place."""
+
+    def _column(self, dtype, missing):
+        rng = np.random.default_rng(5)
+        values = (rng.integers(-20, 20, 500) / 2).astype(dtype)
+        whole = pa.array(values, mask=rng.random(500) < missing)
+        return pa.chunked_array(
+            [whole.slice(3, 0), whole.slice(3, 70), whole.slice(73, 1), whole.slice(74)]
+        )
+
+    @pytest.mark.parametrize("low, high", [(-3, 5), (5, -3), (-100, 100)])
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_rows_and_mask(
+        self, dtype, missing, parallel, low, high, strict, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "pandas.lazy.physical.range_mask._PARALLEL_RANGE_MIN_ROWS",
+            0 if parallel else 10**9,
+        )
+        column = self._column(dtype, missing)
+        if strict:
+            node = _ir((col("a") > low) & (col("a") < high))
+            kept = [
+                x is not None and low < x < high  # (a missing value is not kept)
+                for x in column.to_pylist()
+            ]
+        else:
+            node = _ir((col("a") >= low) & (col("a") <= high))
+            kept = [x is not None and low <= x <= high for x in column.to_pylist()]
+        arrays = {"a": column}
+        tm.assert_numpy_array_equal(range_mask(arrays, node), np.array(kept))
+        rows = range_rows(arrays, node)
+        tm.assert_numpy_array_equal(rows, np.flatnonzero(kept))
+        codes = (np.arange(len(kept)) % 3).astype(np.uint8)
+        table = np.arange(256) == 1
+        tm.assert_numpy_array_equal(
+            range_rows(arrays, node, None, codes, table),
+            np.flatnonzero(np.array(kept) & (codes == 1)),
+        )
+
+    def test_boolean_column(self, dtype, missing, parallel):
+        pc = pytest.importorskip("pyarrow.compute")
+        from pandas.lazy.backends.convert import selection_to_numpy
+
+        column = pc.greater(self._column(dtype, missing), 0)
+        expected = np.array([x is True for x in column.to_pylist()])
+        tm.assert_numpy_array_equal(selection_to_numpy(column), expected)
+        for chunk in column.chunks:
+            part = np.array([x is True for x in chunk.to_pylist()], dtype=bool)
+            tm.assert_numpy_array_equal(selection_to_numpy(chunk), part)
+
+
+def test_nan_is_in_no_range_of_an_arrow_column():
+    column = pa.array([1.0, np.nan, None, 2.0], from_pandas=False)
+    node = _ir((col("a") >= 0) & (col("a") <= 9))
+    assert range_mask({"a": column}, node).tolist() == [True, False, False, True]
+    assert range_rows({"a": column}, node).tolist() == [0, 3]
+
+
 class TestTakeAllColumns:
     def test_lone_string_column_is_gathered_in_pieces(self, monkeypatch):
         from pandas.lazy.physical import gather

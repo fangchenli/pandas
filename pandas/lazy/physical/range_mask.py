@@ -3,9 +3,10 @@ One-pass range predicates for filters.
 
 ``lo <= col <= hi`` written as two comparisons costs two passes over the
 column plus an AND of two row-sized masks. The helpers here recognize a
-range on one NumPy column (int64, datetime64 or float64 against literals)
-and compute its mask in one pass with ``pandas._libs.lazy_fused_agg``'s
-``range_mask_*`` kernels, split across threads for large inputs.
+range on one NumPy column (int64, datetime64 or float64 against literals) or
+Arrow column (int64 or double) and compute its mask in one pass with
+``pandas._libs.lazy_fused_agg``'s ``range_mask_*`` kernels, split across
+threads for large inputs.
 
 ``merge_range_union`` also collapses an OR of overlapping or touching
 ranges on one column into the single range they cover (TPC-H q19 tests
@@ -21,16 +22,26 @@ from __future__ import annotations
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
 )
 
 import numpy as np
 
+from pandas.lazy.backends.convert import (
+    arrow_values,
+    is_arrow_number,
+    unpacked_bits,
+    valid_bits,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
 )
-from pandas.lazy.threads import elementwise_pool, on_elementwise_thread
+from pandas.lazy.threads import (
+    elementwise_pool,
+    on_elementwise_thread,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -244,36 +255,77 @@ def range_spec(arrays: ArrayDict, node: IRNode) -> tuple[Any, ...] | None:
     return None
 
 
-def range_mask(arrays: ArrayDict, node: IRNode) -> np.ndarray | None:
-    """Boolean mask of a range predicate (see ``as_range``) over a NumPy
-    int64 / datetime64 / float64 column, in one pass; None when ``node`` is
-    not such a range."""
-    spec = range_spec(arrays, node)
-    if spec is None:
-        return None
-    vals = spec[1]
-    n = len(vals)
-    if spec[0] == "empty":
-        return np.zeros(n, dtype=bool)
+class _Piece(NamedTuple):
+    """Rows of a column that lie together, from ``start`` on."""
 
+    start: int
+    spec: tuple[Any, ...]  # ``range_spec`` of its values
+    valid: np.ndarray | None  # Arrow's bits of the rows that are not missing
+    offset: int  # the first row's bit
+
+
+def _pieces(arrays: ArrayDict, node: IRNode) -> list[_Piece] | None:
+    """The column of a range predicate; None when ``node`` is not such a range."""
+    spec = range_spec(arrays, node)
+    if spec is not None:
+        return [_Piece(0, spec, None, 0)]
+    rng = as_range(node)
+    arr = None if rng is None else arrays.get(rng[0])
+    if rng is None or not is_arrow_number(arr):
+        return None
+    pieces: list[_Piece] = []
+    start = 0
+    for chunk in arr.chunks if hasattr(arr, "chunks") else [arr]:
+        spec = range_spec({rng[0]: arrow_values(chunk)}, node)
+        if spec is None:
+            return None
+        pieces.append(_Piece(start, spec, *valid_bits(chunk)))
+        start += len(chunk)
+    return pieces
+
+
+def _by_rows[T](run: Callable[[_Piece, int, int], T], pieces: list[_Piece]) -> list[T]:
+    """``run(piece, start, stop)`` for the rows of the pieces, in parts on several
+    threads when they are many."""
+    sizes = [len(piece.spec[1]) for piece in pieces]
+    n = sum(sizes)
+    parallel = n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread()
+    step = max(-(-n // elementwise_pool()._max_workers), 1) if parallel else max(n, 1)
+    parts = [
+        (piece, lo, min(lo + step, size))
+        for piece, size in zip(pieces, sizes, strict=True)
+        for lo in range(0, size, step)
+    ]
+    each = elementwise_pool().map if parallel else map
+    return list(each(lambda part: run(*part), parts))
+
+
+def range_mask(arrays: ArrayDict, node: IRNode) -> np.ndarray | None:
+    """Boolean mask of a range predicate (see ``as_range``) over a NumPy int64 /
+    datetime64 / float64 column or an Arrow int64 / double one, in one pass; None when
+    ``node`` is not such a range."""
+    pieces = _pieces(arrays, node)
+    if pieces is None:
+        return None
     from pandas._libs.lazy_fused_agg import (
         range_mask_f8,
         range_mask_i8,
     )
 
-    fn: Any = range_mask_i8 if spec[0] == "i8" else range_mask_f8
-    params = spec[2:]
+    out = np.empty(sum(len(piece.spec[1]) for piece in pieces), dtype=np.uint8)
 
-    def kernel(out: np.ndarray, start: int, end: int) -> None:
-        fn(vals, start, end, *params, out)
+    def fill(piece: _Piece, start: int, stop: int) -> None:
+        kind, vals, *params = piece.spec
+        part = out[piece.start + start : piece.start + stop]
+        if kind == "empty":
+            part[:] = 0
+            return
+        fn: Any = range_mask_i8 if kind == "i8" else range_mask_f8
+        fn(vals[start:stop], 0, stop - start, *params, part)
+        if piece.valid is not None:
+            part &= unpacked_bits(piece.valid, piece.offset + start, stop - start)
 
-    out = np.empty(n, dtype=np.uint8)
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        pool = elementwise_pool()
-        step = -(-n // pool._max_workers)
-        list(pool.map(lambda s: kernel(out, s, min(s + step, n)), range(0, n, step)))
-    else:
-        kernel(out, 0, n)
+    _by_rows(fill, pieces)
     return out.view(bool)
 
 
@@ -297,25 +349,24 @@ def range_rows(
     mask and scanned it again for the kept rows; here each row slice
     writes its positions directly (q14, q15: 6M rows, about 1% kept).
     """
-    spec = range_spec(arrays, node)
-    if spec is None:
+    pieces = _pieces(arrays, node)
+    if pieces is None:
         return None
-    vals = spec[1]
-    n = len(vals)
-    if spec[0] == "empty" or n == 0:
+    pieces = [piece for piece in pieces if piece.spec[0] != "empty"]
+    n = sum(len(piece.spec[1]) for piece in pieces)
+    if n == 0:
         return np.empty(0, dtype=np.intp)
     if max_fraction is not None and n > 65_536:
-        sample = vals[:: n // 4096]
-        if spec[0] == "i8":
-            hit = (sample >= spec[2]) & (sample <= spec[3])
-        else:
-            hit = (sample > spec[2] if spec[4] else sample >= spec[2]) & (
-                sample < spec[3] if spec[5] else sample <= spec[3]
-            )
-        if codes is not None:
-            assert table is not None
-            hit &= table[codes[:: n // 4096]]
-        if np.count_nonzero(hit) > max_fraction * len(sample):
+        read = kept = 0
+        for piece in pieces:
+            hit = _sample_hits(piece, n // 4096)
+            if codes is not None:
+                assert table is not None
+                own = codes[piece.start : piece.start + len(piece.spec[1])]
+                hit &= table[own[:: n // 4096]]
+            read += len(hit)
+            kept += int(np.count_nonzero(hit))
+        if kept > max_fraction * read:
             return None
 
     from pandas._libs.lazy_fused_agg import (
@@ -323,30 +374,41 @@ def range_rows(
         range_code_rows_i8,
         range_rows_f8,
         range_rows_i8,
+        valid_rows,
     )
 
-    params = spec[2:]
-    fn: Any
-    if codes is not None:
-        fn = range_code_rows_i8 if spec[0] == "i8" else range_code_rows_f8
-        params = (*params, codes, np.ascontiguousarray(table).view(np.uint8))
-    else:
-        fn = range_rows_i8 if spec[0] == "i8" else range_rows_f8
+    keeps = None if table is None else np.ascontiguousarray(table).view(np.uint8)
 
-    def kernel(start: int) -> np.ndarray:
-        end = min(start + step, n)
+    def kernel(piece: _Piece, start: int, stop: int) -> np.ndarray:
+        kind, vals, *params = piece.spec
+        fn: Any
+        if codes is not None:
+            fn = range_code_rows_i8 if kind == "i8" else range_code_rows_f8
+            own = codes[piece.start : piece.start + len(vals)]
+            params = [*params, own, keeps]
+        else:
+            fn = range_rows_i8 if kind == "i8" else range_rows_f8
         # room for every row; only the pages actually written are touched
-        out = np.empty(end - start, dtype=np.intp)
-        return out[: fn(vals, start, end, *params, out)]
+        out = np.empty(stop - start, dtype=np.intp)
+        out = out[: fn(vals, start, stop, *params, out)]
+        if piece.valid is None and not piece.start:
+            return out
+        return out[: valid_rows(out, piece.valid, piece.offset, piece.start)]
 
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        pool = elementwise_pool()
-        step = -(-n // pool._max_workers)
-        parts = list(pool.map(kernel, range(0, n, step)))
-        return np.concatenate(parts)
-    step = n
-    # a copy, so the row-sized buffer is released
-    return kernel(0).copy()
+    parts = _by_rows(kernel, pieces)
+    # a copy also of one part, so the row-sized buffer is released
+    return np.concatenate(parts)
+
+
+def _sample_hits(piece: _Piece, step: int) -> np.ndarray:
+    """Which of every ``step``-th row a range keeps."""
+    spec = piece.spec
+    sample = spec[1][::step]
+    if spec[0] == "i8":
+        return (sample >= spec[2]) & (sample <= spec[3])
+    return (sample > spec[2] if spec[4] else sample >= spec[2]) & (
+        sample < spec[3] if spec[5] else sample <= spec[3]
+    )
 
 
 def _compared_columns(

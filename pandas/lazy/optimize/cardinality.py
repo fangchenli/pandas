@@ -39,6 +39,7 @@ import numpy as np
 from pandas.compat._optional import import_optional_dependency
 
 import pandas as pd
+from pandas.lazy.backends.arrow.core import arrow_take
 from pandas.lazy.backends.numpy.distinct import (
     distinct_count,
     sorted_distinct,
@@ -366,7 +367,8 @@ def _sample(
     mask = getattr(values, "_mask", None)
     if in_arrow is not None:
         kind = in_arrow.type
-        chosen = in_arrow if rows is None else in_arrow.take(pa.array(rows))
+        # (Arrow's own take looks for the piece of each row again and again)
+        chosen = in_arrow if rows is None else arrow_take(in_arrow, rows)
         present = chosen.drop_null()
         if pa.types.is_string(kind) or pa.types.is_large_string(kind):
             return present, len(chosen)

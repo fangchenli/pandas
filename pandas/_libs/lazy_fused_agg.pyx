@@ -1567,6 +1567,38 @@ def mask_rows(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def valid_rows(
+    cnp.intp_t[::1] rows,
+    const cnp.uint8_t[::1] valid,
+    Py_ssize_t offset,
+    Py_ssize_t first,
+) -> int:
+    """Keep the rows, 0 or above, that have a bit in ``valid`` (Arrow's bits, from
+    ``offset`` on; None: all) and add ``first`` to each, in place; returns how many."""
+    cdef:
+        Py_ssize_t i, bit, k = 0, n = rows.shape[0]
+        Py_ssize_t end = 0 if valid is None else valid.shape[0] * 8
+        bint outside = False
+    with nogil:
+        if valid is None:
+            for i in range(n):
+                rows[i] += first
+            k = n
+        else:
+            for i in range(n):
+                bit = rows[i] + offset
+                if bit < 0 or bit >= end:
+                    outside = True
+                    break
+                rows[k] = rows[i] + first
+                k += (valid[bit >> 3] >> (bit & 7)) & 1
+    if outside:
+        raise IndexError("fewer bits than rows")
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 @cython.cdivision(True)
 def float_total(
     const double[::1] values, const cnp.uint8_t[::1] valid, Py_ssize_t offset

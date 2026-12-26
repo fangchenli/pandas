@@ -873,6 +873,57 @@ def in_one_piece(chunked: pa.ChunkedArray) -> pa.Array:
     return chunked.combine_chunks()
 
 
+def is_arrow_number(arr: object) -> TypeGuard[PyArrowArray]:
+    """Whether a column is int64 or double in Arrow."""
+    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and (
+        arr.type in (pa.int64(), pa.float64())
+    )
+
+
+def arrow_values(chunk: pa.Array) -> np.ndarray:
+    """An Arrow number array's values in place, any number where one is missing."""
+    dtype = np.dtype(chunk.type.to_pandas_dtype())
+    data = chunk.buffers()[1]
+    if data is None:
+        return np.empty(0, dtype=dtype)
+    return np.frombuffer(data, dtype, len(chunk), chunk.offset * dtype.itemsize)
+
+
+def valid_bits(chunk: pa.Array) -> tuple[np.ndarray | None, int]:
+    """The bits of an Arrow array's rows that are not missing (None: all rows) and
+    the place of the first row's."""
+    if not chunk.null_count:
+        return None, 0
+    return np.frombuffer(chunk.buffers()[0], np.uint8), chunk.offset
+
+
+def unpacked_bits(bits: np.ndarray, start: int, n: int) -> np.ndarray:
+    """``n`` of Arrow's bits from ``start`` on, a byte of 0 or 1 for each."""
+    first = start >> 3
+    part = bits[first : (start + n + 7) >> 3]
+    return np.unpackbits(part, bitorder="little")[start - (first << 3) :][:n]
+
+
+def _true_rows(mask: PyArrowArray) -> np.ndarray:
+    """An Arrow boolean column as a NumPy one, False where it is missing. (Arrow
+    writes one row at a time.)"""
+    out = np.empty(len(mask), dtype=np.uint8)
+    at = 0
+    for chunk in mask.chunks if isinstance(mask, pa.ChunkedArray) else [mask]:
+        n = len(chunk)
+        part = out[at : at + n]
+        at += n
+        if chunk.null_count == n:
+            part[:] = 0
+            continue
+        values = np.frombuffer(chunk.buffers()[1], np.uint8)
+        part[:] = unpacked_bits(values, chunk.offset, n)
+        valid, offset = valid_bits(chunk)
+        if valid is not None:
+            part &= unpacked_bits(valid, offset, n)
+    return out.view(bool)
+
+
 def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     """
     A selection vector (boolean mask or take indices) as a NumPy array.
@@ -884,8 +935,7 @@ def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     if isinstance(sel, (pa.Array, pa.ChunkedArray)):
         record_conversion("selection", "arrow->numpy", len(sel))
         if pa.types.is_boolean(sel.type):
-            if sel.null_count:
-                sel = pc.fill_null(sel, False)
+            return _true_rows(sel)
         return sel.to_numpy(zero_copy_only=False)
     return np.asarray(sel)
 

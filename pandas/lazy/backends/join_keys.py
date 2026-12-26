@@ -38,6 +38,7 @@ from pandas.lazy.backends.arrow.text_keys import (
     key_slots,
     ranked_codes,
 )
+from pandas.lazy.backends.convert import arrow_values
 from pandas.lazy.backends.numpy.join import (
     KeyMembers,
     by_slices,
@@ -304,7 +305,7 @@ def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
         return arr
     chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
     if len(chunks) == 1 and not arr.null_count and arr.type == pa.int64():
-        return _buffer(chunks[0])
+        return arrow_values(chunks[0])
     out = np.empty(len(arr), dtype=np.int64)
     starts = np.cumsum([0, *map(len, chunks)]).tolist()
 
@@ -324,23 +325,12 @@ def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
 def _copy(chunk: pa.Array, lo: int, hi: int, fill: int, out: np.ndarray) -> None:
     from pandas._libs.lazy_pieces import copy_integers
 
-    values = _buffer(chunk)[lo:hi]
+    values = arrow_values(chunk)[lo:hi]
     if chunk.null_count and hi > lo:
         valid = np.frombuffer(chunk.buffers()[0], np.uint8)
         copy_integers(values, valid, chunk.offset + lo, fill, out)
     else:
         out[:] = values
-
-
-def _buffer(chunk: pa.Array) -> np.ndarray:
-    """An Arrow integer array's values, any number where one is missing."""
-    dtype = chunk.type.to_pandas_dtype()
-    data = chunk.buffers()[1]
-    if data is None:
-        return np.empty(0, dtype=dtype)
-    return np.frombuffer(
-        data, dtype, len(chunk), chunk.offset * np.dtype(dtype).itemsize
-    )
 
 
 def _missing(arr: PyArrowArray) -> np.ndarray:
@@ -402,7 +392,7 @@ def stored_keys(arr: ArrayLike, missing: int, nowhere: int) -> StoredKeys | None
         valid = None
         if chunk.null_count:
             valid = np.frombuffer(chunk.buffers()[0], np.uint8)
-        pieces.append((_buffer(chunk), valid, chunk.offset))
+        pieces.append((arrow_values(chunk), valid, chunk.offset))
     return StoredKeys(pieces, missing, nowhere)
 
 
