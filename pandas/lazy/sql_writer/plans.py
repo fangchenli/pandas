@@ -899,7 +899,7 @@ def _all_of(plan: LogicalPlan) -> tuple[Expr, ...]:
     return tuple(Expr(FieldRef(name)) for name in plan.resolve_schema().names)
 
 
-def _filled_by_groups(ir: IRNode, keys: list[Any]) -> IRNode:
+def _filled_by_groups(ir: IRNode, keys: list[str | Expr]) -> IRNode:
     """``ir`` without ``ffill`` and ``bfill``, for databases that cannot skip NULLs in
     a window: a value and the rows that it fills are a group, which has no other."""
     if isinstance(ir, Call) and ir.function == "window":
