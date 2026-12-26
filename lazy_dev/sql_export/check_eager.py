@@ -103,6 +103,9 @@ def scripts(shown):
         got, want = con.execute(text).df(), as_table(func(pd, tables))
         by = list(want.columns)
         got.columns = want.columns = by
+        for name, dtype in want.dtypes.items():
+            if isinstance(dtype, pd.CategoricalDtype):
+                want[name] = want[name].astype("str")
         tm.assert_frame_equal(
             got.sort_values(by, ignore_index=True),
             want.sort_values(by, ignore_index=True),

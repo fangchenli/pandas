@@ -159,7 +159,7 @@ each month without rows, and a query of the table has none to give.
 
 Not written, beside what capture itself does not plan: bins whose edges depend on
 the rows (`cut` with a number, `qcut`), a row for each category that has none (`observed=False`), and code
-that returns several frames. Eleven of the 32 typical scripts of `lazy_dev/capture` can be written, and all
+that returns several frames. Twelve of the 32 typical scripts of `lazy_dev/capture` can be written, and all
 22 TPC-H queries.
 
 ## How it works
