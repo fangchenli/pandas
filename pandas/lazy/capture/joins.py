@@ -17,6 +17,7 @@ from pandas.lazy.capture.rows import (
     free_names,
     stored_names,
 )
+from pandas.lazy.capture.unrun import NeedsRows
 from pandas.lazy.capture.values import (
     as_names,
     dtype_of,
@@ -139,6 +140,42 @@ def merge(
     out = plans[0].join(
         plans[1], how=how, suffix=tuple(suffixes), **cast("dict[str, Any]", by)
     )
+    columns: dict[Hashable, Expr] = {name: col(name) for name in out.columns}
+    return kinds.frame(left._session, Rows.unlabelled(out), columns)
+
+
+def asof_unrun(
+    left: CaptureFrame,
+    right: CaptureFrame,
+    on: Any = None,
+    left_on: Any = None,
+    right_on: Any = None,
+    by: Any = None,
+    left_by: Any = None,
+    right_by: Any = None,
+    suffixes: Any = ("_x", "_y"),
+    allow_exact_matches: bool = True,
+    direction: Any = "backward",
+    **others: Any,
+) -> CaptureFrame:
+    """``pd.merge_asof``, for code that is not run."""
+    if any(value is not None and value is not False for value in others.values()):
+        raise NeedsRows(f"merge_asof with {next(iter(others))}")
+    try:
+        out = _as_plan(left).join_asof(
+            _as_plan(right),
+            on=on,
+            left_on=left_on,
+            right_on=right_on,
+            by=by,
+            by_left=left_by,
+            by_right=right_by,
+            strategy=direction,
+            allow_exact_matches=allow_exact_matches,
+            suffix=suffixes,
+        )
+    except Unsupported as err:
+        raise NeedsRows(f"merge_asof is not written as SQL: {err}") from None
     columns: dict[Hashable, Expr] = {name: col(name) for name in out.columns}
     return kinds.frame(left._session, Rows.unlabelled(out), columns)
 

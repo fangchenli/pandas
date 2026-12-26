@@ -33,6 +33,7 @@ from pandas.lazy.capture import (
     kinds,
     query as text,
     rowwise,
+    unrun_tables,
 )
 from pandas.lazy.capture.base import (
     Naming,
@@ -54,7 +55,6 @@ from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.numbered import (
     holds_numbers,
-    real_dtype,
 )
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
@@ -83,7 +83,9 @@ from pandas.lazy.capture.unrun import (
     ByPosition,
     RowOfTotals,
 )
+from pandas.lazy.capture.unrun_text import Parts
 from pandas.lazy.capture.values import (
+    stored_type,
     may_miss,
     DESCRIBED,
     QUANTILES,
@@ -346,7 +348,7 @@ class CaptureFrame(Proxy):
             return self._eager.dtypes
         assert self._rows is not None
         types = {
-            name: real_dtype(dtype_of(self._rows, expr).to_pandas_dtype())
+            name: stored_type(dtype_of(self._rows, expr))
             for name, expr in self._columns.items()
         }
         return Series(types, dtype=object).rename_axis(self._columns_name)
@@ -455,6 +457,10 @@ class CaptureFrame(Proxy):
         try:
             with Naming.of("__setitem__", self):
                 rows, columns = self._plan()
+                if isinstance(key, list) and isinstance(value, Parts):
+                    for at, label in enumerate(key):
+                        self[label] = value[at]
+                    return
                 if not is_label(key):
                     raise Unsupported("a key that is not a column name")
                 if isinstance(value, ByPosition):
@@ -936,8 +942,10 @@ class CaptureFrame(Proxy):
 
     aggregate = agg
 
-    def _summary(self, names: list[str], stored: Any) -> CaptureFrame:
+    def _summary(self, names: list[str], stored: Any) -> Any:
         """A row for each aggregate, all of columns of numbers."""
+        if UNRUN.get():
+            return unrun_tables.summary(self, names)
         rows, columns = self._plan()
         if len(set(names)) != len(names) or not names:
             raise Unsupported("an aggregate asked for twice")
@@ -966,6 +974,8 @@ class CaptureFrame(Proxy):
             columns = numbers_only(rows, columns)
         if not columns:
             raise Unsupported("no columns")
+        if UNRUN.get():
+            return unrun_tables.correlations(self, columns)
         numbers = {
             label: expr.cast(np.dtype("float64"))
             for label, expr in numbers_of(rows, columns).items()
@@ -978,6 +988,8 @@ class CaptureFrame(Proxy):
 
     @captured
     def describe(self) -> Any:
+        if UNRUN.get():
+            return unrun_tables.described(self)
         rows, columns = self._plan()
         dtypes = {
             label: dtype_of(rows, expr).to_pandas_dtype()

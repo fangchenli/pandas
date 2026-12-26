@@ -148,9 +148,22 @@ def test_unread_columns_of_the_order_are_left_out(orders):
     assert "__place_" not in result
 
 
+def test_join_asof(orders):
+    days = pd.DataFrame({"day": orders["day"].iloc[:1], "rate": [1.5]})
+    query = orders.lazy().sort("day").join_asof(days.lazy(), on="day")
+    tables = {"orders": orders, "days": days}
+    assert "ASOF LEFT JOIN days" in query.to_query(tables)
+    assert "LEFT JOIN LATERAL" in query.to_query(tables, dialect="postgres")
+    near = (
+        orders.lazy().sort("day").join_asof(days.lazy(), on="day", strategy="nearest")
+    )
+    with pytest.raises(SQLWriteError, match="nearest"):
+        near.to_query(tables)
+
+
 def test_errors_only_for_what_is_read(orders):
-    query = orders.lazy().with_columns(col("city").str.title().alias("title"))
-    with pytest.raises(SQLWriteError, match="str_title"):
+    query = orders.lazy().with_columns(col("city").str.swapcase().alias("other"))
+    with pytest.raises(SQLWriteError, match="str_swapcase"):
         query.to_query()
     query.filter(col("id") > 1).select("id").to_query()
 

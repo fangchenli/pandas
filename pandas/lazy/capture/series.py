@@ -35,6 +35,7 @@ from pandas.lazy.capture import (
     kinds,
     parse,
     rowwise,
+    unrun_tables,
     unrun_wide,
 )
 from pandas.lazy.capture.accessors import Accessor
@@ -56,13 +57,13 @@ from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.numbered import (
     holds_numbers,
-    real_dtype,
 )
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
     quantile_of,
     ranks_over,
+    aggregated,
     reduce_by,
     refuse_objects,
     refuse_unranked,
@@ -85,7 +86,9 @@ from pandas.lazy.capture.unrun import (
     RowOfTotals,
     Unknown,
 )
+from pandas.lazy.capture.unrun_text import as_category
 from pandas.lazy.capture.values import (
+    stored_type,
     is_whole,
     MAX_LISTED,
     MAX_MAPPED,
@@ -322,7 +325,7 @@ class CaptureSeries(Proxy):
     def dtype(self) -> Any:
         if self._eager is not None:
             return self._eager.dtype
-        return real_dtype(self._dtype().to_pandas_dtype())
+        return stored_type(self._dtype())
 
     def __iter__(self) -> Iterator[object]:
         return iter(self.to_pandas())
@@ -602,7 +605,11 @@ class CaptureSeries(Proxy):
 
     def _summed_up(self, method: builtins.str, *args: Any) -> Any:
         if UNRUN.get() and method == "agg" and type(args[0]) is list:
-            return RowOfTotals({name: self.agg(name) for name in args[0]})
+            return RowOfTotals({name: self.agg(name) for name in args[0]}, self.name)
+        if UNRUN.get() and method == "describe":
+            table = unrun_tables.described(self._as_frame("value"))
+            totals = dict(zip(table.labels, table.columns["value"], strict=True))
+            return RowOfTotals(totals, self.name)
         planned = planned_method(kinds.frame, method)
         out = planned(self._as_frame(), *args).to_pandas()["value"]
         return CaptureSeries(self._session, self.name, eager=out)
@@ -778,7 +785,9 @@ class CaptureSeries(Proxy):
             if out is None:
                 raise Unsupported("periods to another type")
             return out
-        if dtype == "category" or isinstance(dtype, CategoricalDtype):
+        if (dtype == "category" and not UNRUN.get()) or isinstance(
+            dtype, CategoricalDtype
+        ):
             return self._parsed(
                 "Series.astype",
                 lambda values: categories.of_values(values, dtype),
@@ -786,16 +795,17 @@ class CaptureSeries(Proxy):
             )
         have = self._dtype()
         if (
-            isinstance(self.dtype, CategoricalDtype)
+            not UNRUN.get()
+            and isinstance(self.dtype, CategoricalDtype)
             and (dtype is str or dtype == "str")
-            and not UNRUN.get()
         ):
             out = self._parsed("Series.astype", categories.as_text)
             if out is not None:
                 return out
         want = (
             np.dtype(dtype)
-            if dtype in (int, float) or isinstance(dtype, (str, np.dtype))
+            if dtype in (int, float)
+            or (isinstance(dtype, (str, np.dtype)) and dtype != "category")
             else None
         )
         if UNRUN.get():
@@ -830,6 +840,10 @@ class CaptureSeries(Proxy):
             if not whole:
                 raise Unsupported(f"text of values of type {old}")
             return self._with(self._plan()[1].cast("str"), self.name)
+        if dtype == "category" and have.is_string():
+            if have.categorical is not None or old == object:
+                return self  # (they are categories)
+            return self._with(as_category(self._plan()[1]), self.name)
         if have.categorical is not None and is_text(dtype):
             return self._with(self._plan()[1].cast(dtype), self.name)
         if want is not None and want.kind == "M" and have.is_datetime():
@@ -905,6 +919,8 @@ class CaptureSeries(Proxy):
 
     def _value(self, func: builtins.str | float) -> Now:
         rows, expr = self._plan()
+        if UNRUN.get() and isinstance(func, float) and self._dtype().is_datetime():
+            return Now(lambda: rows.unknown(aggregated(expr, func)))
         reduced = reduce_by(rows, expr, func)
         if UNRUN.get():
             return Now(lambda: rows.unknown(reduced))

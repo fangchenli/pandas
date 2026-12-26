@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 import linecache
 from pathlib import Path
 import types
@@ -32,7 +33,9 @@ from pandas.lazy.capture.session import Capture
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
+    NotWritten,
     RowOfTotals,
+    TableOfTotals,
     Unknown,
 )
 from pandas.lazy.capture.unrun_numpy import UnrunNumpy
@@ -151,9 +154,12 @@ def to_query(
     try:
         positional = map(replacements.of, bound.args)
         result = replacements.of(func)(*positional, **bound.kwargs)
-        row = _row_of(result)
+        table = _table_of(result)
+        row = None if table is not None else _row_of(result)
         writer = writer_for(tables, dialect, not_null, row_order)
-        if row is not None:
+        if table is not None:
+            query = writer.write_rows(*table)
+        elif row is not None:
             query = writer.write_row(row)
         else:
             query = writer.write(_outputs(result)._plan)
@@ -249,6 +255,27 @@ def _rows_of(name: str, df: pd.DataFrame) -> tuple[Rows, dict[Any, Any]]:
         return Rows.of_frame(df)
     except Unsupported as err:
         raise SQLWriteError(f"the table {name!r}: {reason(err)}") from None
+
+
+def _table_of(result: Any) -> Any:
+    """What ``write_rows`` takes for several rows of totals."""
+    if not isinstance(result, TableOfTotals):
+        return None
+    for value in itertools.chain(*result.columns.values()):
+        if isinstance(value, NotWritten):
+            raise SQLWriteError(value.what)
+    if not all(isinstance(label, str) for label in result.labels):
+        raise SQLWriteError("totals with labels that are not texts")
+    if "index" in result.columns or not result.labels:
+        raise SQLWriteError("totals with a column 'index', or without a row")
+    columns = {
+        str(name): [literal(value)._ir for value in values]
+        for name, values in result.columns.items()
+    }
+    if len(columns) < len(result.columns):
+        raise SQLWriteError("the result has two columns with one name")
+    sort = None if result.sort is None else (str(result.sort[0]), result.sort[1])
+    return "index", result.labels, columns, sort
 
 
 def _row_of(result: Any) -> dict[str, IRNode] | None:

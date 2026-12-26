@@ -148,8 +148,9 @@ class RowOfTotals:
     can take a value out, and compute with all of them.
     """
 
-    def __init__(self, values: dict[Hashable, object]) -> None:
+    def __init__(self, values: dict[Hashable, object], name: Hashable = None) -> None:
         self.by_label = values
+        self.name = name
 
     @classmethod
     def of(cls, data: object) -> RowOfTotals | None:
@@ -201,8 +202,21 @@ class RowOfTotals:
         ]
         return functools.reduce(operator.add, parts)
 
+    def to_frame(self, name: Hashable = None) -> TableOfTotals:
+        name = self.name if name is None else name
+        column = {0 if name is None else name: [*self.by_label.values()]}
+        return TableOfTotals(self.index, column)
+
+    def sort_values(
+        self, *, ascending: bool = True, kind: str = "quicksort"
+    ) -> TableOfTotals:
+        """As a column, since a row of columns has no such order."""
+        out = self.to_frame("value" if self.name is None else self.name)
+        return out.sort_values(*out.columns, ascending=ascending)
+
     def _each(self, func: Callable[[Any], object]) -> RowOfTotals:
-        return RowOfTotals({label: func(v) for label, v in self.by_label.items()})
+        values = {label: func(v) for label, v in self.by_label.items()}
+        return RowOfTotals(values, self.name)
 
     def _with(self, op: Callable[..., object], other: Any, swapped: bool) -> object:
         others = dict.fromkeys(self.by_label, other)
@@ -225,6 +239,128 @@ class RowOfTotals:
         if name in self.by_label:
             return self.by_label[name]
         raise NeedsRows(f"``.{name}`` of totals is not written as SQL")
+
+
+class NotWritten:
+    """In the place of a value that has no SQL. Reading it raises."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+
+
+class TableOfTotals:
+    """Totals in several rows, each with a label: ``describe``, ``corr``, or a frame
+    made of the totals of its columns.
+
+    The code can take columns and rows out, round, turn and sort it.
+    """
+
+    def __init__(
+        self,
+        labels: list[Hashable],
+        columns: dict[Hashable, list[object]],
+        sort: tuple[Hashable, bool] | None = None,
+    ) -> None:
+        self.labels = labels
+        self.columns = columns
+        self.sort = sort  # a column, and whether it goes down
+
+    @classmethod
+    def of(cls, data: object) -> TableOfTotals | None:
+        """A frame made of a dict, if it has the totals of columns side by side."""
+        if type(data) is not dict or not any(
+            isinstance(value, RowOfTotals) for value in data.values()
+        ):
+            return None
+        labels: list[Hashable] | None = None
+        columns: dict[Hashable, list[object]] = {}
+        for name, value in data.items():
+            if isinstance(value, RowOfTotals):
+                if labels not in (None, value.index):
+                    raise NeedsRows("totals of other columns side by side are no SQL")
+                labels = value.index
+                columns[name] = [*value]
+            elif np.ndim(value) != 0:
+                raise NeedsRows("totals beside something that is not a single value")
+        assert labels is not None
+        for name, value in data.items():
+            columns.setdefault(name, [value] * len(labels))
+        return cls(labels, {name: columns[name] for name in data})
+
+    def __getitem__(self, key: Hashable | list[Hashable]) -> object:
+        if isinstance(key, list):
+            return TableOfTotals(self.labels, {k: self.columns[k] for k in key})
+        return RowOfTotals(
+            dict(zip(self.labels, self.columns[key], strict=True)), name=key
+        )
+
+    @property
+    def loc(self) -> RowsOfTotals:
+        return RowsOfTotals(self)
+
+    @property
+    def index(self) -> list[Hashable]:
+        return [*self.labels]
+
+    @property
+    def T(self) -> TableOfTotals:
+        rows = zip(*self.columns.values(), strict=True)
+        return TableOfTotals(
+            [*self.columns],
+            {label: [*row] for label, row in zip(self.labels, rows, strict=True)},
+        )
+
+    transpose = T
+
+    def round(self, decimals: int = 0) -> TableOfTotals:
+        return TableOfTotals(
+            self.labels,
+            {
+                name: [
+                    v if isinstance(v, NotWritten) else round(v, decimals)  # type: ignore[call-overload]
+                    for v in values
+                ]
+                for name, values in self.columns.items()
+            },
+            self.sort,
+        )
+
+    def sort_values(
+        self, by: Hashable, *, ascending: bool = True, kind: str = "quicksort"
+    ) -> TableOfTotals:
+        """Rows that tie keep their order, whatever ``kind`` says."""
+        if type(ascending) is not bool or by not in self.columns:
+            raise NeedsRows("totals sorted by several columns are not written as SQL")
+        return TableOfTotals(self.labels, self.columns, (by, not ascending))
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        if name in self.columns:
+            return self[name]
+        raise NeedsRows(f"``.{name}`` of a table of totals is not written as SQL")
+
+
+class RowsOfTotals:
+    """``.loc`` of a table of totals."""
+
+    def __init__(self, table: TableOfTotals) -> None:
+        self._table = table
+
+    def __getitem__(self, key: object) -> object:
+        rows = self._table.T
+        if isinstance(key, tuple) and len(key) == 2:
+            row, column = key
+            picked = self[row]
+            if not isinstance(picked, (RowOfTotals, TableOfTotals)):
+                raise TypeError
+            return picked if column == slice(None) else picked[column]
+        if isinstance(key, slice):
+            if key != slice(None):
+                raise NeedsRows("part of several totals is not written as SQL")
+            return self._table
+        out = rows[key]
+        return out.T if isinstance(out, TableOfTotals) else out
 
 
 class ListOfUnknowns:
@@ -325,6 +461,12 @@ for _name in (
 
 for _name in ("bool", "array", "float", "str", "contains"):
     setattr(RowOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
+    setattr(TableOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
+for _name in ("len", "iter", "add", "sub", "mul", "truediv", "radd", "rmul", "rsub"):
+    setattr(TableOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
+for _name in ("lt", "le", "gt", "ge", "eq", "ne", "setitem"):
+    setattr(RowOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
+    setattr(TableOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
 
 # pandas asks so whether a value is a number
 numbers.Number.register(Unknown)

@@ -44,6 +44,7 @@ from pandas.lazy.capture.rows import (
 from pandas.lazy.capture.unrun import (
     UNRUN,
     RowOfTotals,
+    TableOfTotals,
 )
 from pandas.lazy.capture.values import (
     MissingColumn,
@@ -326,9 +327,11 @@ class CapturedClass:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if UNRUN.get() and self.real is DataFrame:
-            row = RowOfTotals.of(args[0] if args else kwargs.get("data"))
-            if row is not None:
-                return row
+            data = args[0] if args else kwargs.get("data")
+            table = TableOfTotals.of(data)
+            totals = RowOfTotals.of(data) if table is None else table
+            if totals is not None:
+                return totals
         note_eager(self._session, self.__name__, args, kwargs)
         return call_eager(self._session, self.real, args, kwargs)
 

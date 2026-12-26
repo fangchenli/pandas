@@ -153,12 +153,13 @@ def random_code(cur, first, last):
         else:
             try:
                 result = code(*tables.values())
-            except KeyError:  # a column for a value that no row has
-                continue
+            except (KeyError, ValueError):
+                continue  # a column for a value that no row has, or equal quantiles
             if isinstance(result, dict):
                 result = pd.DataFrame({k: [v] for k, v in result.items()})
-            want = cases.as_table(result)
-            got = cases.without_unseen_values(frame(cur), want)
+            got = frame(cur)
+            want = cases.as_table(result, in_rows="index" in got.columns)
+            got = cases.without_unseen_values(got, want)
             same = rows_of(got) == rows_of(want)
             state = "same" if same else "WRONG"
         count[state] += 1

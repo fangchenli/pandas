@@ -8,6 +8,7 @@ makes the block so far a CTE, and starts a new block that reads it.
 from __future__ import annotations
 
 from collections import Counter
+import itertools
 import re
 from typing import (
     TYPE_CHECKING,
@@ -29,6 +30,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
     Aggregate,
+    AsofJoin,
     Concat,
     CSVSource,
     DataFrameSource,
@@ -59,11 +61,13 @@ from pandas.lazy.sql_writer.pieces import (
     count_rows,
     every,
     fields,
+    WINDOWS,
     has_window,
     is_given,
     is_null,
     number,
     order_by,
+    string,
     strip,
     window,
 )
@@ -130,9 +134,50 @@ class PlanWriter:
 
     def write_row(self, values: dict[str, IRNode]) -> exp.Expr:
         """A query of one row, for expressions of ``Total``s."""
+        return self._with_ctes(self._row(values))
+
+    def write_rows(
+        self,
+        label: str,
+        labels: list[str],
+        columns: dict[str, list[IRNode]],
+        sort: tuple[str, bool] | None,
+    ) -> exp.Expr:
+        """Rows of ``Total``s: all in one row first, then one below the other."""
+        cells = itertools.product(columns, range(len(labels)))
+        names = {cell: f"total_{n}" for n, cell in enumerate(cells)}
+        row = self._row({name: columns[c][i] for (c, i), name in names.items()})
+        totals, rows = self._fresh("totals"), self._fresh("table_rows")
+        self._ctes.append((totals, row))
+        body: exp.Expr | None = None
+        for i, text in enumerate(labels):
+            shown = [
+                exp.Alias(this=sql, alias=self._name(name))
+                for name, sql in [
+                    (label, string(text)),
+                    *((c, self._column(totals, names[c, i])) for c in columns),
+                    ("row_number", number(i)),
+                ]
+            ]
+            part = exp.Select(expressions=shown).from_(self._name(totals))
+            body = part if body is None else exp.Union(
+                this=body, expression=part, distinct=False
+            )  # fmt: skip
+        assert body is not None
+        self._ctes.append((rows, body))
+        order: Order = [(self._column(rows, "row_number"), False)]
+        if sort is not None:
+            order.insert(0, (self._column(rows, sort[0]), sort[1]))
+        out = exp.Select(expressions=[self._column(rows, c) for c in (label, *columns)])
+        out.set("from_", exp.From(this=exp.Table(this=self._name(rows))))
+        out.set("order", order_by(order))
+        return self._with_ctes(out)
+
+    def _row(self, values: dict[str, IRNode]) -> exp.Select:
         together = _in_one_query(values)
         if together is not None:
-            return self.write(together)
+            self._count(together)
+            return self._select(self._visit(together), last=True)
         if len(values) == 1:
             ((name, ir),) = values.items()
             if isinstance(ir, Literal) and isinstance(ir.value, Total):
@@ -140,7 +185,7 @@ class PlanWriter:
                 block = self._visit(ir.value.plan)
                 (column,) = block.columns.values()
                 block.columns = {name: column}
-                return self._with_ctes(self._select(block, last=True))
+                return self._select(block, last=True)
         for ir in values.values():
             self._count_in(ir)
         read = Values(self, Block({}, exp.Null()), Schema({}))
@@ -148,7 +193,7 @@ class PlanWriter:
             exp.Alias(this=read.column(ir).sql, alias=self._name(name))
             for name, ir in values.items()
         ]
-        return self._with_ctes(exp.Select(expressions=shown))
+        return exp.Select(expressions=shown)
 
     def subquery(self, total: Total) -> Column:
         block = self._visit(total.plan)
@@ -357,8 +402,12 @@ class PlanWriter:
         return Block(columns, source, order=order)
 
     def _project(self, node: Project) -> Block:
-        block = self._visit(node.input)
         irs = {extract_output_name(e): strip(e._ir) for e in node.exprs}
+        below, exprs = _windows_apart(node.input, [*irs.values()])
+        if below is not node.input:
+            named = [Expr(ir).alias(name) for name, ir in zip(irs, exprs, strict=True)]
+            return self._project(Project(below, tuple(named)))
+        block = self._visit(node.input)
         windows = any(map(has_window, irs.values()))
         reads = Counter(name for ir in irs.values() for name in fields(ir))
         if (
@@ -373,6 +422,10 @@ class PlanWriter:
         return block
 
     def _filter(self, node: Filter) -> Block:
+        below, (apart,) = _windows_apart(node.input, [strip(node.predicate._ir)])
+        if below is not node.input:
+            kept = Filter(below, Expr(apart))
+            return self._project(Project(kept, _all_of(node.input)))
         block = self._visit(node.input)
         if block.windows or not block.is_open:
             block = self._close(block)
@@ -436,8 +489,13 @@ class PlanWriter:
         return block
 
     def _sort(self, node: Sort | TopK) -> Block:
-        block = self._visit(node.input)
         irs = [strip(e._ir) for e in node.by]
+        below, apart = _windows_apart(node.input, irs)
+        if below is not node.input:
+            by = tuple(map(Expr, apart))
+            made = Sort(below, by, node.descending)
+            return self._project(Project(made, _all_of(node.input)))
+        block = self._visit(node.input)
         plain = all(sum(1 for _ in fields(ir)) == 1 for ir in irs)
         windows = any(map(has_window, irs))
         if (
@@ -621,6 +679,55 @@ class PlanWriter:
         left.one_row = left.one_row and right.one_row and how != "outer"
         return left
 
+    def _asof_join(self, node: AsofJoin) -> Block:
+        """Each row beside the last one of the other table that is not after it."""
+        spec = node.spec
+        if spec.strategy == "nearest" or spec.tolerance is not None:
+            raise SQLWriteError("merge_asof to the nearest row, or with a tolerance")
+        left, right = self._visit(node.left), self._visit(node.right)
+        if not left.is_rows:
+            left = self._close(left)
+        if not right.is_plain or right.joins or right.where or not right.is_rows:
+            right = self._close(right)
+        by = []
+        for a_name, b_name in zip(spec.left_by, spec.right_by, strict=True):
+            a, b = left.columns[a_name], right.columns[b_name]
+            same = exp.NullSafeEQ if a.missing and b.missing else exp.EQ
+            by.append(both(same, a.sql, b.sql))
+        a, b = left.columns[spec.left_on], right.columns[spec.right_on]
+        back = spec.strategy == "backward"
+        compare: type[exp.Expr] = exp.GTE if back else exp.LTE
+        if not spec.allow_exact_matches:
+            compare = exp.GT if back else exp.LT
+        near = both(compare, a.sql, b.sql)
+        merged = spec.merged_right_columns()
+        overlap = (left.columns.keys() & right.columns.keys()) - merged
+        others = {name: c for name, c in right.columns.items() if name not in merged}
+        if self.dialect == "duckdb":
+            join = exp.Join(this=right.source, on=every([*by, near]))
+            join.set("method", "ASOF")
+        else:
+            right.where, right.columns = [*by, near], others
+            right.order, right.limit = [(b.sql, back)], 1
+            alias = self._fresh("nearest")
+            found = exp.Lateral(
+                this=exp.Subquery(this=self._select(right, last=True)),
+                alias=exp.TableAlias(this=self._name(alias)),
+            )
+            join = exp.Join(this=found, on=exp.true())
+            others = {name: Column(self._column(alias, name), True) for name in others}
+        join.set("side", "LEFT")
+        left.joins.append(join)
+        first, second = spec.suffix
+        left.columns = {
+            **{n + first if n in overlap else n: c for n, c in left.columns.items()},
+            **{
+                n + second if n in overlap else n: c.with_missing(True)
+                for n, c in others.items()
+            },
+        }
+        return left
+
     def _matches(self, node: Join, left: Block, right: Block) -> list[exp.Expr]:
         on = []
         pairs = zip(
@@ -720,6 +827,7 @@ _RULES: dict[type[LogicalPlan], Callable[[PlanWriter, Any], Block]] = {
     Concat: PlanWriter._concat,
     ResetIndex: PlanWriter._reset_index,
     Join: PlanWriter._join,
+    AsofJoin: PlanWriter._asof_join,
 }
 
 
@@ -757,6 +865,49 @@ def _in_one_query(values: dict[str, IRNode]) -> LogicalPlan | None:
     exprs = [Expr(as_column(ir)).alias(name) for name, ir in values.items()]
     rows = first[shared][0]
     return Project(Aggregate(rows, (), (*aggregates.values(),)), tuple(exprs))
+
+
+def _all_of(plan: LogicalPlan) -> tuple[Expr, ...]:
+    return tuple(Expr(FieldRef(name)) for name in plan.resolve_schema().names)
+
+
+def _windows_apart(
+    plan: LogicalPlan, irs: list[IRNode]
+) -> tuple[LogicalPlan, list[IRNode]]:
+    """``irs`` without windows of windows, which SQL lacks: the inner ones become
+    columns of the plan that is read."""
+    names = plan.resolve_schema().names
+    made: dict[object, tuple[str, IRNode]] = {}
+
+    def is_window(ir: IRNode) -> bool:
+        return isinstance(ir, Call) and (ir.is_aggregate or ir.function in WINDOWS)
+
+    def outside(ir: IRNode) -> IRNode:
+        if not is_window(ir):
+            return with_child_nodes(ir, outside)
+        if not isinstance(ir, Call) or ir.function != "window":
+            return with_child_nodes(ir, inside)
+        ranged, *_ = ir.args
+        whole = with_child_nodes(ranged, inside)
+        return with_child_nodes(ir, lambda c: whole if c is ranged else inside(c))
+
+    def inside(ir: IRNode) -> IRNode:
+        if not is_window(ir):
+            return with_child_nodes(ir, inside)
+        # (the text of a plan does not tell which one it is)
+        key = repr(ir), *map(id, _plans_in(ir))
+        if key not in made:
+            name = f"inner_{len(made)}"
+            while name in names:
+                name += "_"
+            made[key] = name, ir
+        return FieldRef(made[key][0])
+
+    out = [outside(ir) for ir in irs]
+    if not made:
+        return plan, irs
+    inner = [Expr(ir).alias(name) for name, ir in made.values()]
+    return Project(plan, (*_all_of(plan), *inner)), out
 
 
 def _plans_in(ir: IRNode) -> Iterator[LogicalPlan]:

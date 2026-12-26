@@ -11,7 +11,10 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-from sqlglot import exp
+from sqlglot import (
+    exp,
+    parse_one,
+)
 
 from pandas import (
     StringDtype,
@@ -45,7 +48,10 @@ from pandas.lazy.sql_writer.pieces import (
     window,
 )
 from pandas.lazy.sql_writer.totals import Total
-from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.type_inference import (
+    TEXT_AS_CATEGORIES,
+    infer_expr_dtype,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -135,6 +141,37 @@ def _as_time(c: Column) -> Column:
     return Column(cast(sql, "TIMESTAMP"), c.missing)
 
 
+_TITLE = r"""ARRAY_TO_STRING(LIST_TRANSFORM(
+    REGEXP_EXTRACT_ALL("text", '\p{L}+|\P{L}+'),
+    LAMBDA w : UPPER(w[1]) || LOWER(w[2:])
+), '')"""
+
+
+def _of_all_scripts(pattern: str) -> str:
+    """``pattern`` for RE2 with the letters and digits that Python's ``\\w`` and
+    ``\\d`` match, not only those of English."""
+    classes = {r"\w": r"\p{L}\p{N}_", r"\d": r"\p{Nd}"}
+
+    def put(found: re.Match[str]) -> str:
+        part = found[0]
+        if part[0] != "[":
+            return f"[{classes[part]}]" if part in classes else part
+        return re.sub(r"\\.", lambda inner: classes.get(inner[0], inner[0]), part)
+
+    if re.search(r"\\[WDSs]", pattern):
+        raise SQLWriteError(f"the regular expression {pattern!r} in str.extract")
+    return re.sub(r"\\.|\[(?:\\.|[^\]])*\]", put, pattern, flags=re.DOTALL)
+
+
+def _put(e: exp.Expr, name: str, value: exp.Expr) -> exp.Expr:
+    """``value`` in the place of the column ``name``."""
+    return value.copy() if isinstance(e, exp.Column) and e.name == name else e
+
+
+def _function(name: str, *args: exp.Expr) -> exp.Expr:
+    return exp.Anonymous(this=name, expressions=[arg.copy() for arg in args])
+
+
 def _texts_of(ir: IRNode) -> set[object]:
     """All texts that ``when / then`` of constants can give, or something that is
     no category."""
@@ -172,7 +209,9 @@ class Values:
                 raise SQLWriteError("categories that are not text")
             return "c"
         if dtype.arrow_type is not None and pa.types.is_dictionary(dtype.arrow_type):
-            raise SQLWriteError("categories that are not known")
+            if dtype.arrow_type != TEXT_AS_CATEGORIES.arrow_type:
+                raise SQLWriteError("categories that are not known")
+            return "c"
         if dtype.is_string():
             return "text"
         if dtype.is_datetime():
@@ -610,6 +649,69 @@ class Values:
         args = [c.sql, string(text), string(new.value.replace("\\\\", "\\"))]
         return Column(exp.Anonymous(this="REPLACE", expressions=args), c.missing)
 
+    def _title(self, ir: Call) -> Column:
+        """The first of the letters that stand together in upper case."""
+        c = self.column(ir.args[0])
+        if ir.function == "str_capitalize":
+            start, rest = (
+                exp.Substring(this=c.sql.copy(), start=number(at)) for at in (1, 2)
+            )
+            start.set("length", number(1))
+            return Column(
+                exp.DPipe(this=exp.Upper(this=start), expression=exp.Lower(this=rest)),
+                c.missing,
+            )
+        if self.dialect != "duckdb":
+            # (INITCAP takes "1a" for one word)
+            raise SQLWriteError("str.title() (written for DuckDB only)")
+        out = parse_one(_TITLE, dialect="duckdb")
+        return Column(out.transform(lambda e: _put(e, "text", c.sql)), c.missing)
+
+    def _part(self, ir: Call) -> Column:
+        """A part of a split text, which may have fewer."""
+        c, by, at = self.column(ir.args[0]), string(ir.kwargs["by"]), ir.kwargs["at"]
+        place = exp.StrPosition(this=c.sql, substr=by)
+        if at == 0:
+            return Column(_function("SPLIT_PART", c.sql, by, number(1)), c.missing)
+        if ir.kwargs["in_two"]:
+            if at > 1:
+                raise SQLWriteError("more parts than str.split(n=1) gives")
+            start = both(exp.Add, place, number(len(ir.kwargs["by"])))
+            rest = exp.Substring(this=c.sql.copy(), start=start)
+            return Column(only_if(both(exp.GT, place, number(0)), rest), True)
+        without = _function("REPLACE", c.sql, by, string(""))
+        gone = both(exp.Sub, exp.Length(this=c.sql), exp.Length(this=without))
+        there = both(exp.GTE, gone, number(at * len(ir.kwargs["by"])))
+        part = _function("SPLIT_PART", c.sql, by, number(at + 1))
+        return Column(only_if(there, part), True)
+
+    def _group(self, ir: Call) -> Column:
+        """What a group of a regular expression matches."""
+        c, at = self.column(ir.args[0]), ir.kwargs["at"] + 1
+        text = self._regex(ir.kwargs["pattern"])
+        if self.dialect == "duckdb":
+            text = _of_all_scripts(text)
+        pattern = string(text)
+        # (Python has made the match, not Arrow as in str.contains)
+        if self.dialect == "postgres":
+            matched = exp.Paren(this=_function("REGEXP_MATCH", c.sql, pattern))
+            return Column(exp.Bracket(this=matched, expressions=[number(at)]), True)
+        there = exp.RegexpLike(this=paren(c.sql), expression=pattern)
+        found = _function("REGEXP_EXTRACT", c.sql, pattern, number(at))
+        return Column(only_if(there, found), True)
+
+    def _correlation(self, ir: Call) -> Column:
+        if any(self._kind(arg) not in ("i", "u", "f") for arg in ir.args):
+            raise SQLWriteError("a correlation of values that are not numbers")
+        a, b = (self.column(arg) for arg in ir.args)
+        # of a constant there is none, but databases give NaN or a rounding error
+        differ = []
+        for x, other in [(a, b)] if a.sql == b.sql else [(a, b), (b, a)]:
+            used = only_if(is_given(other.sql), x.sql) if other.missing else x.sql
+            differ.append(both(exp.LT, exp.Min(this=used), exp.Max(this=used.copy())))
+        out = _function("CORR", cast(a.sql, "DOUBLE"), cast(b.sql, "DOUBLE"))
+        return Column(only_if(every(differ), out), True)
+
     def _slice(self, ir: Call) -> Column:
         c = self.column(ir.args[0])
         start, stop = ir.kwargs["start"] or 0, ir.kwargs["stop"]
@@ -739,6 +841,8 @@ class Values:
         over: Sequence[exp.Expr] | None = None,
     ) -> Column:
         """An aggregate, or a window ``over`` the rows with equal keys."""
+        if isinstance(ir, Call) and ir.function == "corr" and over is None:
+            return self._correlation(ir)
         if not isinstance(ir, Call) or len(ir.args) != 1:
             raise SQLWriteError("an aggregate of several columns")
         f, arg = ir.function, strip(ir.args[0])
@@ -785,8 +889,13 @@ class Values:
                 raise SQLWriteError(f"{f}(ddof={ddof})")
             return Column(make(kinds[f, ddof](this=x)))
         if f in ("median", "quantile"):
-            if ir.kwargs.get("interpolation", "linear") != "linear" or kind == "M":
-                raise SQLWriteError("a quantile that is one of the values, or a time")
+            if ir.kwargs.get("interpolation", "linear") != "linear":
+                raise SQLWriteError("a quantile that is one of the values")
+            if kind == "M" and (over is not None or self.dialect != "duckdb"):
+                raise SQLWriteError("a quantile of times (written for DuckDB only)")
+            if kind == "f" and self.dialect == "duckdb":
+                # (of a DECIMAL, such as w * 1.5, it has no more digits than that)
+                x = cast(x, "DOUBLE")
             share = exp.PercentileCont(this=number(ir.kwargs.get("q", 0.5)))
             by = exp.Order(expressions=[exp.Ordered(this=x, nulls_first=False)])
             return Column(make(exp.WithinGroup(this=share, expression=by)), empty)
@@ -1008,6 +1117,11 @@ _RULES: dict[str, Callable[[Values, Call], Column]] = {
     "str_contains": Values._contains,
     "str_replace": Values._replace,
     "str_slice": Values._slice,
+    "str_title": Values._title,
+    "str_capitalize": Values._title,
+    "as_category": lambda self, ir: self.column(ir.args[0]),
+    "text_part": Values._part,
+    "text_group": Values._group,
     "str_strip": Values._strip,
     "str_lstrip": Values._strip,
     "str_rstrip": Values._strip,
