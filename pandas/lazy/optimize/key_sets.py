@@ -15,6 +15,7 @@ of the sales of an order with each other had 9 million rows for 720 thousand sal
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -81,19 +82,13 @@ class KeySets(PlanVisitor):
         right = self._as_set(visited.right, frozenset(keys))
         if right is visited.right:
             return visited
-        return Join(
-            visited.left,
-            right,
-            on=visited.on,
-            left_on=visited.left_on,
-            right_on=visited.right_on,
-            how=visited.how,
-            suffix=visited.suffix,
-        )
+        return replace(visited, right=right)
 
     def _as_set(self, plan: LogicalPlan, names: frozenset[str]) -> LogicalPlan:
         """A plan whose columns ``names`` have the same rows as those of ``plan``, but
         for how often and in which order; ``plan`` itself if there is none better."""
+        if not names:
+            return plan  # (a constant is read: only whether there are rows matters)
         known = self._sets.get((id(plan), names))
         if known is None:
             known = self._sets[id(plan), names] = self._found(plan, names)

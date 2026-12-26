@@ -70,6 +70,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
     TopK,
+    join_merged_keys,
     with_inputs,
 )
 from pandas.lazy.type_inference import (
@@ -879,6 +880,28 @@ def _input_needs(
     return needed  # Limit
 
 
+def _names_change(join: Join, pruned: Join, needed: set[str]) -> bool:
+    """Whether a column of ``needed`` is not the same one in both joins."""
+    before, after = build_join_column_mapping(join), build_join_column_mapping(pruned)
+    left, right = after.left_columns, after.right_columns
+    n_columns = len(pruned.left.resolve_schema().names)
+    if len(left) < n_columns or left.keys() & right.keys():
+        return True
+    return any(
+        before.left_columns.get(name) != left.get(name)
+        or before.right_columns.get(name) != right.get(name)
+        for name in needed
+    )
+
+
+def _only(plan: LogicalPlan, names: set[str]) -> LogicalPlan:
+    """The columns ``names`` of ``plan``."""
+    kept = [name for name in plan.resolve_schema().names if name in names]
+    if len(kept) == len(plan.resolve_schema().names):
+        return plan
+    return Project(plan, tuple(Expr(FieldRef(name)) for name in kept))
+
+
 class ProjectionPruning(PlanVisitor):
     """
     Remove unnecessary columns from projections.
@@ -1038,9 +1061,18 @@ class ProjectionPruning(PlanVisitor):
             new_left = self._prune(plan.left, left_needed)
             new_right = self._prune(plan.right, right_needed)
 
-            if new_left is not plan.left or new_right is not plan.right:
-                return dataclasses.replace(plan, left=new_left, right=new_right)
-            return plan
+            if new_left is plan.left and new_right is plan.right:
+                return plan
+            pruned = dataclasses.replace(plan, left=new_left, right=new_right)
+            if _names_change(plan, pruned, needed):
+                # an input keeps a column for itself (a sort's key) that now has the
+                # name of one of the other side
+                pruned = dataclasses.replace(
+                    plan,
+                    left=_only(new_left, left_needed),
+                    right=_only(new_right, right_needed),
+                )
+            return pruned
 
         elif isinstance(plan, Concat):
             # Push projection requirements to all inputs
@@ -1100,31 +1132,36 @@ class ProjectionPruning(PlanVisitor):
             right_required |= set(join.right_on)
 
         # Map downstream columns back to source sides
+        origin = build_join_column_mapping(join)
+        merged = join_merged_keys(join)
         for col in needed_downstream:
-            # Handle suffixed columns
-            # IMPORTANT: Suffixes are only generated when a column exists on BOTH
-            # sides. So if we need value_x, we must keep 'value' on both sides
-            # to ensure the suffix is still generated after pruning.
-            if col.endswith(join.suffix[0]):
-                base = col[: -len(join.suffix[0])]
-                if base in left_schema.names and base in right_schema.names:
-                    # Need base on both sides to trigger suffix generation
-                    left_required.add(base)
-                    right_required.add(base)
-                    continue
-            if col.endswith(join.suffix[1]):
-                base = col[: -len(join.suffix[1])]
-                if base in right_schema.names and base in left_schema.names:
-                    # Need base on both sides to trigger suffix generation
-                    left_required.add(base)
-                    right_required.add(base)
-                    continue
+            source = origin.left_columns.get(col, origin.right_columns.get(col))
+            if source is None:
+                continue
+            if source in left_schema.names and source in right_schema.names:
+                # a column that both sides have gets its suffix only as long as
+                # both have it (a key that comes out once is there already)
+                if source not in merged:
+                    left_required.add(source)
+                    right_required.add(source)
+            elif source in left_schema.names:
+                left_required.add(source)
+            else:
+                right_required.add(source)
 
-            # Non-suffixed column
-            if col in left_schema.names:
-                left_required.add(col)
-            if col in right_schema.names and (join.on is None or col not in join.on):
-                right_required.add(col)
+        # A key that both sides have is left without a suffix if the other side drops
+        # it: not if another column has that name then.
+        keys = (left_required | right_required) & set(left_schema.names)
+        keys = (keys & set(right_schema.names)) - set(merged)
+        taken = set(needed_downstream)
+        while keys:
+            both = (left_required & right_required) - set(merged)
+            taken |= {name + suffix for name in both for suffix in join.suffix}
+            again = {key for key in keys - both if key in taken}
+            if not again:
+                break
+            left_required |= again
+            right_required |= again
 
         return left_required, right_required
 

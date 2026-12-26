@@ -366,15 +366,16 @@ def compute_column_stats(
             # is O(n) (~10 ms on 10M rows x2) and dominates planning, while the
             # range model is already sample-based (the histogram below). Exact
             # when the column fits in the sample.
-            min_val = float(np.nanmin(sample))
-            max_val = float(np.nanmax(sample))
+            present = sample[~np.isnan(sample)] if sample.dtype.kind == "f" else sample
+            if len(present):
+                min_val, max_val = float(present.min()), float(present.max())
         except (ValueError, TypeError):
             pass
-        # Equi-depth histogram from the sample (drop NaN). Cheap (quantiles of
+        # Equi-depth histogram from the finite values. Cheap (quantiles of
         # ~64k values, ~1 ms); only kept when the column actually has spread.
         try:
             clean = sample.astype(np.float64)
-            clean = clean[~np.isnan(clean)]
+            clean = clean[np.isfinite(clean)]
             if clean.size >= HIST_BUCKETS and clean.min() < clean.max():
                 histogram = _sorted_quantiles(np.sort(clean), HIST_BUCKETS + 1)
         except (ValueError, TypeError):

@@ -1340,6 +1340,8 @@ class ArrayEvaluator:
         planned = self._node_dtype(node.args[0])
         if planned is None or planned.arrow_type is not None:
             return None
+        if is_zoned_timestamp(times):
+            return None  # (the format asks for the zone, see ``_of_local_times``)
         if not isinstance(times, np.ndarray) and is_arrow_backed(times):
             times = one_chunk(times).to_numpy(zero_copy_only=False)
         if not isinstance(times, np.ndarray) or times.ndim != 1:

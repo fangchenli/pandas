@@ -26,6 +26,7 @@ from pandas.lazy.backends.spill import (
     SpillConfig,
     SpillManager,
 )
+from pandas.lazy.types import arrow_type_of_times
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -51,11 +52,12 @@ class TiesSeen(Exception):
 
 
 def empty_schema_arrays(schema: Schema) -> ArrayDict:
-    """Zero-row arrays, each in its column's schema storage."""
+    """Zero-row arrays, each as the engine holds its column."""
     arrays: ArrayDict = {}
     for col_name, dt in schema.fields.items():
-        if dt.arrow_type is not None:
-            arrays[col_name] = pa.array([], type=dt.arrow_type)
+        in_arrow = dt.arrow_type or arrow_type_of_times(dt)
+        if in_arrow is not None:
+            arrays[col_name] = pa.array([], type=in_arrow)
         else:
             dtype = dt.numpy_dtype if dt.numpy_dtype is not None else object
             empty: ArrayLike = np.array([], dtype=dtype)

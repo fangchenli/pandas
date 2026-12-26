@@ -89,6 +89,10 @@ class _Block:
     names: list[frozenset[str]] = field(default_factory=list)
     # conditions between the joins, on columns of several tables
     filters: list[Expr] = field(default_factory=list)
+    # columns selected above a join of the block
+    selected: set[str] = field(default_factory=set)
+    # names that a join gave to columns that both of its sides have
+    renamed: set[str] = field(default_factory=set)
 
     def add(self, table: LogicalPlan) -> int:
         self.tables.append(table)
@@ -116,6 +120,7 @@ class _Block:
         """Drop the columns of ``tables`` that are neither ``kept`` nor read by the
         joins and filters of the block."""
         read = {member for members in self.classes for member in members}
+        self.selected.update(kept)
         needed = set(kept).union(*map(get_referenced_columns, self.filters))
         for i in tables:
             names = self.names[i]
@@ -132,6 +137,9 @@ class _Block:
     def is_free(self) -> bool:
         """Whether every order gives the same columns, and keys can be joined with
         all others of their class."""
+        read = self.selected.union(*map(get_referenced_columns, self.filters))
+        if read & self.renamed:
+            return False
         home: dict[str, int] = {}
         for k, members in enumerate(self.classes):
             types = {self.tables[i].resolve_schema()[name] for i, name in members}
@@ -258,6 +266,8 @@ class _Estimates:
                 return 1.0, 1.0
             ranges.append((stats.min_val, stats.max_val))
         (low, high), (other_low, other_high) = ranges
+        if not all(map(math.isfinite, (low, high, other_low, other_high))):
+            return 1.0, 1.0
         width = min(high, other_high) - max(low, other_low) + 1
         if width < 1:
             return 1.0, 1.0
@@ -341,6 +351,7 @@ class JoinReorder(PlanVisitor):
         if plan.how == "inner" and free:
             block = _Block()
             tree = self._collect_join(plan, block)
+            block.selected.update(plan.resolve_schema().names)
             if tree is not None and len(block.tables) > 2 and block.is_free():
                 order = _best_order(block, tree)
                 if order is not None:
@@ -378,6 +389,7 @@ class JoinReorder(PlanVisitor):
     def _collect_join(self, plan: Join, block: _Block) -> _Tree | None:
         self._as_written.add(id(plan))
         keys = _key_pairs(plan)
+        block.renamed |= _renamed(plan)
         first = len(block.tables)
         left = self._collect(plan.left, block)
         middle = len(block.tables)
@@ -456,6 +468,13 @@ def _readers(plan: LogicalPlan) -> Counter[int]:
             if readers[id(child)] == 1:
                 stack.append(child)
     return readers
+
+
+def _renamed(plan: Join) -> set[str]:
+    """The names with a suffix that ``plan`` gives to columns of both sides."""
+    left, right = plan.left.resolve_schema().names, plan.right.resolve_schema().names
+    both = set(left) & set(right) - set(join_merged_keys(plan))
+    return {name + suffix for name in both for suffix in plan.suffix if suffix}
 
 
 def _key_pairs(plan: Join) -> list[tuple[str, str]] | None:

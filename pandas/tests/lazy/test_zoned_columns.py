@@ -15,6 +15,7 @@ from pandas.lazy import (
     col,
     concat,
     lit,
+    scan,
     when,
 )
 from pandas.lazy.backends.convert import extract_array
@@ -230,3 +231,42 @@ def test_no_objects_in_the_engine():
     held = extract_array(times)
     assert held.type == pa.timestamp("us", "America/New_York")
     assert held.null_count == times.isna().sum()
+
+
+@pytest.fixture
+def times_with_gaps():
+    times = pd.Series(pd.date_range("2020-01-01", periods=40, freq="h", tz="UTC"))
+    times = times.dt.tz_convert("Asia/Kolkata").mask(np.arange(40) % 4 == 0)
+    return pd.DataFrame({"z": times, "k": np.arange(40) % 2, "v": np.arange(40)})
+
+
+@pytest.mark.parametrize("name", ["hour", "v"])
+def test_count_of_a_part_of_missing_times(times_with_gaps, name):
+    # the hours are planned as integers, but are missing where the times are
+    hours = times_with_gaps.lazy().with_columns(col("z").dt.hour.alias("hour"))
+    query = hours.group_by("k").agg(
+        col("hour").last().alias("last"), col(name).count().alias("n")
+    )
+    assert query.collect()["n"].tolist() == [10 if name == "hour" else 20, 20]
+    query = hours.group_by("k").agg(col(name).count().alias("n"))
+    assert query.collect()["n"].tolist() == [10 if name == "hour" else 20, 20]
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Kolkata"])
+@pytest.mark.parametrize("fmt", ["%Y-%m-%d %Z", "%H%z"])
+def test_zone_in_the_text_of_days(zone, fmt):
+    times = pd.Series(pd.date_range("2020-01-01", periods=30, tz=zone))
+    result = times.to_frame("z").lazy().select(col("z").dt.strftime(fmt).alias("z"))
+    expected = times.dt.strftime(fmt)
+    tm.assert_series_equal(result.collect()["z"], expected, check_names=False)
+
+
+def test_file_without_rows_left(tmp_path, times_with_gaps):
+    times_with_gaps.to_parquet(tmp_path / "times.parquet")
+    first = times_with_gaps["z"].min()
+    later = when(col("v") > 5).then(col("z")).otherwise(col("z"))
+    later = when(col("v") > 3).then(later).otherwise(col("z").dt.ceil("h"))
+    rows = scan(tmp_path / "times.parquet").filter(col("z") < first)
+    result = rows.select(later.alias("z")).collect()
+    assert result["z"].dtype == times_with_gaps["z"].dtype
+    assert len(result) == 0

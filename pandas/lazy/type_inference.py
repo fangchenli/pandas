@@ -219,8 +219,12 @@ def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
 
 
 def _reads_a_time(node: Call, schema: Schema) -> bool:
+    from pandas import DatetimeTZDtype
+
     first = infer_expr_dtype(node.args[0], schema)
-    return _is_numpy_number(first, "mM")
+    return _is_numpy_number(first, "mM") or isinstance(
+        first.pandas_dtype, DatetimeTZDtype
+    )
 
 
 def _is_numpy_number(dtype: LazyDtype, kinds: str) -> bool:

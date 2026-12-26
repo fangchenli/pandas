@@ -359,16 +359,17 @@ class JoinColumnMapping:
 
 def build_join_column_mapping(join: Join) -> JoinColumnMapping:
     """Build mapping from join output columns to their source."""
+    from pandas.lazy.plan import join_merged_keys
+
     left_schema = join.left.resolve_schema()
     right_schema = join.right.resolve_schema()
 
     left_cols: dict[str, str] = {}
     right_cols: dict[str, str] = {}
-    join_cols: set[str] = set()
-
-    # Determine join columns
-    if join.on:
-        join_cols = set(join.on)
+    join_cols = set(join_merged_keys(join))
+    if join.how in ("semi", "anti"):
+        # the rows of the left side as they are
+        return JoinColumnMapping({n: n for n in left_schema.names}, {}, join_cols)
 
     # Map left columns
     for name in left_schema.names:
@@ -381,9 +382,9 @@ def build_join_column_mapping(join: Join) -> JoinColumnMapping:
 
     # Map right columns
     for name in right_schema.names:
-        if join.on and name in join_cols:
+        if name in join_cols:
             continue  # Skip, already from left
-        if name in left_schema.names and name not in join_cols:
+        if name in left_schema.names:
             output_name = name + join.suffix[1]
         else:
             output_name = name
