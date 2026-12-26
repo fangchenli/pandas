@@ -3,11 +3,15 @@ Group-bys whose keys have few possible values (``physical/groupby/places.py``), 
 batches of a file that are grouped by the threads that read them.
 """
 
+import itertools
+
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from pandas._libs.lazy_rows import (
     aggregate_at_places,
+    smallest_and_largest,
     values_of_codes,
 )
 
@@ -138,7 +142,10 @@ class TestAggregatesByPlace:
         "key",
         [
             np.array([1, 2] * 50, dtype="uint64"),
-            np.array([1.0, 2.0] * 50),
+            np.array([1.0, 2.5] * 50),
+            np.array([1.0, np.inf] * 50),
+            np.array([2.0**60, 2.0**60 + 1024] * 50),
+            np.array([1.0, 2.0] * 50, dtype="float32"),
             np.array(["2020", "NaT"] * 50, dtype="M8[ns]"),
             np.arange(100),
             # (farther from each other than an int64 can say)
@@ -149,6 +156,71 @@ class TestAggregatesByPlace:
     def test_other_keys(self, key):
         frame = {"k": key, "v": np.ones(len(key))}
         assert places.aggregates_by_place(frame, ["k"], [("n", "v", "sum")]) is None
+
+    @pytest.mark.parametrize("step", [1, 7])
+    def test_float_keys(self, step, shared_rows):
+        # whole numbers beside missing ones, which are in no group
+        rng = np.random.default_rng(4)
+        key = rng.integers(-4, 5, 3_000) * float(step)
+        key[rng.random(3_000) < 0.2] = np.nan
+        key[key == 0] = rng.choice([0.0, -0.0], (key == 0).sum())
+        frame = {"k": key, "k2": rng.integers(0, 3, 3_000), "v": rng.random(3_000)}
+        specs = [("n", "v", "count"), ("s", "v", "sum")]
+        for keys in (["k"], ["k2", "k"]):
+            out, reps = places.aggregates_by_place(frame, keys, specs)
+            expected, rows = _expected(frame, keys, specs, key == key)
+            assert reps.tolist() == rows
+            assert out["n"].tolist() == expected["n"]
+            tm.assert_almost_equal(out["s"], np.array(expected["s"]), rtol=1e-12)
+
+    @pytest.mark.parametrize("other", [0.5, np.inf, 1e300])
+    def test_float_key_that_is_not_whole(self, other):
+        # (the sample may not have it)
+        for i in range(0, 1_000, 37):
+            key = np.tile(np.arange(5.0), 200)
+            key[i] = other
+            frame = {"k": key, "v": key}
+            assert places.aggregates_by_place(frame, ["k"], [("n", "v", "sum")]) is None
+
+    def test_missing_keys_alone(self):
+        frame = {"k": np.full(100, np.nan), "v": np.ones(100)}
+        out, reps = places.aggregates_by_place(frame, ["k"], [("s", "v", "sum")])
+        assert len(out["s"]) == len(reps) == 0
+
+    @pytest.mark.parametrize("rows_per_piece", [1, 1 << 14])
+    @pytest.mark.parametrize("kind", ["int64", "date32[day]", "timestamp[us]", "bool"])
+    def test_pieces_of_arrow_columns(
+        self, kind, rows_per_piece, shared_rows, monkeypatch
+    ):
+        monkeypatch.setattr(places, "_ROWS_PER_PIECE", rows_per_piece)
+        rng = np.random.default_rng(5)
+        n = 2_000
+        k = rng.integers(0, 2 if kind == "bool" else 9, n)
+        no_key, no_value = rng.random((2, n)) < [[0.1], [0.3]]
+        v = rng.integers(0, 50, n)
+        whole = {
+            "k": pa.array(k.astype("i4"), mask=no_key).cast(
+                pa.int64() if kind == "timestamp[us]" else pa.int32()
+            ),
+            "v": pa.array(v.astype("f8"), mask=no_value),
+        }
+        whole["k"] = whole["k"].cast(kind)
+        # (each column has its own pieces, which begin within a byte of the bits)
+        frame = {
+            name: pa.chunked_array(
+                [column[a:b] for a, b in itertools.pairwise(cuts)], column.type
+            )
+            for (name, column), cuts in zip(
+                whole.items(), [[0, 3, 3, 700, 1_999, n], [0, 13, 701, n]], strict=True
+            )
+        }
+        specs = [(f, "v", f) for f in ("count", "sum", "min", "max")]
+        out, reps = places.aggregates_by_place(frame, ["k"], specs)
+        plain = {"k": k, "v": np.where(no_value, np.nan, v)}
+        expected, rows = _expected(plain, ["k"], specs, ~no_key)
+        assert reps.tolist() == rows
+        for name in expected:
+            assert out[name].to_pylist() == expected[name]
 
     def test_other_aggregates(self):
         key = np.zeros(100, dtype=np.int64)
@@ -184,6 +256,30 @@ class TestAggregatesByPlace:
 
 
 class TestKernels:
+    @pytest.mark.parametrize("dtype", ["int8", "uint32", "int64", "float64"])
+    def test_smallest_and_largest(self, dtype):
+        values = np.random.default_rng(6).permutation(1_500).astype(dtype)
+        for lo, hi in [(0, 1_500), (3, 4), (511, 1_100)]:
+            some = values[lo:hi]
+            found = smallest_and_largest(values, None, lo, hi)
+            assert found == (some.min(), some.max())
+        assert smallest_and_largest(values, None, 5, 5) is None
+        bits = np.packbits(values > 100, bitorder="little")
+        some = values[values > 100]
+        found = smallest_and_largest(values, (bits, 0), 0, 1_500)
+        assert found == (some.min(), some.max())
+        with pytest.raises(ValueError, match="no such rows"):
+            smallest_and_largest(values, None, 0, 1_501)
+
+    def test_smallest_and_largest_of_floats(self):
+        nan = np.nan
+        assert smallest_and_largest(np.array([nan, 3.0, -2.0]), None, 0, 3) == (-2, 3)
+        assert smallest_and_largest(np.array([nan, nan]), None, 0, 2) is None
+        for other in (0.5, np.inf, -np.inf, 2.0**53, -1e300):
+            for values in ([other], [other, other], [nan, other]):
+                with pytest.raises(ValueError, match="not a whole number"):
+                    smallest_and_largest(np.array(values), None, 0, len(values))
+
     def test_no_place_for_a_row(self):
         key = np.array([0, 1, 2, 9])
         rows, first = np.zeros((2, 4), dtype=np.int64)

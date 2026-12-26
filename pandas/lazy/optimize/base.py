@@ -328,6 +328,7 @@ class Optimizer:
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
+        from pandas.lazy.optimize.early_groups import EarlyGroups
         from pandas.lazy.optimize.equal_keys import EqualKeys
         from pandas.lazy.optimize.find_missing import FindMissing
         from pandas.lazy.optimize.first_rows import FirstRows
@@ -403,6 +404,8 @@ class Optimizer:
             *([SemiJoinsLater()] if join_reorder_enabled else []),
             SemiJoinSides(),
             EagerCountAggregation(),
+            # aggregates with conditions: group before these, and before joins
+            EarlyGroups(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
             # the one row of a scalar subquery, joined to the groups

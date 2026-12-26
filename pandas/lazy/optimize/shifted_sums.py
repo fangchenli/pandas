@@ -25,7 +25,6 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import with_child_nodes
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -34,7 +33,10 @@ from pandas.lazy.ir import (
     Literal,
 )
 from pandas.lazy.optimize.base import PlanVisitor
-from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.optimize.utils import (
+    get_referenced_columns,
+    replace_columns,
+)
 from pandas.lazy.plan import (
     Aggregate,
     Project,
@@ -112,12 +114,6 @@ def _plain_sum_of(ir: IRNode) -> tuple[str, str] | None:
     return ir.name, call.args[0].name
 
 
-def _replace_fields(node: IRNode, replacements: dict[str, IRNode]) -> IRNode:
-    if isinstance(node, FieldRef):
-        return replacements.get(node.name, node)
-    return with_child_nodes(node, lambda child: _replace_fields(child, replacements))
-
-
 def _fresh(prefix: str, taken: set[str]) -> str:
     i = 0
     while f"{prefix}{i}__" in taken:
@@ -166,7 +162,7 @@ class ShiftedSumRewrite(PlanVisitor):
                     return None
         except (KeyError, TypeError, ValueError):
             return None
-        new_exprs = tuple(Expr(_replace_fields(e._ir, replacements)) for e in top.exprs)
+        new_exprs = tuple(Expr(replace_columns(e._ir, replacements)) for e in top.exprs)
         if not all(
             _passes_through(old, replacements)
             or _same_output(Schema.from_exprs((new,), new_schema), old, old_schema)

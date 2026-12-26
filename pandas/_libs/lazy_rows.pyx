@@ -23,6 +23,7 @@ from cpython.ref cimport (
 from cython cimport Py_ssize_t
 from libc.math cimport NAN
 from libc.stdint cimport (
+    INT32_MAX,
     INT64_MAX,
     INT64_MIN,
     int8_t,
@@ -863,6 +864,7 @@ def halved(const wide_t[::1] values, half_t[::1] out):
 cdef enum:
     # rows whose places are found before their values are added
     PLACE_BLOCK = 512
+    BLOCK_BYTES = 64  # (a bit for each)
     # ``add_at_keys``: what is done with the values of a key's rows
     SUM_FLOAT = 0
     SUM_INT = 1
@@ -1035,6 +1037,10 @@ cdef enum:
     AS_DOUBLE = 7
 
 
+# Floats below it hold each whole number
+cdef double MOST_WHOLE = 2.0 ** 53
+
+
 cdef struct Stored:
     int kind
     const char* data
@@ -1083,6 +1089,37 @@ cdef inline bint _has_value(const Stored* column, Py_ssize_t row) noexcept nogil
     return (column.valid[row >> 3] >> (row & 7)) & 1
 
 
+cdef bint _have_values(
+    const Stored* column, Py_ssize_t start, Py_ssize_t m, uint8_t* out
+) noexcept nogil:
+    """1 in ``out`` for each of the ``m`` rows from ``start`` on with a value, else 0.
+    False when all have one: ``out`` may not be filled then."""
+    cdef:
+        Py_ssize_t bit = column.offset + start, whole = m >> 3, i, j
+        const uint8_t* bits = column.valid + (bit >> 3)
+        int shift = bit & 7
+        uint64_t eight
+        uint8_t some, all_of = 0xFF
+        uint8_t eights[BLOCK_BYTES]
+    for i in range(whole):
+        some = bits[i] >> shift
+        if shift:
+            some |= <uint8_t>(bits[i + 1] << (8 - shift))
+        eights[i] = some
+        all_of &= some
+    for j in range(whole << 3, m):
+        out[j] = _has_value(column, start + j)
+        all_of &= 0xFF if out[j] else 0
+    if all_of == 0xFF:
+        return False
+    for i in range(whole):
+        # (each of eight bytes takes its bit of the copies, and is 0x80 if it was set)
+        eight = (eights[i] * 0x0101010101010101ULL) & 0x8040201008040201ULL
+        eight = ((eight + 0x7F7F7F7F7F7F7F7FULL) >> 7) & 0x0101010101010101ULL
+        memcpy(out + (i << 3), &eight, 8)
+    return True
+
+
 ctypedef fused stored_t:
     int8_t
     int16_t
@@ -1128,6 +1165,40 @@ cdef void _load(
         memcpy(out, <const double*>column.data + start, m * sizeof(double))
 
 
+cdef bint _add_float_places(
+    PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at, uint8_t* dropped
+) noexcept nogil:
+    """``_add_places`` for a key of floats, in steps that the compiler makes SIMD."""
+    cdef:
+        const double* values = <const double*>key.values.data + start
+        double low = <double><int64_t>key.low, width = <double>key.width
+        double d, code
+        double codes[PLACE_BLOCK]
+        double again[PLACE_BLOCK]
+        int32_t whole[PLACE_BLOCK]
+        const int64_t* bits = <const int64_t*>codes
+        const int64_t* bits_again = <const int64_t*>again
+        int64_t unlike = 0
+        Py_ssize_t j
+    for j in range(m):
+        # (0.5 has no place; + 0.0 makes 0.0 of -0.0)
+        d = (values[j] - low) + 0.0
+        code = d if d < width else 0.5
+        code = code if code >= 0.0 else 0.5
+        codes[j] = code if d == d else 0.0
+    for j in range(m):
+        whole[j] = <int32_t>codes[j]
+    for j in range(m):
+        again[j] = <double>whole[j]
+    for j in range(m):
+        unlike |= bits[j] ^ bits_again[j]
+    for j in range(m):
+        dropped[j] |= values[j] != values[j]
+    for j in range(m):
+        at[j] += whole[j] * key.stride
+    return unlike == 0
+
+
 @cython.cdivision(True)
 cdef bint _add_places(
     PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at, uint8_t* dropped
@@ -1136,16 +1207,34 @@ cdef bint _add_places(
     place. ``dropped`` is set for a missing one."""
     cdef:
         int64_t values[PLACE_BLOCK]
+        uint8_t present[PLACE_BLOCK]
+        const double* real
+        double x
         uint64_t d, code
         double share = 1.0 / <double>key.unit
         bint fits = True
         Py_ssize_t j
-    _load[int64_t](&key.values, start, m, values)
-    if key.values.valid != NULL:
+    if (
+        key.values.kind == AS_DOUBLE and key.values.valid == NULL
+        and key.unit == 1 and key.width <= INT32_MAX
+    ):
+        return _add_float_places(key, start, m, at, dropped)
+    if key.values.kind == AS_DOUBLE:
+        # whole numbers, and NaN for a missing one
+        real = <const double*>key.values.data + start
         for j in range(m):
-            if not _has_value(&key.values, start + j):
-                values[j] = <int64_t>key.low
-                dropped[j] = 1
+            x = real[j]
+            dropped[j] |= x != x
+            x = x if x == x else <double><int64_t>key.low
+            x = x if -MOST_WHOLE < x < MOST_WHOLE else 0.5
+            values[j] = <int64_t>x
+            fits &= <double>values[j] == x
+    else:
+        _load[int64_t](&key.values, start, m, values)
+    if key.values.valid != NULL and _have_values(&key.values, start, m, present):
+        for j in range(m):
+            dropped[j] |= present[j] ^ 1
+            values[j] = values[j] if present[j] else <int64_t>key.low
     if key.unit == 1:
         for j in range(m):
             d = <uint64_t>values[j] - key.low
@@ -1172,23 +1261,27 @@ cdef void _apply(
         int64_t* whole = <int64_t*>into
         double* real = <double*>into
         int64_t neutral
+        uint8_t present[PLACE_BLOCK]
+        bint gaps = (
+            column.valid != NULL and _have_values(column, start, m, present)
+        )
         Py_ssize_t j
     # (a missing value becomes one that the step does not count)
     if kind in (SUM_INT, MIN_INT, MAX_INT):
         _load[int64_t](column, start, m, v)
-        if column.valid != NULL:
+        if gaps:
             neutral = 0
             if kind == MIN_INT:
                 neutral = INT64_MAX
             elif kind == MAX_INT:
                 neutral = INT64_MIN
             for j in range(m):
-                v[j] = v[j] if _has_value(column, start + j) else neutral
+                v[j] = v[j] if present[j] else neutral
     else:
         _load[double](column, start, m, f)
-        if column.valid != NULL:
+        if gaps:
             for j in range(m):
-                f[j] = f[j] if _has_value(column, start + j) else NAN
+                f[j] = f[j] if present[j] else NAN
     if kind == SUM_INT:
         for j in range(m):
             whole[at[j]] = <int64_t>(<uint64_t>whole[at[j]] + <uint64_t>v[j])
@@ -1216,6 +1309,52 @@ cdef void _apply(
                 real[at[j]] = f[j]
 
 
+def smallest_and_largest(
+    values: np.ndarray, tuple valid, Py_ssize_t lo, Py_ssize_t hi
+) -> tuple[int, int] | None:
+    """Those of the rows ``lo:hi`` of a key as in ``aggregate_at_places``; None if all
+    are missing. Floats that are not whole numbers below 2 ** 53 raise ValueError."""
+    cdef:
+        Stored column = _stored(values, valid, len(values))
+        int64_t v[PLACE_BLOCK]
+        uint8_t present[PLACE_BLOCK]
+        int64_t low = INT64_MAX, high = INT64_MIN
+        double x, real_low = MOST_WHOLE, real_high = -MOST_WHOLE
+        const double* real
+        bint gaps
+        Py_ssize_t i, j, m
+    if not 0 <= lo <= hi <= len(values):
+        raise ValueError("no such rows")
+    with nogil:
+        i = lo
+        while i < hi:
+            m = min(PLACE_BLOCK, hi - i)
+            gaps = column.valid != NULL and _have_values(&column, i, m, present)
+            if column.kind == AS_DOUBLE:
+                real = <const double*>column.data + i
+                for j in range(m):
+                    # (no comparison holds for NaN)
+                    x = real[j] if not gaps or present[j] else NAN
+                    real_low = x if x < real_low else real_low
+                    real_high = x if x > real_high else real_high
+            else:
+                _load[int64_t](&column, i, m, v)
+                for j in range(m):
+                    if not gaps or present[j]:
+                        low = v[j] if v[j] < low else low
+                        high = v[j] if v[j] > high else high
+            i += m
+    if column.kind == AS_DOUBLE:
+        if real_low > real_high:
+            return None
+        if real_low <= -MOST_WHOLE or real_high >= MOST_WHOLE:
+            raise ValueError("not a whole number")
+        if real_low != <int64_t>real_low or real_high != <int64_t>real_high:
+            raise ValueError("not a whole number")
+        return <int64_t>real_low, <int64_t>real_high
+    return None if low > high else (low, high)
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def aggregate_at_places(
@@ -1226,14 +1365,16 @@ def aggregate_at_places(
     const uint8_t[::1] selection,
     int64_t[::1] rows,
     int64_t[::1] first,
+    int64_t before=0,
 ):
     """Add the rows ``lo:hi`` to the arrays of ``steps``, at a place for each
     combination of the keys. A key is ``(values, valid, low, width, unit, stride)``:
-    the value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. A
+    the value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. It
+    may be of floats that are whole numbers, NaN where one is missing. A
     step is as for ``add_at_keys``, with the values as they are stored and ``valid``.
     ``valid`` is None, or the bits of the rows that have a value and the place of the
     first (Arrow's). ``rows`` gets the rows of each place and ``first`` the first of
-    them. All have one more place than the keys, for the rows not in ``selection`` or
+    them, counted from ``before``: the rows before those given. All have one more place than the keys, for the rows not in ``selection`` or
     with a missing key. Returns False, with the arrays of no use, when a row has no
     place."""
     cdef:
@@ -1266,8 +1407,7 @@ def aggregate_at_places(
         for j, (values, valid, low, width, unit, stride) in enumerate(keys):
             parts[j].values = _stored(values, valid, n)
             gaps |= parts[j].values.valid != NULL
-            if parts[j].values.kind == AS_DOUBLE:
-                raise TypeError("a key of floats")
+            gaps |= parts[j].values.kind == AS_DOUBLE
             parts[j].low = <uint64_t><int64_t>low
             parts[j].width = width
             parts[j].unit = unit
@@ -1303,15 +1443,13 @@ def aggregate_at_places(
                     break
                 if gaps:
                     for j in range(m):
-                        if dropped[j]:
-                            at[j] = size
+                        at[j] = size if dropped[j] else at[j]
                 if chosen:
                     for j in range(m):
-                        if not selection[i + j]:
-                            at[j] = size
+                        at[j] = at[j] if selection[i + j] else size
                 for j in range(m):
                     if rows[at[j]] == 0:
-                        first[at[j]] = i + j
+                        first[at[j]] = before + i + j
                     rows[at[j]] += 1
                 for j in range(n_steps):
                     _apply(kinds[j], into[j], at, &columns[j], i, m)

@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 # Probe rows below this run single-threaded (thread-pool overhead dominates).
 PARALLEL_JOIN_MIN_ROWS = 500_000
+# Fewer rows are gone through sooner than threads start
+_SLICED_MIN_ROWS = 100_000
 
 
 # Direct-address joins: a build side with unique keys whose range is at most
@@ -352,7 +354,11 @@ class KeyMembers:
 
 
 def by_slices(n: int, run: Callable[[int, int], object]) -> None:
-    """``run(lo, hi)`` over ``n`` rows, a slice for each thread."""
+    """``run(lo, hi)`` over ``n`` rows, a slice for each thread if they are many."""
+    if n < _SLICED_MIN_ROWS:
+        if n:
+            run(0, n)
+        return
     step = max(-(-n // thread_count()), 1)
     list(join_pool().map(lambda lo: run(lo, min(lo + step, n)), range(0, n, step)))
 

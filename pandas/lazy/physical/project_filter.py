@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 # another: a task per expression on the pool costs more than a short array
 # (ClickBench q30 projects 90 sums of a one-row aggregate: 15 ms on the
 # pool, 1 ms in turn).
-_PARALLEL_PROJECT_MIN_ROWS = 10_000
+_PARALLEL_PROJECT_MIN_ROWS = 30_000
 
 
 @dataclass

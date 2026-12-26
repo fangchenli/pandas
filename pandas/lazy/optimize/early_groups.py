@@ -1,0 +1,619 @@
+"""
+Group rows once before conditions split them, and before joins if possible.
+
+A pivot in SQL adds up a column under one condition after the other: ``sum(CASE WHEN
+d_day_name = 'Sunday' THEN price END)``, and so on for each day. Every sum passes over
+all rows of the join of sales and dates. With one row for each date (or day name) the
+conditions are asked of few rows. The pass finds such aggregates and puts a group-by
+below them, whose keys are the columns that the rest of the query needs. It goes below
+the joins if they keep most rows::
+
+    Aggregate(week, sum(when(day == "Sunday").then(price)), ...)
+      Join(date = d_date)
+        sales
+        dates
+
+    Aggregate(week, sum(when(day == "Sunday").then(total)), ...)
+      Join(date = d_date)
+        Aggregate(date, sum(price) as total)
+          sales
+        dates
+
+A join may repeat the rows of a group: each of them counts as often as before. The
+groups come in the same order, that of their first rows. Sums of floats are added in
+another order, as they are by several threads (TPC-DS q2, q43, q59, q66; Yan & Larson,
+"Eager Aggregation and Lazy Aggregation", VLDB 1995).
+"""
+
+from __future__ import annotations
+
+from dataclasses import (
+    dataclass,
+    replace,
+)
+from functools import partial
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pandas.lazy.expr import (
+    Expr,
+    col,
+    lit,
+    when,
+)
+from pandas.lazy.expr_props import (
+    child_nodes,
+    is_row_wise,
+)
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    FieldRef,
+    IRNode,
+    Literal,
+)
+from pandas.lazy.naming import (
+    extract_output_name,
+    fresh_name,
+    renamed_column,
+)
+from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.join_reorder import rows_of_joins
+from pandas.lazy.optimize.key_sets import never_missing
+from pandas.lazy.optimize.utils import (
+    build_join_column_mapping,
+    get_referenced_columns,
+    replace_columns,
+    substitute_columns,
+)
+from pandas.lazy.plan import (
+    Aggregate,
+    Concat,
+    Filter,
+    Join,
+    Project,
+)
+from pandas.lazy.type_inference import infer_expr_dtype
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterable,
+        Iterator,
+        Mapping,
+    )
+
+    from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
+
+# Rows times conditions that make a second group-by worth it
+_EARLY_MIN_ROWS = 100_000
+# Aggregates with a condition, of which there have to be several
+_MIN_CONDITIONS = 2
+# Rows for each of the first groups, or more
+_ROWS_PER_GROUP = 20
+# What it costs to group a row and to have one more group, in rows that a join reads
+_ROW_COST = 2
+_GROUP_COST = 4
+
+# Larger expressions are not looked into
+_MOST_NODES = 500
+_FUNCTIONS = frozenset({"sum", "count", "min", "max"})
+
+
+class EarlyGroups(PlanVisitor):
+    """A group-by below aggregates with conditions, and below joins."""
+
+    def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
+        visited = super().visit_aggregate(plan)
+        if not isinstance(visited, Aggregate):
+            return visited
+        rewritten = _grouped_early(visited)
+        return visited if rewritten is None else rewritten
+
+
+def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
+    if not plan.group_by or len(plan.agg_exprs) < _MIN_CONDITIONS:
+        return None
+    computed = _computed_below(plan.input)
+    if computed is None:
+        return None
+    below, inputs = computed
+    found = _read(plan, below, inputs)
+    if found is None:
+        return None
+    keys, aggregates = found
+    conditions = sum(a.has_condition for a in aggregates)
+    if conditions < _MIN_CONDITIONS:
+        return None
+    rows = rows_of_joins(below)
+    if rows is None or rows * conditions < _EARLY_MIN_ROWS:
+        return None
+    place = _best_place(below, keys, aggregates)
+    out = None if place is None else _in_two(plan, below, keys, aggregates, place)
+    return None if out is None else _of_types(out, plan.resolve_schema())
+
+
+def _of_types(plan: LogicalPlan, wanted: Schema) -> LogicalPlan | None:
+    """``plan`` with its columns in the ``wanted`` types; None for other than numbers.
+    (A sum of the constant 1 is of NumPy, the numbers of an Arrow column's rows are
+    not.)"""
+    schema = plan.resolve_schema()
+    exprs = []
+    for name in wanted.names:
+        dtype = wanted[name].to_pandas_dtype()
+        same = schema[name].to_pandas_dtype() == dtype
+        if not same and not (schema[name].is_numeric() and wanted[name].is_numeric()):
+            return None
+        exprs.append(col(name) if same else col(name).cast(dtype).alias(name))
+    if all(isinstance(e._ir, FieldRef) for e in exprs):
+        return plan
+    return Project(plan, tuple(exprs))
+
+
+def _computed_below(
+    plan: LogicalPlan,
+) -> tuple[LogicalPlan, dict[str, IRNode] | None] | None:
+    """The first node below ``plan`` that is no projection, and the columns of
+    ``plan`` computed from it (None: they are its own). None if one of them would be
+    a very large expression: each projection may read a column many times."""
+    inputs: dict[str, IRNode] | None = None
+    while isinstance(plan, Project):
+        exprs = {extract_output_name(e): _value(e._ir) for e in plan.exprs}
+        if inputs is None:
+            inputs = exprs
+        else:
+            sizes = {name: _size(ir, {}) for name, ir in exprs.items()}
+            if any(_size(ir, sizes) > _MOST_NODES for ir in inputs.values()):
+                return None
+            inputs = {n: replace_columns(ir, exprs) for n, ir in inputs.items()}
+        plan = plan.input
+    return plan, inputs
+
+
+def _size(node: IRNode, sizes: Mapping[str, int]) -> int:
+    """The nodes of ``node`` with expressions of these ``sizes`` for its columns."""
+    if isinstance(node, FieldRef):
+        return sizes.get(node.name, 1)
+    return 1 + sum(_size(child, sizes) for child in child_nodes(node) or ())
+
+
+def _value(node: IRNode) -> IRNode:
+    return node.arg if isinstance(node, Alias) else node
+
+
+@dataclass
+class _Aggregated:
+    """One aggregate: ``function`` of ``value``, which holds where ``cases`` say so."""
+
+    name: str
+    function: str
+    cases: tuple[tuple[IRNode | None, IRNode], ...]
+    otherwise: IRNode
+
+    @property
+    def has_condition(self) -> bool:
+        return self.cases[0][0] is not None
+
+    def conditions(self) -> set[str]:
+        return _columns_of(c for c, _ in self.cases if c is not None)
+
+    def values(self) -> list[IRNode]:
+        """What is read of the rows; constants are not."""
+        nodes = [value for _, value in self.cases] + [self.otherwise]
+        return [node for node in nodes if not isinstance(node, Literal)]
+
+
+_MISSING = Literal(None)
+
+
+def _read(
+    plan: Aggregate, below: LogicalPlan, inputs: dict[str, IRNode] | None
+) -> tuple[dict[str, IRNode], list[_Aggregated]] | None:
+    """The keys of ``plan`` and its aggregates, of the columns of ``below``."""
+
+    def computed(name: str) -> IRNode:
+        return FieldRef(name) if inputs is None else inputs[name]
+
+    keys = {}
+    for expr in plan.group_by:
+        pair = renamed_column(expr)
+        if pair is None or pair[0] != pair[1]:
+            return None
+        keys[pair[1]] = computed(pair[1])
+    schema = below.resolve_schema()
+    aggregates = []
+    for expr in plan.agg_exprs:
+        call = _value(expr._ir)
+        if (
+            not isinstance(call, Call)
+            or call.function not in _FUNCTIONS
+            or call.kwargs
+            or len(call.args) != 1
+            or not isinstance(call.args[0], FieldRef)
+        ):
+            return None
+        node = computed(call.args[0].name)
+        cases: tuple[tuple[IRNode | None, IRNode], ...] = ((None, node),)
+        otherwise: IRNode = _MISSING
+        if isinstance(node, Call) and node.function == "case_when":
+            cases = tuple((c, _value(v)) for c, v in node.kwargs["cases"])
+            otherwise = _value(node.kwargs.get("otherwise") or _MISSING)
+        elif isinstance(node, FieldRef) and call.function == "count":
+            if never_missing(below, node.name):
+                cases = ((None, Literal(1)),)  # (it counts the rows)
+        found = _Aggregated(extract_output_name(expr), call.function, cases, otherwise)
+        aggregates.append(found)
+        if not is_row_wise(node):
+            return None
+        for part in (v for _, v in (*cases, (None, otherwise))):
+            if not _has_state(part, found.function, schema):
+                return None
+    if not all(map(is_row_wise, keys.values())):
+        return None
+    return keys, aggregates
+
+
+def _has_state(value: IRNode, function: str, schema: Schema) -> bool:
+    """Whether the aggregate of a value follows from those of groups of its rows."""
+    if isinstance(value, Literal):
+        number = isinstance(value.value, (int, float)) and value.dtype is None
+        whole = number and not isinstance(value.value, (bool, np.bool_))
+        return value.value is None or (whole and math.isfinite(value.value))
+    if function == "count":
+        return True
+    return _is_number(infer_expr_dtype(value, schema))
+
+
+def _is_number(dtype: LazyDtype) -> bool:
+    """Integers, float64 of NumPy and Arrow, and decimals. (The sums of narrower floats
+    would be rounded twice, and a masked one may be NaN or missing.)"""
+    if dtype.categorical is not None or not dtype.is_numeric() or dtype.is_boolean():
+        return False
+    if dtype.numpy_dtype is None:
+        return dtype.arrow_type is not None
+    kind = np.dtype(dtype.numpy_dtype).kind
+    if kind == "f":
+        return dtype.numpy_dtype == np.float64 and dtype.na_semantics != "na"
+    return kind in "iu"
+
+
+def _columns_of(nodes: Iterable[IRNode]) -> set[str]:
+    return {name for node in nodes for name in get_referenced_columns(Expr(node))}
+
+
+# ---------------------------------------------------------------------------
+# Where the first group-by goes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Place:
+    """``node``, whose rows are grouped, is read through ``joins`` (each with whether
+    it is their left side) by the aggregate, which calls its columns ``names``."""
+
+    node: LogicalPlan
+    joins: tuple[tuple[Join, bool], ...]
+    names: dict[str, str]
+    # the keys that the joins have on this side, and whether a row in which one is
+    # missing is in none of their results
+    join_keys: dict[str, bool]
+
+
+def _best_place(
+    below: LogicalPlan, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+) -> _Place | None:
+    """The place that is estimated to cost least; None if there is none with few
+    groups, or none at which a group-by keeps the rows it has to."""
+    best, least = None, math.inf
+    for place in _places(below, keys, aggregates):
+        rows = rows_of_joins(place.node)
+        groups = _combinations(place.node, _read_of(place, keys, aggregates))
+        if rows is None or groups is None or groups * _ROWS_PER_GROUP > rows:
+            continue
+        kept, _ = _group_columns(place, keys, aggregates)
+        if not all(kept.values()):
+            continue
+        cost = _rows_joined(place.node) + rows * _ROW_COST + groups * _GROUP_COST
+        if cost < least:
+            best, least = place, cost
+    return best
+
+
+def _places(
+    below: LogicalPlan, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+) -> Iterator[_Place]:
+    """``below``, and the inputs of joins that have all the aggregated values."""
+    values = _columns_of(node for a in aggregates for node in a.values())
+    others = _columns_of(keys.values()).union(*(a.conditions() for a in aggregates))
+    place = _Place(below, (), {name: name for name in values | others}, {})
+    while True:
+        yield place
+        join = place.node
+        if not isinstance(join, Join) or join.how != "inner":
+            return
+        on = join.on or join.left_on, join.on or join.right_on
+        origin = build_join_column_mapping(join)
+        for is_left in (True, False):
+            source = origin.left_columns if is_left else origin.right_columns
+            if all(place.names[name] in source for name in values):
+                break
+        else:
+            return
+        here, there = on if is_left else on[::-1]
+        other = join.right if is_left else join.left
+        if not here or not there:
+            return
+        join_keys = {
+            source[k]: drops for k, drops in place.join_keys.items() if k in source
+        }
+        for key, other_key in zip(here, there, strict=True):
+            drops = never_missing(other, other_key)
+            join_keys[key] = join_keys.get(key, False) or drops
+        place = _Place(
+            join.left if is_left else join.right,
+            (*place.joins, (join, is_left)),
+            {t: source[name] for t, name in place.names.items() if name in source},
+            join_keys,
+        )
+
+
+def _group_columns(
+    place: _Place, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+) -> tuple[dict[str, bool], dict[str, IRNode]]:
+    """What the rows of a place are grouped by: its columns that are read after it,
+    with whether a row may be left out where one is missing (as a group-by does), and
+    the keys of the aggregate that are computed at the place."""
+    names = place.names
+    kept = dict(place.join_keys)
+    computed = {}
+    read = set().union(*(a.conditions() for a in aggregates))
+    for name, node in keys.items():
+        columns = _columns_of([node])
+        if isinstance(node, FieldRef):
+            if node.name in names:
+                kept[names[node.name]] = True
+        elif columns and columns <= names.keys():
+            computed[name] = substitute_columns(node, names)
+        else:
+            read |= columns
+    for name in read & names.keys():
+        column = names[name]
+        kept[column] = kept.get(column, False) or never_missing(place.node, column)
+    for column, drops in kept.items():
+        kept[column] = drops or never_missing(place.node, column)
+    return kept, computed
+
+
+def _read_of(
+    place: _Place, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+) -> set[str]:
+    """The columns of a place that say which group a row is in."""
+    kept, computed = _group_columns(place, keys, aggregates)
+    return kept.keys() | _columns_of(computed.values())
+
+
+def _rows_joined(plan: LogicalPlan) -> float:
+    """The rows that the joins on top of ``plan`` read, but for their smaller sides."""
+    total = 0.0
+    while isinstance(plan, (Filter, Join, Project)):
+        if not isinstance(plan, Join):
+            plan = plan.input
+            continue
+        left, right = (rows_of_joins(side) or 0.0 for side in (plan.left, plan.right))
+        total += max(left, right)
+        plan = plan.left if left >= right else plan.right
+    return total
+
+
+def _combinations(plan: LogicalPlan, names: set[str]) -> float | None:
+    """The most combinations of values that columns can have, by the distinct values of
+    each and the rows of the tables they are from; None if that is not known."""
+    if not names:
+        return 1.0
+    found: float | None = None
+    if isinstance(plan, Filter):
+        found = _combinations(plan.input, names)
+    elif isinstance(plan, Project):
+        sources = {extract_output_name(e): e._ir for e in plan.exprs}
+        found = _combinations(plan.input, _columns_of(sources[n] for n in names))
+    elif isinstance(plan, Join) and plan.how in ("inner", "left", "semi", "anti"):
+        origin = build_join_column_mapping(plan)
+        found = 1.0
+        for side, columns in (
+            (plan.left, origin.left_columns),
+            (plan.right, origin.right_columns),
+        ):
+            part = _combinations(side, {columns[n] for n in names if n in columns})
+            if part is None:
+                return None
+            found *= part
+    elif isinstance(plan, Concat):
+        parts = [_combinations(node, names) for node in plan.inputs]
+        known = [part for part in parts if part is not None]
+        return sum(known) if len(known) == len(parts) else None
+    else:
+        found = 1.0
+        for name in names:
+            stats = plan.column_statistics(name)
+            if stats is None or not stats.ndv:
+                return None
+            found *= stats.ndv
+    # (the estimate of a join itself is that of its smaller side)
+    joined = isinstance(plan, Join)
+    rows = rows_of_joins(plan) if joined else plan.estimate_row_count()
+    return found if rows is None or found is None else min(found, rows)
+
+
+# ---------------------------------------------------------------------------
+# The two group-bys
+# ---------------------------------------------------------------------------
+
+
+class _States:
+    """The columns that the first group-by reads and makes."""
+
+    def __init__(self, place: _Place, taken: set[str], rows_of: str) -> None:
+        self.names = place.names
+        self.taken = taken
+        self.rows_of = rows_of
+        self.inputs: dict[str, IRNode] = {}
+        self.aggregates: dict[str, IRNode] = {}
+
+    def of(self, function: str, value: IRNode) -> FieldRef:
+        """The aggregate of ``value`` in each of the first groups."""
+        value = substitute_columns(value, self.names)
+        column = self._add(self.inputs, value, "early value")
+        call = Call(function, (FieldRef(column),), is_aggregate=True)
+        return FieldRef(self._add(self.aggregates, call, f"early {function}"))
+
+    def rows(self) -> FieldRef:
+        # (no row of a group misses a key)
+        call = Call("count", (FieldRef(self.rows_of),), is_aggregate=True)
+        return FieldRef(self._add(self.aggregates, call, "early rows"))
+
+    def _add(self, to: dict[str, IRNode], node: IRNode, base: str) -> str:
+        for name, known in to.items():
+            if known == node:
+                return name
+        name = fresh_name(base, self.taken)
+        self.taken.add(name)
+        to[name] = node
+        return name
+
+
+def _in_two(
+    plan: Aggregate,
+    below: LogicalPlan,
+    keys: dict[str, IRNode],
+    aggregates: list[_Aggregated],
+    place: _Place,
+) -> LogicalPlan | None:
+    """``plan`` with its rows grouped at ``place`` first."""
+    taken = set(plan.resolve_schema().names).union(below.resolve_schema().names, keys)
+    for join, _ in place.joins:
+        for side in (join.left, join.right):
+            taken.update(side.resolve_schema().names)
+    kept, computed = _group_columns(place, keys, aggregates)
+    of_key = {name: fresh_name(f"early {name}", taken) for name in computed}
+    taken.update(of_key.values())
+    by = [*(n for n in place.node.resolve_schema().names if n in kept)]
+    by += of_key.values()
+    if not by or len(set(of_key.values())) < len(of_key):
+        return None
+
+    schema = below.resolve_schema()
+    states = _States(place, taken, by[0])
+    inputs = {}
+    functions = {}
+    unsure = {}
+    for a in aggregates:
+        inputs[a.name] = _of_states(a, partial(_state, states, a.function))
+        functions[a.name] = "sum" if a.function == "count" else a.function
+        if a.function == "sum" and any(_may_be_nan(v, schema) for v in a.values()):
+            unsure[a.name] = flag = fresh_name("early nan", taken)
+            taken.add(flag)
+            inputs[flag] = _of_states(a, partial(_is_nan, states))
+            functions[flag] = "sum"
+    if not states.aggregates:
+        return None  # the aggregates read constants alone
+
+    first = [Expr(FieldRef(n)) for n in by if n in kept]
+    first += [_named(node, of_key[name]) for name, node in computed.items()]
+    first += [_named(node, name) for name, node in states.inputs.items()]
+
+    def grouped(rows: LogicalPlan) -> LogicalPlan:
+        made = tuple(_named(call, name) for name, call in states.aggregates.items())
+        return Aggregate(Project(rows, tuple(first)), tuple(map(col, by)), made)
+
+    node = place.node
+    if isinstance(node, Concat):
+        joined: LogicalPlan = Concat(tuple(map(grouped, node.inputs)))
+    else:
+        joined = grouped(node)
+    for join, is_left in reversed(place.joins):
+        left, right = (joined, join.right) if is_left else (join.left, joined)
+        above = replace(join, left=left, right=right)
+        if not _same_names(join, above, is_left):
+            return None
+        joined = above
+
+    exprs = [
+        _named(FieldRef(of_key[name]) if name in of_key else node, name)
+        for name, node in keys.items()
+    ]
+    exprs += [_named(node, name) for name, node in inputs.items()]
+    calls = {
+        n: Call(f, (FieldRef(n),), is_aggregate=True) for n, f in functions.items()
+    }
+    out: LogicalPlan = Aggregate(
+        Project(joined, tuple(exprs)),
+        plan.group_by,
+        tuple(_named(call, name) for name, call in calls.items()),
+    )
+    if unsure:
+        # (NaN in NumPy columns)
+        missing = lit(None)
+        values = [
+            when(col(unsure[a.name]) == 0).then(col(a.name)).otherwise(missing)
+            if a.name in unsure
+            else col(a.name)
+            for a in aggregates
+        ]
+        named = (v.alias(a.name) for a, v in zip(aggregates, values, strict=True))
+        out = Project(out, (*plan.group_by, *named))
+    return out
+
+
+def _of_states(a: _Aggregated, state: Callable[[IRNode], IRNode]) -> IRNode:
+    """What an aggregate reads of the first groups, given what it is of a value."""
+    if not a.has_condition:
+        return state(a.cases[0][1])
+    cases = tuple((condition, state(value)) for condition, value in a.cases)
+    return Call("case_when", (), {"cases": cases, "otherwise": state(a.otherwise)})
+
+
+def _state(states: _States, function: str, value: IRNode) -> IRNode:
+    if not isinstance(value, Literal):
+        return states.of(function, value)
+    if function == "count":
+        return Literal(0) if value.value is None else states.rows()
+    if function == "sum" and value.value:
+        return (Expr(value) * Expr(states.rows()))._ir
+    return value
+
+
+def _is_nan(states: _States, value: IRNode) -> IRNode:
+    """1 where a sum is NaN, as that of both infinities is. (The sum of no value is 0,
+    but the second group-by would take NaN for a missing one.)"""
+    if isinstance(value, Literal):
+        return Literal(0)
+    total = Expr(states.of("sum", value))
+    return when(total.is_null()).then(1).otherwise(0)._ir
+
+
+def _may_be_nan(value: IRNode, schema: Schema) -> bool:
+    return infer_expr_dtype(value, schema).numpy_dtype == np.float64
+
+
+def _named(node: IRNode, name: str) -> Expr:
+    return Expr(Alias(node, name))
+
+
+def _same_names(join: Join, above: Join, is_left: bool) -> bool:
+    """Whether the columns that ``above`` still has are called as in ``join`` (a suffix
+    goes with the other column of that name)."""
+    old, new = build_join_column_mapping(join), build_join_column_mapping(above)
+    here, now = old.left_columns, new.left_columns
+    there, there_now = old.right_columns, new.right_columns
+    if not is_left:
+        here, now, there, there_now = there, there_now, here, now
+    was = {source: name for name, source in here.items()}
+    return there == there_now and all(
+        was.get(source, name) == name for name, source in now.items()
+    )

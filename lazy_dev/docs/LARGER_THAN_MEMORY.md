@@ -1151,7 +1151,8 @@ the time went into that. Now (December 25, 2026):
   more for a place).
   Nothing is hashed and no row gets a number first: columns are read as they are
   stored, and each thread adds its rows to places of its own, which are added up at
-  the end. Whole numbers and dates, for sums, counts, minimum, maximum and mean.
+  the end. Whole numbers (also in a float column, as NumPy keeps integers with gaps)
+  and dates, for sums, counts, minimum, maximum and mean.
   Dates count from day to day (the step is found from a sample).
 - **The thread that reads a batch also groups it** (`_batch_groups` in
   `groupby/stream.py`), once the first batch shrinks to 1/16 of its rows or less.

@@ -52,6 +52,9 @@ def add_at_keys(
     selection: np.ndarray | None,
     steps: list[tuple[int, np.ndarray, np.ndarray | None]],
 ) -> None: ...
+def smallest_and_largest(
+    values: np.ndarray, valid: _Valid | None, lo: int, hi: int
+) -> tuple[int, int] | None: ...
 def aggregate_at_places(
     keys: list[tuple[np.ndarray, _Valid | None, int, int, int, int]],
     steps: list[tuple[int, np.ndarray, np.ndarray, _Valid | None]],
@@ -60,6 +63,7 @@ def aggregate_at_places(
     selection: np.ndarray | None,
     rows: np.ndarray,
     first: np.ndarray,
+    before: int = 0,
 ) -> bool: ...
 def pack_column(
     values: np.ndarray,

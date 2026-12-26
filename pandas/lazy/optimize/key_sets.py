@@ -29,7 +29,9 @@ from pandas.lazy.expr_props import (
     split_conjuncts,
 )
 from pandas.lazy.ir import (
+    Alias,
     Call,
+    Cast,
     FieldRef,
 )
 from pandas.lazy.naming import (
@@ -51,6 +53,7 @@ from pandas.lazy.plan import (
     ParquetSource,
     Project,
     Sort,
+    is_number_cast,
 )
 from pandas.lazy.types import _cheap_has_nulls
 
@@ -317,10 +320,13 @@ def never_missing(plan: LogicalPlan, name: str) -> bool:
                 return True
             plan = plan.input
         elif isinstance(plan, Project):
-            sources = dict(filter(None, map(renamed_column, plan.exprs)))
-            if name not in sources:
+            node = next(e._ir for e in plan.exprs if _output(e) == name)
+            node = node.arg if isinstance(node, Alias) else node
+            if isinstance(node, Cast) and is_number_cast(node, plan.input):
+                node = node.arg
+            if not isinstance(node, FieldRef):
                 return False
-            plan, name = plan.input, sources[name]
+            plan, name = plan.input, node.name
         else:
             # the side the column is from, if the join adds no missing value to it
             origin = build_join_column_mapping(plan)

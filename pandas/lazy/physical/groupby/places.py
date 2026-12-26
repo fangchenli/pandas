@@ -8,6 +8,7 @@ are stored, NumPy's and Arrow's (``lazy_rows.aggregate_at_places``).
 
 from __future__ import annotations
 
+import bisect
 import math
 from typing import (
     TYPE_CHECKING,
@@ -16,15 +17,13 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
-from pandas._libs.lazy_rows import aggregate_at_places
+from pandas._libs.lazy_rows import (
+    aggregate_at_places,
+    smallest_and_largest,
+)
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
-from pandas.lazy.physical.groupby.keys import (
-    min_max,
-    numbers_of_key,
-)
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
     on_engine_thread,
@@ -33,13 +32,17 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
         ArrayLike,
     )
+    from pandas.lazy.threads import LazyPool
 
 # At most so many places, and rows for each of them: on the one thread there is, on
 # several together (which other ways to group use as well) and on each of these
@@ -53,23 +56,62 @@ _SHARED_ROWS = 1 << 18
 _ROWS_PER_SORTED_GROUP = 50
 # Values that tell the step between those of a key that are far apart
 _STEP_SAMPLE = 64
+# Rows of a piece of a column, or more: smaller ones are joined first
+_ROWS_PER_PIECE = 1 << 14
+# Floats below it hold each whole number
+_MOST_WHOLE = 2.0**53
 
 _INT64 = np.iinfo(np.int64)
 
 
-class _Column(NamedTuple):
-    """A column's numbers, and the bits of Arrow that say where there is one with the
-    place of the first row's (None: everywhere)."""
+class _Piece(NamedTuple):
+    """Numbers, and the bits of Arrow that say where there is one with the place of
+    the first row's (None: everywhere)."""
 
     values: np.ndarray
     valid: tuple[np.ndarray, int] | None = None
+
+    def rows(self, lo: int, hi: int) -> _Piece:
+        valid = self.valid
+        if valid is not None:
+            valid = valid[0], valid[1] + lo
+        return _Piece(self.values[lo:hi], valid)
+
+    def some(self, step: int) -> np.ndarray:
+        """Each ``step``-th number that is not missing."""
+        values = self.values[::step]
+        if self.valid is not None:
+            bits, offset = self.valid
+            at = offset + np.arange(0, len(self.values), step)
+            values = values[(bits[at >> 3] >> (at & 7)) & 1 == 1]
+        return values[values == values] if values.dtype.kind == "f" else values
+
+
+class _Column(NamedTuple):
+    """A column's numbers in the pieces that hold them, and the rows where these end."""
+
+    pieces: list[_Piece]
+    ends: list[int]
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.pieces[0].values.dtype
+
+    @property
+    def has_gaps(self) -> bool:
+        return any(piece.valid is not None for piece in self.pieces)
+
+    def rows(self, lo: int, hi: int) -> _Piece:
+        """The rows ``lo:hi``, which are in one piece."""
+        i = bisect.bisect_right(self.ends, lo)
+        start = self.ends[i - 1] if i else 0
+        return self.pieces[i].rows(lo - start, hi - start)
 
 
 class _Key(NamedTuple):
     """The key's values are ``low + i * unit``, ``i`` below ``width``."""
 
-    values: np.ndarray
-    valid: tuple[np.ndarray, int] | None
+    column: _Column
     low: int
     width: int
     unit: int
@@ -120,30 +162,35 @@ def aggregates_by_place(
     if shared:
         n_threads = int(n / (_ROWS_PER_SHARED_PLACE * size))
         n_threads = max(1, min(n_threads, thread_count()))
-    strided = []
-    stride = 1
-    for key in keys:
-        strided.append((*key, stride))
-        stride *= key.width
+    strides = [math.prod(key.width for key in keys[:i]) for i in range(len(keys))]
     chosen = None if selection is None else selection.view(np.uint8)
+    read = [*(key.column for key in keys), *(column for _, column in steps.values())]
+    piece_ends = sorted({end for column in read for end in column.ends})
 
     def add(lo: int, hi: int) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
         into: list[np.ndarray] = [
             np.full(size + 1, step.start, step.dtype) for step, _ in steps.values()
         ]
         rows, first = np.zeros((2, size + 1), dtype=np.int64)
-        todo = [
-            (step.kind, out, *column)
-            for out, (step, column) in zip(into, steps.values(), strict=True)
-        ]
-        fits = aggregate_at_places(strided, todo, lo, hi, chosen, rows, first)
-        return (into, rows, first) if fits else None
+        for a, b in _within_pieces(piece_ends, lo, hi):
+            strided = [
+                (*key.column.rows(a, b), key.low, key.width, key.unit, stride)
+                for key, stride in zip(keys, strides, strict=True)
+            ]
+            todo = [
+                (step.kind, out, *column.rows(a, b))
+                for out, (step, column) in zip(into, steps.values(), strict=True)
+            ]
+            some = None if chosen is None else chosen[a:b]
+            if not aggregate_at_places(strided, todo, 0, b - a, some, rows, first, a):
+                return None
+        return into, rows, first
 
     cuts = [n * i // n_threads for i in range(n_threads + 1)]
     if n_threads == 1:
         parts = [add(0, n)]
     else:
-        parts = list(shared_pool("lazy-group-places").map(add, cuts[:-1], cuts[1:]))
+        parts = list(_pool().map(add, cuts[:-1], cuts[1:]))
     done = [part for part in parts if part is not None]
     if len(done) < len(parts):
         return None
@@ -161,6 +208,15 @@ def aggregates_by_place(
     found = {name: values[at] for name, values in zip(steps, places, strict=True)}
     found[_ROWS] = rows[at]
     return {out: make(found) for out, make in outputs.items()}, reps
+
+
+def _within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int]]:
+    """The rows ``lo:hi`` cut where a piece of a column ends."""
+    for end in ends[bisect.bisect_right(ends, lo) :]:
+        if lo >= hi:
+            return
+        yield lo, min(end, hi)
+        lo = end
 
 
 def _in_row_order(
@@ -182,7 +238,7 @@ def _may_have_places(key: object) -> bool:
     """Whether the type of a key is one with places. (Not that of a text that is not
     gathered yet: it stays so.)"""
     if isinstance(key, np.ndarray):
-        return key.dtype.kind in "iubmM"
+        return key.dtype.kind in "iubmM" or key.dtype == np.float64
     return isinstance(key, (pa.Array, pa.ChunkedArray)) and any(
         test(key.type)
         for test in (
@@ -215,13 +271,13 @@ def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] |
                 return None
             columns[col] = read
         column, values = columns[col], arrays[col]
-        dtype = column.values.dtype
+        dtype = column.dtype
         floats = dtype.kind == "f"
 
         def counted(
             col: str = col, column: _Column = column, floats: bool = floats
         ) -> tuple[str, str]:
-            if not floats and column.valid is None:
+            if not floats and not column.has_gaps:
                 return _ROWS
             steps[col, "count"] = _COUNT_FLOAT, column
             return col, "count"
@@ -262,28 +318,36 @@ def _column(values: ArrayLike) -> _Column | None:
         if values.dtype == np.float64 or (
             values.dtype.kind in "iub" and values.dtype != np.uint64
         ):
-            return _Column(np.ascontiguousarray(values))
+            return _Column([_Piece(np.ascontiguousarray(values))], [len(values)])
         return None
     kind = values.type
     if not (pa.types.is_integer(kind) or pa.types.is_float64(kind)) or (
         pa.types.is_uint64(kind)
     ):
         return None
-    return _in_place(one_chunk(values))
+    return _in_place(values)
 
 
-def _in_place(values: pa.Array) -> _Column:
+def _in_place(values: pa.Array | pa.ChunkedArray) -> _Column:
     """The buffers of an Arrow column of numbers."""
+    if isinstance(values, pa.ChunkedArray):
+        if values.num_chunks > max(len(values) // _ROWS_PER_PIECE, 1):
+            values = one_chunk(values)
+    chunks = [values] if isinstance(values, pa.Array) else values.chunks
+    pieces = [_piece(chunk) for chunk in chunks if len(chunk)]
+    if not pieces:
+        pieces = [_Piece(np.empty(0, dtype=values.type.to_pandas_dtype()))]
+    ends = np.cumsum([len(piece.values) for piece in pieces])
+    return _Column(pieces, ends.tolist())
+
+
+def _piece(values: pa.Array) -> _Piece:
     dtype = np.dtype(values.type.to_pandas_dtype())
     valid, data = values.buffers()
-    numbers = np.empty(0, dtype=dtype)
-    if data is not None and len(values):
-        numbers = np.frombuffer(
-            data, dtype, len(values), values.offset * dtype.itemsize
-        )
+    numbers = np.frombuffer(data, dtype, len(values), values.offset * dtype.itemsize)
     if not values.null_count:
-        return _Column(numbers)
-    return _Column(numbers, (np.frombuffer(valid, np.uint8), values.offset))
+        return _Piece(numbers)
+    return _Piece(numbers, (np.frombuffer(valid, np.uint8), values.offset))
 
 
 def _in_arrow(
@@ -328,66 +392,96 @@ def _placed_keys(
     most = min(most, _MOST_PLACES)
     keys = []
     for name in group_cols:
-        values, valid = arrays[name], None
-        if not isinstance(values, np.ndarray):
-            days = pa.types.is_date32(values.type)
-            if values.null_count and (days or pa.types.is_integer(values.type)):
-                numbers = one_chunk(values)
-                if days:
-                    numbers = numbers.view(pa.int32())
-                key = _nullable_key(numbers, most)
-                if key is None:
-                    return None
-                most //= key.width
-                keys.append(key)
-                continue
-            if pa.types.is_boolean(values.type):
-                values, valid = _in_place(one_chunk(values.cast(pa.uint8())))
-            else:
-                values = numbers_of_key(values)
-        if values is None or not len(values):
+        column = _key_column(arrays[name])
+        key = None if column is None else _placed_key(column, most)
+        if key is None:
             return None
-        if values.dtype.kind == "b":
-            values = values.view(np.uint8)
-        elif values.dtype.kind in "mM":
-            values = values.view(np.int64)
-        elif values.dtype.kind not in "iu" or values.dtype == np.uint64:
-            return None
-        # (a sample is mostly enough to tell that there are too many values)
-        some = values[:: max(len(values) // _STEP_SAMPLE, 1)].astype(np.int64)
-        some_low, some_high = int(some.min()), int(some.max())
-        if some_low == _INT64.min:
-            return None  # (NaT, for a row without a key)
-        unit = int(np.gcd.reduce(some - some_low)) or 1
-        if (some_high - some_low) // unit >= most:
-            return None
-        values = np.ascontiguousarray(values)
-        low, high = min_max(values)
-        if low == _INT64.min or high - low > _INT64.max:
-            return None
-        if high - low < most:
-            unit = 1
-        elif (some_low - low) % unit or (high - low) % unit:
-            return None
-        width = (high - low) // unit + 1
-        if width > most:
-            return None
-        most //= width
-        keys.append(_Key(values, valid, low, width, unit))
+        most //= key.width
+        keys.append(key)
     return keys
 
 
-def _nullable_key(values: pa.Array, most: int) -> _Key | None:
-    """A key of whole numbers of which some are missing; None for more than ``most``
-    places."""
-    if pa.types.is_uint64(values.type):
+def _key_column(values: ArrayLike) -> _Column | None:
+    """The numbers of a key, dates and times as such; None for others."""
+    if isinstance(values, np.ndarray):
+        kind = values.dtype.kind
+        if kind == "b":
+            values = values.view(np.uint8)
+        elif kind in "mM":
+            values = values.view(np.int64)
+        return _column(values)
+    if pa.types.is_boolean(values.type):
+        values = values.cast(pa.uint8())
+    elif pa.types.is_date32(values.type):
+        values = _seen_as(values, pa.int32())
+    elif pa.types.is_timestamp(values.type) or pa.types.is_duration(values.type):
+        values = _seen_as(values, pa.int64())
+    return _column(values) if pa.types.is_integer(values.type) else None
+
+
+def _seen_as(
+    values: pa.Array | pa.ChunkedArray, kind: pa.DataType
+) -> pa.Array | pa.ChunkedArray:
+    """An Arrow column in its own memory as one of the type ``kind``."""
+    if isinstance(values, pa.Array):
+        return values.view(kind)
+    return pa.chunked_array([chunk.view(kind) for chunk in values.chunks], kind)
+
+
+def _placed_key(column: _Column, most: int) -> _Key | None:
+    """None for more than ``most`` places."""
+    n = column.ends[-1]
+    if not n:
         return None
-    some = pc.min_max(values[:: max(len(values) // _STEP_SAMPLE, 1)])
-    ends = [some["min"].as_py(), some["max"].as_py()]
-    if ends[0] is not None and ends[1] - ends[0] >= most:
+    # (a sample is mostly enough to tell that there are too many values)
+    step = max(n // _STEP_SAMPLE, 1)
+    some = np.concatenate([piece.some(step) for piece in column.pieces])
+    if some.dtype.kind == "f" and not _are_whole(some):
         return None
-    ends = [x.as_py() for x in pc.min_max(values).values()]
-    low, high = (0, 0) if ends[0] is None else ends
-    if high - low >= most:
+    some = some.astype(np.int64)
+    some_low, some_high = (int(some.min()), int(some.max())) if len(some) else (0, 0)
+    if some_low == _INT64.min:
+        return None  # (NaT, for a row without a key)
+    unit = int(np.gcd.reduce(some - some_low)) or 1
+    if (some_high - some_low) // unit >= most:
         return None
-    return _Key(*_in_place(values), low, high - low + 1, 1)
+    try:
+        low, high = _ends_of_values(column)
+    except ValueError:
+        return None
+    if low == _INT64.min or high - low > _INT64.max:
+        return None
+    if high - low < most:
+        unit = 1
+    elif (some_low - low) % unit or (high - low) % unit:
+        return None
+    width = (high - low) // unit + 1
+    return _Key(column, low, width, unit) if width <= most else None
+
+
+def _are_whole(values: np.ndarray) -> bool:
+    return bool(((np.abs(values) < _MOST_WHOLE) & (values == np.floor(values))).all())
+
+
+def _ends_of_values(column: _Column) -> tuple[int, int]:
+    """The smallest and the largest number, 0 if there is none. ValueError if one of
+    them is not whole."""
+    n = column.ends[-1]
+    n_threads = 1 if n < _SHARED_ROWS or on_engine_thread() else thread_count()
+
+    def part(i: int) -> list[tuple[int, int]]:
+        lo, hi = n * i // n_threads, n * (i + 1) // n_threads
+        pieces = (column.rows(a, b) for a, b in _within_pieces(column.ends, lo, hi))
+        ends = (smallest_and_largest(*p, 0, len(p.values)) for p in pieces)
+        return [found for found in ends if found is not None]
+
+    parts = range(n_threads)
+    done = map(part, parts) if n_threads == 1 else _pool().map(part, parts)
+    found = [ends for some in done for ends in some]
+    if not found:
+        return 0, 0
+    return min(low for low, _ in found), max(high for _, high in found)
+
+
+def _pool() -> LazyPool:
+    return shared_pool("lazy-group-places")

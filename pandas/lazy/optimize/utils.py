@@ -32,6 +32,8 @@ from pandas.lazy.naming import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pandas.lazy.expr import Expr
     from pandas.lazy.plan import (
         Join,
@@ -138,6 +140,13 @@ def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
         new_name = mapping.get(node.name, node.name)
         return FieldRef(new_name) if new_name != node.name else node
     return with_child_nodes(node, lambda child: substitute_columns(child, mapping))
+
+
+def replace_columns(node: IRNode, by: Mapping[str, IRNode]) -> IRNode:
+    """``node`` with expressions in place of the columns that ``by`` names."""
+    if isinstance(node, FieldRef):
+        return by.get(node.name, node)
+    return with_child_nodes(node, lambda child: replace_columns(child, by))
 
 
 # =============================================================================

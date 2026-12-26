@@ -1183,7 +1183,7 @@ def _may_miss_by_value(exprs: tuple[Expr, ...], plan: LogicalPlan) -> bool:
     return any(may_miss_by_value(e._ir, schema) for e in exprs)
 
 
-def _is_number_cast(cast: Cast, plan: LogicalPlan) -> bool:
+def is_number_cast(cast: Cast, plan: LogicalPlan) -> bool:
     """Whether ``cast`` makes 64-bit floats of a column of numbers."""
     if not isinstance(cast.arg, FieldRef) or str(cast.target_dtype) != "float64":
         return False
@@ -1228,7 +1228,7 @@ class Project(LogicalPlan):
             if out_name != name:
                 continue
             node = expr._ir.arg if isinstance(expr._ir, Alias) else expr._ir
-            if isinstance(node, Cast) and _is_number_cast(node, self.input):
+            if isinstance(node, Cast) and is_number_cast(node, self.input):
                 node = node.arg  # (the values are the same)
             pair = renamed_column(node)
             if pair is not None:

@@ -15,7 +15,10 @@ This module contains basic operations:
 from __future__ import annotations
 
 import operator
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
@@ -37,9 +40,26 @@ from pandas.lazy.backends.numpy.distinct import (
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
+    on_elementwise_thread,
     on_engine_thread,
     thread_count,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# Rows from which columns are gone through on several threads, and those of a slice
+_SLICED_MIN_ROWS = 500_000
+_SLICE_ROWS = 1 << 16
+
+
+def _by_slices(n: int, run: Callable[[int, int], object]) -> None:
+    """``run(lo, hi)`` for each slice of ``n`` rows, or once for a short column."""
+    if n < _SLICED_MIN_ROWS or on_engine_thread() or on_elementwise_thread():
+        run(0, n)
+        return
+    ends = range(0, n, _SLICE_ROWS)
+    list(elementwise_pool().map(lambda lo: run(lo, min(lo + _SLICE_ROWS, n)), ends))
 
 
 def _has_nan(arr: np.ndarray) -> bool:
@@ -266,7 +286,9 @@ def numpy_is_null(arr: np.ndarray) -> np.ndarray:
     """Check for null/NaN values."""
     # NaN, NaT, and object None / NaN / NaT / pd.NA, as eager ``isna``
     if arr.dtype.kind in ("f", "c"):  # float or complex
-        return np.isnan(arr)
+        out = np.empty(len(arr), dtype=bool)
+        _by_slices(len(arr), lambda lo, hi: np.isnan(arr[lo:hi], out=out[lo:hi]))
+        return out
     elif arr.dtype.kind in ("m", "M"):
         return np.isnat(arr)
     elif arr.dtype.kind == "O":  # object
@@ -314,12 +336,18 @@ def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
             if value.astype(arr.dtype) != value:
                 arr = arr.astype(np.result_type(arr.dtype, value.dtype))
             fill_value = value.astype(arr.dtype)
-    result = arr.copy()
-    mask = numpy_is_null(arr)
-    if isinstance(fill_value, np.ndarray):
-        result[mask] = fill_value[mask]
-    else:
-        result[mask] = fill_value
+    result = np.empty_like(arr)
+
+    def fill(lo: int, hi: int) -> None:
+        part, filled = arr[lo:hi], result[lo:hi]
+        filled[:] = part
+        mask = numpy_is_null(part)
+        if isinstance(fill_value, np.ndarray):
+            filled[mask] = fill_value[lo:hi][mask]
+        else:
+            filled[mask] = fill_value
+
+    _by_slices(len(arr), fill)
     return result
 
 
