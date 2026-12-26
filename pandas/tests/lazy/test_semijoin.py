@@ -13,9 +13,13 @@ from pandas.lazy import (
     col,
     scan,
 )
+from pandas.lazy.optimize import semijoin
 from pandas.lazy.optimize.base import Optimizer
 from pandas.lazy.optimize.eager_agg import EagerCountAggregation
-from pandas.lazy.optimize.semijoin import SemiJoinReduction
+from pandas.lazy.optimize.semijoin import (
+    SemiJoinReduction,
+    SemiJoinSides,
+)
 from pandas.lazy.plan import Join
 
 
@@ -826,3 +830,88 @@ def test_row_groups_in_ranges(tmp_path):
         source = scan(path)._plan
         found = [n for n in frame if source.column_statistics(n).in_ranges]
         assert found == expected
+
+
+@pytest.mark.parametrize("how", ["inner", "semi"])
+@pytest.mark.parametrize(
+    "seen",
+    [
+        lambda sums: sums.filter(col("s") > col("s").mean()),
+        lambda sums: sums.with_columns((col("s") / col("s").sum()).alias("p")),
+        lambda sums: sums.with_columns(col("s").rank().alias("p")),
+        lambda sums: sums.with_columns(col("s").cum_sum().alias("p")),
+        lambda sums: sums.filter(col("s").rank() < 100),
+        lambda sums: sums.limit(100),
+    ],
+    ids=["filter", "share", "rank", "running", "filter by rank", "limit"],
+)
+def test_functions_of_all_groups_see_all_groups(monkeypatch, how, seen):
+    # joined with few keys, but the total is that of every group
+    monkeypatch.setattr(semijoin, "_MIN_ROWS", 100)
+    rng = np.random.default_rng(0)
+    rows = pd.DataFrame(
+        {"k": rng.integers(0, 500, 5000), "v": rng.integers(0, 9, 5000)}
+    )
+    keys = pd.DataFrame({"k": np.arange(500), "c": np.arange(500) % 50})
+    sums = rows.lazy().group_by("k").agg(col("v").sum().alias("s"))
+    query = keys.lazy().filter(col("c") == 3).join(seen(sums), on="k", how=how)
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+def _chain_and_large_table():
+    rng = np.random.default_rng(0)
+    n = 300_000
+    sales = pd.DataFrame(
+        {
+            "order": rng.integers(0, 60_000, n),
+            "shop": rng.integers(0, 1000, n),
+            "day": rng.integers(0, 1000, n),
+        }
+    )
+    shops = pd.DataFrame({"s": np.arange(1000), "town": np.arange(1000) % 50})
+    days = pd.DataFrame({"d": np.arange(1000), "month": np.arange(1000) // 30})
+    sent = pd.DataFrame(
+        {"o": rng.integers(0, 60_000, n), "w": rng.integers(0, 5, n), "c": 1}
+    )
+    chain = (
+        sales.lazy()
+        .join(shops.lazy().filter(col("town") == 3), left_on="shop", right_on="s")
+        .join(days.lazy().filter(col("month") == 5), left_on="day", right_on="d")
+    )
+    return chain, sent.lazy()
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize(
+    "right",
+    [
+        lambda t: t.group_by("o").agg(col("w").n_unique().alias("n")),
+        lambda t: t.select("o", "w").distinct().rename({"w": "n"}),
+        lambda t: t.join(
+            t.group_by("o").agg(col("w").max().alias("n")), on="o", how="left"
+        ),
+        lambda t: (
+            t.group_by("o")
+            .agg(col("w").n_unique().alias("n"))
+            .with_columns((col("n") - col("n").mean()).alias("n"))
+        ),
+    ],
+    ids=["group by", "distinct", "join", "all groups"],
+)
+def test_right_side_of_the_keys_of_a_chain(request, how, right):
+    # TPC-DS q95
+    chain, sent = _chain_and_large_table()
+    all_groups = "all groups" in request.node.name
+    few = right(sent).filter(col("n") > (0.1 if all_groups else 3))
+    query = chain.join(few, left_on="order", right_on="o", how=how)
+    applied = [
+        join
+        for join in _nodes(SemiJoinSides().optimize(query._plan))
+        if isinstance(join, Join) and join.how == "semi" and join.right_on == ("order",)
+    ]
+    # (the mean is that of every order)
+    assert bool(applied) != all_groups
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    assert len(expected)
+    tm.assert_frame_equal(query.collect(), expected)

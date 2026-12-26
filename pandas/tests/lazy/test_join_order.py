@@ -249,6 +249,28 @@ def test_semi_join_after_a_join_that_keeps_fewer(how):
     check(frame)
 
 
+def test_two_semi_joins_after_a_join_that_keeps_fewer():
+    sales, items, shops, days = frames()
+    frame = (
+        sales.lazy()
+        .join(
+            items.lazy().filter(col("kind") < 45),
+            left_on="item",
+            right_on="i_item",
+            how="semi",
+        )
+        .join(
+            shops.lazy().filter(col("town") == 1),
+            left_on="shop",
+            right_on="s_shop",
+            how="anti",
+        )
+        .join(days.lazy().filter(col("month") == 3), left_on="day", right_on="d_day")
+    )
+    assert joins(frame) == [("inner", "d_day"), ("semi", "i_item"), ("anti", "s_shop")]
+    check(frame)
+
+
 def test_selective_semi_join_stays_first():
     sales, items, _, days = frames()
     known = items.lazy().filter(col("kind") < 1)

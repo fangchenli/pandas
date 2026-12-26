@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.parquet_pieces import ParquetPieces
 
+import datetime
 import glob
 import math
 import os
@@ -575,19 +576,31 @@ def _parquet_null_columns(files: list[str]) -> tuple[frozenset[str], frozenset[s
 _RANGES_OVERLAP = 1.1
 
 
+_SECONDS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9}
+
+
 def _parquet_statistics(
     footers: Iterable[tuple[pq.FileMetaData, Iterable[int]]],
 ) -> dict[str, ColumnStats]:
     """Each column's statistics over the given row groups of files."""
-    from pandas.lazy.optimize.cardinality import ColumnStats
+    from pandas.lazy.optimize.cardinality import (
+        ColumnStats,
+        as_number,
+    )
 
-    # Per column: running min/max (numeric only), the summed widths of the row
+    # Per column: running min/max (times in seconds), the summed widths of the row
     # groups' ranges, summed null_count, and flags for whether every chunk
     # supplied each statistic.
     acc: dict[str, dict[str, Any]] = {}
     total_rows = 0
     try:
         for md, row_groups in footers:
+            # (a file has durations as numbers of their unit)
+            units = {
+                f.name: _SECONDS[f.type.unit]
+                for f in md.schema.to_arrow_schema()
+                if pa.types.is_duration(f.type)
+            }
             for rg_i in row_groups:
                 rg = md.row_group(rg_i)
                 total_rows += rg.num_rows
@@ -603,17 +616,25 @@ def _parquet_statistics(
                             "ranges": 0,
                             "nulls": 0,
                             "has_nulls": True,
-                            "whole": True,
+                            "step": 1,
                         },
                     )
                     if st is not None and st.has_min_max:
                         lo, hi = st.min, st.max
-                        if isinstance(lo, (int, float)) and not isinstance(lo, bool):
+                        step = 1 if type(lo) is int else None
+                        if type(lo) is datetime.date:
+                            step = 86_400
+                        if step != 1:
+                            lo, hi = as_number(lo), as_number(hi)
+                        elif cc.path_in_schema in units:
+                            unit, step = units[cc.path_in_schema], None
+                            lo, hi = lo * unit, hi * unit
+                        if lo is not None and hi is not None:
                             a["min"] = lo if a["min"] is None else min(a["min"], lo)
                             a["max"] = hi if a["max"] is None else max(a["max"], hi)
                             a["widths"] += hi - lo
                             a["ranges"] += 1
-                            a["whole"] &= isinstance(lo, int)
+                            a["step"] = step
                     if st is not None and st.has_null_count:
                         a["nulls"] += st.null_count
                     else:
@@ -624,10 +645,10 @@ def _parquet_statistics(
     result: dict[str, ColumnStats] = {}
     for nm, a in acc.items():
         ndv = None
-        if a["ranges"] and a["whole"]:
-            # Whole numbers in a range narrower than the table is long: about as many
-            # values as the range has. A file does not tell more.
-            span = int(a["max"]) - int(a["min"]) + 1
+        if a["ranges"] and a["step"]:
+            # Whole numbers or days in a range narrower than the table is long: about
+            # as many values as the range has. A file does not tell more.
+            span = int(a["max"] - a["min"]) // a["step"] + 1
             ndv = span if span <= total_rows else None
         result[nm] = ColumnStats(
             row_count=total_rows,

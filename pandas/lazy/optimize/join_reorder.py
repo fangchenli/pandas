@@ -327,9 +327,14 @@ def _rows(plan: LogicalPlan) -> int:
 
 
 def _all_rows(plan: LogicalPlan) -> int:
-    """The rows of ``plan`` before any filter."""
-    while isinstance(plan, (Filter, Project)):
-        plan = plan.input
+    """The rows of ``plan`` before any filter, also one by a semi or anti join."""
+    while True:
+        if isinstance(plan, (Filter, Project)):
+            plan = plan.input
+        elif isinstance(plan, Join) and plan.how in ("semi", "anti"):
+            plan = plan.left
+        else:
+            break
     if isinstance(plan, (ParquetSource, CSVSource)) and plan.predicate is not None:
         plan = replace(plan, predicate=None)
     return _rows(plan)
@@ -414,48 +419,76 @@ class SemiJoinsLater(PlanVisitor):
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
         self._visit_memo = {}
         self._readers = _readers(plan)
+        self._stay: dict[int, LogicalPlan] = {}
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        read_twice = self._readers[id(plan.left)] > 1 or (
-            isinstance(plan.left, Join) and self._readers[id(plan.left.right)] > 1
-        )
         visited = super().visit_join(plan)
+        if not isinstance(visited, Join):
+            return visited
+        if visited.how in ("semi", "anti"):
+            if self._readers[id(plan)] > 1 or self._readers[id(plan.right)] > 1:
+                self._stay[id(visited)] = visited
+            return visited
+        return self._below(visited) if visited.how == "inner" else visited
+
+    def _below(self, inner: Join) -> Join:
+        """``inner`` below the semi and anti joins on its left that keep more rows."""
+        semi = inner.left
         if (
-            read_twice
-            or not isinstance(visited, Join)
-            or visited.how != "inner"
-            or not isinstance(visited.left, Join)
-            or visited.left.how not in ("semi", "anti")
+            not isinstance(semi, Join)
+            or semi.how not in ("semi", "anti")
+            or id(semi) in self._stay
         ):
-            return visited
-        semi = visited.left
+            return inner
         keys = {name for name, _ in _key_pairs(semi) or ()}
-        renamed = keys & set(visited.right.resolve_schema().names)
-        if renamed - set(join_merged_keys(visited)) or not _keeps_fewer(visited, semi):
-            return visited
-        return replace(semi, left=replace(visited, left=semi.left))
+        renamed = keys & set(inner.right.resolve_schema().names)
+        if renamed - set(join_merged_keys(inner)) or not _keeps_fewer(inner, semi):
+            return inner
+        return replace(semi, left=self._below(replace(inner, left=semi.left)))
 
 
 def _keeps_fewer(inner: Join, semi: Join) -> bool:
     """Whether the rows of ``semi.left`` that match in ``inner`` are clearly fewer than
     those that ``semi`` keeps."""
-    if _all_rows(semi.left) < _MIN_REORDER_ROWS:
+    table = semi.left
+    while isinstance(table, Join):
+        table = table.left
+    if _all_rows(table) < _MIN_REORDER_ROWS:
         return False
-    shares = []
-    for join in (inner, semi):
-        block = _Block()
-        block.add(semi.left)
-        block.add(join.right)
-        for a, b in _key_pairs(join) or ():
-            if not block.equate([0], a, [1], b):
-                return False
-        shares.append(_Estimates(block).growth([0], 1))
-    matched, found = shares
+    matched, found = (_growth(semi.left, join) for join in (inner, semi))
     if matched is None or found is None:
         return False
     found = min(1.0, found)
     return matched < _CONFIDENCE * (found if semi.how == "semi" else 1.0 - found)
+
+
+def _growth(left: LogicalPlan, join: Join) -> float | None:
+    """The rows that ``join`` would give for each row of ``left``, if known."""
+    block = _Block()
+    block.add(left)
+    block.add(join.right)
+    for a, b in _key_pairs(join) or ():
+        if not block.equate([0], a, [1], b):
+            return None
+    return _Estimates(block).growth([0], 1)
+
+
+def rows_of_joins(plan: LogicalPlan) -> float | None:
+    """The rows of a chain of joins, from the distinct keys of each; None if that is
+    not known. (``estimate_row_count`` takes the smaller side of an inner join.)"""
+    if isinstance(plan, (Filter, Project)):
+        rows = rows_of_joins(plan.input)
+        return rows and rows * _rows(plan) / _rows(plan.input)
+    if not isinstance(plan, Join):
+        return _rows(plan)
+    rows, growth = rows_of_joins(plan.left), _growth(plan.left, plan)
+    if rows is None or growth is None or plan.how not in ("inner", "semi", "anti"):
+        return None
+    if plan.how != "inner":
+        growth = min(1.0, growth)
+        growth = growth if plan.how == "semi" else 1.0 - growth
+    return max(1.0, rows * growth)
 
 
 def _readers(plan: LogicalPlan) -> Counter[int]:

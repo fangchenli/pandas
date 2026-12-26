@@ -18,8 +18,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.expr import (
@@ -54,6 +52,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
 )
+from pandas.lazy.types import _cheap_has_nulls
 
 if TYPE_CHECKING:
     from pandas.lazy.plan import LogicalPlan
@@ -224,8 +223,12 @@ def _keys_of_several(plan: Filter, names: frozenset[str]) -> LogicalPlan | None:
         return None
     if not _same_rows(here[0], there[0]) or not _repeats(join.left, left_on):
         return None
-    if not all(_never_missing(join.left, name) for name in (a, *left_on)):
-        return None  # (a missing value is unequal to all, and no key of a group-by)
+    # (a missing key is no key of a group-by; a missing value is unequal to all in
+    # NumPy, and no row of a filter where it is NA)
+    if not all(_never_missing(join.left, key) for key in left_on):
+        return None
+    if not (_is_na(join.left, a) or _never_missing(join.left, a)):
+        return None
     if not _has_an_order(join.left.resolve_schema()[a]):
         return None
     source = {name: left_columns[name] for name in names if name in left_columns}
@@ -287,32 +290,56 @@ def _has_an_order(dtype: LazyDtype) -> bool:
     """Whether the smallest of some unequal values is less than the largest."""
     if dtype.categorical or (
         # (an Arrow float may hold NaN, which is not missing)
-        dtype.arrow_type is not None and pa.types.is_floating(dtype.arrow_type)
+        dtype.arrow_type is not None and _is_floating(dtype)
     ):
         return False
     return dtype.category in ("numeric", "datetime", "string")
 
 
-def _never_missing(plan: LogicalPlan, name: str) -> bool:
-    """Whether a column has no missing value: integers and booleans of NumPy, or what
-    a filter ``is_not_null`` kept."""
-    while isinstance(plan, Project):
-        sources = dict(filter(None, map(renamed_column, plan.exprs)))
-        name = sources[name]
-        plan = plan.input
-    predicate = getattr(plan, "predicate", None)
-    if predicate is not None:
-        for test in split_conjuncts(predicate._ir):
-            if (
-                isinstance(test, Call)
-                and test.function == "is_not_null"
-                and test.args == (FieldRef(name),)
-            ):
-                return True
+def _is_na(plan: LogicalPlan, name: str) -> bool:
+    """Whether a missing value of a column is NA: a comparison with it is no match."""
     dtype = plan.resolve_schema()[name]
-    return (
-        dtype.numpy_dtype is not None
-        and np.dtype(dtype.numpy_dtype).kind in "iub"
-        and not dtype.nullable
-        and not plan.may_hide_missing()
+    return dtype.na_semantics in ("na", "arrow") and not _is_floating(dtype)
+
+
+def _is_floating(dtype: LazyDtype) -> bool:
+    if dtype.arrow_type is not None:
+        return pa.types.is_floating(dtype.arrow_type)
+    return dtype.numpy_dtype is not None and dtype.numpy_dtype.kind == "f"
+
+
+def _never_missing(plan: LogicalPlan, name: str) -> bool:
+    """Whether a column has no missing value: integers and booleans of NumPy, columns
+    whose frame or file says that it has none, or what a filter ``is_not_null`` kept."""
+    while isinstance(plan, (Project, Filter)):
+        if isinstance(plan, Filter):
+            if _keeps_present(plan.predicate, name):
+                return True
+        else:
+            sources = dict(filter(None, map(renamed_column, plan.exprs)))
+            if name not in sources:
+                return False
+            name = sources[name]
+        plan = plan.input
+    dtype = plan.resolve_schema()[name]
+    if isinstance(plan, DataFrameSource) and not _is_floating(dtype):
+        if dtype.arrow_type is not None or dtype.na_semantics == "na":
+            return not _cheap_has_nulls(plan.df[name])
+    if isinstance(plan, ParquetSource):
+        if plan.predicate is not None and _keeps_present(plan.predicate, name):
+            return True
+        stats = plan.column_statistics(name)
+        # (the count of a file leaves out the NaN of floats)
+        if stats is not None and stats.null_count == 0 and not _is_floating(dtype):
+            return True
+    whole = dtype.numpy_dtype is not None and dtype.numpy_dtype.kind in "iub"
+    return whole and not dtype.nullable and not plan.may_hide_missing()
+
+
+def _keeps_present(predicate: Expr, name: str) -> bool:
+    return any(
+        isinstance(test, Call)
+        and test.function == "is_not_null"
+        and test.args == (FieldRef(name),)
+        for test in split_conjuncts(predicate._ir)
     )

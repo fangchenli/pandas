@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import datetime
 import math
 from typing import (
     TYPE_CHECKING,
@@ -28,21 +29,31 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from pandas import Series
     from pandas.lazy.ir import IRNode
 
 import numpy as np
 
+from pandas.compat._optional import import_optional_dependency
+
+import pandas as pd
 from pandas.lazy.backends.numpy.distinct import (
     distinct_count,
     sorted_distinct,
 )
+from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
     Literal,
 )
+
+if not TYPE_CHECKING:
+    pa = import_optional_dependency("pyarrow")
+pc = import_optional_dependency("pyarrow.compute")
 
 # Constant selectivities (System R defaults).
 SEL_EQ = 0.1  # col == value
@@ -64,6 +75,10 @@ STATS_SAMPLE_SIZE = 65_536
 # tracks skew, where flat min/max interpolation is catastrophically wrong on a
 # long tail (col < median of a lognormal estimates 0.001 vs the true 0.5).
 HIST_BUCKETS = 32
+
+# Dates that are Python objects are slow to look at (0.5 us each).
+_DATE_OBJECTS = 4_096
+_EPOCH = datetime.date(1970, 1, 1).toordinal()
 
 _RANGE_OPS = frozenset({"less", "less_equal", "greater", "greater_equal"})
 _STRING_MATCH_OPS = frozenset({"str_contains", "str_startswith", "str_endswith"})
@@ -141,25 +156,79 @@ def _fraction_below(
     return min(1.0, max(0.0, (value - lo) / (hi - lo)))
 
 
-def _range_selectivity(
-    fn: str,
-    value: Any,
-    field_left: bool,
-    lo: Any,
-    hi: Any,
-    hist: np.ndarray | None = None,
-) -> float | None:
-    """Selectivity for ``col <op> value`` from histogram or [lo, hi]."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+def as_number(value: object) -> float | None:
+    """A constant as the statistics have it: a time in seconds since 1970 (of the
+    clock if it has no zone), a duration in seconds. None for text and the like."""
+    if isinstance(value, bool):
         return None
-    if not field_left:  # "value <op> col" == "col <flipped-op> value"
-        fn = _RANGE_FLIP[fn]
-    below = _fraction_below(value, lo, hi, hist)
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        if isinstance(value, datetime.datetime):  # (or a Timestamp)
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=datetime.UTC)
+            return value.timestamp()
+        if isinstance(value, datetime.date):
+            return (value.toordinal() - _EPOCH) * 86_400.0
+        if isinstance(value, datetime.timedelta):
+            return value.total_seconds()
+    except (ValueError, OverflowError):  # (NaT)
+        pass
+    return None
+
+
+def _share_below(ir: Call, stats: StatsLookup) -> tuple[str, str, float] | None:
+    """For a comparison of a column with a constant: the column, "less" or "greater",
+    and the share of its rows below the constant."""
+    found = _field_and_literal(ir)
+    if found is None:
+        return None
+    name, constant, field_left = found
+    value, st = as_number(constant), stats(name)
+    if value is None or st is None:
+        return None
+    below = _fraction_below(value, st.min_val, st.max_val, st.histogram)
     if below is None:
         return None
-    if fn in ("less", "less_equal"):
-        return below
-    return max(0.0, 1.0 - below)  # greater / greater_equal
+    fn = ir.function if field_left else _RANGE_FLIP[ir.function]
+    return name, fn.removesuffix("_equal"), below
+
+
+def _range_selectivity(ir: Call, stats: StatsLookup | None) -> float:
+    """The share of rows that a comparison with a constant keeps."""
+    found = None if stats is None else _share_below(ir, stats)
+    if found is None:
+        return SEL_RANGE
+    _, side, below = found
+    return below if side == "less" else 1.0 - below
+
+
+def _all_selectivity(tests: list[IRNode], stats: StatsLookup | None) -> float:
+    """The share of rows that pass all of ``tests``, taken to be independent but for
+    the bounds of one column: ``x >= a`` and ``x <= b`` keep what lies between."""
+    kept = 1.0
+    bounds: dict[str, tuple[float, float]] = {}
+    for test in tests:
+        found = None
+        if stats is not None and isinstance(test, Call) and test.function in _RANGE_OPS:
+            found = _share_below(test, stats)
+        if found is None:
+            kept *= estimate_selectivity(test, stats)
+            continue
+        name, side, below = found
+        low, high = bounds.get(name, (0.0, 1.0))
+        if side == "less":
+            high = min(high, below)
+        else:
+            low = max(low, below)
+        bounds[name] = low, high
+    for name, (low, high) in bounds.items():
+        assert stats is not None
+        st = stats(name)
+        # (both ends are kept, so at least one value is)
+        one = 1.0 / st.ndv if st is not None and st.ndv else 0.0
+        kept *= min(1.0, max(high - low + (one if low > 0.0 else 0.0), one))
+    return kept
 
 
 def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
@@ -180,10 +249,7 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
 
     # Boolean combinators recurse into their sub-predicates.
     if fn == "and_":
-        sel = 1.0
-        for arg in ir.args:
-            sel *= estimate_selectivity(arg, stats)  # P(A and B) = sA * sB
-        return sel
+        return _all_selectivity(list(split_conjuncts(ir)), stats)
     if fn == "or_":
         sel = 0.0
         for arg in ir.args:
@@ -212,23 +278,7 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
                     return max(0.0, 1.0 - 1.0 / st.ndv)
         return SEL_NEQ
     if fn in _RANGE_OPS:
-        if stats is not None:
-            fl = _field_and_literal(ir)
-            if fl is not None:
-                name, value, field_left = fl
-                st = stats(name)
-                if st is not None:
-                    range_sel = _range_selectivity(
-                        fn,
-                        value,
-                        field_left,
-                        st.min_val,
-                        st.max_val,
-                        st.histogram,
-                    )
-                    if range_sel is not None:
-                        return range_sel
-        return SEL_RANGE
+        return _range_selectivity(ir, stats)
     if fn == "is_null":
         if stats is not None and len(ir.args) == 1:
             arg = ir.args[0]
@@ -306,6 +356,56 @@ def _distinct_of_sample(distinct: int, size: int, rows: int) -> int:
     return min(rows, round(high))
 
 
+def _sample(
+    series: Series, rows: np.ndarray | None
+) -> tuple[np.ndarray | pa.ChunkedArray, int]:
+    """The values at ``rows`` (None: all) that are not missing, and how many rows were
+    looked at. Times and dates are seconds since 1970, texts of Arrow stay there."""
+    values = series.array
+    in_arrow = getattr(values, "_pa_array", None)
+    mask = getattr(values, "_mask", None)
+    if in_arrow is not None:
+        kind = in_arrow.type
+        chosen = in_arrow if rows is None else in_arrow.take(pa.array(rows))
+        present = chosen.drop_null()
+        if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+            return present, len(chosen)
+        return _in_seconds(present.to_numpy()), len(chosen)
+    if mask is not None:
+        data, gaps = values._data, mask  # type: ignore[attr-defined]
+        if rows is not None:
+            data, gaps = data[rows], gaps[rows]
+        return data[~gaps], len(data)
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        series = series.dt.tz_convert("UTC").dt.tz_localize(None)
+    plain = series.to_numpy()
+    if plain.dtype == object:
+        step = max(1, -(-len(plain) // _DATE_OBJECTS))
+        few = plain[::step] if rows is None else plain[rows[::16]]
+        present = few[~pd.isna(few)]
+        if len(present) and type(present[0]) is datetime.date:
+            try:
+                return _in_seconds(present.astype("M8[D]")), len(few)
+            except (TypeError, ValueError):
+                return present, len(few)
+    chosen = plain if rows is None else plain[rows]
+    if chosen.dtype.kind == "f":
+        return chosen[~np.isnan(chosen)], len(chosen)
+    if chosen.dtype.kind in "mM":
+        return _in_seconds(chosen[~np.isnat(chosen)]), len(chosen)
+    return chosen, len(chosen)
+
+
+def _in_seconds(values: np.ndarray) -> np.ndarray:
+    """Times and durations of NumPy as floats, other values as they are."""
+    if values.dtype.kind not in "mM":
+        return values
+    second = np.timedelta64(1, "s")
+    if values.dtype.kind == "M":
+        values = values - np.datetime64(0, "s")
+    return values / second
+
+
 def compute_column_stats(
     series: Series, sample_size: int = STATS_SAMPLE_SIZE
 ) -> ColumnStats:
@@ -313,11 +413,9 @@ def compute_column_stats(
 
     NDV is from a random sample (exact for low cardinality, else what
     ``_distinct_of_sample`` makes of it).
-    min/max are exact for NumPy numeric dtypes (cheap, and ranges want the
-    true span); the null fraction is sampled.
+    So are the smallest and largest value, the histogram and the share of missing
+    values. Times and dates count in seconds (``as_number``).
     """
-    import pandas as pd
-
     n = len(series)
     if n == 0:
         return ColumnStats(row_count=0)
@@ -332,58 +430,35 @@ def compute_column_stats(
     rows = None
     if n > sample_size:
         rows = sorted_distinct(np.random.default_rng(0).integers(0, n, sample_size))
-    dtype = getattr(series, "dtype", None)
-    if isinstance(dtype, pd.CategoricalDtype):
+    if isinstance(series.dtype, pd.CategoricalDtype):
         codes = series.cat.codes.to_numpy()
-        return _categorical_stats(codes, len(dtype.categories), rows)
-    if rows is None:
-        sample = (
-            series.to_numpy() if hasattr(series, "to_numpy") else np.asarray(series)
-        )
-        approximate = False
-    else:
-        if hasattr(series, "iloc"):
-            sample = series.iloc[rows].to_numpy()
-        else:
-            sample = np.asarray(series)[rows]
-        approximate = True
-    sample_n = len(sample)
-
+        return _categorical_stats(codes, len(series.dtype.categories), rows)
+    approximate = rows is not None
+    sample, size = _sample(series, rows)
+    if not len(sample):
+        return ColumnStats(row_count=n, ndv=1, null_count=n, approximate=approximate)
     try:
-        sample_distinct = len(pd.unique(sample))
-    except (TypeError, ValueError):
+        ndv = (
+            pc.count_distinct(sample).as_py()
+            if isinstance(sample, pa.ChunkedArray)
+            else len(pd.unique(sample))
+        )
+    except (TypeError, ValueError, pa.ArrowNotImplementedError):
         return ColumnStats(row_count=n)
-
-    ndv = sample_distinct
-    if approximate:
-        ndv = _distinct_of_sample(sample_distinct, sample_n, n)
+    if len(sample) < n:
+        ndv = _distinct_of_sample(ndv, len(sample), n)
 
     min_val = max_val = None
-    histogram = None
-    if sample.dtype.kind in ("i", "u", "f"):
-        try:
-            # min/max from the sample, not the full column: a full-array scan
-            # is O(n) (~10 ms on 10M rows x2) and dominates planning, while the
-            # range model is already sample-based (the histogram below). Exact
-            # when the column fits in the sample.
-            present = sample[~np.isnan(sample)] if sample.dtype.kind == "f" else sample
-            if len(present):
-                min_val, max_val = float(present.min()), float(present.max())
-        except (ValueError, TypeError):
-            pass
-        # Equi-depth histogram from the finite values. Cheap (quantiles of
-        # ~64k values, ~1 ms); only kept when the column actually has spread.
-        try:
-            clean = sample.astype(np.float64)
-            clean = clean[np.isfinite(clean)]
-            if clean.size >= HIST_BUCKETS and clean.min() < clean.max():
-                histogram = _sorted_quantiles(np.sort(clean), HIST_BUCKETS + 1)
-        except (ValueError, TypeError):
-            histogram = None
-
-    null_count = None
-    if sample.dtype.kind == "f":
-        null_count = int(np.isnan(sample).sum() / sample_n * n)
+    histogram = null_count = None
+    if isinstance(sample, np.ndarray) and sample.dtype.kind in "iuf":
+        # (from the sample: a scan of the column would take longer than to plan)
+        min_val, max_val = float(sample.min()), float(sample.max())
+        null_count = int((1 - len(sample) / size) * n)
+        # Equi-depth histogram of the finite values, if they differ.
+        clean = sample.astype(np.float64)
+        clean = clean[np.isfinite(clean)]
+        if clean.size >= HIST_BUCKETS and clean.min() < clean.max():
+            histogram = _sorted_quantiles(np.sort(clean), HIST_BUCKETS + 1)
 
     return ColumnStats(
         row_count=n,

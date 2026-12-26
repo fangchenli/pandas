@@ -347,7 +347,10 @@ class Optimizer:
             SortLimitToTopK,
         )
         from pandas.lazy.optimize.project_lift import ProjectAboveJoin
-        from pandas.lazy.optimize.semijoin import SemiJoinReduction
+        from pandas.lazy.optimize.semijoin import (
+            SemiJoinReduction,
+            SemiJoinSides,
+        )
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
         from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 
@@ -388,6 +391,7 @@ class Optimizer:
             SemiJoinReduction(),
             # After it: a small table still filters what is grouped (q20)
             *([SemiJoinsLater()] if join_reorder_enabled else []),
+            SemiJoinSides(),
             EagerCountAggregation(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
