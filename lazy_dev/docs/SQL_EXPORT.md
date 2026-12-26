@@ -235,7 +235,8 @@ stand-in for a total, whose expression holds the plan of the total.
 - `pandas/tests/lazy/test_to_query.py`: texts, options, errors.
 - `pandas/tests/lazy/test_to_query_duckdb.py`: random plans, their row order, and
   the queries of the SQL tests written back as SQL, all against DuckDB.
-  `LAZY_SQL_SEEDS=2500` runs more.
+  `LAZY_SQL_SEEDS=2500` runs more. `pandas.lazy.sql` reads each text of a random
+  plan or program too, and has to give the same rows.
 - `test_capture_to_query.py` and `test_capture_to_query_duckdb.py`: the same for
   eager code, with random programs. `CAPTURE_SEEDS=2500` runs more.
 - `lazy_dev/sql_export/`: TPC-H, TPC-DS, ClickBench, and PostgreSQL.

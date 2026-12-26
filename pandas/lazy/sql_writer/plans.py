@@ -55,6 +55,7 @@ from pandas.lazy.sql_writer.block import (
 )
 from pandas.lazy.sql_writer.errors import SQLWriteError
 from pandas.lazy.sql_writer.pieces import (
+    WINDOWS,
     both,
     cast,
     coalesce,
@@ -63,7 +64,6 @@ from pandas.lazy.sql_writer.pieces import (
     count_rows,
     every,
     fields,
-    WINDOWS,
     has_window,
     is_given,
     is_null,
@@ -78,7 +78,6 @@ from pandas.lazy.sql_writer.values import (
     Values,
     without_missing,
 )
-
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
@@ -88,7 +87,6 @@ if TYPE_CHECKING:
     )
 
     from pandas.lazy.ir import IRNode
-
     from pandas.lazy.sql_writer.pieces import Order
     from pandas.lazy.sql_writer.tables import (
         Source,
@@ -247,6 +245,8 @@ class PlanWriter:
     # --- names and CTEs ---
 
     def _name(self, name: str) -> exp.Identifier:
+        if not name:
+            raise SQLWriteError('a column named "", which SQL has no name for')
         plain = re.fullmatch(r"[a-z_][a-z0-9_]*", name)
         quoted = not plain or name.upper() in self.tables.keywords
         return exp.to_identifier(name, quoted=quoted)

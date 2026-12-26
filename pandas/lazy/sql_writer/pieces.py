@@ -51,6 +51,12 @@ def fields(ir: IRNode) -> Iterator[str]:
         yield from fields(child)
 
 
+# str.title() for DuckDB
+TITLE = r"""ARRAY_TO_STRING(LIST_TRANSFORM(
+    REGEXP_EXTRACT_ALL("text", '\p{L}+|\P{L}+'),
+    LAMBDA w : UPPER(w[1]) || LOWER(w[2:])
+), '')"""
+
 # functions of the rows around a row
 OF_THE_ORDER = frozenset(
     {

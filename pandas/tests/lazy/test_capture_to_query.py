@@ -294,6 +294,7 @@ def _pivoted(orders, **options):
             lambda orders: orders.set_index(["id", "city"])["price"].unstack(),
             "may be there twice",
         ),
+        (lambda orders: orders[["price"]].mean().to_frame(""), 'named ""'),
     ],
 )
 def test_tables_that_are_not_written(orders, code, message):
@@ -609,3 +610,17 @@ def test_round_in_a_lazy_query(orders):
     assert "ROUND_EVEN" in text
     with pytest.raises(SQLWriteError, match="round"):
         orders.lazy(col("id").round(-2).alias("x")).to_query(orders=orders)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        lambda orders: orders.assign(x=np.arange(1, 4) / len(orders)),
+        lambda orders: orders.assign(x=len(orders) - np.arange(3)),
+        lambda orders: orders.assign(x=np.arange(1, 4) * orders["price"].sum()),
+    ],
+)
+def test_arrays_beside_totals(orders, code):
+    # (a value for each row, which the text would take for one of all)
+    with pytest.raises(SQLWriteError):
+        to_query(code, orders)

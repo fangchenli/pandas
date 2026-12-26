@@ -17,9 +17,9 @@ from sqlglot import (
 )
 
 from pandas import (
-    Timestamp,
     StringDtype,
     Timedelta,
+    Timestamp,
 )
 from pandas.lazy.ir import (
     Call,
@@ -32,6 +32,7 @@ from pandas.lazy.sql_writer.block import Column
 from pandas.lazy.sql_writer.errors import SQLWriteError
 from pandas.lazy.sql_writer.pieces import (
     OF_THE_ORDER,
+    TITLE,
     both,
     cast,
     coalesce,
@@ -142,12 +143,6 @@ def _as_time(c: Column) -> Column:
     if isinstance(sql, exp.Cast) and sql.to.is_type("DATE"):
         sql = sql.this
     return Column(cast(sql, "TIMESTAMP"), c.missing)
-
-
-_TITLE = r"""ARRAY_TO_STRING(LIST_TRANSFORM(
-    REGEXP_EXTRACT_ALL("text", '\p{L}+|\P{L}+'),
-    LAMBDA w : UPPER(w[1]) || LOWER(w[2:])
-), '')"""
 
 
 def _of_all_scripts(pattern: str) -> str:
@@ -667,7 +662,7 @@ class Values:
         if self.dialect != "duckdb":
             # (INITCAP takes "1a" for one word)
             raise SQLWriteError("str.title() (written for DuckDB only)")
-        out = parse_one(_TITLE, dialect="duckdb")
+        out = parse_one(TITLE, dialect="duckdb")
         return Column(out.transform(lambda e: _put(e, "text", c.sql)), c.missing)
 
     def _part(self, ir: Call) -> Column:

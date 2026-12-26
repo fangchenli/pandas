@@ -149,6 +149,12 @@ def _interval_of(unit: str, args: list[exp.Expr]) -> exp.Interval:
     return exp.Interval(this=args[0], unit=exp.var(unit))
 
 
+class RoundEven(exp.Expression, exp.Func):
+    """``ROUND_EVEN``, which the parser does not know."""
+
+    arg_types = {"this": True, "decimals": False}
+
+
 # Functions the parser does not know, or knows by another name
 _FUNCTIONS: dict[str, Any] = {
     "mean": lambda args: exp.Avg(this=args[0]),
@@ -161,6 +167,9 @@ _FUNCTIONS: dict[str, Any] = {
     "date_part": lambda args: exp.Extract(
         this=exp.var(_name_in(args[0])), expression=args[1]
     ),
+    "round_even": lambda args: RoundEven(
+        this=args[0], decimals=args[1] if len(args) > 1 else None
+    ),
     "prefix": lambda args: exp.StartsWith(this=args[0], expression=args[1]),
     "octet_length": lambda args: exp.ByteLength(this=args[0]),
     "strlen": lambda args: exp.ByteLength(this=args[0]),
@@ -172,6 +181,21 @@ _FUNCTIONS: dict[str, Any] = {
     "to_microseconds": partial(_interval_of, "microsecond"),
     "suffix": lambda args: exp.EndsWith(this=args[0], expression=args[1]),
 }
+
+
+def from_the_end(share: exp.Expr) -> exp.Expr:
+    return exp.Sub(this=exp.Literal.number(1), expression=share)
+
+
+def _quantile_of(node: exp.PercentileCont) -> exp.PercentileCont:
+    """QUANTILE_CONT(x, q ORDER BY x) without its order."""
+    order = node.expression
+    if [sort.this for sort in order.expressions] != [node.this]:
+        raise unsupported(node, "in the order of something else")
+    share = order.this
+    if order.expressions[0].args.get("desc"):
+        share = from_the_end(share)
+    return exp.PercentileCont(this=node.this, expression=share)
 
 
 class Binder:
@@ -228,6 +252,10 @@ class Binder:
                 node = _FUNCTIONS[node.name.lower()](node.expressions)
             except IndexError:
                 raise SQLError(f"too few arguments: {text_of(node)}") from None
+        if isinstance(node, exp.PercentileCont) and isinstance(
+            node.expression, exp.Order
+        ):
+            node = _quantile_of(node)
         if isinstance(node, exp.IgnoreNulls) and isinstance(node.this, exp.AnyValue):
             node = node.this
         parts: dict[str, Any] = {}

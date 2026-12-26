@@ -41,8 +41,10 @@ def test_random_plan(seed):
     y = plan_cases.random_table(rng, 20, "y", storage)
     query = plan_cases.random_plan(r, x, y)
     text = query.to_query(x=x, y=y, not_null=r.choice([None, "data"]))
-    result = plan_cases.rows(run(text, {"x": x, "y": y}))
-    assert sorted(result) == sorted(plan_cases.rows(query.collect())), text
+    result = sorted(plan_cases.rows(run(text, {"x": x, "y": y})))
+    assert result == sorted(plan_cases.rows(query.collect())), text
+    read = sql(text, x=x, y=y)
+    assert result == sorted(plan_cases.rows(read.collect())), text
 
 
 @pytest.mark.parametrize("seed", SEEDS)

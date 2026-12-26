@@ -33,7 +33,8 @@ the compiled parser, about four times as fast.
 - `SELECT` with `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE`, `GROUPING SETS`,
   `ALL`, with `GROUPING()`), `HAVING`, `QUALIFY`, `DISTINCT [ON]`, `ORDER BY`,
   `LIMIT` / `OFFSET`; `WITH [RECURSIVE]`; `VALUES`; `UNION`, `INTERSECT` and `EXCEPT`, with
-  `ALL` and `BY NAME`; the tables `range()` and `generate_series()`.
+  `ALL` and `BY NAME`; the tables `range()` and `generate_series()`, and
+  `SELECT UNNEST(generate_series(a, b, step))`, whose ends can be columns.
 - Inner, left, right, full, cross, semi, anti and natural joins, with `ON`
   conditions that are not only equalities, `USING`, tables after commas, and
   joins in parentheses.
@@ -43,8 +44,10 @@ the compiled parser, about four times as fast.
 - Subqueries as tables, as values, in `IN`, `EXISTS` and `= ANY`, also
   correlated ones. They become joins and group-bys: none runs once per row. A
   value from more than one row is an error when the query runs.
-- Aggregates with `FILTER` and `DISTINCT`, quantiles, `corr`.
-- Window functions: rankings, `lag` / `lead`, `first_value` / `last_value`,
+- Aggregates with `FILTER` and `DISTINCT`, quantiles, `corr`, and `first`, `last`
+  and `any_value` with an `ORDER BY` of their own.
+- Window functions: rankings, `lag` / `lead`, `first_value` / `last_value`
+  (with `IGNORE NULLS` for the nearest value that is there),
   `ntile`, aggregates over a partition (also `DISTINCT` ones), running and moving
   aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 3 MONTH
   PRECEDING`), also ones that look ahead (`FOLLOWING`).
@@ -65,7 +68,7 @@ decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 
 A query with a part that is not supported raises `UnsupportedSQLError`; the
 translation never passes over a part. Not supported today: a full or
-right join after comma tables, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
+right join after comma tables, `UNNEST` of anything but a series, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
 looks ahead, windows by a number of groups, a column of text as `TIMESTAMPTZ`, and columns of lists, structs or maps other than to select them.
 An interval of months that differs by row can only be added to a time, not selected or
 compared.

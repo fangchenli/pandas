@@ -25,6 +25,7 @@ from pandas.lazy.expr import (
     when,
 )
 from pandas.lazy.ir import FieldRef
+from pandas.lazy.sql_frontend.aggregates import share_of
 from pandas.lazy.sql_frontend.binder import parts_of
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
@@ -286,7 +287,7 @@ class Windows:
         special = _SPECIAL.get(type(function))
         if special is not None:
             if node.args.get("spec") is not None and not isinstance(
-                function, (exp.FirstValue, exp.LastValue)
+                function, (exp.FirstValue, exp.LastValue, exp.IgnoreNulls)
             ):
                 raise unsupported(node, "a frame of this function")
             return special(self, node, function)
@@ -352,12 +353,20 @@ class Windows:
 
     def _end(self, node: exp.Window, function: exp.Expr) -> Value:
         """FIRST_VALUE and LAST_VALUE."""
+        skips = isinstance(function, exp.IgnoreNulls)
+        if skips:
+            function = function.this
+            if not isinstance(function, (exp.FirstValue, exp.LastValue)):
+                raise unsupported(node, "IGNORE NULLS of this function")
         only(function, "this")
         value = self.values.column(function.this)
         frame = frame_of(self.values, node)
+        is_first = isinstance(function, exp.FirstValue)
+        if skips and value.missing:
+            return self._end_that_is_there(node, value, frame, is_first)
         number = self._row_number()
         by_row = frame.kind == "rows"
-        if isinstance(function, exp.FirstValue):
+        if is_first:
             if by_row and frame.start == 0:
                 return value
             if frame.start is None and frame.has_current:
@@ -372,6 +381,46 @@ class Windows:
                 return value
             return self._at(value, number == self._last_equal(), *self._orders)
         raise unsupported(node, "this window frame")
+
+    def _end_that_is_there(
+        self, node: exp.Window, value: Val, frame: Frame, is_first: bool
+    ) -> Val:
+        """The first or last value of the frame that is not NULL."""
+        number = self._row_number()
+        if is_first and frame.end is None and frame.start in (0, None):
+            following = self._nearest(value, ahead=True)
+            if frame.start is None:
+                return self._at(following, number == 1)
+            if frame.kind == "rows":
+                return following
+        elif frame.start is None and frame.end in (0, None):
+            last = self._nearest(value, ahead=False)
+            if frame.end is None:
+                last = self._at(last, number == self._size())
+            elif frame.kind != "rows":
+                last = self._at(last, number == self._last_equal(), *self._orders)
+            if not is_first:
+                return last
+            # the first of all, once the frame has reached it
+            first = self._at(self._nearest(value, ahead=True), number == 1)
+            return Val(
+                self.values.only_where(last.expr.is_not_null(), first.expr), True
+            )
+        raise unsupported(node, "IGNORE NULLS with this window frame")
+
+    def _nearest(self, value: Val, ahead: bool) -> Val:
+        """The value of each row or, where that is NULL, of the nearest row before it
+        that has one, or after it (``ahead``)."""
+        name = named(self.values, value, "value")
+        flag = self.names.fresh("present", False)
+        self.values.relation.add(
+            col(name).is_not_null().cast("int64").alias(flag),
+        )
+        so_far = self._over(col(flag).cum_sum(), "so far", False)
+        # a row with a value is in one group with the NULLs after it, or before it
+        group = self.names.fresh("group", False)
+        self.values.relation.add((so_far - col(flag) if ahead else so_far).alias(group))
+        return Val(self._over(col(name).first(), "nearest", True, group), True)
 
     # aggregates
 
@@ -646,9 +695,12 @@ class Windows:
             argument is None or isinstance(argument, exp.Star)
         ):
             argument = exp.Literal.number(1)
-        if type(function) not in _WHOLE:
+        if isinstance(function, exp.PercentileCont):
+            only(function, "this", "expression")
+        elif type(function) not in _WHOLE:
             raise unsupported(function, "as a window function")
-        only(function, "this", "big_int")
+        else:
+            only(function, "this", "big_int")
         distinct = isinstance(argument, exp.Distinct)
         if distinct:
             if len(argument.expressions) != 1 or argument.args.get("on") is not None:
@@ -680,6 +732,10 @@ class Windows:
         return replace(value, expr=col(named(values, value, "value")))
 
     def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Val:
+        if isinstance(function, exp.PercentileCont):
+            share = share_of(self.values, function.expression)
+            result = self._over(value.expr.quantile(share), "window", value.missing)
+            return Val(result, value.missing)
         make = _WHOLE[type(function)]
         spread = isinstance(function, _SPREADS)
         result = self._over(make(value.expr), "window", value.missing or spread)
@@ -820,4 +876,5 @@ _SPECIAL: dict[type[exp.Expr], Callable[..., Value]] = {
     exp.Lead: Windows._neighbour,
     exp.FirstValue: Windows._end,
     exp.LastValue: Windows._end,
+    exp.IgnoreNulls: Windows._end,
 }

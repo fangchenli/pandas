@@ -60,6 +60,10 @@ from pandas.lazy.sql_frontend.rollup import (
     Partials,
     merged,
 )
+from pandas.lazy.sql_frontend.series import (
+    add_series,
+    series_in,
+)
 from pandas.lazy.sql_frontend.sources import (
     Sources,
     factored,
@@ -707,10 +711,18 @@ class SelectBuilder:
             self._filter(values, self.qualify)
         elif self.qualify:
             raise SQLError("QUALIFY needs a window function")
+        series = [found for part in self._parts for found in series_in(part)]
+        if series:
+            if len(set(series)) > 1 or self.distinct:
+                raise UnsupportedSQLError("several series, or DISTINCT rows of one")
+            add_series(values, series[0])
         always = (
-            self.is_plain_aggregate and self.is_grouped and self.limit.count is None
+            self.is_plain_aggregate
+            and self.is_grouped
+            and self.limit.count is None
+            and not series
         )
-        one_row = (
+        one_row = not series and (
             (self.is_grouped and self.sets is None)
             or self.limit.count == 1
             or self.node.args.get("from_") is None

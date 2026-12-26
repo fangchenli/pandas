@@ -12,6 +12,7 @@ import pytest
 import pandas as pd
 from pandas.lazy import SQLWriteError
 from pandas.lazy.capture import to_query
+from pandas.tests.lazy import sql_cases
 from pandas.tests.lazy.plan_cases import rows
 
 pa = pytest.importorskip("pyarrow")
@@ -488,3 +489,11 @@ def test_random_code(seed, ordered):
     if not ordered:
         got, expected = sorted(got), sorted(expected)
     assert got == expected, text
+    tables = {"df": df, "other": other}
+    known, read = (
+        function(text, tables)
+        for function in (sql_cases.duckdb_rows, sql_cases.lazy_rows)
+    )
+    if not ordered:
+        known, read = map(sql_cases.in_any_order, (known, read))
+    assert read == known, text

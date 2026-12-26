@@ -16,8 +16,14 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
-from pandas.lazy.ir import FieldRef
-from pandas.lazy.sql_frontend.binder import parts_of
+from pandas.lazy.ir import (
+    Alias,
+    FieldRef,
+)
+from pandas.lazy.sql_frontend.binder import (
+    from_the_end,
+    parts_of,
+)
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
     UnsupportedSQLError,
@@ -65,7 +71,6 @@ _SIMPLE: dict[type[exp.Expr], tuple[str, tuple[str, ...] | None, Any]] = {
     exp.Variance: ("var", _NUMBERS, Expr.var),
     exp.StddevPop: ("std0", _NUMBERS, lambda x: x.std(ddof=0)),
     exp.VariancePop: ("var0", _NUMBERS, lambda x: x.var(ddof=0)),
-    exp.AnyValue: ("first", None, Expr.first),
     exp.LogicalOr: ("any", ("bool",), Expr.any),
     exp.LogicalAnd: ("all", ("bool",), Expr.all),
 }
@@ -130,10 +135,17 @@ class Aggregation:
         self.counts: set[str] = set()
         self._inputs: dict[Any, tuple[str, bool]] = {}
         self._computed: list[Expr] = []
-        # columns with each value once in a group, and the column that has them all
+        # columns with some values only, such as each once in a group, and the column
+        # that has them all
         self._once: dict[str, tuple[str, Expr]] = {}
+        self._distinct: dict[str, str] = {}
         self._leaves: dict[tuple[str, str], tuple[str, Expr]] = {}
         self._results: list[tuple[str, Expr]] = []
+        # the orders that first and last rows are asked in, and the columns to sort by.
+        # The rows are grouped in the first one, or in their own without any
+        self._sorts: dict[exp.Order, tuple[list[str], list[bool]]] = {}
+        # those of ``_once`` that go by the other orders
+        self._by_order: dict[str, exp.Order] = {}
 
     def add(self, node: exp.Expr) -> None:
         if node in self.known:
@@ -144,10 +156,13 @@ class Aggregation:
         if is_count:
             self.counts.add(name)
         is_date, held = False, None
-        if type(node) in (exp.Min, exp.Max, exp.AnyValue):
-            argument = node.this
+        function = node.this if isinstance(node, exp.Filter) else node
+        if type(function) in (exp.Min, exp.Max, exp.AnyValue, exp.First, exp.Last):
+            argument = function.this
             if isinstance(argument, exp.Distinct):
                 argument = argument.expressions[0]
+            if isinstance(argument, exp.Order):
+                argument = argument.this
             value = self.values.value(argument)
             is_date, held = value.is_date, self.values.kind(value)
         if is_date:
@@ -160,10 +175,11 @@ class Aggregation:
         frame = self.values.relation.frame
         if self._computed:
             frame = frame.with_columns(*self._computed)
-        if self._once:
-            frame = frame.with_columns(
-                *(expr.alias(name) for name, (_, expr) in self._once.items())
-            )
+        for order, (names, descending) in reversed(self._sorts.items()):
+            if names:
+                frame = frame.sort(*names, descending=descending)
+            frame = self._with_once(frame, order)
+        frame = self._with_once(frame, None)
         if not self._leaves and keys:
             return frame.select(*keys).distinct()
         if not self._leaves:
@@ -175,6 +191,17 @@ class Aggregation:
         leaves = [expr.alias(name) for name, expr in self._leaves.values()]
         frame = frame.group_by(*keys).agg(*leaves) if keys else frame.agg(*leaves)
         return frame.select(*keys, *(expr.alias(name) for name, expr in self._results))
+
+    def _with_once(
+        self, frame: LazyDataFrame, order: exp.Order | None
+    ) -> LazyDataFrame:
+        """The columns of ``_once`` that go by ``order``."""
+        exprs = [
+            expr.alias(name)
+            for name, (_, expr) in self._once.items()
+            if self._by_order.get(name) == order
+        ]
+        return frame.with_columns(*exprs) if exprs else frame
 
     # the parts of an aggregate
 
@@ -217,9 +244,8 @@ class Aggregation:
 
     def _values_once(self, column: str) -> str:
         """A column with each value of ``column`` once in a group, for DISTINCT."""
-        for name, (known, _) in self._once.items():
-            if known == column:
-                return name
+        if column in self._distinct:
+            return self._distinct[column]
         x = col(column)
         dtype = self._dtype(column)
         if dtype.na_semantics == "nan" and dtype.numpy_dtype is not None:
@@ -229,6 +255,7 @@ class Aggregation:
         first = col(column).row_number().over([*self.keys, column]) == 1
         name = self.names.fresh("once", True)
         self._once[name] = column, when(first).then(x).otherwise(None)
+        self._distinct[column] = name
         return name
 
     def _leaf(self, function: str, column: str, make: Callable[[Expr], Expr]) -> Expr:
@@ -306,6 +333,8 @@ class Aggregation:
         if isinstance(node, (exp.PercentileCont, exp.PercentileDisc)):
             only(node, "this", "expression")
             return self._quantile(node, node.this, node.expression, where)
+        if isinstance(node, (exp.First, exp.Last, exp.AnyValue)):
+            return self._end(node, where)
         if type(node) not in _SIMPLE:
             raise unsupported(node)
         only(node, "this")
@@ -319,6 +348,87 @@ class Aggregation:
             return result, missing or not self.grouped or name in ("std", "var"), False
         return self._guarded(result, column, missing, kind, name)
 
+    def _end(
+        self, node: exp.First | exp.Last | exp.AnyValue, where: exp.Expr | None
+    ) -> tuple[Expr, bool, bool]:
+        """``FIRST(x ORDER BY y)``, ``LAST`` and ``ANY_VALUE``, the first that is not
+        NULL."""
+        only(node, "this")
+        argument, order = node.this, None
+        if isinstance(argument, exp.Order):
+            order = exp.Order(expressions=argument.expressions)
+            argument = argument.this
+            self._sort(order)
+        name = "last" if isinstance(node, exp.Last) else "first"
+        column, missing = self._argument(argument, where, "first")
+        kind = self._kind(column, node, None)
+        skips_nulls = (
+            not missing
+            or isinstance(node, exp.AnyValue)
+            or where == exp.Not(this=exp.Is(this=argument, expression=exp.Null()))
+        )
+        if not skips_nulls or (order is not None and order != next(iter(self._sorts))):
+            column = self._in_row(name, column, where, order, skips_nulls and missing)
+            missing = True
+        make = Expr.last if name == "last" else Expr.first
+        return self._guarded(
+            self._leaf(name, column, make), column, missing, kind, name
+        )
+
+    def _sort(self, order: exp.Order) -> None:
+        from pandas.lazy.sql_frontend.windows import (
+            add_sort_keys,
+            sort_key,
+        )
+
+        if order not in self._sorts:
+            keys = [sort_key(node) for node in order.expressions]
+            by = [
+                (self.values.value(k.node), k.descending, k.nulls_first) for k in keys
+            ]
+            self._sorts[order] = add_sort_keys(self.values, by)
+
+    def _expr_of(self, column: str) -> Expr:
+        """What ``column`` is made of, for another column made in the same step."""
+        for expr in self._computed:
+            ir = expr._ir
+            if isinstance(ir, Alias) and ir.name == column:
+                return Expr(ir.arg)
+        return col(column)
+
+    def _in_row(
+        self,
+        end: str,
+        column: str,
+        where: exp.Expr | None,
+        order: exp.Order | None,
+        skips_nulls: bool,
+    ) -> str:
+        """A column with the value of the first or last row of each group, and
+        nothing in the others."""
+        flag = self.names.fresh("row", False)
+        chosen: Expr | None = None
+        if skips_nulls:
+            chosen = self._expr_of(column).is_not_null()
+        elif where is not None:
+            chosen = self.values.definite(where)
+        by: list[str | Expr] = [*self.keys]
+        if chosen is None:
+            self._computed.append(lit(1).alias(flag))
+        else:
+            self._computed.append(chosen.cast("int64").alias(flag))
+            by.append(flag)
+        place = col(flag).row_number().over(by or None)
+        last = col(flag).count().over(by or None)
+        wanted = place == (lit(1) if end == "first" else last)
+        if chosen is not None:
+            wanted = (col(flag) == 1) & wanted
+        name = self.names.fresh("once", True)
+        self._once[name] = column, when(wanted).then(col(column)).otherwise(None)
+        if order is not None:
+            self._by_order[name] = order
+        return name
+
     def _guarded(
         self, result: Expr, column: str, missing: bool, kind: str, name: str
     ) -> tuple[Expr, bool, bool]:
@@ -326,7 +436,7 @@ class Aggregation:
         if self.grouped and not missing:
             return result, False, False
         holds_missing = kind in ("float", "text", "time", "date", "object", "other")
-        if name in ("min", "max", "first") and holds_missing:
+        if name in ("min", "max", "first", "last") and holds_missing:
             return result, True, False
         values = self._leaf("count", column, Expr.count)
         if kind in ("int", "bool"):
@@ -387,7 +497,7 @@ class Aggregation:
         ordered = order.expressions[0]
         q = function.this
         if ordered.args.get("desc"):
-            q = exp.Sub(this=exp.Literal.number(1), expression=q)
+            q = from_the_end(q)
         return self._quantile(function, ordered.this, q, where)
 
     def _quantile(
@@ -397,17 +507,22 @@ class Aggregation:
         q: exp.Expr,
         where: exp.Expr | None,
     ) -> tuple[Expr, bool, bool]:
-        from decimal import Decimal
-
         if isinstance(node, exp.PercentileDisc):
             raise unsupported(node)
-        share = float(
-            self.values.constant(q, "the share of a quantile", (int, float, Decimal))
-        )
+        share = share_of(self.values, q)
         column, missing = self._input(argument, where)
-        self._kind(column, node, _NUMBERS)
+        self._kind(column, node, (*_NUMBERS, "time"))
         leaf = self._leaf(f"quantile {share}", column, lambda x: x.quantile(share))
         return leaf, missing or not self.grouped, False
+
+
+def share_of(values: Values, node: exp.Expr) -> float:
+    """The share of a quantile, such as 0.5."""
+    from decimal import Decimal
+
+    return float(
+        values.constant(node, "the share of a quantile", (int, float, Decimal))
+    )
 
 
 def _and(node: exp.Expr, where: exp.Expr | None) -> exp.Expr:

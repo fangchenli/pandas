@@ -65,17 +65,10 @@ if TYPE_CHECKING:
     RunQuery = Callable[[Statement, exp.Expr, Mapping[str, Output]], Output]
 
 
-@dataclass
-class Recursion:
-    """What gives the rows of a recursive query."""
+class RowsWhenRun:
+    """Rows that are computed when they are read, once in each run of a plan."""
 
     name: str
-    first: LazyDataFrame
-    # reads the rows of ``last``, those that the step before added
-    step: LazyDataFrame
-    last: DataFrameSource
-    # UNION: only rows that are not there yet count
-    distinct: bool
     _rows: DataFrame | None = None
 
     def rows(self) -> DataFrame:
@@ -91,16 +84,32 @@ class Recursion:
         self._rows = None
 
     def _run(self) -> DataFrame:
+        raise NotImplementedError
+
+
+@dataclass
+class Recursion(RowsWhenRun):
+    """What gives the rows of a recursive query."""
+
+    name: str
+    first: LazyDataFrame
+    # reads the rows of ``last``, those that the step before added
+    step: LazyDataFrame
+    last: DataFrameSource
+    # UNION: only rows that are not there yet count
+    distinct: bool
+
+    def _run(self) -> DataFrame:
         empty = self.last.df
         try:
-            new = _collected(self.first)
+            new = collected(self.first)
             if self.distinct:
                 new = new.drop_duplicates(ignore_index=True)
             parts = [new]
             while len(new):
                 self.last.df = new
                 self.last._stats_cache.clear()
-                new = _collected(self.step)
+                new = collected(self.step)
                 if self.distinct and len(new):
                     if len(parts) > 1:
                         parts = [concat(parts, ignore_index=True)]
@@ -115,18 +124,19 @@ class Recursion:
         return concat(parts, ignore_index=True)
 
 
-def _collected(frame: LazyDataFrame) -> DataFrame:
+def collected(frame: LazyDataFrame) -> DataFrame:
     # (a plan of its own each time: an optimized one holds for the rows it read)
     rows = LazyDataFrame(frame._plan, frame.schema).collect()
     assert isinstance(rows, DataFrame)
     return rows
 
 
-class RecursiveSource(DataFrameSource):
-    """The rows of a recursive query, computed when a plan that reads them runs."""
+class SourceWhenRun(DataFrameSource):
+    """Rows that are computed when a plan that reads them runs, such as those of a
+    recursive query."""
 
-    def __init__(self, recursion: Recursion, schema: Schema) -> None:
-        self.recursion = recursion
+    def __init__(self, computed: RowsWhenRun, schema: Schema) -> None:
+        self.computed = computed
         # (named, so that no pass looks at the rows for them)
         self.columns = tuple(schema.names)
         self._cached_schema = None
@@ -136,17 +146,17 @@ class RecursiveSource(DataFrameSource):
 
     @property
     def df(self) -> DataFrame:  # type: ignore[override]
-        return self.recursion.rows()
+        return self.computed.rows()
 
     def frame(self) -> DataFrame:
         rows = super().frame()
         # (the first rows of a table are read without an optimization before)
-        self.recursion.forget()
+        self.computed.forget()
         return rows
 
     def refresh_schema_cache(self, seen: dict[int, bool] | None = None) -> bool:
         # before each optimization: the tables it reads may have changed since
-        self.recursion.forget()
+        self.computed.forget()
         self._stats_cache.clear()
         return False
 
@@ -154,14 +164,14 @@ class RecursiveSource(DataFrameSource):
         self.refresh_schema_cache()
 
     def _estimate_row_count_impl(self) -> int | None:
-        return len(self.df) if self.recursion.has_run else None
+        return len(self.df) if self.computed.has_run else None
 
     def column_statistics(self, name: str) -> ColumnStats | None:
-        return super().column_statistics(name) if self.recursion.has_run else None
+        return super().column_statistics(name) if self.computed.has_run else None
 
     def __repr__(self) -> str:
         columns = list(self.columns or ())
-        return f"RecursiveSource({self.recursion.name!r}, columns={columns})"
+        return f"SourceWhenRun({self.computed.name!r}, columns={columns})"
 
 
 @dataclass
@@ -231,7 +241,7 @@ def recursive_query(
         last,
         bool(query.args.get("distinct")),
     )
-    source = RecursiveSource(recursion, last.resolve_schema())
+    source = SourceWhenRun(recursion, last.resolve_schema())
     return Output(LazyDataFrame(source, source.resolve_schema()), own)
 
 

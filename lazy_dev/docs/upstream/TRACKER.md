@@ -40,6 +40,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 | P22 | pandas: `diff` of unsigned and very large integers wraps; still so on `main` | pandas #68100 (closed), a pull request that was not merged |
 | P28 | pandas: `%` of Arrow numbers | pandas #72998 (open) |
 | P36 | pandas: `str.split(...).str.get` (the open issue is about Arrow text raising; ours is the object type) | pandas #61431 (open) |
+| P49 | pandas: `merge` and `merge_asof` by text without rows | pandas #72160 (open) |
 | P47 | pandas: outer merge on categoricals raises `AssertionError` | pandas #72013 (open) |
 
 ## Found, not reported by anyone

@@ -778,6 +778,78 @@ QUERIES = [
     "select -7 // 2, -7 % 2, 7 % -2, 7.5 % 2",
     "select (170141183460469231731687303715884105727 % 1000)::int",
     "select i, i % 2 as i from t order by i, 1",
+    # functions that to_query writes
+    "select round_even(f, 0), round_even(f * 0.25, 1), round_even(2.5, 0) from t",
+    "select trim(s, 'ac'), ltrim(s, 'aA'), rtrim(s, 'cd%') from t",
+    "select trim(s, ''), ltrim(s, ']^-a'), trim('xxaxx', 'x') from t",
+    "select regexp_extract(s, '([a-z])(_?)', 2), regexp_extract(s, 'z') from t",
+    "select epoch(d - timestamp '2020-01-01'), epoch(interval 90 minute) from t",
+    "select extract(year from d) || 'Q' || extract(quarter from d) from t",
+    "select time_bucket(interval 7 day, d) from t",
+    (
+        "select time_bucket(interval 36 hour, d, timestamp '2021-01-01 01:00'), "
+        "time_bucket(interval 250 millisecond, d) from t"
+    ),
+    "select ln(w), log(w), log2(w), log(10, w), ln(5), log(100.0) from u",
+    "select substring(s, strpos(s, 'b') + 1), substring(s, strpos(s, 'bc') + 2) from t",
+    (
+        "select array_to_string(list_transform(regexp_extract_all(s, "
+        "'\\p{L}+|\\P{L}+'), lambda w : upper(w[1]) || lower(w[2:])), '') from t"
+    ),
+    # the first and last rows, and quantiles, in an order
+    "select b, first(f order by i), last(f order by i) from t group by b",
+    "select first(s order by i desc), last(s order by i desc) from t",
+    "select b, any_value(f order by i desc), any_value(s order by i) from t group by b",
+    (
+        "select b, first(f order by i) filter (where f is not null), "
+        "last(s order by f nulls first, i) filter (where s is not null), "
+        "first(d order by i) filter (where i > 1), sum(i) from t group by b"
+    ),
+    (
+        "select b, first(s order by i) filter (where s is not null), "
+        "first(f * 2 order by i desc) filter (where f * 2 is not null), "
+        "last(s || 'x' order by n) filter (where s || 'x' is not null) "
+        "from t group by b"
+    ),
+    "select b, first(cast(d as date) order by i) from t group by b",
+    (
+        "select b, quantile_cont(f, 0.3 order by f), "
+        "quantile_cont(i, 0.3 order by i desc) from t group by b"
+    ),
+    (
+        "select quantile_cont(f + (select min(y) from u), 0.5 "
+        "order by f + (select min(y) from u)) from t"
+    ),
+    "select b, quantile_cont(d, 0.5 order by d), count(*) from t group by b",
+    (
+        "select i, quantile_cont(f, 0.3 order by f) over (partition by b), "
+        "quantile_cont(i, 0.75) over () from t"
+    ),
+    # the nearest value that is not missing
+    "select i, last_value(f ignore nulls) over (order by i) from t",
+    (
+        "select i, last_value(s ignore nulls) over (order by i rows between "
+        "unbounded preceding and current row), first_value(f ignore nulls) over "
+        "(order by i rows between current row and unbounded following) from t"
+    ),
+    (
+        "select i, first_value(f ignore nulls) over (partition by b order by i), "
+        "last_value(d ignore nulls) over (partition by b order by i rows between "
+        "unbounded preceding and unbounded following) from t"
+    ),
+    # a row for each value of a series
+    "select i, unnest(generate_series(i, 5)) x from t",
+    "select s, unnest(range(w, w + 30, 10)) + 1 x from u",
+    "select unnest(generate_series(3, i, -2)) x, i from t",
+    (
+        "select i, unnest(generate_series(cast('2021-01-15' as timestamp), d, "
+        "interval 1 month)) x from t"
+    ),
+    (
+        "select x, count(*) from (select unnest(generate_series(k, 4)) x from t) "
+        "group by x order by x"
+    ),
+    "select min(i) m, unnest(generate_series(min(i), max(i), 4)) x from t",
 ]
 
 

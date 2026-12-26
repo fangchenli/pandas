@@ -96,11 +96,17 @@ def _with_plain_text_keys(frame: DataFrame, keys: tuple[str, ...]) -> DataFrame:
     ``merge_asof`` takes for two types, and it fails on a column without chunks."""
     import pyarrow as pa
 
-    from pandas import ArrowDtype
+    from pandas import (
+        ArrowDtype,
+        StringDtype,
+        array,
+    )
 
     new = {}
     for name in keys:
         dtype = frame[name].dtype
+        if isinstance(dtype, StringDtype) and frame.empty:
+            new[name] = array([], dtype=dtype)
         if not isinstance(dtype, ArrowDtype):
             continue
         values = frame[name].array.__arrow_array__()

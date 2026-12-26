@@ -21,7 +21,6 @@ from typing import (
 import numpy as np
 
 from pandas import Timedelta
-
 from pandas.lazy.capture import kinds
 from pandas.lazy.expr import (
     Expr,
@@ -83,7 +82,7 @@ class Unknown:
         elif np.ndim(other) == 0:  # type: ignore[arg-type]
             right = lit(other)
         else:
-            return NotImplemented
+            _refuse("arithmetic with an array")
         expr = op(right, self.expr) if swapped else op(self.expr, right)
         return Unknown(expr._ir, _dtype_of(expr))
 

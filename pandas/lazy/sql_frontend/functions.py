@@ -16,7 +16,10 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-from sqlglot import exp
+from sqlglot import (
+    exp,
+    parse_one,
+)
 
 from pandas import (
     Timedelta,
@@ -27,6 +30,7 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
+from pandas.lazy.sql_frontend.binder import RoundEven
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
     UnsupportedSQLError,
@@ -41,6 +45,7 @@ from pandas.lazy.sql_frontend.intervals import (
 from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
+    Span,
     Truth,
     Val,
     any_missing,
@@ -118,7 +123,11 @@ def as_text(values: Values, value: Value) -> Value:
         written = written.str.replace(r"\.0+$", "", regex=True)
         written = written.str.replace(r"(\.\d*[1-9])0+$", r"\1", regex=True)
         return Val(written, value.may_miss)
-    return Val(value.expr.cast("str"), value.may_miss)
+    x = value.expr
+    if kind == "int" and value.missing:
+        # (NumPy columns hold them as floats, which would be written "1.0")
+        x = x.cast("Int64")
+    return Val(x.cast("str"), value.may_miss)
 
 
 def _offset_of(time: Timestamp) -> str:
@@ -193,6 +202,9 @@ def _sliced(
 
 def _substring(values: Values, node: exp.Substring) -> Value:
     only(node, "this", "start", "length")
+    after = _after_text(values, node)
+    if after is not None:
+        return after
     start = values.constant(node.args.get("start"), "the start of a substring", int)
     length = node.args.get("length")
     count = None
@@ -209,6 +221,54 @@ def _substring(values: Values, node: exp.Substring) -> Value:
     return _sliced(values, node.this, max(start - 1, 0), stop)
 
 
+def _after_text(values: Values, node: exp.Substring) -> Value | None:
+    """SUBSTRING(x, STRPOS(x, 'by') + 2): what comes after the first ``by``. A text
+    without one starts at 2."""
+    start = node.args.get("start")
+    if (
+        not isinstance(start, exp.Add)
+        or not isinstance(start.this, exp.StrPosition)
+        or start.this.this != node.this
+        or node.args.get("length") is not None
+    ):
+        return None
+    only(start.this, "this", "substr")
+    by = values.constant(start.this.args["substr"], "the text of STRPOS", str)
+    count = values.constant(start.expression, "the start of a substring", int)
+    if not by or count != len(by):
+        return None
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(value.value[max(value.value.find(by), 0) + count - 1 :])
+    x = value.expr
+    after = x.str.replace(rf"(?s)\A.*?{re.escape(by)}", "", regex=True)
+    if count > 1:
+        found = x.str.contains(by, regex=False)
+        after = when(found).then(after).otherwise(x.str.slice(count - 1, None))
+    return Val(after, value.may_miss)
+
+
+def _array_to_string(values: Values, node: exp.ArrayToString) -> Value:
+    """Arrays are read in one text only: what ``to_query`` writes for
+    ``str.title``."""
+    inside = node.find(exp.RegexpExtractAll)
+    if inside is None or node != _title_of(inside.this):
+        raise unsupported(node)
+    title = _on_text(lambda x: x.str.title(), str.title)
+    return title(values, exp.Upper(this=inside.this))
+
+
+def _title_of(x: exp.Expr) -> exp.Expr:
+    from pandas.lazy.sql_writer.pieces import TITLE
+
+    title = parse_one(TITLE, dialect="duckdb")
+    return title.transform(
+        lambda e: x.copy() if isinstance(e, exp.Column) and e.name == "text" else e
+    )
+
+
 def _left(values: Values, node: exp.Left) -> Value:
     count = values.constant(node.expression, "the length of LEFT", int)
     return _sliced(values, node.this, 0, count)
@@ -222,20 +282,35 @@ def _right(values: Values, node: exp.Right) -> Value:
 
 
 def _trim(values: Values, node: exp.Trim) -> Value:
-    only(node, "this", "position")
+    """TRIM, LTRIM and RTRIM, of spaces or of the characters given."""
+    only(node, "this", "position", "expression")
     side = str(node.args.get("position") or "BOTH").upper()
     value = _text_arg(values, node.this)
+    given = " "
+    if node.expression is not None:
+        given = values.constant(node.expression, "the characters to TRIM", str)
     if value == NULL:
         return NULL
-    # SQL trims spaces, not all white space
     if isinstance(value, Const):
         name = {"BOTH": "strip", "LEADING": "lstrip", "TRAILING": "rstrip"}[side]
-        return Const(getattr(value.value, name)(" "))
+        return Const(getattr(value.value, name)(given)) if given else value
+    if not given:
+        return value
     end = values.end_of_text(value.expr)
-    pattern = {"BOTH": rf"\A +| +{end}", "LEADING": r"\A +", "TRAILING": f" +{end}"}[
-        side
-    ]
+    some = "[" + "".join(map(_in_brackets, dict.fromkeys(given))) + "]+"
+    pattern = {
+        "BOTH": rf"\A{some}|{some}{end}",
+        "LEADING": rf"\A{some}",
+        "TRAILING": f"{some}{end}",
+    }[side]
     return Val(value.expr.str.replace(pattern, "", regex=True), value.may_miss)
+
+
+def _in_brackets(character: str) -> str:
+    """A character in the brackets of a regular expression, for RE2 and Python."""
+    if character.isascii() and not character.isalnum():
+        return f"\\x{ord(character):02x}"
+    return character
 
 
 def _replace(values: Values, node: exp.Replace) -> Value:
@@ -250,6 +325,45 @@ def _replace(values: Values, node: exp.Replace) -> Value:
     if isinstance(value, Const):
         return Const(value.value.replace(old, new))
     return Val(value.expr.str.replace(old, new, regex=False), value.may_miss)
+
+
+def _regexp_extract(values: Values, node: exp.RegexpExtract) -> Value:
+    """The part of a text that the first match of a pattern has in one of its groups
+    (0: all of it), and "" without a match."""
+    only(node, "this", "expression", "group", "null_if_pos_overflow")
+    if not node.args.get("null_if_pos_overflow"):
+        raise unsupported(node, "in this dialect")
+    pattern = values.constant(node.expression, "a regular expression", str)
+    group = 0
+    if node.args.get("group") is not None:
+        group = values.constant(node.args["group"], "the number of a group", int)
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    try:
+        # (Python has no classes of Unicode, such as those that to_query writes)
+        known = re.compile(re.sub(r"\\[pP](\{\w+\}|\w)", "a", pattern))
+    except re.error as err:
+        raise unsupported(node, f"the regular expression ({err})") from None
+    if not 0 <= group <= known.groups:
+        raise SQLError(f"{text_of(node)}: there is no group {group}")
+    if isinstance(value, Const):
+        found = re.search(pattern, value.value)
+        return Const((found[group] or "") if found else "")
+    # all of the text becomes the group: the fewest characters before a match
+    # that there can be, and the rest behind it
+    inside = f"(?:{pattern})" if group else f"({pattern})"
+    end = values.end_of_text(value.expr)
+    whole = rf"\A(?s:.*?){inside}(?s:.*){end}"
+    x = value.expr
+    matches = x.str.contains(pattern, regex=True)
+    if value.missing:
+        matches = matches.fill_null(False)
+    part = x.str.replace(whole, rf"\{group or 1}", regex=True)
+    result = when(matches).then(part).otherwise(lit(""))
+    if value.missing:
+        result = when(x.is_not_null()).then(result).otherwise(None)
+    return Val(result, value.may_miss)
 
 
 def _regexp_replace(values: Values, node: exp.RegexpReplace) -> Value:
@@ -532,6 +646,19 @@ def _round(values: Values, node: exp.Round) -> Value:
     return rounded(values, _number_arg(values, node.this), digits)
 
 
+def _round_even(values: Values, node: RoundEven) -> Value:
+    """To the nearest number, a half to the even one, as Python and NumPy do."""
+    digits = 0
+    if node.args.get("decimals") is not None:
+        digits = values.constant(node.args["decimals"], "the digits of ROUND", int)
+    value = _number_arg(values, node.this)
+    if isinstance(value, Const):
+        return value if value.value is None else Const(round(value.value, digits))
+    if values.kind(value) == "int" and digits >= 0:
+        return value
+    return Val(value.expr.round(digits), value.may_miss)
+
+
 def rounded(values: Values, value: Value, digits: int) -> Value:
     """To ``digits`` decimals, a half away from zero."""
     if isinstance(value, Const):
@@ -582,6 +709,39 @@ def _sqrt(values: Values, node: exp.Sqrt) -> Value:
             raise SQLError(f"the square root of {value.value}")
         return Const(math.sqrt(value.value))
     return Val(values.as_float(value).expr ** 0.5, True)
+
+
+_LOGARITHMS = {None: Expr.log, 2: Expr.log2, 10: Expr.log10}
+
+
+def _ln(values: Values, node: exp.Ln) -> Value:
+    only(node, "this")
+    return _logarithm(values, node.this, None)
+
+
+def _log(values: Values, node: exp.Log) -> Value:
+    """LOG(x), to the base 10, and LOG(base, x)."""
+    only(node, "this", "expression")
+    if node.expression is None:
+        return _logarithm(values, node.this, 10)
+    base = values.constant(node.this, "the base of a logarithm", int)
+    if base not in _LOGARITHMS:
+        raise unsupported(node, "this base")
+    return _logarithm(values, node.expression, base)
+
+
+def _logarithm(values: Values, node: exp.Expr, base: int | None) -> Value:
+    """NULL for numbers that have none, of which databases raise an error."""
+    value = _number_arg(values, node)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        number = float(value.value)
+        if number <= 0:
+            raise SQLError(f"the logarithm of {value.value}")
+        return Const({None: math.log, 2: math.log2, 10: math.log10}[base](number))
+    x = values.as_float(value).expr
+    return Val(_LOGARITHMS[base](values.only_where(x > 0, x)), True)
 
 
 def _power(values: Values, node: exp.Pow) -> Value:
@@ -898,17 +1058,60 @@ def _strftime(values: Values, node: exp.TimeToStr) -> Value:
 
 
 def _epoch(values: Values, node: exp.TimeToUnix) -> Value:
-    """Seconds since 1970."""
+    """Seconds since 1970, or those of an interval."""
     only(node, "this")
+    second = Timedelta(seconds=1)
+    given = values.value(node.this)
+    if values.kind(given) == "duration":
+        if isinstance(given, Span) or (
+            isinstance(given, Const)
+            and isinstance(given.value, Interval)
+            and given.value.months
+        ):
+            raise unsupported(node, "of an interval of months")
+        if isinstance(given, Val):
+            return Val(given.expr / second, given.may_miss)
+        length = given.value
+        return Const((length.rest if isinstance(length, Interval) else length) / second)
     value = _moment_arg(values, node.this)
     if value == NULL:
         return NULL
     if zone_of(values, value) is not None:
         value = in_utc(values, value)
-    second = Timedelta(seconds=1)
     if isinstance(value, Const):
         return Const((value.value - Timestamp(0)) / second)
     return Val((values.moment(value) - Timestamp(0)) / second, value.may_miss)
+
+
+# where TIME_BUCKET starts to count: a Monday
+_FIRST_BUCKET = Timestamp("2000-01-03")
+
+
+def _time_bucket(values: Values, node: exp.DateBin) -> Value:
+    """TIME_BUCKET(width, time, origin): when the bucket of a time starts."""
+    only(node, "this", "expression", "unit")
+    width = values.constant(node.this, "the width of the buckets", Interval)
+    if width.months or width.rest <= Timedelta(0):
+        raise unsupported(node, "buckets of months")
+    value = _moment_arg(values, node.expression)
+    if zone_of(values, value) is not None:
+        raise unsupported(node, "a time with a zone")
+    origin = _FIRST_BUCKET
+    if node.args.get("unit") is not None:
+        origin = values.constant(node.args["unit"], "the origin", Timestamp)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(origin + (value.value - origin) // width.rest * width.rest)
+    # (dt.floor counts from 1970)
+    ahead = (origin - Timestamp(0)) % width.rest
+    second = Timedelta(seconds=1)
+    step = f"{width.rest // Timedelta(microseconds=1)}us"
+    if width.rest % second == Timedelta(0):
+        # (Arrow takes no large numbers here)
+        step = f"{width.rest // second}s"
+    floor = (values.moment(value) - ahead).dt.floor(step) + ahead
+    return Val(floor, value.may_miss)
 
 
 def _today(values: Values, node: exp.Expr) -> Value:
@@ -1139,6 +1342,8 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.TimestampAdd: _date_add,
     exp.TimestampSub: _date_add,
     exp.ToDays: _to_days,
+    exp.ArrayToString: _array_to_string,
+    exp.DateBin: _time_bucket,
     exp.DateDiff: _date_diff,
     exp.TimestampDiff: _date_diff,
     exp.DateTrunc: _truncate,
@@ -1151,16 +1356,20 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Least: _greatest,
     exp.Left: _left,
     exp.Length: _length,
+    exp.Ln: _ln,
+    exp.Log: _log,
     exp.Lower: _on_text(lambda x: x.str.lower(), str.lower),
     exp.Nullif: _nullif,
     exp.Pad: _pad,
     exp.Pow: _power,
+    exp.RegexpExtract: _regexp_extract,
     exp.RegexpReplace: _regexp_replace,
     exp.Repeat: _repeat,
     exp.Replace: _replace,
     exp.Reverse: _on_text(lambda x: x.str.reverse(), lambda text: text[::-1]),
     exp.Right: _right,
     exp.Round: _round,
+    RoundEven: _round_even,
     exp.Sign: _sign,
     exp.SplitPart: _split_part,
     exp.Sqrt: _sqrt,

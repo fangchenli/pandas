@@ -236,10 +236,12 @@ def test_text_keys_after_a_join(how, rows):
         tm.assert_frame_equal(result, results[0])
 
 
-def test_text_keys_without_rows():
+@pytest.mark.parametrize("text", ["arrow", "str"])
+def test_text_keys_without_rows(text):
     pa = pytest.importorskip("pyarrow")
     frame = pd.DataFrame({"a": [1, 2], "s": ["x", "y"]})
-    frame = frame.astype({"s": pd.ArrowDtype(pa.string())})
+    if text == "arrow":
+        frame = frame.astype({"s": pd.ArrowDtype(pa.string())})
     none = frame.lazy().filter(col("a") > 5).sort("a")
     for kwargs in MODES.values():
         result = none.join_asof(none, on="a", by="s").collect(**kwargs)

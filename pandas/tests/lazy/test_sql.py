@@ -178,12 +178,23 @@ class TestErrors:
                 "SELECT a.i FROM t a ASOF JOIN t b ON a.i > b.i AND a.f > b.f",
                 "has one inequality",
             ),
+            ("SELECT ln(0) FROM t", "the logarithm of 0"),
         ],
     )
     def test_not_valid(self, df, query, message):
         with pytest.raises(SQLError, match=re.escape(message)) as info:
             sql(query, t=df)
         assert not isinstance(info.value, UnsupportedSQLError)
+
+    def test_series_from_the_end_of_a_month(self):
+        t = pd.DataFrame({"d": pd.to_datetime(["2021-01-15", "2021-01-31"])})
+        query = (
+            "SELECT unnest(generate_series(d, DATE '2021-05-01', INTERVAL 1 MONTH)) "
+            "FROM t"
+        )
+        assert len(sql(query, t=t[:1]).collect()) == 4
+        with pytest.raises(SQLError, match="months from the end of a month"):
+            sql(query, t=t).collect()
 
     @pytest.mark.parametrize(
         "query",
@@ -215,6 +226,11 @@ class TestErrors:
             "SELECT a.i FROM t a ASOF JOIN t b ON a.s > b.s",
             "SELECT a.i FROM t a ASOF JOIN t b ON a.i > b.i AND a.f <> b.f",
             "SELECT a.i FROM t a ASOF JOIN t b ON a.i + b.i > 3",
+            "SELECT time_bucket(INTERVAL 1 MONTH, DATE '2020-01-05' + i) FROM t",
+            "SELECT array_to_string(['a', s], '-') FROM t",
+            "SELECT log(3, i) FROM t",
+            "SELECT quantile_cont(i, 0.5) OVER (ORDER BY i) FROM t",
+            "SELECT quantile_cont(i, 0.5 ORDER BY f) FROM t",
         ],
     )
     def test_not_supported(self, df, query):
@@ -282,7 +298,7 @@ class TestRecursion:
             recursion.Recursion, "_run", lambda self: runs.append(1) or run(self)
         )
         query = sql(self.QUERY, t=df).sort("n")
-        assert "RecursiveSource('r'" in query.explain()
+        assert "SourceWhenRun('r'" in query.explain()
         assert not runs
         assert len(query.collect()) == 20
         assert runs == [1]

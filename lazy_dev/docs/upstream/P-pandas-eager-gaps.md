@@ -83,6 +83,7 @@ NumPy 2.5.3.
 | P46 | `groupby(...).resample(...)` fails on an index of `timestamp[pyarrow]`: `df.set_index("t").groupby("k").resample("D")["v"].sum()` raises `TypeError: Setting a MultiIndex dtype to anything other than object is not supported`, also for one group. Without `groupby` it works. `_wrap_result` casts the index of the result, which has two levels | error | 1 | searched 2026-12-26, none found (found 2026-12-26 by random programs) |
 | P47 | `merge` on categoricals of numbers with different categories: `how="outer"` raises `AssertionError: Something has gone wrong, please report a bug` when a row of the right side has no match, and integer categories with a missing value beside float ones raise `ValueError: Cannot convert float NaN to integer` | error | 1 | **#72013 (open), a pull request by others, covers the outer merge** (found 2026-12-26 by random plans) |
 | P48 | `isin` of a `timestamp[pyarrow]` column drops the nanoseconds of a `Timestamp`: `pd.Series(pd.to_datetime([1008, 1000])).astype("timestamp[ns][pyarrow]").isin([pd.Timestamp(1008)])` gives `[False, True]`; the NumPy column and `==` give `[True, False]`. (`pa.array([Timestamp])` infers microseconds.) | wrong value | 2 | searched 2026-12-26, none found (found December 26, 2026, pyarrow 26.0.1) |
+| P49 | `merge_asof(..., by=text)` of two frames without rows raises `ArrowInvalid: cannot construct ChunkedArray from empty vector and omitted type` when neither text column has a chunk (after a filter, say) | bug | 1 | **known: #72160 (open)**, the same line in `_factorize_keys`, reported for `merge` on two keys. Do not file |
 
 ### Output
 
@@ -334,5 +335,6 @@ The rules the engine follows where it does not mirror eager are in
 | P45 | Does **not** mirror: local times come from pandas' table for every storage (`backends/zones.py`) |
 | P47 | Does **not** mirror: both keys become float64 before the join (`physical/planner._numbers_of_categories`) |
 | P48 | Does **not** mirror: values are looked up to the nanosecond in both evaluators (`arrow/core.arrow_isin`) |
+| P49 | Does **not** mirror: such a column gets a chunk first (`backends/asof.py`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |
