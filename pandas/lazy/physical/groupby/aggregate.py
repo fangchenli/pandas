@@ -22,6 +22,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     broadcast_scalar,
     extract_array,
+    frame_of_arrays,
     get_array_backend,
     mask_nan_to_null,
     record_fallback,
@@ -1149,7 +1150,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         first appearance and null keys are dropped, as ``df.groupby(keys,
         sort=False)`` does.
         """
-        import pandas as pd
 
         needed = self._relevant_columns(group_cols, agg_specs)
         storage = relevant_storage(
@@ -1177,9 +1177,8 @@ class PhysicalHashAggregate(PhysicalPlan):
                 # (NaN in an Arrow column is a missing value to every kernel here,
                 # and a number to eager pandas)
                 columns[c] = mask_nan_to_null(arr)
-        df = pd.DataFrame(
-            {c: array_to_pandas(arr, fields.get(c)) for c, arr in columns.items()},
-            copy=False,
+        df = frame_of_arrays(
+            {c: array_to_pandas(arr, fields.get(c)) for c, arr in columns.items()}
         )
         named: NamedAggregates = {}
         quantiles: Quantiles = {}

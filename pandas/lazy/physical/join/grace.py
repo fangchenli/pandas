@@ -11,6 +11,7 @@ import warnings
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
+    frame_of_arrays,
     record_fallback,
 )
 from pandas.lazy.backends.spill import (
@@ -102,11 +103,8 @@ def _operator_budget(context: ExecutionContext) -> int:
 
 def zero_copy_frame(arrays: ArrayDict) -> DataFrame:
     """Data columns as a DataFrame, each wrapped zero-copy in its storage."""
-    from pandas import DataFrame
-
-    return DataFrame(
-        {n: array_to_pandas(a) for n, a in arrays.items() if not is_index_col(n)},
-        copy=False,
+    return frame_of_arrays(
+        {n: array_to_pandas(a) for n, a in arrays.items() if not is_index_col(n)}
     )
 
 

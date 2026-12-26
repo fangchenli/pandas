@@ -23,6 +23,7 @@ from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
+    frame_of_arrays,
     get_array_backend,
     in_one_piece,
     selection_to_numpy,
@@ -1599,7 +1600,6 @@ class PhysicalGroupByHead(PhysicalPlan):
     schema: Schema
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        from pandas import DataFrame
 
         input_arrays = self.input.execute(context)
         keys = list(self.group_keys)
@@ -1608,7 +1608,7 @@ class PhysicalGroupByHead(PhysicalPlan):
         key_data = {name: array_to_pandas(input_arrays[name]) for name in keys}
         # head(n) over just the key columns gives the original positions of the
         # first n rows of each group, in input order.
-        key_df = DataFrame(key_data, copy=False)
+        key_df = frame_of_arrays(key_data)
         keep = key_df.groupby(keys, sort=False).head(self.n).index.to_numpy()
 
         return {

@@ -46,11 +46,13 @@ from pandas.lazy.backends.convert import (
     arrow_times,
     broadcast_scalar,
     extract_array,
+    frame_of_arrays,
     is_arrow_backed,
     is_zoned_timestamp,
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,
+    series_of_array,
 )
 from pandas.lazy.backends.domain import outside_kernel_domain
 from pandas.lazy.backends.memory_pool import (
@@ -1473,9 +1475,6 @@ class ArrayEvaluator:
                     if isinstance(arg, ExtensionArray)  # (a window's result)
                     else array_to_pandas(arg, dtype)
                 )
-                if isinstance(wrapped, np.ndarray) and wrapped.dtype == object:
-                    # stays an object column (a frame would infer ``str``)
-                    wrapped = pd.Series(wrapped, dtype=object, copy=False)
                 columns[name] = wrapped
                 new_args.append(FieldRef(name))
             else:
@@ -1483,7 +1482,7 @@ class ArrayEvaluator:
                     arg = arg.as_py()
                 new_args.append(IRLiteral(arg))
         if columns:
-            df = pd.DataFrame(columns, copy=False)
+            df = frame_of_arrays(columns)
         else:
             df = pd.DataFrame(index=pd.RangeIndex(self._array_size))
         call = Call(
@@ -2073,10 +2072,9 @@ class ArrayEvaluator:
         to_arrow = _arrow_cast(arr, dtype)
         if to_arrow is not None:
             return to_arrow
-        import pandas as pd
 
         record_fallback("cast", f"no kernel for a cast to {dtype}", "coverage")
-        column = pd.Series(array_to_pandas(arr, source), copy=False)
+        column = series_of_array(array_to_pandas(arr, source))
         return extract_array(column.astype(dtype))
 
     def _dtype_to_arrow(self, dtype: Dtype) -> pa.DataType:
@@ -2358,7 +2356,7 @@ class ArrayEvaluator:
             if dtype is not None and dtype.is_string():
                 arr = _decoded(arr)
             columns[name] = array_to_pandas(arr, dtype)
-        result = Evaluator(pd.DataFrame(columns, copy=False)).evaluate(node)
+        result = Evaluator(frame_of_arrays(columns)).evaluate(node)
         if isinstance(result, (pd.Series, ExtensionArray)):
             # (a lag or lead gives a bare masked array)
             return extract_array(result)

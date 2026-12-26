@@ -21,6 +21,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
     extract_array,
+    frame_of_arrays,
     record_fallback,
     with_room_for_missing,
 )
@@ -697,7 +698,6 @@ class PhysicalHashJoin(PhysicalPlan):
         stay columnar.
         """
         import pandas as pd
-        from pandas import DataFrame
         from pandas.arrays import ArrowExtensionArray
 
         fast = self._try_cython_join(left_arrays, right_arrays)
@@ -733,7 +733,7 @@ class PhysicalHashJoin(PhysicalPlan):
                     cols[name] = ArrowExtensionArray(_chunked(ca))
                 else:
                     cols[name] = arr
-            return DataFrame(cols, copy=False)
+            return frame_of_arrays(cols)
 
         left_df = to_frame(left_arrays, keep_left_index)
         right_df = to_frame(right_arrays)

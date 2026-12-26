@@ -20,6 +20,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
     extract_array,
+    frame_of_arrays,
 )
 from pandas.lazy.backends.rolling_time import (
     TimeRollingSpec,
@@ -414,13 +415,11 @@ def _in_type(arr: ArrayLike, field: LazyDtype) -> ArrayLike:
 def _result_frame(plan: PhysicalPlan, context: ExecutionContext) -> DataFrame:
     """A plan run through the pipeline engine as a query of its own, as a
     frame over its columns in their own storage."""
-    from pandas import DataFrame
 
     arrays = engine_entry.execute_plan(plan, context)
     fields = plan.output_schema.fields
-    return DataFrame(
-        {name: array_to_pandas(arrays[name], field) for name, field in fields.items()},
-        copy=False,
+    return frame_of_arrays(
+        {name: array_to_pandas(arrays[name], field) for name, field in fields.items()}
     )
 
 

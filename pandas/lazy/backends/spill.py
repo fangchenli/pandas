@@ -83,6 +83,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
     extract_array,
+    frame_of_arrays,
     record_conversion,
     selection_to_arrow,
     selection_to_numpy,
@@ -1446,15 +1447,9 @@ class GraceHashJoiner:
         partition keeps the out-of-core join consistent with the in-memory
         one. Honours distinct left/right key names and the output suffixes.
         """
-        import pandas as pd
-
         # zero-copy frames: every column keeps its storage through the merge
-        left_df = pd.DataFrame(
-            {c: array_to_pandas(a) for c, a in left.items()}, copy=False
-        )
-        right_df = pd.DataFrame(
-            {c: array_to_pandas(a) for c, a in right.items()}, copy=False
-        )
+        left_df = frame_of_arrays({c: array_to_pandas(a) for c, a in left.items()})
+        right_df = frame_of_arrays({c: array_to_pandas(a) for c, a in right.items()})
 
         right_keys = self._right_join_keys or self._join_keys
         if right_keys == self._join_keys:

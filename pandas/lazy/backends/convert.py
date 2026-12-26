@@ -471,7 +471,7 @@ def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
 
     record_fallback(op, reason, "coverage" if all(is_arrow) else "coercion")
     combined = pd.concat(
-        [pd.Series(array_to_pandas(p), copy=False) for p in parts],
+        [series_of_array(array_to_pandas(p)) for p in parts],
         ignore_index=True,
     )
     return extract_array(combined)
@@ -565,6 +565,28 @@ def eager_source_columns(
         # only a scan that yields NumPy columns crosses formats
         record_conversion("source", "arrow->numpy", table.num_rows)
     return out
+
+
+def series_of_array(arr: np.ndarray | ExtensionArray) -> pd.Series:
+    """``arr`` as a Series of its own dtype. (``pd.Series`` alone turns an object
+    array of datetimes into ``datetime64``, and one of texts into ``str``.)"""
+    import pandas as pd
+
+    held = object if arr.dtype == object else None
+    return pd.Series(arr, dtype=held, copy=False)
+
+
+def frame_of_arrays(columns: Mapping[str, np.ndarray | ExtensionArray]) -> pd.DataFrame:
+    """The columns as a DataFrame, every one with the dtype of its array."""
+    import pandas as pd
+
+    return pd.DataFrame(
+        {
+            name: series_of_array(arr) if arr.dtype == object else arr
+            for name, arr in columns.items()
+        },
+        copy=False,
+    )
 
 
 def array_to_pandas(
