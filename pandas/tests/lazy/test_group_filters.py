@@ -196,6 +196,20 @@ def test_anti_join_on_two_keys(tables, tested):
     assert [j.how for j in _nodes(_check(query), Join)] == ["anti"]
 
 
+def test_anti_join_in_a_union(tables):
+    # one input tests for no match alone, the other reads a right column
+    a, b = tables
+    a = a.filter(col("k").is_not_null())
+    b = b.select(col("k").alias("r"), "w").filter(col("w") > 40)
+    joined = a.join(b, left_on="k", right_on="r", how="left")
+    none = joined.filter(col("r").is_null())
+    query = concat(
+        [none.filter(col("v") > 90), joined.filter((col("w") > 95) & (col("v") > 60))]
+    ).select("k", "v")
+    hows = sorted(j.how for j in _nodes(_check(query), Join))
+    assert "anti" in hows and len(hows) == 2
+
+
 @pytest.mark.parametrize("how", ["left", "anti"])
 def test_no_anti_join_for_keys_that_may_be_missing(tables, how):
     # a missing key has a match in a missing key, whose column is null there

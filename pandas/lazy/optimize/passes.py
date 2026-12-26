@@ -1214,7 +1214,7 @@ class ProjectionPruning(PlanVisitor):
             if any(
                 new is not old for new, old in zip(new_inputs, plan.inputs, strict=True)
             ):
-                return Concat(self._same_columns(plan, new_inputs))
+                return Concat(self.same_columns(plan, new_inputs))
             return plan
 
         # any other node takes all that its input has, which need not be all that
@@ -1224,7 +1224,7 @@ class ProjectionPruning(PlanVisitor):
         )
 
     @staticmethod
-    def _same_columns(
+    def same_columns(
         plan: Concat, inputs: tuple[LogicalPlan, ...]
     ) -> tuple[LogicalPlan, ...]:
         """The pruned ``inputs`` of ``plan`` with its columns that they all have:

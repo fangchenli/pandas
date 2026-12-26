@@ -27,6 +27,7 @@ from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.key_sets import never_missing
 from pandas.lazy.optimize.passes import (
     PredicatePushdown,
+    ProjectionPruning,
     all_of,
     columns_read,
 )
@@ -35,6 +36,7 @@ from pandas.lazy.optimize.utils import (
     get_referenced_columns,
 )
 from pandas.lazy.plan import (
+    Concat,
     Filter,
     Join,
     LogicalPlan,
@@ -106,6 +108,13 @@ class AntiJoinRewrite(PlanVisitor):
         self._plan = plan
         self._read: dict[int, set[str]] | None = None
         return super().optimize(plan)
+
+    def visit_concat(self, plan: Concat) -> LogicalPlan:
+        visited = tuple(self.visit(source) for source in plan.inputs)
+        if all(new is old for new, old in zip(visited, plan.inputs, strict=True)):
+            return plan
+        # (an input that is an anti-join now has no columns of its right side)
+        return Concat(ProjectionPruning.same_columns(plan, visited))
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
         visited = super().visit_filter(plan)
