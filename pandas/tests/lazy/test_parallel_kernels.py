@@ -2,6 +2,8 @@
 across the threads: each is checked against the plain NumPy / pandas
 computation it replaces."""
 
+import datetime
+
 import numpy as np
 import pytest
 
@@ -10,9 +12,11 @@ from pandas._libs import (
     lazy_groupby as lg,
     lazy_morsel as lm,
 )
+from pandas._libs.lazy_rows import object_addresses
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.lazy import col
 from pandas.lazy.backends.numpy import join as nj
 from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.ir import (
@@ -187,6 +191,108 @@ class TestParallelFactorize:
         by_first = np.argsort(first_seen)
         tm.assert_numpy_array_equal(rows[order], first_seen[by_first])
         tm.assert_numpy_array_equal(sizes[order], counts[by_first])
+
+
+class TestSmallKeys:
+    """Keys of very many groups, moved to small buckets first."""
+
+    @pytest.fixture(autouse=True)
+    def low_gate(self, monkeypatch):
+        monkeypatch.setattr(gb_gates, "SMALL_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+
+    @pytest.mark.parametrize("n", [1, 2, 700, 40_000])
+    @pytest.mark.parametrize("least", [-(2**63), -7, 0, 2**63 - 2**32])
+    @pytest.mark.parametrize("n_keys", [1, 50, 2**32])
+    def test_matches_factorize(self, n, least, n_keys):
+        rng = np.random.default_rng(n)
+        offsets = rng.integers(0, n_keys, n, dtype=np.uint64)
+        keys = (offsets + np.uint64(least % 2**64)).view(np.int64)
+        lowest = int(keys.min())
+        want, uniques = pd.factorize(keys)
+        first_rows = np.unique(want, return_index=True)[1]
+        for ordered in (True, False):
+            codes, reps, sizes = gb_keys._factorize_small(keys, lowest, ordered)
+            assert len(reps) == len(uniques)
+            tm.assert_numpy_array_equal(keys[reps][codes], keys)
+            tm.assert_numpy_array_equal(np.sort(reps), first_rows)
+            tm.assert_numpy_array_equal(np.bincount(codes), sizes, check_dtype=False)
+            if ordered:
+                tm.assert_numpy_array_equal(codes, want.astype(np.int64))
+            none, same, equal = gb_keys._factorize_small(keys, lowest, ordered, False)
+            assert len(none) == 0
+            tm.assert_numpy_array_equal(same, reps)
+            tm.assert_numpy_array_equal(equal, sizes)
+
+    def test_taken_for_many_groups_in_a_small_range(self, rng):
+        least = gb_keys._least_of_many_small
+        keys = rng.permutation(50_000) * 80_000 - 3
+        assert least(keys) == -3
+        assert least(keys * 2) is None  # wider than 32 bits
+        assert least(keys % 1000) is None  # few groups
+
+    def test_kernels_refuse_keys_and_arrays_that_do_not_fit(self):
+        keys = np.array([0, 2**32], dtype=np.int64)
+        counts = np.zeros(16, dtype=np.int64)
+        with pytest.raises(ValueError, match="32 bits"):
+            lg.count_small_keys(keys, 0, 0, 2, 60, counts)
+        with pytest.raises(ValueError, match="fewer counts"):
+            lg.count_small_keys(keys, 0, 0, 2, 59, counts)
+        records = np.zeros(1, dtype=np.uint64)
+        with pytest.raises(ValueError, match="fewer records"):
+            lg.scatter_small_keys(keys, 0, 0, 2, 60, counts, records)
+        short = np.empty(1, dtype=np.int32)
+        records = np.zeros(2, dtype=np.uint64)
+        with pytest.raises(ValueError, match="do not fit"):
+            lg.factorize_small_keys(records, np.array([0, 2]), 0, 1, short)
+        with pytest.raises(ValueError, match="do not fit"):
+            lg.codes_of_small_keys(records, 0, 2, short, keys, keys.copy())
+
+    @pytest.mark.parametrize("backend", [None, "pyarrow"])
+    def test_rows_of_each_group(self, rng, backend):
+        frame = pd.DataFrame(
+            {
+                "a": rng.integers(0, 10**9, 30_000),
+                "b": rng.integers(0, 2, 30_000),
+                "v": np.where(rng.random(30_000) < 0.2, np.nan, 1.0),
+            }
+        )
+        frame.loc[20_000:, "a"] = frame["a"].iloc[:10_000].to_numpy()
+        if backend is not None:
+            frame = frame.convert_dtypes(dtype_backend=backend)
+        for counted in (["a"], ["a", "b"], ["v"], ["a", "v"]):
+            query = (
+                frame.lazy()
+                .group_by("a", "b")
+                .agg(*(col(c).count().alias(f"n_{c}") for c in counted))
+            )
+            got = query.collect()
+            want = query.collect(optimize=False, use_physical_planner=False)
+            tm.assert_frame_equal(got, want)
+
+
+def test_repeated_objects_as_factorize(rng, monkeypatch):
+    # objects are told apart by address; equal ones and missing ones still count as one
+    monkeypatch.setattr(gb_gates, "REPEATED_OBJECTS_MIN_ROWS", 0)
+    day = datetime.date(2020, 1, 1)
+    same = [day, day.replace(year=2020), "".join(["a", "b"]), "ab", 1, 1.0, True]
+    values = [*same, None, np.nan, float("nan"), pd.NaT, (1, 2), 5]
+    table = np.empty(len(values), dtype=object)
+    table[:] = values
+    for size in (1, 5, 4_000):
+        column = table[rng.integers(0, len(table), size)]
+        want, uniques = pd.factorize(column)
+        codes, n_keys = gb_keys._first_appearance_key_codes(column)
+        tm.assert_numpy_array_equal(codes, want.astype(np.int64))
+        assert n_keys == len(uniques)
+        # every second row, which is not contiguous
+        got = gb_keys._first_appearance_key_codes(column[::2])
+        tm.assert_numpy_array_equal(got[0], pd.factorize(column[::2])[0].astype("i8"))
+    assert gb_keys._codes_of_repeated_objects(column) is not None
+    alone = np.array([str(i) for i in range(100)], dtype=object)
+    assert gb_keys._codes_of_repeated_objects(alone) is None
+    with pytest.raises(ValueError, match="not a column of objects"):
+        object_addresses(np.arange(3))
 
 
 class TestMemberTableAcrossWorkers:

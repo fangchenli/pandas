@@ -3,6 +3,8 @@ Group keys that come from one joined table are numbered on that table
 (``physical/join/table_keys.py``).
 """
 
+import datetime
+
 import numpy as np
 import pytest
 
@@ -175,3 +177,65 @@ def test_first_equal_rows():
     assert numbers([texts, others], 5).tolist() == [0, 1, -1, 0, -1]
     assert numbers([np.array([3, 3, 1])], 3).tolist() == [0, 0, 2]
     assert numbers([np.array(["x", 1], dtype=object)], 2) is None
+    day = datetime.date(2020, 1, 1)
+    dates = np.array([day, None, day, day.replace(year=2021)], dtype=object)
+    assert numbers([dates], 4).tolist() == [0, -1, 0, 3]
+    times = np.array([datetime.datetime(2020, 1, 1)], dtype=object)
+    assert numbers([times], 1) is None
+
+
+@pytest.fixture
+def with_dates():
+    """The tables with a column of Python dates, one of them missing."""
+    sales, customers, _ = _tables()
+    dates = [datetime.date(2020, 1, 20 + i % 5) for i in range(50)]
+    dates[7] = None
+    days = pd.DataFrame({"dk": np.arange(50), "date": pd.Series(dates, dtype=object)})
+    return [sales, customers, days.lazy()]
+
+
+@pytest.mark.parametrize("keys", [["date"], ["shop", "date"], ["name", "date", "id"]])
+def test_python_dates(numbered, with_dates, keys):
+    query = (
+        _joined(with_dates)
+        .select(*keys, (col("price") * 2).alias("double"))
+        .group_by(*keys)
+        .agg(col("double").sum().alias("total"), col("double").count().alias("n"))
+    )
+    result = _check(query)
+    assert result["date"].map(type).eq(datetime.date).all()
+    assert ("date",) in numbered
+
+
+@pytest.mark.parametrize("backend", [None, "pyarrow", "numpy_nullable"])
+def test_keys_of_the_kept_groups_only(numbered, backend, monkeypatch):
+    # a condition on the aggregates runs before the keys are taken
+    taken = []
+    at = table_keys.TableKeys.at
+    monkeypatch.setattr(
+        table_keys.TableKeys,
+        "at",
+        lambda self, rows: taken.append(len(rows)) or at(self, rows),
+    )
+    groups = (
+        _joined(_tables(backend))
+        .select("id", col("city").is_null().alias("none"), "shop", "price")
+        .group_by("id", "none", "shop")
+    )
+    # (a key that is counted may be numbered all the same)
+    for counted in ("price", "none", "id"):
+        totals = groups.agg(col(counted).count().alias("n"))
+        kept = _check(totals.filter(col("n") > 30))
+        assert taken.pop() == len(kept) > 0
+        assert taken == []
+        assert numbered.pop() == ("id", "none")
+        # with other conditions, and read twice
+        _check(totals.filter((col("n") > 30) & (col("shop") == 1)))
+        several = totals.filter(col("n") > 25)
+        _check(
+            several.join(several.select("id").distinct(), on="id").sort("id", "shop")
+        )
+        _check(totals.filter(col("n") > 30).select("id"))
+        _check(totals.filter(col("n") > 10**6))
+        taken.clear()
+        numbered.clear()

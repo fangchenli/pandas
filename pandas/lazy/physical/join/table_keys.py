@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.naming import extract_output_name
@@ -116,7 +117,8 @@ def split_keys(
     base_arrays: list[ArrayDict],
 ) -> KeySplit | None:
     """The ``keys`` (outputs of ``levels``) that may be numbered on their tables;
-    None if no table has several and is much smaller than the largest."""
+    None if no table is much smaller than the largest and has several, or one kept as
+    Python dates."""
     sizes = []
     home: dict[str, int] = {}
     for i, arrays in enumerate(base_arrays):
@@ -140,7 +142,7 @@ def split_keys(
     found = [
         _Table(tuple(names), frozenset(inputs[i]), _only(levels, set(names)))
         for i, names in by_table.items()
-        if len(names) > 1
+        if len(names) > 1 or any(map(_holds_dates, _named(base_arrays[i], inputs[i])))
     ]
     outputs = {extract_output_name(e) for e in levels[-1]}
     outputs -= {name for table in found for name in table.keys}
@@ -153,6 +155,19 @@ def split_keys(
     ):
         return None  # (not row by row)
     return KeySplit(found, rest)
+
+
+def _named(arrays: ArrayDict, names: set[str]) -> list[ArrayLike]:
+    return [arr for name, arr in raw_items(arrays) if name in names]
+
+
+def _holds_dates(arr: ArrayLike) -> bool:
+    """Whether ``arr`` has Python dates, which are slow to compare."""
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.dtype == object
+        and lib.infer_dtype(arr, skipna=True) == "date"
+    )
 
 
 def _only(levels: ProjectionLevels, names: set[str]) -> ProjectionLevels:
@@ -249,6 +264,6 @@ def first_equal_rows(columns: list[ArrayLike], n: int) -> np.ndarray | None:
 
 def _can_be_numbered(arr: ArrayLike) -> bool:
     if isinstance(arr, np.ndarray):
-        return arr.ndim == 1 and arr.dtype.kind in "iubfM"
+        return arr.ndim == 1 and (arr.dtype.kind in "iubfM" or _holds_dates(arr))
     # (NaN and a missing value differ in Arrow floats)
     return not pa.types.is_floating(arr.type)

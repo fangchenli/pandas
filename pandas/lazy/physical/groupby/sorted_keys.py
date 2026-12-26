@@ -26,6 +26,7 @@ from pandas.lazy.physical.groupby.reduce import (
     _arrow_number_as_numpy,
     _sum_in_eager_dtype,
 )
+from pandas.lazy.physical.late import LateColumns
 from pandas.lazy.threads import (
     thread_count,
 )
@@ -544,6 +545,10 @@ _HAVING_OPS = {
 
 class _GroupsFiltered(dict[Any, Any]):
     """An aggregate's result whose ``having`` filter is already applied."""
+
+
+class _LateGroupsFiltered(LateColumns, _GroupsFiltered):
+    """One with columns that are gathered when read."""
 
 
 def _sorted_key_having(

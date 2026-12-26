@@ -406,6 +406,10 @@ the sketch above:
   the table (`physical/join/table_keys.py`). This needs a table of at most
   half the joined rows. TPC-DS q11 (14 keys of 100K customers, 2.7M sales):
   1.18 to 0.47 s, q22 0.67 to 0.12 s; the 99 queries 17.6 to 14.8 s.
+  One key is enough if it holds Python dates, which are slow to compare (sales
+  by day: 208 to 77 ms). A condition on the aggregates right above (`HAVING`)
+  runs before the keys are taken, so only the kept groups gather theirs, and
+  counting a key counts the row numbers.
 - **Only where order is unobservable.** A chain takes this path when the
   decision layer has marked its output order free; everything else runs
   as before. `compute.lazy.morsel_pipelines` turns it off.
@@ -489,7 +493,10 @@ Arrow group-by or join use it only from the calling thread, never from
 inside one of the engine's `lazy-*` workers, so the two pools do not
 multiply. What is still not shared: the engine's pools are separate
 objects of the same size, so two stages running at once (concurrent
-input pipelines) can together exceed the count.
+input pipelines) can together exceed the count. A thread that runs one of
+several inputs (`lazy-inputs`) works alone while the others run too, and
+hands work to the pools while they are done or wait for a shared subplan
+(`threads.runs_pipeline`): TPC-DS q23 475 to 399 ms.
 
 Types: [TYPE_SYSTEM.md](TYPE_SYSTEM.md).
 

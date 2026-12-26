@@ -75,6 +75,29 @@ def scatter_hashes(
     cur: np.ndarray,
     records: np.ndarray,
 ) -> None: ...
+def count_small_keys(
+    keys: np.ndarray, least: int, lo: int, hi: int, shift: int, counts: np.ndarray
+) -> None: ...
+def scatter_small_keys(
+    keys: np.ndarray,
+    least: int,
+    lo: int,
+    hi: int,
+    shift: int,
+    cur: np.ndarray,
+    records: np.ndarray,
+) -> None: ...
+def factorize_small_keys(
+    records: np.ndarray, offsets: np.ndarray, first: int, last: int, codes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]: ...
+def codes_of_small_keys(
+    records: np.ndarray,
+    lo: int,
+    hi: int,
+    of_records: np.ndarray,
+    of_groups: np.ndarray,
+    codes: np.ndarray,
+) -> None: ...
 def first_appearance_codes(
     raw: np.ndarray,
     space: int,

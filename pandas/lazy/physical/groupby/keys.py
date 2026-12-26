@@ -15,6 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._libs.lazy_rows import object_addresses
+
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
@@ -43,7 +45,10 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import (
+        Callable,
+        Hashable,
+    )
 
     from pandas.lazy.backends.types import (
         AggSpec,
@@ -255,29 +260,40 @@ def _hashes_by_bucket(
         scatter_hashes,
     )
 
-    n = len(acc)
+    records = np.empty((len(acc), 3), dtype=np.uint64)
+
+    def count(lo: int, hi: int, shift: int, counts: np.ndarray) -> None:
+        partition_counts(acc, lo, hi, shift, counts)
+
+    def scatter(lo: int, hi: int, shift: int, starts: np.ndarray) -> None:
+        scatter_hashes(acc, acc2, lo, hi, shift, starts, records)
+
+    return records, _scattered(len(acc), n_buckets, count, scatter)
+
+
+def _scattered(
+    n: int,
+    n_buckets: int,
+    count: Callable[[int, int, int, np.ndarray], None],
+    scatter: Callable[[int, int, int, np.ndarray], None],
+) -> np.ndarray:
+    """Scatter ``n`` rows to buckets and return where the buckets begin and end.
+    ``count(lo, hi, shift, counts)`` counts the rows ``lo..hi-1`` of each bucket;
+    ``scatter(lo, hi, shift, starts)`` puts them at the slots from ``starts`` on."""
     shift = 64 - (n_buckets.bit_length() - 1)
     n_chunks = thread_count() if n >= gates.PARALLEL_GROUPBY_MIN_ROWS else 1
     step = max(-(-n // n_chunks), 1)
     spans = [(lo, min(n, lo + step)) for lo in range(0, n, step)]
     counts = np.zeros((len(spans), n_buckets), dtype=np.int64)
-
-    def count(c: int) -> None:
-        partition_counts(acc, *spans[c], shift, counts[c])
-
-    def scatter(c: int) -> None:
-        scatter_hashes(acc, acc2, *spans[c], shift, starts[c], records)
-
     run = groupby_pool().map if len(spans) > 1 else map
-    list(run(count, range(len(spans))))
+    list(run(lambda c: count(*spans[c], shift, counts[c]), range(len(spans))))
     off = np.zeros(n_buckets + 1, dtype=np.int64)
     np.cumsum(counts.sum(axis=0), out=off[1:])
     # chunk c's first slot in bucket b: the bucket's start plus the rows
     # of b in the chunks before c
     starts = off[:-1] + np.cumsum(counts, axis=0) - counts
-    records = np.empty((n, 3), dtype=np.uint64)
-    list(run(scatter, range(len(spans))))
-    return records, off
+    list(run(lambda c: scatter(*spans[c], shift, starts[c]), range(len(spans))))
+    return off
 
 
 def _factorize_from_classified(
@@ -822,7 +838,7 @@ def _parallel_factorize_fits(keys: np.ndarray) -> bool:
 
 
 def _parallel_factorize(
-    keys: np.ndarray, ordered: bool = True
+    keys: np.ndarray, ordered: bool = True, counted: bool = False
 ) -> tuple[np.ndarray, int]:
     """First-appearance codes of contiguous int64 ``keys`` and the number
     of distinct keys, with each thread hashing the keys of its own part
@@ -833,7 +849,8 @@ def _parallel_factorize(
     reports the rows where they first appear; a key's code is the number
     of first appearances before its own. Without ``ordered`` the codes are
     dense but in no particular order (the parts one after another), which
-    skips ranking the parts' first rows."""
+    skips ranking the parts' first rows. With ``counted`` the caller reads only
+    the groups' first rows and sizes, and there may be no codes (an empty array)."""
     from pandas._libs.lazy_groupby import (
         factorize_part_i8,
         merge_ranks_of_run,
@@ -849,6 +866,11 @@ def _parallel_factorize(
         codes = _codes_at_runs(of_runs, starts, n)
         _remember_groups(codes, starts[reps], None)
         return codes, n_groups
+    least = _least_of_many_small(keys)
+    if least is not None:
+        codes, reps, sizes = _factorize_small(keys, least, ordered, not counted)
+        _remember_groups(codes, reps, sizes)
+        return codes, len(reps)
     nt = thread_count()
     codes = np.empty(n, dtype=np.int64)
     pool = groupby_pool()
@@ -884,6 +906,90 @@ def _parallel_factorize(
     sizes[ranks] = np.concatenate([s for _, s in found])
     _remember_groups(codes, reps, sizes)
     return codes, len(merged)
+
+
+# Keys go through ``_factorize_small`` if this share of a sample of rows have a key
+# of their own: about 200,000 groups and more, whose table a cache does not hold
+_MOST_ALONE = 0.98
+_ALONE_SAMPLE = 8192
+# Rows whose groups fit a table in the cache, and buckets for each task
+_SMALL_KEY_ROWS = 1 << 14
+_MOST_SMALL_KEY_BUCKETS = 512
+_SMALL_KEY_TASKS = 16
+
+
+def _least_of_many_small(keys: np.ndarray) -> int | None:
+    """The smallest of ``keys`` if ``_factorize_small`` takes them and is faster:
+    many rows, very many groups, and a range that fits 32 bits."""
+    n = len(keys)
+    if not gates.SMALL_KEYS_MIN_ROWS <= n < 1 << 32:
+        return None
+    sample = keys[:: max(n // _ALONE_SAMPLE, 1)]
+    if len(np.unique(sample)) < _MOST_ALONE * len(sample):
+        return None
+    least, largest = min_max(keys)
+    return least if largest - least < 1 << 32 else None
+
+
+def _factorize_small(
+    keys: np.ndarray, least: int, ordered: bool, coded: bool = True
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``_factorize_from_classified`` for int64 ``keys`` less than 2**32 above
+    ``least``: a key and its row are one number, so a row is moved to its bucket and
+    compared there without reading ``keys`` again. The codes are empty if not
+    ``coded``."""
+    from pandas._libs.lazy_groupby import (
+        codes_of_small_keys,
+        count_small_keys,
+        factorize_small_keys,
+        numbers_of_groups,
+        scatter_small_keys,
+    )
+
+    n = len(keys)
+    fitting = 1 << (n // _SMALL_KEY_ROWS).bit_length()
+    n_buckets = min(max(fitting, _SMALL_KEY_TASKS), _MOST_SMALL_KEY_BUCKETS)
+    records = np.empty(n, dtype=np.uint64)
+
+    def count(lo: int, hi: int, shift: int, counts: np.ndarray) -> None:
+        count_small_keys(keys, least, lo, hi, shift, counts)
+
+    def scatter(lo: int, hi: int, shift: int, starts: np.ndarray) -> None:
+        scatter_small_keys(keys, least, lo, hi, shift, starts, records)
+
+    off = _scattered(n, n_buckets, count, scatter)
+    step = n_buckets // _SMALL_KEY_TASKS
+    tasks = [(b, b + step) for b in range(0, n_buckets, step)]
+    of_records = np.empty(n if coded else 0, dtype=np.int32)
+    pool = groupby_pool()
+
+    def fac(task: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        return factorize_small_keys(records, off, task[0], task[1], of_records)
+
+    parts = list(pool.map(fac, tasks))
+    if ordered:
+        reps, begins = _in_order([firsts for firsts, _ in parts], n)
+        sizes = np.empty(len(reps), dtype=np.int64)
+    else:
+        reps = np.concatenate([firsts for firsts, _ in parts])
+        sizes = np.concatenate([counts for _, counts in parts])
+        bases = np.cumsum([0, *(len(firsts) for firsts, _ in parts)]).tolist()
+    codes = np.empty(n if coded else 0, dtype=np.int64)
+
+    def place(i: int) -> None:
+        firsts, counts = parts[i]
+        if ordered:
+            of_groups = np.empty(len(firsts), dtype=np.int64)
+            numbers_of_groups(firsts, counts, begins, of_groups, sizes)
+        else:
+            of_groups = np.arange(bases[i], bases[i + 1], dtype=np.int64)
+        if coded:
+            lo, hi = (int(off[b]) for b in tasks[i])
+            codes_of_small_keys(records, lo, hi, of_records, of_groups, codes)
+
+    if coded or ordered:
+        list(pool.map(place, range(len(tasks))))
+    return codes, reps, sizes
 
 
 # Each group's first row (and row count, when known) for code arrays whose
@@ -1375,6 +1481,10 @@ def _first_appearance_key_codes(
             wide = np.ascontiguousarray(arr, dtype=np.int64)
             if _parallel_factorize_fits(wide):
                 return _parallel_factorize(wide, ordered)
+        if arr.dtype == object:
+            repeated = _codes_of_repeated_objects(arr)
+            if repeated is not None:
+                return repeated
         import pandas as pd
 
         codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
@@ -1415,11 +1525,37 @@ def _first_appearance_key_codes(
     return codes, len(chunks[-1].dictionary)
 
 
+def _codes_of_repeated_objects(arr: np.ndarray) -> tuple[np.ndarray, int] | None:
+    """The codes of an object column whose rows share few objects, as the rows of a
+    join do: the objects are told apart by their address, and only one of each is
+    hashed and compared. None for other columns."""
+    n = len(arr)
+    if n < gates.REPEATED_OBJECTS_MIN_ROWS:
+        return None
+    addresses = object_addresses(arr)
+    sample = addresses[:: max(n // _ALONE_SAMPLE, 1)]
+    if len(np.unique(sample)) * 2 > len(sample):
+        return None
+    coded = _first_appearance_key_codes(addresses)
+    assert coded is not None
+    numbers, n_objects = coded
+    firsts = _first_rows_of_ordered_codes(
+        numbers, np.ones(n, dtype=bool), True, n_objects
+    )
+    import pandas as pd
+
+    codes, uniques = pd.factorize(arr[firsts], sort=False)
+    if len(uniques) == n_objects:
+        return numbers, n_objects
+    return codes.astype(np.int64, copy=False)[numbers], len(uniques)
+
+
 def _combine_key_codes(
-    code_list: list[np.ndarray], n_list: list[int], n: int
+    code_list: list[np.ndarray], n_list: list[int], n: int, counted: bool = False
 ) -> tuple[np.ndarray, int] | None:
     """Group ids in first-appearance order of the key tuple (-1: any null key),
-    and the number of groups; None when the key space cannot be combined."""
+    and the number of groups; None when the key space cannot be combined. With
+    ``counted`` the ids may be left out (``_parallel_factorize``)."""
     if len(code_list) == 1:
         return code_list[0].astype(np.int64, copy=False), n_list[0]
     import pandas as pd
@@ -1472,7 +1608,7 @@ def _combine_key_codes(
     # large key space: hash the composite of the rows with no null key
     if not null.any():
         if _parallel_factorize_fits(comp):
-            return _parallel_factorize(comp)
+            return _parallel_factorize(comp, counted=counted)
         gid, uniques = pd.factorize(comp, sort=False)
         return gid.astype(np.int64, copy=False), len(uniques)
     gid = np.full(n, -1, dtype=np.int64)

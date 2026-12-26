@@ -23,6 +23,10 @@ PARALLEL_GROUPBY_MIN_RATIO = 0.15
 GLOBAL_AGGREGATES_PARALLEL_ROWS = 100_000
 # rows from which keys are factorized by hash buckets on the group-by pool
 PARALLEL_FACTORIZE_MIN_ROWS = 100_000
+# ... and from which keys of very many groups are moved to small buckets first
+SMALL_KEYS_MIN_ROWS = 700_000
+# rows from which objects are told apart by their address first
+REPEATED_OBJECTS_MIN_ROWS = 200_000
 # Direct-address group-by (one bounded int key, totals accumulated in a dense
 # array indexed by ``key - min`` with np.bincount, lazy_dev/docs/Q18_DECOMP.md):
 # the largest span of key values (span * 8 bytes ~ 1 GB at 128M).

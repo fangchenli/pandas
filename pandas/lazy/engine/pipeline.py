@@ -113,7 +113,11 @@ from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns
-from pandas.lazy.threads import shared_pool
+from pandas.lazy.threads import (
+    INPUTS_PREFIX,
+    runs_pipeline,
+    shared_pool,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -1237,7 +1241,7 @@ def _inputs_pool() -> LazyPool:
     """Threads for the inputs of multi-input sinks (see ``run_inputs``).
     They mostly wait on the pools their inputs use, so their number does
     not follow the thread count."""
-    return shared_pool("lazy-inputs", workers=8)
+    return shared_pool(INPUTS_PREFIX, workers=8)
 
 
 class PipelineExecutor:
@@ -1333,9 +1337,10 @@ class PipelineExecutor:
             for f, fut in reversed(futures):
                 if fut.cancel():
                     side(f)
-            for _, fut in futures:
-                if not fut.cancelled():
-                    fut.result()
+            with runs_pipeline(False):
+                for _, fut in futures:
+                    if not fut.cancelled():
+                        fut.result()
             if errors:
                 raise errors[0]
 
@@ -1349,7 +1354,8 @@ class PipelineExecutor:
                 self._run_pipeline(p, context)
 
     def _run_pipeline(self, pipeline: Pipeline, context: ExecutionContext) -> None:
-        self._run_one(pipeline, context)
+        with runs_pipeline():
+            self._run_one(pipeline, context)
         budget = context.memory_budget
         if budget is not None:
             # what the pipeline freed goes back to the system, for the

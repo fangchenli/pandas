@@ -337,6 +337,7 @@ class Optimizer:
             SemiJoinsLater,
         )
         from pandas.lazy.optimize.key_sets import KeySets
+        from pandas.lazy.optimize.one_row_joins import OneRowJoinsLater
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
             CommonSubexpressionElimination,
@@ -404,6 +405,8 @@ class Optimizer:
             EagerCountAggregation(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
+            # the one row of a scalar subquery, joined to the groups
+            OneRowJoinsLater(),
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),

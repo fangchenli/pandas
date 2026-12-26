@@ -2279,3 +2279,19 @@ def first_of_groups(
     free(count)
     if bad:
         raise ValueError("a code past the last")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def object_addresses(cnp.ndarray values):
+    """The address of the object in each row of ``values``, as int64."""
+    if values.dtype != object or values.ndim != 1:
+        raise ValueError("not a column of objects")
+    cdef:
+        cnp.ndarray rows = np.ascontiguousarray(values)
+        PyObject **objects = <PyObject **>cnp.PyArray_DATA(rows)
+        Py_ssize_t i, n = rows.shape[0]
+        cnp.ndarray[int64_t, ndim=1] out = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        out[i] = <int64_t><Py_ssize_t>objects[i]
+    return out

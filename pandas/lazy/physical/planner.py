@@ -309,6 +309,7 @@ class PhysicalPlanner:
             _mark_chain_projections(wrapper.inner)
             _mark_chain_partials(wrapper.inner)
             _mark_table_keys(wrapper.inner)
+            wrapper.inner = _push_group_filters(wrapper.inner)
 
         return physical_plan
 
@@ -1387,7 +1388,8 @@ def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
     it (``PhysicalHashAggregate.having``), under what is left of the
     pipeline; ``node`` itself when the shape does not apply: a pipeline
     right above an aggregate of one key and one ``n_unique``, opening with
-    a comparison of that count with an integer."""
+    a comparison of that count with an integer, or above one that takes its keys
+    from their tables, opening with a condition on the aggregates."""
     if not (
         isinstance(node, PhysicalFusedPipeline)
         and isinstance(node.input, PhysicalHashAggregate)
@@ -1395,15 +1397,22 @@ def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
         and node.operations[0].op_type == "filter"
         and node.operations[0].predicate is not None
         and not node.defer_selection
-        and not node.shared_selection
+        and not (node.shared_selection and len(node.operations) > 1)
     ):
         # (``chain_selection``, a join chain taking the filter's kept rows
         # in place of gathered columns, has nothing left to save: the
         # aggregate writes the kept groups only)
         return node
     agg = node.input
+    test = node.operations[0].filter_ir
+    if agg.table_keys and agg.having is None:
+        outputs = {extract_output_name(e) for e in agg.agg_exprs}
+        if not is_row_wise(test) or not get_referenced_columns(Expr(test)) <= outputs:
+            return node
+        return _with_group_filter(node, agg)
     if (
-        agg.having is not None
+        node.shared_selection
+        or agg.having is not None
         or len(agg.group_by) != 1
         or len(agg.agg_exprs) != 1
         or agg.dependent_keys
@@ -1416,7 +1425,6 @@ def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
     agg_ir = agg.agg_exprs[0]._ir
     if isinstance(agg_ir, Alias):
         agg_ir = agg_ir.arg
-    test = node.operations[0].filter_ir
     if not (
         isinstance(agg_ir, Call)
         and agg_ir.is_aggregate
@@ -1431,6 +1439,12 @@ def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
         and type(test.args[1].value) is int
     ):
         return node
+    return _with_group_filter(node, agg)
+
+
+def _with_group_filter(
+    node: PhysicalFusedPipeline, agg: PhysicalHashAggregate
+) -> PhysicalPlan:
     filtered = dataclasses.replace(agg, having=node.operations[0].predicate)
     rest = node.operations[1:]
     if not rest:
@@ -1691,7 +1705,7 @@ def _mark_table_keys(plan: PhysicalPlan) -> None:
     ``_mark_chain_partials``."""
     parents = _parent_counts(plan)
     for node, _ in parents.values():
-        if not isinstance(node, PhysicalHashAggregate) or len(node.group_by) < 2:
+        if not isinstance(node, PhysicalHashAggregate) or not node.group_by:
             continue
         if node.dependent_keys or not all(
             isinstance(e._ir, FieldRef) for e in node.group_by
@@ -1712,16 +1726,29 @@ def _mark_table_keys(plan: PhysicalPlan) -> None:
             or parents[id(chain)][1] != 1
         ):
             continue
-        read = {name for e in node.agg_exprs for name in get_referenced_columns(e)}
-        names = (extract_output_name(e) for e in node.group_by)
+        names = [extract_output_name(e) for e in node.group_by]
+        # (counting a key counts the rows of the group: no group has a missing one)
+        read = {
+            name
+            for e in node.agg_exprs
+            if counted_column(e._ir) not in names
+            for name in get_referenced_columns(e)
+        }
         keys = tuple(name for name in names if name not in read)
-        if len(keys) < 2:
+        if len(keys) < 2 and not any(_may_be_dates(consumer, k) for k in keys):
             continue
         if not chain.number:
             chain.number = next(_CHAINS)
         chain.group_keys = keys
         node.table_keys = True
         node.chain_number = chain.number
+
+
+def _may_be_dates(plan: PhysicalPlan, name: str) -> bool:
+    """Whether the output ``name`` of ``plan`` may be a column of Python dates."""
+    schema = plan.output_schema
+    planned = None if schema is None else schema.fields.get(name)
+    return planned is not None and planned.numpy_dtype == object
 
 
 def _parent_counts(plan: PhysicalPlan) -> dict[int, tuple[PhysicalPlan, int]]:

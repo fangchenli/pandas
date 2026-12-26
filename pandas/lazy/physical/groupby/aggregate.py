@@ -53,6 +53,10 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
+from pandas.lazy.optimize.utils import (
+    get_referenced_columns,
+    substitute_columns,
+)
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -96,6 +100,7 @@ from pandas.lazy.physical.groupby.reduce import (
 from pandas.lazy.physical.groupby.sorted_keys import (
     _HAVING_OPS,
     _GroupsFiltered,
+    _LateGroupsFiltered,
     _sorted_key_aggs,
     _sorted_key_aggs_selected,
     _sorted_key_having,
@@ -350,7 +355,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             ).execute(context)
         if self.keys_only:
             outputs = {extract_output_name(e) for e in self.agg_exprs}
-            result = {k: v for k, v in result.items() if k not in outputs}
+            result = with_late({k: v for k, v in raw_items(result) if k not in outputs})
         return result
 
     def _having_test(self, agg_specs: list[AggSpec]) -> tuple[int, int] | None:
@@ -549,13 +554,17 @@ class PhysicalHashAggregate(PhysicalPlan):
     ) -> ArrayDict:
         """Group by the row that keys have in their table, and take them from there."""
         first = {table.names[0]: table for table in tables}
-        others = {name for table in tables for name in table.names[1:]}
+        others = {name: t.names[0] for t in tables for name in t.names[1:]}
         row = LazyDtype("numeric", np.dtype(np.int64), None, False)
 
         def with_rows(schema: Schema) -> Schema:
             fields = {n: t for n, t in schema.fields.items() if n not in others}
             return Schema({**fields, **dict.fromkeys(first, row)})
 
+        # (groups that a condition on the aggregates drops need no keys)
+        filtered = self.having is not None and get_referenced_columns(
+            self.having
+        ).isdisjoint(extract_output_name(e) for e in self.group_by)
         below = self.input.output_schema
         numbered = dataclasses.replace(
             self,
@@ -565,14 +574,20 @@ class PhysicalHashAggregate(PhysicalPlan):
             group_by=tuple(
                 e for e in self.group_by if extract_output_name(e) not in others
             ),
+            # (keys are at most counted: the rows of the group)
+            agg_exprs=tuple(
+                Expr(Alias(substitute_columns(ir, others), extract_output_name(e)))
+                for e in self.agg_exprs
+                for ir in [e._ir.arg if isinstance(e._ir, Alias) else e._ir]
+            ),
             coded_keys=(),
             table_keys=False,
-            having=None,
-            keys_only=False,
+            having=self.having if filtered else None,
+            keys_only=self.keys_only and filtered,
             top_groups=None,
             schema=with_rows(self.schema),
         )
-        result = numbered._execute(context)
+        result = numbered.execute(context)
         kept = np.ones(len(next(iter(dict.values(result)))), dtype=bool)
         for name in first:
             # (a group with a missing key is dropped)
@@ -585,7 +600,8 @@ class PhysicalHashAggregate(PhysicalPlan):
         ordered = [extract_output_name(e) for e in self.group_by]
         ordered += [name for name in result if name not in ordered]
         raw = dict.__getitem__  # (late columns stay late)
-        return with_late({n: raw(keys if n in keys else result, n) for n in ordered})
+        out = {n: raw(keys if n in keys else result, n) for n in ordered}
+        return _LateGroupsFiltered(out) if filtered else with_late(out)
 
     def _group_blanked(
         self,

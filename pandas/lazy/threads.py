@@ -68,6 +68,25 @@ _ELEMENTWISE_PREFIX = "lazy-arrow-elementwise"
 READ_PREFIX = f"{_ELEMENTWISE_PREFIX}-read"
 
 
+# The threads that run the inputs of a join or concat side by side, and the threads
+# that run some input's pipeline at this moment
+INPUTS_PREFIX = f"{_ENGINE_PREFIX}inputs"
+_running: set[int] = set()
+
+
+@contextmanager
+def runs_pipeline(running: bool = True) -> Iterator[None]:
+    """The calling thread runs a pipeline, or (``running`` False) waits for others."""
+    thread = threading.get_ident()
+    before = thread in _running
+    change = {True: _running.add, False: _running.discard}
+    change[running](thread)
+    try:
+        yield
+    finally:
+        change[before](thread)
+
+
 # The pool whose task the calling thread is running in place of one of the
 # pool's workers (``LazyPool.map`` runs its first task on the caller): that
 # task is treated as running on the pool.
@@ -81,8 +100,12 @@ def _pool_name() -> str:
 def on_engine_thread() -> bool:
     """Is the caller a worker of one of the lazy engine's pools? Such a
     caller runs its work inline: waiting on a pool from inside it can
-    deadlock, and its siblings already hold the cores."""
-    return _pool_name().startswith(_ENGINE_PREFIX)
+    deadlock, and its siblings already hold the cores. A thread that runs an input
+    has the cores to itself while the other inputs are done or wait."""
+    name = _pool_name()
+    if name.startswith(INPUTS_PREFIX):
+        return len(_running) > 1
+    return name.startswith(_ENGINE_PREFIX)
 
 
 def on_elementwise_thread() -> bool:

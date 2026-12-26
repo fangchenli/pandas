@@ -54,6 +54,7 @@ from pandas.lazy.physical.groupby.keys import (
     groupby_pool,
     known_complete,
     known_first_rows,
+    known_group_sizes,
     late_text_key_codes,
 )
 from pandas.lazy.physical.groupby.places import aggregates_by_place
@@ -552,12 +553,14 @@ def _coded_group_ids(
     n: int,
     selection: np.ndarray | None,
     ordered: bool = True,
+    counted: bool = False,
 ) -> _GroupIds | None:
     """The group of every row (-1 where dropped), the number of groups and
     each group's first row when already known, ids in order of first
     appearance over the selected rows. None when the keys cannot be coded,
     or no group is left. Not ``ordered`` (no selection): ids in any order
-    when their groups' first rows are known (``known_first_rows``)."""
+    when their groups' first rows are known (``known_first_rows``). With
+    ``counted`` there may be no ids, only the groups' first rows and sizes."""
     ordered = ordered or selection is not None
     in_place = None
     if selection is not None:
@@ -589,7 +592,7 @@ def _coded_group_ids(
                 return None
             code_list.append(res[0])
             n_list.append(res[1])
-        combined = _combine_key_codes(code_list, n_list, n)
+        combined = _combine_key_codes(code_list, n_list, n, counted)
         if combined is None:
             return None
     gid, n_groups = combined
@@ -705,12 +708,22 @@ def _coded_grouped_arrays(
     n = cols.rows()
     if n == 0:
         return None
+    only_counted = selection is None and top is None and _counts_rows(cols, agg_specs)
     coded = _coded_group_ids(
-        input_arrays, group_cols, n, selection, ordered=top is None
+        input_arrays,
+        group_cols,
+        n,
+        selection,
+        ordered=top is None,
+        counted=only_counted,
     )
     if coded is None:
         return None
     gid, n_groups, known_reps, kept = coded
+    if only_counted and not len(gid):
+        firsts, sizes = known_first_rows(gid), known_group_sizes(gid)
+        assert firsts is not None and sizes is not None
+        return {name: sizes.copy() for name, _, _ in agg_specs}, firsts
     if kept is not None and len(kept) != n:
         # ids of the kept rows only: their values gathered to match
         taken = _kept_values(cols, kept)
@@ -767,6 +780,17 @@ def _coded_grouped_arrays(
     if kept is not None:
         reps = kept[reps]  # (rows of the input)
     return (out, reps) if top is None else _only_top(out, reps, top, keys)
+
+
+def _counts_rows(cols: _ValueColumns, agg_specs: list[AggSpec]) -> bool:
+    """Whether every aggregate is the number of rows of the group: the count of a
+    column that cannot have a missing value."""
+    return all(
+        func == "count"
+        and name in cols.values
+        and cols.values[name].dtype.kind in "iub"
+        for _, name, func in agg_specs
+    )
 
 
 def _only_top(

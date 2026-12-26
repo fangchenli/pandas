@@ -41,6 +41,7 @@ from pandas.lazy.physical.join.composite import (
 )
 from pandas.lazy.threads import (
     LazyPool,
+    runs_pipeline,
     thread_count,
 )
 
@@ -108,7 +109,9 @@ class PhysicalCachedSubplan(PhysicalPlan):
             key_lock = context.subplan_cache.setdefault(
                 ("lock", self.key), threading.Lock()
             )
-        with key_lock:
+        with runs_pipeline(False):
+            key_lock.acquire()
+        try:
             if self.key not in context.subplan_cache:
                 # Execute the inner subtree through the full pipeline engine
                 # (not direct recursion) so it keeps morsel parallelism and
@@ -117,6 +120,8 @@ class PhysicalCachedSubplan(PhysicalPlan):
                     self.inner, context
                 )
             return context.subplan_cache[self.key]
+        finally:
+            key_lock.release()
 
     def __repr__(self) -> str:
         return f"PhysicalCachedSubplan({type(self.inner).__name__})"

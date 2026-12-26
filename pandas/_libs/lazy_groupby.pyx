@@ -645,6 +645,154 @@ def scatter_hashes(
             cur[b] += 1
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def count_small_keys(
+    const int64_t[::1] keys,
+    int64_t least,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int shift,
+    int64_t[::1] counts,
+):
+    """``partition_counts`` of ``keys - least``, each of which must fit 32 bits."""
+    cdef:
+        Py_ssize_t i
+        uint64_t key, seen = 0
+    if shift < 64 - 20 or counts.shape[0] < (<Py_ssize_t>1 << (64 - shift)):
+        raise ValueError("fewer counts than buckets")
+    with nogil:
+        for i in range(lo, hi):
+            key = <uint64_t>keys[i] - <uint64_t>least
+            seen |= key
+            counts[<Py_ssize_t>((key * GOLDEN) >> 1 >> (shift - 1))] += 1
+    if seen >> 32:
+        raise ValueError("a key does not fit 32 bits")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def scatter_small_keys(
+    const int64_t[::1] keys,
+    int64_t least,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int shift,
+    int64_t[::1] cur,
+    uint64_t[::1] records,
+):
+    """``scatter_hashes`` for keys counted by ``count_small_keys``: a record is
+    ``(key - least) << 32 | row``."""
+    cdef:
+        Py_ssize_t i, b
+        uint64_t key
+    if records.shape[0] < keys.shape[0]:
+        raise ValueError("fewer records than keys")
+    with nogil:
+        for i in range(lo, hi):
+            key = <uint64_t>keys[i] - <uint64_t>least
+            b = <Py_ssize_t>((key * GOLDEN) >> 1 >> (shift - 1))
+            records[cur[b]] = key << 32 | <uint64_t>i
+            cur[b] += 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def factorize_small_keys(
+    const uint64_t[::1] records,
+    const int64_t[::1] offsets,
+    Py_ssize_t first,
+    Py_ssize_t last,
+    int32_t[::1] codes,
+):
+    """Factorize the buckets ``first..last-1`` of ``scatter_small_keys``, which lie at
+    ``offsets``, one after the other with one small table.
+
+    Returns the first row and the number of rows of each group; ``codes`` gets the
+    group of each record, unless it is empty (nothing reads it)."""
+    cdef:
+        Py_ssize_t b, i, lo, hi, m = offsets[last] - offsets[first], room = 1024
+        Py_ssize_t largest = 0, n_groups = 0
+        uint64_t record, at, n_slots, held = 0, mask, slot
+        int shift
+        bint coded = codes.shape[0] > 0
+        uint64_t* slots = NULL
+        int64_t* firsts = NULL
+        int64_t* sizes = NULL
+        cnp.ndarray[int64_t, ndim=1] rows, counts
+    if m >= 2**31 or (coded and codes.shape[0] < records.shape[0]):
+        raise ValueError("codes do not fit the records")
+    for b in range(first, last):
+        largest = max(largest, offsets[b + 1] - offsets[b])
+    with nogil:
+        while room < 2 * largest:
+            room *= 2
+        # A slot has a key above the number of its group from 1 on (0: free)
+        slots = <uint64_t*>malloc(room * sizeof(uint64_t))
+        firsts = <int64_t*>malloc(max(m, 1) * sizeof(int64_t))
+        sizes = <int64_t*>malloc(max(m, 1) * sizeof(int64_t))
+        if slots != NULL and firsts != NULL and sizes != NULL:
+            for b in range(first, last):
+                lo, hi = offsets[b], offsets[b + 1]
+                n_slots, shift = 1024, 54
+                while n_slots < 2 * <uint64_t>(hi - lo):
+                    n_slots *= 2
+                    shift -= 1
+                mask = n_slots - 1
+                memset(slots, 0, n_slots * sizeof(uint64_t))
+                for i in range(lo, hi):
+                    record = records[i]
+                    at = ((record >> 32) * GOLDEN2) >> shift
+                    while True:
+                        slot = slots[at]
+                        if slot == 0:
+                            firsts[n_groups] = <int64_t>(record & 0xFFFFFFFFULL)
+                            sizes[n_groups] = 1
+                            n_groups += 1
+                            slots[at] = record >> 32 << 32 | <uint64_t>n_groups
+                            if coded:
+                                codes[i] = <int32_t>(n_groups - 1)
+                            break
+                        if (slot ^ record) >> 32 == 0:
+                            held = (slot & 0xFFFFFFFFULL) - 1
+                            sizes[held] += 1
+                            if coded:
+                                codes[i] = <int32_t>held
+                            break
+                        at = (at + 1) & mask
+    free(slots)
+    if slots == NULL or firsts == NULL or sizes == NULL:
+        free(firsts)
+        free(sizes)
+        raise MemoryError
+    rows = np.empty(n_groups, dtype=np.int64)
+    counts = np.empty(n_groups, dtype=np.int64)
+    memcpy(cnp.PyArray_DATA(rows), firsts, n_groups * sizeof(int64_t))
+    memcpy(cnp.PyArray_DATA(counts), sizes, n_groups * sizeof(int64_t))
+    free(firsts)
+    free(sizes)
+    return rows, counts
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def codes_of_small_keys(
+    const uint64_t[::1] records,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const int32_t[::1] of_records,
+    const int64_t[::1] of_groups,
+    int64_t[::1] codes,
+):
+    """``codes_at_rows`` for ``factorize_small_keys``."""
+    cdef Py_ssize_t i
+    if min(of_records.shape[0], codes.shape[0]) < records.shape[0]:
+        raise ValueError("codes do not fit the records")
+    with nogil:
+        for i in range(lo, hi):
+            codes[<Py_ssize_t>(records[i] & 0xFFFFFFFFULL)] = of_groups[of_records[i]]
+
+
 ctypedef fused dense_code_t:
     int64_t
     uint32_t
