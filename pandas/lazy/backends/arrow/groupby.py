@@ -11,12 +11,14 @@ from typing import (
     Any,
 )
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.convert import mask_nan_to_null
 from pandas.lazy.backends.keycache import maybe_dictionary_encode
+from pandas.lazy.naming import fresh_name
 from pandas.lazy.threads import arrow_use_threads
 
 if TYPE_CHECKING:
@@ -109,6 +111,58 @@ def _apply_pandas_nan_semantics(
     return table
 
 
+# Integers as wide as each float type, for ``_swapped``
+_AS_WIDE = {pa.float64(): pa.int64(), pa.float32(): pa.int32()}
+
+
+def _swapped(arr: pa.Array, to: pa.DataType) -> pa.Array:
+    """``arr``, floats or the integers of such, with the bytes of each value in reverse
+    order, as the type ``to`` of the same width."""
+    if not len(arr):
+        return pa.array([], to)
+    valid, data = arr.buffers()
+    width = to.bit_width // 8
+    values = np.frombuffer(data, np.dtype(f"i{width}"), arr.offset + len(arr))
+    return pa.Array.from_buffers(
+        to, len(arr), [valid, pa.py_buffer(values.byteswap())], offset=arr.offset
+    )
+
+
+def floats_as_integers(table: pa.Table, names: list[str]) -> pa.Table:
+    """``table`` with integers for the floats of the columns ``names``, equal where
+    those are.
+
+    Arrow's group-by finds a group by a hash that hardly differs for floats of few
+    digits, whose lower bytes are zero: 100,000 rows with two keys such as 0.5 and 1.0
+    took 4 s, and 6 ms with the bytes of each value reversed. ``-0.0`` becomes ``0.0``:
+    Arrow tells them apart, eager pandas does not."""
+    for i, name in enumerate(table.column_names):
+        wide = _AS_WIDE.get(table.schema.field(i).type)
+        if name in names and wide is not None:
+            zeroed = pc.add(table.column(i), pa.scalar(0.0, table.schema.field(i).type))
+            chunks = [_swapped(chunk, wide) for chunk in zeroed.chunks]
+            table = table.set_column(i, name, pa.chunked_array(chunks, wide))
+    return table
+
+
+def integers_as_floats(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """The columns of ``table`` that have a float type in ``schema`` as such, after
+    ``floats_as_integers``."""
+    for i, name in enumerate(table.column_names):
+        kind = schema.field(name).type if name in schema.names else None
+        if kind in _AS_WIDE and table.schema.field(i).type == _AS_WIDE[kind]:
+            chunks = [_swapped(chunk, kind) for chunk in table.column(i).chunks]
+            table = table.set_column(i, name, pa.chunked_array(chunks, kind))
+    return table
+
+
+def distinct_rows(table: pa.Table) -> pa.Table:
+    """The distinct rows of ``table``."""
+    names = table.column_names
+    found = floats_as_integers(table, names).group_by(names).aggregate([])
+    return integers_as_floats(found, table.schema)
+
+
 @register_kernel("group_by", "arrow")
 def arrow_group_by(
     table: pa.Table,
@@ -163,6 +217,18 @@ def arrow_group_by(
     table = _apply_pandas_nan_semantics(
         table, group_keys, [input_col for _, input_col, _ in aggregations]
     )
+
+    # Float keys that are aggregated too stay as they are beside the integers
+    given = table.schema
+    copies = {
+        name: fresh_name(name, set(table.column_names))
+        for name in {col for _, col, _ in aggregations} & set(group_keys)
+        if table.schema.field(name).type in _AS_WIDE
+    }
+    for name, copy in copies.items():
+        table = table.append_column(copy, table.column(name))
+    aggregations = [(out, copies.get(col, col), f) for out, col, f in aggregations]
+    table = floats_as_integers(table, group_keys)
 
     # Large string keys: substitute the cached dictionary encoding when
     # the keycache policy says it pays (acero hash-aggregates dictionary
@@ -225,6 +291,11 @@ def arrow_group_by(
     # Rename columns if needed
     if list(result.column_names) != new_names:
         result = result.rename_columns(new_names)
+
+    keys = integers_as_floats(result.select(range(len(group_keys))), given)
+    for idx, name in enumerate(group_keys):
+        if keys.column(idx) is not result.column(idx):
+            result = result.set_column(idx, name, keys.column(idx))
 
     # Decode keys we dictionary-encoded: string in, string out. The
     # result has at most one row per group, so this cast is trivial.

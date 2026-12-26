@@ -230,6 +230,8 @@ class TestSmallKeys:
         assert least(keys) == -3
         assert least(keys * 2) is None  # wider than 32 bits
         assert least(keys % 1000) is None  # few groups
+        assert least(keys[:0]) is None
+        assert not gb_keys._is_sorted(keys[:0])  # (as one row: no order seen)
 
     def test_kernels_refuse_keys_and_arrays_that_do_not_fit(self):
         keys = np.array([0, 2**32], dtype=np.int64)

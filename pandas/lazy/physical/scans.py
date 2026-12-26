@@ -39,6 +39,7 @@ from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
 )
 from pandas.lazy.backends.arrow.coded_text import texts_of
+from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.convert import (
     column_array,
     concat_parts,
@@ -798,7 +799,7 @@ class PhysicalParquetScan(PhysicalPlan):
                 for f in batch.schema
             ]
             sample = pa.Table.from_batches([batch]).cast(pa.schema(plain))
-            groups = sample.group_by(keys).aggregate([])
+            groups = distinct_rows(sample.select(keys))
         except (pa.ArrowException, OSError, StopIteration):
             return None
         return groups, batch.num_rows

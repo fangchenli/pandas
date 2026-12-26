@@ -248,6 +248,15 @@ def hash_string_col_rows(
         raise IndexError("row outside the column")
 
 
+cdef inline uint64_t _splitmix(uint64_t h) noexcept nogil:
+    h ^= h >> 30
+    h *= <uint64_t>0xBF58476D1CE4E5B9ULL
+    h ^= h >> 27
+    h *= <uint64_t>0x94D049BB133111EBULL
+    h ^= h >> 31
+    return h
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def hash_int_col(
@@ -258,13 +267,17 @@ def hash_int_col(
     Py_ssize_t lo,
     Py_ssize_t hi,
 ):
-    """Fold one int64 key column's 128-bit mixed hash into ``(acc, acc2)[lo:hi]``."""
+    """Fold one int64 key column's 128-bit mixed hash into ``(acc, acc2)[lo:hi]``.
+
+    A value is mixed first: small floats differ in their highest bits only, which
+    products with constants leave there, and rows of several such columns would share
+    a hash."""
     cdef:
         Py_ssize_t i
         uint64_t h, h2, v
     with nogil:
         for i in range(lo, hi):
-            v = <uint64_t>vals[i]
+            v = _splitmix(<uint64_t>vals[i])
             h = v * GOLDEN
             h2 = v * GOLDEN2
             if first:
@@ -273,15 +286,6 @@ def hash_int_col(
             else:
                 acc[i] = acc[i] * MIX + h
                 acc2[i] = acc2[i] * MIX2 + h2
-
-
-cdef inline uint64_t _splitmix(uint64_t h) noexcept nogil:
-    h ^= h >> 30
-    h *= <uint64_t>0xBF58476D1CE4E5B9ULL
-    h ^= h >> 27
-    h *= <uint64_t>0x94D049BB133111EBULL
-    h ^= h >> 31
-    return h
 
 
 @cython.boundscheck(False)

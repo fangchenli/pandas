@@ -178,3 +178,71 @@ def test_which_way(monkeypatch):
     )
     node.collect()
     assert found and isinstance(found[0]["n"], pa.Array)
+
+
+@pytest.mark.parametrize("text", [True, False])
+@pytest.mark.parametrize("dtype", ["double[pyarrow]", "float[pyarrow]"])
+def test_float_keys_of_few_digits(text, dtype, monkeypatch):
+    # such floats differ in their highest bits only: a hash that keeps the lower ones
+    # merged groups (with a text key) or took a second for 30,000 rows (without)
+    monkeypatch.setattr(gates, "PARALLEL_GROUPBY_MIN_ROWS", 1_000)
+    monkeypatch.setattr(gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1_000)
+    rng = np.random.default_rng(0)
+    n = 30_000
+    frame = pd.DataFrame(
+        {name: rng.integers(-30, 30, n) * 0.5 for name in ("x", "y", "z")}
+    ).astype(dtype)
+    frame["t"] = pd.Series(rng.choice(["a", "b"], n), dtype="str")
+    frame["v"] = pd.Series(np.arange(n), dtype="int64[pyarrow]")
+    names = ["x", "y", "z", "t"] if text else ["x", "y", "z"]
+    query = frame.lazy().group_by(*names).agg(col("v").sum().alias("s"))
+    got = query.collect()
+    want = frame.groupby(names, sort=False)["v"].sum().reset_index(name="s")
+    tm.assert_frame_equal(got, want, check_dtype=False)
+    assert got["x"].dtype == dtype
+
+
+class TestFloatKeysInArrow:
+    def _group(self, table, keys, aggregations):
+        from pandas.lazy.backends.arrow.groupby import arrow_group_by
+
+        return arrow_group_by(table, keys, aggregations)
+
+    @pytest.mark.parametrize("kind", [pa.float64(), pa.float32()])
+    def test_keys_come_back(self, kind):
+        values = [0.5, -0.0, None, 0.0, float("nan"), float("inf"), 0.5, -1.25]
+        column = pa.chunked_array(
+            [pa.array(values[:3], kind), pa.array([], kind), pa.array(values[3:], kind)]
+        )
+        # (a chunk that starts within its buffers)
+        column = pa.chunked_array([*column.slice(1).chunks, pa.array([0.5], kind)])
+        table = pa.table({"x": column, "i": range(8)})
+        got = self._group(
+            table, ["x"], [("n", "i", "count"), ("s", "x", "sum"), ("m", "x", "max")]
+        )
+        assert got.column_names == ["x", "n", "s", "m"]
+        assert got.schema.field("x").type == got.schema.field("m").type == kind
+        rows = sorted(zip(*got.to_pydict().values(), strict=True))
+        assert rows == [
+            (-1.25, 1, -1.25, -1.25),
+            (0.0, 2, 0.0, 0.0),
+            (0.5, 2, 1.0, 0.5),
+            (float("inf"), 1, float("inf"), float("inf")),
+        ]
+
+    def test_no_rows(self):
+        table = pa.table({"x": pa.array([], pa.float64()), "i": pa.array([], "int64")})
+        got = self._group(table, ["x"], [("s", "i", "sum")])
+        assert got.num_rows == 0 and got.schema.field("x").type == pa.float64()
+
+    def test_distinct_rows(self):
+        from pandas.lazy.backends.arrow.groupby import distinct_rows
+
+        table = pa.table({"x": [0.5, None, 0.5, 0.0, -0.0], "i": [1, 1, 1, 2, 2]})
+        got = distinct_rows(table)
+        assert got.schema == table.schema
+        assert got.to_pylist() == [
+            {"x": 0.5, "i": 1},
+            {"x": None, "i": 1},
+            {"x": 0.0, "i": 2},
+        ]

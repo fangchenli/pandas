@@ -44,6 +44,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.physical import batching
@@ -1148,22 +1149,20 @@ def batches_per_key(
     different places share. Rows with the same key close together count once: they
     are in one batch."""
 
-    def distinct(table: pa.Table) -> pa.Table:
-        return table.group_by(keys).aggregate([])
-
     a, b = (
-        distinct(pa.table({k: arrays[k] for k in keys})) for arrays in (first, more)
+        distinct_rows(pa.table({k: arrays[k] for k in keys}))
+        for arrays in (first, more)
     )
     if not len(a) or not len(b):
         return 0.0
-    shared = len(a) + len(b) - len(distinct(pa.concat_tables([a, b])))
+    shared = len(a) + len(b) - len(distinct_rows(pa.concat_tables([a, b])))
     return shared / len(b) * rows / n_rows(first)
 
 
 def _texts_repeat(columns: list[ArrayLike]) -> bool:
     """Whether the rows of a sample often have the same texts as others."""
     names = [str(i) for i in range(len(columns))]
-    found = pa.table(columns, names).group_by(names).aggregate([])
+    found = distinct_rows(pa.table(columns, names))
     return found.num_rows <= _NEW_TEXTS * len(columns[0])
 
 

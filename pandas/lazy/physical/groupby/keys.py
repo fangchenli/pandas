@@ -607,7 +607,8 @@ def _is_sorted(arr: np.ndarray) -> bool:
 
         n = len(arr)
         nt = thread_count()
-        if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
+        few = n < max(gates.PARALLEL_GROUPBY_MIN_ROWS, nt)
+        if few or nt == 1 or on_engine_thread():
             return bool(nondecreasing(arr))
         # a slice a thread, and the steps between slices (a sorted
         # column read whole: 0.6 ms serial at 2M int32 rows, q28)
@@ -922,7 +923,7 @@ def _least_of_many_small(keys: np.ndarray) -> int | None:
     """The smallest of ``keys`` if ``_factorize_small`` takes them and is faster:
     many rows, very many groups, and a range that fits 32 bits."""
     n = len(keys)
-    if not gates.SMALL_KEYS_MIN_ROWS <= n < 1 << 32:
+    if not max(gates.SMALL_KEYS_MIN_ROWS, 1) <= n < 1 << 32:
         return None
     sample = keys[:: max(n // _ALONE_SAMPLE, 1)]
     if len(np.unique(sample)) < _MOST_ALONE * len(sample):

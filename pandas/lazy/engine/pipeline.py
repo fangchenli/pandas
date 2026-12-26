@@ -47,6 +47,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.arrow.text_keys import is_text_type
 
 # gates and entry points of ``parallel`` are read through the module, so
@@ -337,7 +338,7 @@ def _few_groups(
         if sample is None:
             return False
         others, rows = sample
-        both = pa.concat_tables([groups, others]).group_by(keys).aggregate([])
+        both = distinct_rows(pa.concat_tables([groups, others]))
         if both.num_rows - groups.num_rows > _FEW_GROUPS * rows:
             return False
     return True
@@ -365,7 +366,7 @@ def _few_computed_groups(
     sample = found[0]
     try:
         table = pa.table({key: pa.array(sample[key]) for key in keys})
-        groups = table.group_by(keys).aggregate([])
+        groups = distinct_rows(table)
     except (KeyError, TypeError, pa.ArrowException):
         return False
     return groups.num_rows <= _FEW_GROUPS * table.num_rows
