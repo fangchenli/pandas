@@ -35,6 +35,7 @@ from pandas.lazy.capture import (
     kinds,
     parse,
     rowwise,
+    unrun_wide,
 )
 from pandas.lazy.capture.accessors import Accessor
 from pandas.lazy.capture.base import (
@@ -673,7 +674,7 @@ class CaptureSeries(Proxy):
         dtypes = plan.schema["key"], self._dtype()
         if dtypes[0].to_pandas_dtype() != dtypes[1].to_pandas_dtype():
             raise Unsupported("labels of another type")
-        if is_unique(plan._plan, "key"):
+        if is_unique(plan._plan, {"key"}):
             found = col(rows.add("found", rows.found_in(key, plan)))
             return self._with(found, self.name)
         dtype = replace(plan.schema["value"], nullable=True)
@@ -951,6 +952,8 @@ class CaptureSeries(Proxy):
         """The labels become columns, so this takes the values; eager pandas
         lays them out, and a plan can start from the result."""
         self._plan()
+        if UNRUN.get():
+            return unrun_wide.unstack(self, level, fill_value, sort)
 
         def lay_out() -> Any:
             self._compute_rows()

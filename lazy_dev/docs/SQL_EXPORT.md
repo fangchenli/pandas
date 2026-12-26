@@ -112,6 +112,20 @@ would be wrong for other rows, so the code cannot depend on it:
 several totals in a dict or in a frame of one row. Group keys and other labels with
 a meaning become the first columns. Row numbers are left out.
 
+**Values that become columns.** `pivot_table`, `unstack`, `crosstab` and
+`get_dummies` make a column for each value of another one. Which there are, only the
+rows know, so the caller names them:
+
+```python
+to_query(report, orders, column_values={"status": ["open", "paid", "void"]})
+```
+
+Each named value gets a column, in the order that pandas gives them, also if no row
+has it (pandas then leaves it out). A value that is not named gets none, and nothing
+says so: name all that the table may hold. If a name is missing, the error tells for
+which column of the code. Tables with `margins`, or with columns of several levels
+(`values` as a list), are not written.
+
 **The order of rows** is what it is for a lazy query: `head`, `cumsum`, `shift` or
 `drop_duplicates(subset)` need a sort before them, or `row_order=`. Eager code often
 counts on the order of the file, and the error then asks for it.
@@ -143,11 +157,10 @@ Months are written as `dt.to_period(...)`, or as `Grouper(freq="MS")` beside ano
 key. `resample`, and a `Grouper` that is the only key, are not: pandas adds a row for
 each month without rows, and a query of the table has none to give.
 
-Not written, beside what capture itself does not plan: steps whose columns depend on
-the rows (`pivot_table`, `unstack`, `get_dummies`), bins whose edges do (`cut` with a
-number, `qcut`), a row for each category that has none (`observed=False`), and code
-that returns several frames. Six of the 32 typical scripts of `lazy_dev/capture` can be written, and all
-22 TPC-H queries.
+Not written, beside what capture itself does not plan: bins whose edges depend on
+the rows (`cut` with a number, `qcut`), a row for each category that has none (`observed=False`), and code
+that returns several frames. Twelve of the 32 typical scripts of `lazy_dev/capture`
+can be written, and all 22 TPC-H queries.
 
 ## How it works
 

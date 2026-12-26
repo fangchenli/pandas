@@ -143,7 +143,7 @@ def random_code(cur, first, last):
         code, text = cases.program(seed, ordered), ""
         order = {"df": "row", "other": "name"} if ordered else None
         try:
-            text = to_query(code, **tables, dialect="postgres", row_order=order)
+            text = cases.write(code, **tables, dialect="postgres", row_order=order)
             cur.execute(text)
         except SQLWriteError as err:
             count[f"refused: {str(err).splitlines()[0][:80]}"] += 1
@@ -151,10 +151,15 @@ def random_code(cur, first, last):
         except psycopg2.Error as err:
             state = f"ERROR {str(err)[:120]}"
         else:
-            result = code(*tables.values())
+            try:
+                result = code(*tables.values())
+            except KeyError:  # a column for a value that no row has
+                continue
             if isinstance(result, dict):
                 result = pd.DataFrame({k: [v] for k, v in result.items()})
-            same = rows_of(frame(cur)) == rows_of(cases.as_table(result))
+            want = cases.as_table(result)
+            got = cases.without_unseen_values(frame(cur), want)
+            same = rows_of(got) == rows_of(want)
             state = "same" if same else "WRONG"
         count[state] += 1
         if state != "same" and count[state] == 1:

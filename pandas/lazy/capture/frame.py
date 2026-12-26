@@ -176,7 +176,11 @@ class CaptureFrame(Proxy):
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
         self._settle()
-        if self._columns_name is not None and not self._may_plan_names:
+        if (
+            self._columns_name is not None
+            and not self._may_plan_names
+            and not UNRUN.get()
+        ):
             raise Unsupported("columns that have a name")
         if self._rows is None:
             df = self._eager

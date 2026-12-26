@@ -36,6 +36,10 @@ from pandas.lazy.capture.unrun import (
     Unknown,
 )
 from pandas.lazy.capture.unrun_numpy import UnrunNumpy
+from pandas.lazy.capture.unrun_wide import (
+    COLUMN_VALUES,
+    ColumnValues,
+)
 from pandas.lazy.capture.values import (
     check_stored,
     is_scalar,
@@ -67,6 +71,7 @@ def to_query(
     dialect: str = "duckdb",
     not_null: Literal["data"] | Mapping[str, str | list[str]] | None = None,
     row_order: Mapping[str, str | list[str]] | None = None,
+    column_values: Mapping[str, list[Any]] | None = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -86,6 +91,10 @@ def to_query(
         its parameter. A dict of DataFrames gives the names of several tables.
     dialect, not_null, row_order
         As for ``LazyDataFrame.to_query``.
+    column_values : dict of str to list, optional
+        The values of columns that become columns themselves, in steps such as
+        ``pivot_table``. Each value gets a column, and all others are left out, so
+        name all that the table may hold.
 
     Returns
     -------
@@ -137,7 +146,8 @@ def to_query(
         raise TypeError("no argument is a DataFrame, or a dict of them")
     _put_back(bound, given)
     replacements = _Replacements(func, session)
-    token = UNRUN.set(True)
+    values = ColumnValues(column_values)
+    token, values_token = UNRUN.set(True), COLUMN_VALUES.set(values)
     try:
         positional = map(replacements.of, bound.args)
         result = replacements.of(func)(*positional, **bound.kwargs)
@@ -156,6 +166,8 @@ def to_query(
         ) from None
     finally:
         UNRUN.reset(token)
+        COLUMN_VALUES.reset(values_token)
+    values.check_used()
     return query.sql(dialect=dialect, pretty=True)
 
 

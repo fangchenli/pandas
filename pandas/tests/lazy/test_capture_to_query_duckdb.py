@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 
 import numpy as np
 import pytest
@@ -240,8 +241,81 @@ RESULTS = [
     ).sort_values(["size", "row"]),
     lambda df, n: np.round(df["w"].mean(), 2),
     lambda df, n: round(np.sqrt((df["w"] ** 2).mean()), 3),
+    lambda df, n: _sizes(df).unstack(fill_value=0),
+    lambda df, n: _sizes(df).unstack("k", fill_value=n),
+    lambda df, n: _known(df).groupby(["g", "k"])["v"].mean().unstack(fill_value=n),
+    lambda df, n: _known(df).pivot_table(index="g", columns="k", values="v"),
+    lambda df, n: _known(df).pivot_table(
+        index=["k", "t"], columns="g", values="w", aggfunc="sum", fill_value=0
+    ),
+    lambda df, n: (
+        _known(df)
+        .assign(high=lambda d: d["w"] > n)
+        .pivot_table(index="k", columns="high", values="v", aggfunc="max")
+        .query("k > 1")
+    ),
+    lambda df, n: _known(df).pipe(
+        lambda d: pd.crosstab(d["g"], d["k"], normalize=[False, True, "columns"][n % 3])
+    ),
+    lambda df, n: _shares(_known(df)),
+    lambda df, n: pd.get_dummies(_known(df), columns=["g", "k"]),
+    lambda df, n: pd.get_dummies(_known(df)["g"], dtype=int).sum(axis=1),
+    lambda df, n: _growth(df),
+    lambda df, n: df.assign(
+        size=pd.cut(df["w"], [-np.inf, n, np.inf], labels=["low", "high"])
+    ),
     lambda df, n: {"n": len(df["w"].unique()) if n > 99 else 1, "v": df["v"].min()},
 ]
+
+
+COLUMN_VALUES = {
+    "g": ["x", "Y ", "z", "x-y"],
+    "k": [3, 0, 1, 2, 5, 4],
+    "high": [True, False],
+}
+
+
+def _known(df):
+    """The rows with the values that ``COLUMN_VALUES`` names."""
+    return df[df["g"].isin(COLUMN_VALUES["g"]) & df["k"].isin(range(6))]
+
+
+def _sizes(df):
+    return _known(df).groupby(["k", "g"]).size()
+
+
+def _shares(df):
+    counts = pd.crosstab(df["k"], df["g"])
+    return counts.div(counts.sum(axis=1), axis=0).round(3)
+
+
+def _growth(df):
+    out = _known(df).groupby(["g", "k"])["w"].sum().unstack()
+    out["more"] = out[1] - out[0] * 2
+    return out
+
+
+def write(code, *args, **options):
+    """The text, with the values for the columns that the code makes."""
+    values = {}
+    while True:
+        try:
+            return to_query(code, *args, column_values=values, **options)
+        except SQLWriteError as err:
+            named = re.search("values of '(.+?)' become columns", str(err))
+            if named is None or named[1] in values:
+                raise
+            values[named[1]] = COLUMN_VALUES[named[1]]
+
+
+def without_unseen_values(got, expected):
+    """``got`` without the columns of values that no row had, which say nothing."""
+    named = {str(value) for values in COLUMN_VALUES.values() for value in values}
+    more = [name for name in got if name not in {*map(str, expected.columns)}]
+    for name in more:
+        assert name in named or name[2:] in named
+        assert got[name].nunique(dropna=False) <= 1
+    return got.drop(columns=more)
 
 
 def program(seed, ordered):
@@ -271,7 +345,7 @@ def test_random_code(seed, ordered):
     code = program(seed, ordered)
     order = {"df": "row", "other": "name"} if ordered else None
     try:
-        text = to_query(
+        text = write(
             code,
             df,
             other,
@@ -280,11 +354,14 @@ def test_random_code(seed, ordered):
         )
     except SQLWriteError as err:
         pytest.skip(str(err).replace("\n", " "))
-    result = code(df, other)
+    try:
+        result = code(df, other)
+    except KeyError:
+        pytest.skip("a column for a value that no row has")
     if isinstance(result, dict):
         result = pd.DataFrame({name: [value] for name, value in result.items()})
     expected = as_table(result)
-    got = run(text, {"df": df, "other": other})
+    got = without_unseen_values(run(text, {"df": df, "other": other}), expected)
     assert list(got.columns) == [str(name) for name in expected.columns]
     got, expected = rows(got), rows(expected)
     if not ordered:

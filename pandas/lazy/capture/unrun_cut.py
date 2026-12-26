@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -27,6 +29,7 @@ from pandas.lazy.expr import (
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.series import CaptureSeries
+    from pandas.lazy.expr import Expr
 
 
 def cut_unrun(
@@ -56,18 +59,28 @@ def cut_unrun(
         names, dtype = _names_of(like, len(edges) - 1)
         out: Any = None
         for at, name in enumerate(names):
-            low, high = lit(edges[at].item()), lit(edges[at + 1].item())
-            if right:
-                above = value >= low if include_lowest and at == 0 else value > low
-                inside = above & (value <= high)
-            else:
-                inside = (value >= low) & (value < high)
+            lowest = include_lowest and at == 0
+            inside = _between(value, edges[at], edges[at + 1], right, lowest)
             out = (when if out is None else out.when)(inside).then(lit(name))
         expr = out.otherwise(lit(None))
         binned = x._with(expr if dtype is None else expr.cast(dtype), x.name)
     except REFUSALS as err:
         raise NeedsRows(f"pandas.cut is not written as SQL: {reason(err)}") from None
     return (binned, edges) if retbins else binned
+
+
+def _between(value: Expr, low: Any, high: Any, right: bool, lowest: bool) -> Expr:
+    """Whether a value is in a bin. SQL has no infinity to compare with."""
+    tests = []
+    if low != -np.inf:
+        edge = lit(low.item())
+        tests.append(value > edge if right and not lowest else value >= edge)
+    if high != np.inf:
+        edge = lit(high.item())
+        tests.append(value <= edge if right else value < edge)
+    if not tests:
+        return value.is_not_null()
+    return functools.reduce(operator.and_, tests)
 
 
 def _names_of(like: pd.Series, n: int) -> tuple[list[Any], Any]:

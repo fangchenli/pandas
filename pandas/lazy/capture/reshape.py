@@ -18,7 +18,10 @@ from pandas import (
     IntervalIndex,
     Series,
 )
-from pandas.api.types import is_integer
+from pandas.api.types import (
+    is_integer,
+    is_list_like,
+)
 from pandas.core.reshape import tile
 from pandas.core.reshape.pivot import (
     _build_names_mapper,
@@ -40,6 +43,12 @@ from pandas.lazy.capture.reductions import (
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.time_bins import search
+from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.unrun_wide import (
+    COLUMN_VALUES,
+    normalized,
+    pivoted,
+)
 from pandas.lazy.capture.values import (
     as_names,
     dtype_of,
@@ -87,6 +96,8 @@ def melt(
     if not (all(type(v) is str for v in values) or all(type(v) is int for v in values)):
         raise Unsupported("labels that are not names or numbers")
     if var_name is None:
+        if UNRUN.get() and COLUMN_VALUES.get().names_columns:
+            raise Unsupported("var_name has to be given")
         var_name = "variable" if self._columns_name is None else self._columns_name
     labels = [*kept, var_name, value_name]
     if value_name in columns:
@@ -125,7 +136,7 @@ def pivot_table(
     margins_name: Hashable = "All",
     observed: bool = True,
     sort: bool = True,
-) -> Now:
+) -> CaptureFrame | Now:
     """One plan for the cells; eager pandas lays them out."""
     rows, mine = self._plan()
     keys = [*labels_of(index), *labels_of(columns)]
@@ -139,7 +150,13 @@ def pivot_table(
     if not names or {*names} & {*keys} or not {*names} <= {*mine}:
         raise Unsupported("values that are not columns")
     how = _of_cells(rows, [mine[name] for name in names], aggfunc, margins=margins)
+    if UNRUN.get() and (margins or is_list_like(values) or values is None):
+        raise Unsupported("margins, or columns of several levels")
     cells = _cells(self, keys, names, aggfunc)
+    if UNRUN.get():
+        return pivoted(
+            cells, labels_of(index), labels_of(columns), values, aggfunc, fill_value
+        )
     return Now(
         lambda: wrap(
             self._session,
@@ -168,7 +185,7 @@ def crosstab(
     margins_name: Hashable = "All",
     dropna: bool = True,
     normalize: Any = False,
-) -> Now:
+) -> CaptureFrame | Now:
     """One plan for the cells; eager pandas lays them out."""
     across = [*index] if isinstance(index, (list, tuple)) else [index]
     down = [*columns] if isinstance(columns, (list, tuple)) else [columns]
@@ -180,7 +197,12 @@ def crosstab(
     named = [Series(name=item.name, dtype=object) for item in (*across, *down)]
     rownames = _get_names(named[: len(across)], rownames, prefix="row")
     colnames = _get_names(named[len(across) :], colnames, prefix="col")
-    to_rows, rownames, to_columns, colnames = _build_names_mapper(rownames, colnames)
+    if not UNRUN.get():
+        to_rows, rownames, to_columns, colnames = _build_names_mapper(
+            rownames, colnames
+        )
+    elif margins or len({*rownames, *colnames}) < len(given) - (values is not None):
+        raise Unsupported("margins, or two keys of one name")
     plans = [item._plan() for item in given]
     rows = plans[0][0]
     if any(other is not rows for other, _ in plans):
@@ -198,6 +220,9 @@ def crosstab(
         fill_value = None
     how = _of_cells(rows, [exprs["value"]], aggfunc, margins=margins)
     cells = _cells(CaptureFrame(session, rows, exprs), keys, ["value"], aggfunc)
+    if UNRUN.get():
+        out = pivoted(cells, [*rownames], [*colnames], "value", aggfunc, fill_value)
+        return out if normalize is False else normalized(out, normalize)
 
     def table() -> Any:
         out = cells.to_pandas().pivot_table(
