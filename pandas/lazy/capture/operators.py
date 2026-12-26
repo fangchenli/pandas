@@ -25,6 +25,7 @@ from pandas.lazy.capture.numbered import (
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.unrun import RowOfTotals
 from pandas.lazy.capture.values import (
     dtype_of,
     is_scalar,
@@ -55,6 +56,11 @@ def _frame_operator(name: str) -> Callable[..., Any]:
                 raise Unsupported("a Series that has not a number for each column")
             # the mean of no rows is not a number, which is a value here
             others = [lit(value) for value in values.tolist()]
+            columns = numbers_of(rows, columns)
+        elif isinstance(other, RowOfTotals):
+            if other.index != list(columns):
+                raise Unsupported("totals of other columns")
+            others = [literal(value) for value in other]
             columns = numbers_of(rows, columns)
         else:
             dtypes = [dtype_of(rows, expr) for expr in columns.values()]

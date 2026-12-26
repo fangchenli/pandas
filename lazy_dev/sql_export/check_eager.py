@@ -22,6 +22,25 @@ here = Path(__file__).parents[1]
 sys.path[:0] = [str(here / "benchmarks"), str(here / "capture")]
 
 
+# for the scripts that make columns of values
+_STATUS = ["open", "paid", "void"]
+_CITIES = ["London", "Oslo", "Paris"]
+COLUMN_VALUES = {
+    "monthly_sales": {"category": ["books", "food", "garden", "toys"]},
+    "sales_pivot": {"status": _STATUS},
+    "by_hour": {"weekend": [False, True]},
+    "year_over_year": {"year": [2023, 2024]},
+    "features": {
+        "job": ["clerk", "driver", "nurse", "other", "teacher"],
+        "city": _CITIES,
+    },
+    "funnel": {"page": ["cart", "home", "item", "pay"]},
+    "cross": {"city": _CITIES},
+}
+# (an order that comes twice is there with the same values)
+ROW_ORDER = {name: {"orders": "order_id"} for name in ("clean_orders", "monthly_sales")}
+
+
 def as_table(result):
     if not isinstance(result, (pd.DataFrame, pd.Series)):
         return pd.DataFrame({"value": [result]})
@@ -70,14 +89,20 @@ def scripts(shown):
         con.register(name, df)
     for func in typical_scripts.SCRIPTS:
         try:
-            text = to_query(func, pd, tables)
+            text = to_query(
+                func,
+                pd,
+                tables,
+                row_order=ROW_ORDER.get(func.__name__),
+                column_values=COLUMN_VALUES.get(func.__name__),
+            )
         except SQLWriteError as err:
             print(f"{func.__name__}: refused, {err}")
             count["refused"] += 1
             continue
         got, want = con.execute(text).df(), as_table(func(pd, tables))
         by = list(want.columns)
-        got.columns = by
+        got.columns = want.columns = by
         tm.assert_frame_equal(
             got.sort_values(by, ignore_index=True),
             want.sort_values(by, ignore_index=True),

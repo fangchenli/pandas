@@ -236,6 +236,88 @@ def test_totals_of_the_same_rows_are_one_query(orders):
     assert text.count("FROM orders") == 1
 
 
+def test_values_that_become_columns(orders):
+    def code(orders):
+        return orders.pivot_table(
+            index="customer", columns="city", values="price", aggfunc="sum"
+        )
+
+    # in the order of pandas, whichever is given
+    text = flat(code, orders, column_values={"city": ["Rome", "Oslo"]})
+    assert 'MAX(step.v0) AS "Oslo", MAX(step.v1) AS "Rome" FROM step' in text
+    # it asks for them, and says for which column
+    with pytest.raises(SQLWriteError, match=r"column_values=\{'city': \[...\]\}"):
+        to_query(code, orders)
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        (
+            lambda t: pd.get_dummies(t[["id", "city"]], columns=["city"]),
+            "orders.city = 'Oslo' AS \"city_Oslo\", orders.city = 'Rome'",
+        ),
+        (
+            lambda t: pd.get_dummies(t["city"], drop_first=True, dtype=int),
+            "SELECT CAST(CAST(orders.city = 'Rome' AS INT) AS BIGINT) AS \"Rome\" FROM",
+        ),
+        (
+            lambda t: t.groupby(["customer", "city"])["price"].mean().unstack(),
+            "THEN AVG(orders.price) END",
+        ),
+        (lambda t: pd.crosstab(t["customer"], t["city"]), "COALESCE(MAX(step.v0), 0)"),
+    ],
+)
+def test_steps_that_make_columns(orders, code, expected):
+    text = flat(lambda orders: code(orders), orders, column_values={"city": CITIES})
+    assert expected in text
+
+
+CITIES = ["Oslo", "Rome"]
+
+
+def _pivoted(orders, **options):
+    return orders.pivot_table(
+        **{"index": "customer", "columns": "city", "values": "price", **options}
+    )
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        (lambda orders: _pivoted(orders, margins=True), "margins"),
+        (lambda orders: _pivoted(orders, values=["price"]), "several levels"),
+        (lambda orders: _pivoted(orders, index=None), "without rows"),
+        (lambda orders: pd.crosstab(orders["id"], orders["city"]).melt(), "var_name"),
+        (lambda orders: pd.get_dummies(orders["city"], dummy_na=True), "dummy_na"),
+        (
+            lambda orders: orders.set_index(["id", "city"])["price"].unstack(),
+            "may be there twice",
+        ),
+    ],
+)
+def test_tables_that_are_not_written(orders, code, message):
+    with pytest.raises(SQLWriteError, match=message):
+        to_query(code, orders, column_values={"city": CITIES})
+
+
+def test_wrong_column_values(orders):
+    def code(orders):
+        return pd.get_dummies(orders["city"])
+
+    for values, error, message in [
+        ("Oslo", TypeError, "need a list"),
+        ([], ValueError, "none"),
+        (["Oslo", None], ValueError, "missing"),
+        (["Oslo", "Oslo"], ValueError, "twice"),
+        ([1, 2], SQLWriteError, "not of the type"),
+    ]:
+        with pytest.raises(error, match=message):
+            to_query(code, orders, column_values={"city": values})
+    with pytest.raises(ValueError, match="'town': the code makes no columns"):
+        to_query(code, orders, column_values={"city": CITIES, "town": ["Oslo"]})
+
+
 def test_row_order(orders):
     def code(orders):
         return orders.head(2)[["id"]]
@@ -293,7 +375,7 @@ def _to_another_frame(orders):
         (lambda orders: orders["price"].unique()[0], "getitem", "unique()[0]"),
         (
             lambda orders: orders.pivot_table("id", "city", "customer"),
-            "DataFrame",
+            "column_values=",
             "pivot",
         ),
         (lambda orders: pd.cut(orders["price"], 3), "the edges", "pd.cut"),

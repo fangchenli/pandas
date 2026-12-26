@@ -37,6 +37,8 @@ from pandas.lazy.capture.base import (
     unwrap,
 )
 from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.unrun_wide import dummies
 from pandas.lazy.capture.values import (
     as_names,
     check_stored,
@@ -216,6 +218,11 @@ def get_dummies(
     }
     if sparse:
         raise Unsupported("sparse columns")
+    if UNRUN.get():
+        coded = None
+        if not isinstance(data, kinds.series):
+            coded = _replaced(data, data._plan()[1], columns)
+        return dummies(data, coded, how)
     if isinstance(data, kinds.series):
         kind = data._ready()
         out = _dummies(data.to_pandas(), None, how)
@@ -230,15 +237,7 @@ def _of_frame(
     session: Capture, data: CaptureFrame, columns: Any, how: dict[str, Any]
 ) -> CaptureFrame:
     rows, mine = data._plan()
-    if columns is None:
-        dtypes = data.dtypes
-        coded = [name for name in mine if _is_coded(dtypes[name])]
-    elif type(columns) is list:
-        coded = as_names(columns)
-    else:
-        raise Unsupported("columns that are not in a list")
-    if not coded or len(set(coded)) < len(coded) or not {*coded} <= {*mine}:
-        raise Unsupported("columns that are not there")
+    coded = _replaced(data, mine, columns)
     kind = "run" if data._eager is None else "direct"
     if data._eager is None and not rows.is_ready:
         rows.compute()
@@ -257,6 +256,22 @@ def _of_frame(
         rest[name] = rows.attach(str(name), out.iloc[:, i])
     session._record(kind, "pandas.get_dummies", _WHY)
     return kinds.frame(session, rows, rest)
+
+
+def _replaced(
+    data: CaptureFrame, mine: dict[Hashable, Any], columns: Any
+) -> list[Hashable]:
+    """The columns that others take the place of."""
+    if columns is None:
+        dtypes = data.dtypes
+        coded = [name for name in mine if _is_coded(dtypes[name])]
+    elif type(columns) is list:
+        coded = as_names(columns)
+    else:
+        raise Unsupported("columns that are not in a list")
+    if not coded or len(set(coded)) < len(coded) or not {*coded} <= {*mine}:
+        raise Unsupported("columns that are not there")
+    return coded
 
 
 def _is_coded(dtype: Any) -> bool:
