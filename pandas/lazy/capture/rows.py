@@ -293,6 +293,7 @@ class Rows:
         self._resorted: Resorted | None = None
         # finds the labels of a few rows at the top of such a sort
         self._top: Callable[[], DataFrame | None] | None = None
+        self._found: set[str] = set()  # columns that were ready for ``compute``
         # single values computed over the rows: by the expression, see key_of
         self._computed: dict[object, object] = {}
         # tests of membership in other rows' values: flag -> (key, values)
@@ -850,9 +851,13 @@ class Rows:
         labels = self.index.columns
         plan = self.plain._plan
         in_use = self.in_use(plan) - {*labels}
+        if self._index is not None:
+            in_use -= self._found
         names = [name for name in self.plain.columns if name in in_use]
         if self._index is not None:
-            names = [name for name in names if stored_column(plan, name) is None]
+            missing = [name for name in names if stored_column(plan, name) is None]
+            self._found.update({*names} - {*missing})
+            names = missing
         if not names:
             return
         if is_worth_keeping(plan, {*names}) and workers_of(plan) is None:

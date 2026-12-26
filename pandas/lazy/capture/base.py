@@ -111,6 +111,8 @@ class Naming:
     ) -> Naming:
         """For a method of ``owner``."""
         kwargs = kwargs or {}
+        if isinstance(owner, kinds.frame):
+            owner._settle()  # (its columns may have got another name)
         name = owner._columns_name if isinstance(owner, kinds.frame) else None
         if method in _LOSE_NAMES:
             return cls([owner, *_proxies_in([args, kwargs])], None)
@@ -403,7 +405,7 @@ def wrap(session: Capture, value: Any, given: Iterable[Proxy] = ()) -> Any:
                 out._made_of = proxy._rows
                 break
         return out
-    if isinstance(value, (BaseGroupBy, BaseWindow)):
+    if issubclass(type(value), (BaseGroupBy, BaseWindow)):
         return EagerGroups(session, value)
     return value
 
@@ -455,6 +457,11 @@ class EagerGroups:
     def __init__(self, session: Capture, eager: Any) -> None:
         self._session = session
         self._eager = eager
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        """What this stands for, as libraries ask with ``isinstance``."""
+        return type(self._eager)
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._eager, name)
@@ -616,6 +623,16 @@ class Proxy:
                 self._become(eager)
             else:
                 self._lent[axis] = labels, names
+
+    def __finalize__(self, other: object, method: str | None = None, **kwargs: Any):  # type: ignore[no-untyped-def]
+        """Attributes of ``other``, which functions of pandas pass on."""
+        given = getattr(other, "_eager", None) if isinstance(other, Proxy) else other
+        if given is not None:
+            eager = self.to_pandas()
+            passed = eager.copy(deep=False).__finalize__(given, method=method, **kwargs)
+            if passed.attrs != eager.attrs or passed.flags != eager.flags:
+                self._become(passed)
+        return self
 
     @timed
     def _handed_out(self, name: str) -> Any:

@@ -33,8 +33,8 @@ from pandas.lazy.capture.labels import (
     side_by_side,
 )
 from pandas.lazy.capture.later import Calling
-from pandas.lazy.capture.unrun import check_may_run
 from pandas.lazy.capture.reads import reads
+from pandas.lazy.capture.unrun import check_may_run
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.properties import may_round
 from pandas.lazy.distributed.run import keep_on
@@ -161,14 +161,14 @@ class Slot:
 
 @dataclass
 class Beside(LogicalPlan):
-    """The rows of ``input`` with a column that eager pandas computed.
+    """The rows of ``input`` with columns that eager pandas computed.
 
-    Its slot keeps the column from the start, so a query always reads kept rows
+    Its slot keeps the columns from the start, so a query always reads kept rows
     here (see ``_reuse``) and the engine never meets this node.
     """
 
     input: LogicalPlan
-    schema: Schema  # of the column alone
+    schema: Schema  # of these columns alone
 
     def __post_init__(self) -> None:
         self._cached_schema = None
@@ -183,12 +183,20 @@ class Beside(LogicalPlan):
     @classmethod
     def of(cls, ldf: LazyDataFrame, column: DataFrame) -> LazyDataFrame:
         source = DataFrameSource(column)
-        node = cls(ldf._plan, source.resolve_schema())
+        below, schema, kept = ldf._plan, source.resolve_schema(), source.df
+        slot = slot_of(below)
+        if isinstance(below, Beside) and slot is not None:
+            before = slot.kept
+            if isinstance(before, DataFrame):
+                # one node for all such columns, however many a loop adds
+                schema = type(schema)({**below.schema.fields, **schema.fields})
+                below, kept = below.input, side_by_side([before, kept])
+        node = cls(below, schema)
         out = type(ldf)(node, node.resolve_schema())
         mark(out)
         slot = slot_of(node)
         assert slot is not None
-        slot.keep(column.columns, source.df)
+        slot.keep(kept.columns, kept)
         return out
 
 

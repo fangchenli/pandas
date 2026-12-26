@@ -18,6 +18,10 @@ from pandas import (
     Grouper,
     Series,
 )
+from pandas.api.typing import (
+    DataFrameGroupBy,
+    SeriesGroupBy,
+)
 from pandas.lazy.capture import (
     bins,
     group_functions,
@@ -66,7 +70,6 @@ from pandas.lazy.capture.series import (
 )
 from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.capture.values import (
-    stored_type,
     FLOAT64,
     MissingColumn,
     as_list,
@@ -83,6 +86,7 @@ from pandas.lazy.capture.values import (
     share_dtype,
     split_missing,
     stored_as,
+    stored_type,
 )
 from pandas.lazy.capture.windows import (
     CaptureRolling,
@@ -159,6 +163,12 @@ class CaptureGroupBy:
         # the rows with keys from outside, and the columns they were made of
         self._planned = planned
         self._columns = dict(frame._columns) if columns is None else columns
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        """What this stands for, as libraries ask with ``isinstance``."""
+        whole = self._selection is None or isinstance(self._selection, list)
+        return DataFrameGroupBy if whole else SeriesGroupBy
 
     def __getitem__(self, key: Any) -> Any:
         names = key if isinstance(key, list) else [key]

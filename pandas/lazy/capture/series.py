@@ -61,11 +61,11 @@ from pandas.lazy.capture.numbered import (
 )
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
+    aggregated,
     check_rows,
     missing_where,
     quantile_of,
     ranks_over,
-    aggregated,
     reduce_by,
     refuse_objects,
     refuse_unranked,
@@ -88,11 +88,9 @@ from pandas.lazy.capture.unrun import (
     RowOfTotals,
     Unknown,
 )
-from pandas.lazy.capture.unrun_text import as_category
 from pandas.lazy.capture.unrun_filled import interpolated
+from pandas.lazy.capture.unrun_text import as_category
 from pandas.lazy.capture.values import (
-    stored_type,
-    is_whole,
     MAX_LISTED,
     MAX_MAPPED,
     can_store,
@@ -106,6 +104,7 @@ from pandas.lazy.capture.values import (
     is_label,
     is_missing,
     is_scalar,
+    is_whole,
     join_missing,
     level_numbers,
     literal,
@@ -117,6 +116,7 @@ from pandas.lazy.capture.values import (
     share_dtype,
     split_missing,
     stored_as,
+    stored_type,
     with_every_category,
 )
 from pandas.lazy.capture.windows import (
@@ -146,6 +146,11 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.session import Capture
     from pandas.lazy.types import LazyDtype
+
+
+# Rows keep every column that was added to them. Code that makes one from a NumPy
+# array in a loop goes on in eager pandas from here.
+_MOST_ADDED = 32
 
 
 class CaptureSeries(Proxy):
@@ -187,6 +192,8 @@ class CaptureSeries(Proxy):
             # now that something reads it, a column of those rows
             rows, self._made_of = self._made_of, None
             values = self._eager
+            if rows.n_added >= _MOST_ADDED:
+                return self._held
             with contextlib.suppress(Unsupported):
                 check_type(values.dtype)
                 self._expr = rows.attach("value", values)
@@ -369,6 +376,8 @@ class CaptureSeries(Proxy):
         if not values.index.equals(rows.labels()):
             raise Unsupported("a Series with other labels")
         check_type(values.dtype)
+        if rows.n_added >= _MOST_ADDED:
+            raise Unsupported("one more column beside many")
         added = rows.attach("beside", values)
         return self, CaptureSeries(self._session, other.name, rows, added)
 
@@ -392,6 +401,9 @@ class CaptureSeries(Proxy):
     @captured
     def __getitem__(self, key: Any) -> Any:
         rows, expr = self._plan()
+        if type(key) is slice and rows.has_ready(expr):
+            self._session._record("direct", "Series[slice]", "the rows were ready")
+            return wrap(self._session, self.to_pandas()[key])
         if type(key) is slice and (rows.index.kind == "range" or key == slice(None)):
             return self._through("__getitem__", key)
         if (isinstance(key, CaptureSeries) and key._rows is not rows) or (
@@ -929,7 +941,11 @@ class CaptureSeries(Proxy):
         eager = Series(values, index=Index(places), name=self.name, dtype="float64")
         return CaptureSeries(self._session, self.name, eager=eager)
 
-    def _value(self, func: builtins.str | float) -> Now:
+    def _value(self, func: builtins.str | float) -> Any:
+        if self._made_of is not None and not isinstance(func, float):
+            # ready, and needs no column of the rows that it was made of
+            self._session._record("direct", f"Series.{func}", "the values were ready")
+            return getattr(self.to_pandas(), func)()
         rows, expr = self._plan()
         if UNRUN.get() and isinstance(func, float) and self._dtype().is_datetime():
             return Now(lambda: rows.unknown(aggregated(expr, func)))

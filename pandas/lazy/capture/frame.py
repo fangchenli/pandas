@@ -87,8 +87,6 @@ from pandas.lazy.capture.unrun import (
 )
 from pandas.lazy.capture.unrun_text import Parts
 from pandas.lazy.capture.values import (
-    stored_type,
-    may_miss,
     DESCRIBED,
     QUANTILES,
     MissingColumn,
@@ -104,12 +102,14 @@ from pandas.lazy.capture.values import (
     level_numbers,
     literal,
     may_equal,
+    may_miss,
     name_of,
     numbers_of,
     numbers_only,
     replacements,
     sample_frame,
     split_missing,
+    stored_type,
 )
 from pandas.lazy.capture.windows import (
     CaptureRolling,
@@ -374,6 +374,14 @@ class CaptureFrame(Proxy):
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_") and name in self.columns:
             return self[name]
+        if (
+            not name.startswith("__")
+            and "_columns" in vars(self)
+            and not hasattr(DataFrame, name)
+            and name not in ("_mgr", "_flags", "_attrs")
+            and name in self.columns
+        ):
+            return self[name]  # such as ``_merge``
         return super().__getattr__(name)
 
     def __setattr__(self, name: str, value: Any) -> None:
