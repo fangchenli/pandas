@@ -681,17 +681,12 @@ cdef bint _format_is_numeric(str fmt):
     """
     cdef:
         Py_ssize_t i = 0, n = len(fmt)
-        Py_UCS4 char
 
     while i < n:
-        char = fmt[i]
-        if char == "%":
+        if fmt[i] == "%":
             i += 1
             if i == n or fmt[i] not in "dmYyHMSf":
                 return False
-        elif char.isdigit():
-            # could be confused with a digit of the field before it
-            return False
         i += 1
     return True
 
@@ -884,11 +879,11 @@ cdef tzinfo _parse_with_format(
                 # TODO: not reached in tests 2023-10-28
         # elif group_key == 'Y':
         elif parse_code == 1:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             year = int(group_val)
         # elif group_key == 'm':
         elif parse_code == 2:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             month = int(group_val)
         # elif group_key == 'B':
         elif parse_code == 3:
@@ -900,11 +895,11 @@ cdef tzinfo _parse_with_format(
             month = a_month_lookup[group_val.lower()]
         # elif group_key == 'd':
         elif parse_code == 5:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             day = int(group_val)
         # elif group_key == 'H':
         elif parse_code == 6:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             hour = int(group_val)
         # elif group_key == 'I':
         elif parse_code == 7:
@@ -932,11 +927,11 @@ cdef tzinfo _parse_with_format(
             # TODO: the implicit `else` branch is not reached 2023-10-28; possible?
         # elif group_key == 'M':
         elif parse_code == 8:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             minute = int(group_val)
         # elif group_key == 'S':
         elif parse_code == 9:
-            # e.g. val='17-10-2010 07:15:30'; fmt='%d-%m-%Y %H:%M:%S'
+            # e.g. val='Sun 17-10-2010 07:15:30'; fmt='%a %d-%m-%Y %H:%M:%S'
             second = int(group_val)
         # elif group_key == 'f':
         elif parse_code == 10:
