@@ -496,3 +496,30 @@ def test_split_before_there_is_a_place_for_each_key(tmp_path):
         result = query.collect(memory_budget=400_000)
     expected = frame.groupby("k", sort=False, as_index=False).agg(n=("v", "count"))
     tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype_backend", [None, "pyarrow"])
+@pytest.mark.parametrize(
+    "kind", [pa.timestamp("us", "America/New_York"), pa.timestamp("ms"), pa.date32()]
+)
+def test_type_of_a_time_key(kind, dtype_backend, tmp_path):
+    # Whole batches grouped at places gave zoned times without their zone, which
+    # were other keys than those of the small batch.
+    n = np.array([500, 20_000, 20_000])
+    keys = [pa.array(np.arange(rows, dtype=np.int32) % 40) for rows in n]
+    if not pa.types.is_date(kind):
+        keys = [key.cast(pa.int64()) for key in keys]
+    for i, key in enumerate(keys):
+        table = pa.table({"k": key.cast(kind), "v": np.arange(len(key))})
+        pq.write_table(table, tmp_path / f"{i}.parquet", row_group_size=20_000)
+    options = {} if dtype_backend is None else {"dtype_backend": dtype_backend}
+    source = scan(tmp_path / "*.parquet", **options)
+    query = source.group_by("k").agg(col("v").count().alias("n"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(batching, "MIN_STREAM_ROWS", 1_000)
+        result = query.collect(memory_budget=400_000)
+    expected = (
+        source.collect().groupby("k", as_index=False, sort=False).agg(n=("v", "count"))
+    )
+    tm.assert_frame_equal(result, expected, check_dtype=dtype_backend is None)
+    assert result["k"].dtype == expected["k"].dtype

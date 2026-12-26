@@ -1349,8 +1349,8 @@ def _batch_groups(
     )
     if placed is not None:
         found, reps = placed
-        out = {name: np.asarray(arrays[name])[reps] for name in plan.group_cols}
-        out.update(found)
+        keys = {name: arrays[name] for name in plan.group_cols}
+        out = {**take_all_columns(keys, reps, late=False), **found}
         if first_row is not None:
             out[first_row] = reps + offset
         return out
