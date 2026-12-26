@@ -82,6 +82,7 @@ NumPy 2.5.3.
 | P45 | `dt` functions of a `timestamp[us, tz=...][pyarrow]` column follow Arrow's zone database: no clock changes after 2037 (`dt.hour` of 2089-07-01 12:00 UTC in London is 12, a NumPy column gives 13), and the seconds of offsets before about 1900 are left out | wrong value (from Arrow) | 1 | not searched |
 | P46 | `groupby(...).resample(...)` fails on an index of `timestamp[pyarrow]`: `df.set_index("t").groupby("k").resample("D")["v"].sum()` raises `TypeError: Setting a MultiIndex dtype to anything other than object is not supported`, also for one group. Without `groupby` it works. `_wrap_result` casts the index of the result, which has two levels | error | 1 | not searched (found 2026-12-26 by random programs) |
 | P47 | `merge` on categoricals of numbers with different categories: `how="outer"` raises `AssertionError: Something has gone wrong, please report a bug` when a row of the right side has no match, and integer categories with a missing value beside float ones raise `ValueError: Cannot convert float NaN to integer` | error | 1 | not searched (found 2026-12-26 by random plans) |
+| P48 | `isin` of a `timestamp[pyarrow]` column drops the nanoseconds of a `Timestamp`: `pd.Series(pd.to_datetime([1008, 1000])).astype("timestamp[ns][pyarrow]").isin([pd.Timestamp(1008)])` gives `[False, True]`; the NumPy column and `==` give `[True, False]`. (`pa.array([Timestamp])` infers microseconds.) | wrong value | 2 | not searched (found December 26, 2026, pyarrow 26.0.1) |
 
 ### Output
 
@@ -332,5 +333,6 @@ The rules the engine follows where it does not mirror eager are in
 | P43 | Does **not** mirror: Arrow text keys are made `large_string` in one chunk (`backends/asof.py`) |
 | P45 | Does **not** mirror: local times come from pandas' table for every storage (`backends/zones.py`) |
 | P47 | Does **not** mirror: both keys become float64 before the join (`physical/planner._numbers_of_categories`) |
+| P48 | Does **not** mirror: values are looked up to the nanosecond in both evaluators (`arrow/core.arrow_isin`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |
