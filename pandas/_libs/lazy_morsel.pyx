@@ -1633,8 +1633,9 @@ cdef struct _Probe:
     bint packed
     const int64_t* k1
     const int64_t* k2
-    # keys that are made for the morsel (a StoredKeys), in place of k1
+    # keys that are made for the morsel (StoredKeys), in place of k1 and k2
     void* stored
+    void* stored2
     int64_t lo1
     int64_t span1
     int64_t lo2
@@ -1745,10 +1746,10 @@ cdef class MorselProgram:
         t.table = &table[0]
 
     cdef _Probe* _new_probe(
-        self, int kind, object keys, const int64_t[::1] k2,
+        self, int kind, object keys, object keys2,
         object pack, bint unique, bint carry,
     ) except NULL:
-        cdef const int64_t[::1] k1
+        cdef const int64_t[::1] k1, k2
         if self.n_probes >= _MAX_OPS:
             raise ValueError("too many probes")
         cdef _Probe* p = &self.probes[self.n_probes]
@@ -1758,29 +1759,33 @@ cdef class MorselProgram:
         p.carry = carry
         self.keep.append(keys)
         if isinstance(keys, StoredKeys):
-            if pack is not None:
-                raise ValueError("a packed key has two int64 columns")
             p.stored = <void*>keys
         else:
             k1 = keys
             p.k1 = &k1[0] if k1.shape[0] else NULL
         if pack is not None:
-            if k2 is None:
+            if keys2 is None:
                 raise ValueError("a packed key has two columns")
-            self.keep.append(k2)
+            if isinstance(keys2, StoredKeys) != isinstance(keys, StoredKeys):
+                raise ValueError("both columns of a packed key are stored, or none")
+            self.keep.append(keys2)
             p.packed = True
-            p.k2 = &k2[0] if k2.shape[0] else NULL
+            if isinstance(keys2, StoredKeys):
+                p.stored2 = <void*>keys2
+            else:
+                k2 = keys2
+                p.k2 = &k2[0] if k2.shape[0] else NULL
             p.lo1, p.span1, p.lo2, p.span2 = pack
         self.n_probes += 1
         return p
 
     def add_probe_empty(
-        self, k1, const int64_t[::1] k2, pack, bint carry
+        self, k1, k2, pack, bint carry
     ):
         self._new_probe(_P_EMPTY, k1, k2, pack, True, carry)
 
     def add_probe_member(
-        self, k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, k2, pack, bint carry,
         const uint8_t[::1] table, int64_t kmin,
     ):
         cdef _Probe* p = self._new_probe(_P_MEMBER, k1, k2, pack, True, False)
@@ -1790,7 +1795,7 @@ cdef class MorselProgram:
         p.kmin = kmin
 
     def add_probe_dense(
-        self, k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, k2, pack, bint carry,
         const int32_t[::1] pos, int64_t kmin,
     ):
         cdef _Probe* p = self._new_probe(_P_DENSE, k1, k2, pack, True, carry)
@@ -1800,7 +1805,7 @@ cdef class MorselProgram:
         p.kmin = kmin
 
     def add_probe_sparse(
-        self, k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, k2, pack, bint carry,
         const int32_t[::1] pos, int64_t kmin, const int64_t[::1] build_keys,
     ):
         cdef _Probe* p = self._new_probe(_P_SPARSE, k1, k2, pack, True, carry)
@@ -1813,7 +1818,7 @@ cdef class MorselProgram:
         p.n_build = <uint64_t>build_keys.shape[0]
 
     def add_probe_unique(
-        self, k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, k2, pack, bint carry,
         const int64_t[::1] slots,
     ):
         cdef _Probe* p = self._new_probe(_P_UNIQUE, k1, k2, pack, True, carry)
@@ -1822,7 +1827,7 @@ cdef class MorselProgram:
         p.span = <uint64_t>(slots.shape[0] // 2 - 1)
 
     def add_probe_multi(
-        self, k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, k2, pack, bint carry,
         const int64_t[::1] slots, const int64_t[::1] counts,
         const int64_t[::1] offsets, const int64_t[::1] group_rows,
     ):
@@ -1986,7 +1991,18 @@ cdef class MorselProgram:
             probe = &self.probes[p]
             out = b if where == 2 else a
             out_right = ref0 + p * stride if probe.carry else right
-            if probe.packed:
+            if probe.packed and probe.stored != NULL:
+                (<StoredKeys>probe.stored)._load(sel, lo, n, keys)
+                # (free until the probe)
+                (<StoredKeys>probe.stored2)._load(sel, lo, n, <int64_t*>pos)
+                _pack2(
+                    keys, <int64_t*>pos, NULL, 0, n, probe.lo1, probe.span1,
+                    probe.lo2, probe.span2, keys,
+                )
+                pk = keys
+                psel = NULL
+                plo = 0
+            elif probe.packed:
                 _pack2(
                     probe.k1, probe.k2, sel, lo, n, probe.lo1, probe.span1,
                     probe.lo2, probe.span2, keys,

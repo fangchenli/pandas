@@ -103,7 +103,10 @@ from pandas.lazy.physical.range_mask import (
 from pandas.lazy.threads import elementwise_pool
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
 
     from pandas.lazy.backends.types import (
         ArrayDict,
@@ -1072,8 +1075,7 @@ class TablePipeline(MorselPipeline):
                 assert lookup is not None
                 pack = edge.child.pack
                 k1 = edge.keys[0]
-                # (a pair of keys is two columns of integers)
-                k2 = cast("np.ndarray", edge.keys[1]) if pack is not None else None
+                k2 = edge.keys[1] if pack is not None else None
                 kind = lookup.kind
                 if kind == "member":
                     if edge.carry:
@@ -1240,9 +1242,16 @@ class TablePipeline(MorselPipeline):
                 packed = edge.child.pack
                 while True:
                     if packed is not None:
-                        k1, k2 = cast("list[np.ndarray]", edge.keys)
-                        lo1, span1, lo2, span2 = packed
-                        lm.pack2(k1, k2, sel, lo, n, lo1, span1, lo2, span2, st.keys)
+                        k1, k2 = edge.keys
+                        if isinstance(k1, lm.StoredKeys):
+                            # (``right`` is free until the probe)
+                            k1.load(sel, lo, n, st.keys)
+                            cast("lm.StoredKeys", k2).load(sel, lo, n, st.right)
+                            lm.pack2(st.keys, st.right, None, 0, n, *packed, st.keys)
+                        else:
+                            lm.pack2(
+                                k1, cast("np.ndarray", k2), sel, lo, n, *packed, st.keys
+                            )
                         m = lookup.probe(st.keys, None, 0, n, out, st.pos, st.right)
                     elif isinstance(edge.keys[0], lm.StoredKeys):
                         edge.keys[0].load(sel, lo, n, st.keys)
@@ -1710,17 +1719,18 @@ class NumberedLinks:
         own: list[ArrayLike],
         parent: int | None,
         other: list[ArrayLike],
-    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    ) -> tuple[list[np.ndarray], Sequence[_Keys]]:
         """The key columns ``own`` of table ``child`` and ``other`` of the
         table ``parent`` that probes it (None: the root, new with every
-        batch), as integers that are equal where the keys are."""
+        batch), as integers that are equal where the keys are. Those of the
+        root are made as its rows are read, if they can."""
         made = self.made.get(link)
         if made is None or not _same(made[1], own):
             made = self.made[link] = (child, own, JoinKeys(own))
             self.found.pop(link, None)
         keys = made[2]
         if parent is None:
-            return keys.cols, _found(keys, other)
+            return keys.cols, keys.in_place(other) or _found(keys, other)
         found = self.found.get(link)
         if found is None or not _same(found[1], other):
             found = self.found[link] = (parent, other, _found(keys, other))
@@ -1734,7 +1744,7 @@ def _same(a: list[ArrayLike], b: list[ArrayLike]) -> bool:
 # A column of join keys: int64, or made for the rows of a morsel
 _Keys: TypeAlias = "np.ndarray | lm.StoredKeys"
 # A join step as in ``plan_chain``, with keys that the kernels take
-_Link: TypeAlias = "tuple[int, list[_Keys], list[_Keys]]"
+_Link: TypeAlias = "tuple[int, Sequence[_Keys], Sequence[_Keys]]"
 
 
 def _found(keys: JoinKeys, other: list[ArrayLike]) -> list[np.ndarray]:
@@ -1752,7 +1762,7 @@ def _numbered_links(
     columns: other ones are numbered in the table that is probed, looked up
     from the one nearer the root (for the root as its rows are read). None if a key
     is integers on one side and fractions on the other."""
-    out = list(links)
+    out: list[_Link] = list(links)
     seen = {root}
     todo = [root]
     for here in todo:
@@ -1775,17 +1785,17 @@ def _numbered_links(
                     left_keys, right_keys = [pair[0]], [pair[1]]
                 else:
                     held = JoinKeys([own])
-                    probed = held.in_place(pair[here != owner])
+                    probed = held.in_place([pair[here != owner]])
                     assert probed is not None
-                    sides = [probed], held.cols
+                    sides = probed, held.cols
                     out[i] = (owner, *(sides if here == owner else sides[::-1]))
                     continue
             parent = None if here == root else here
-            if here == owner:
-                right, left = numbers.numbered(i, child, right_keys, parent, left_keys)
-            else:
-                left, right = numbers.numbered(i, child, left_keys, parent, right_keys)
-            out[i] = (owner, left, right)
+            own, other = right_keys, left_keys
+            if here != owner:
+                own, other = other, own
+            made, found = numbers.numbered(i, child, own, parent, other)
+            out[i] = (owner, *((found, made) if here == owner else (made, found)))
     return out
 
 
@@ -1819,20 +1829,23 @@ _PILOT_RUNS = 32
 _PILOT_RUN_ROWS = 256
 
 
-def _keys_unique(keys: list[_Keys]) -> bool:
+def _keys_unique(keys: Sequence[_Keys]) -> bool:
     from pandas import (
         Index,
         MultiIndex,
     )
 
-    if len(keys) == 1:
-        key = keys[0]
+    columns = []
+    for key in keys:
         if isinstance(key, lm.StoredKeys):
             out = np.empty(len(key), dtype=np.int64)
             key.load(None, 0, len(out), out)
-            key = out
-        return bool(Index(key).is_unique)
-    return bool(MultiIndex.from_arrays(keys).is_unique)
+            columns.append(out)
+        else:
+            columns.append(key)
+    if len(columns) == 1:
+        return bool(Index(columns[0]).is_unique)
+    return bool(MultiIndex.from_arrays(columns).is_unique)
 
 
 def _rank_plan(

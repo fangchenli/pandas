@@ -222,14 +222,14 @@ class MorselProgram:
     def add_probe_empty(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
     ) -> None: ...
     def add_probe_member(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
         table: np.ndarray,
@@ -238,7 +238,7 @@ class MorselProgram:
     def add_probe_dense(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
         pos: np.ndarray,
@@ -247,7 +247,7 @@ class MorselProgram:
     def add_probe_sparse(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
         pos: np.ndarray,
@@ -257,7 +257,7 @@ class MorselProgram:
     def add_probe_unique(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
         slots: np.ndarray,
@@ -265,7 +265,7 @@ class MorselProgram:
     def add_probe_multi(
         self,
         k1: np.ndarray | StoredKeys,
-        k2: np.ndarray | None,
+        k2: np.ndarray | StoredKeys | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
         slots: np.ndarray,

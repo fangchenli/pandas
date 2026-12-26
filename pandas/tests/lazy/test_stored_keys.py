@@ -232,6 +232,67 @@ def test_missing_keys_match(storage, low_gates, ran):
     assert ran == [True]
 
 
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("missing", [0, 0.1])
+@pytest.mark.parametrize("types", [("int64", "int64"), ("int32", "int64")])
+def test_arrow_integers_of_several_tables(types, missing, compiled, ran, monkeypatch):
+    # one key and a pair of keys, looked up from a column in pieces
+    monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
+    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 11)
+    monkeypatch.setattr(jointree, "_COMPILED_MORSELS", compiled)
+    rng = np.random.default_rng(3)
+
+    def keys(values, share):
+        mask = rng.random(len(values)) < share
+        chunks = np.array_split(np.arange(len(values)), 4)
+        return pd.Series(
+            pd.arrays.ArrowExtensionArray(
+                pa.chunked_array(
+                    [
+                        pa.array(values[rows], pa.int64(), mask=mask[rows])
+                        for rows in chunks
+                    ]
+                )
+            )
+        )
+
+    n = 400
+    sales = pd.DataFrame(
+        {
+            "item": keys(rng.integers(0, 12, n), missing).astype(
+                f"{types[0]}[pyarrow]"
+            ),
+            "ticket": keys(rng.integers(0, 30, n), missing),
+            "price": pd.array(rng.integers(0, 90, n), dtype="int64[pyarrow]"),
+        }
+    )
+    back = pd.DataFrame(
+        {
+            "r_item": keys(rng.integers(2, 14, 60), missing / 5).astype(
+                f"{types[1]}[pyarrow]"
+            ),
+            "r_ticket": keys(rng.integers(5, 40, 60), missing / 5),
+            "n": pd.array(range(60), dtype="int64[pyarrow]"),
+        }
+    )
+    items = pd.DataFrame(
+        {"i_item": keys(rng.permutation(20)[:15], missing / 5), "size": range(15)}
+    )
+    joined = (
+        sales.lazy()
+        .join(back.lazy(), left_on=["item", "ticket"], right_on=["r_item", "r_ticket"])
+        .join(items.lazy(), left_on="item", right_on="i_item")
+    )
+    _check(joined.select("price", "n", "size"))
+    _check(
+        joined.group_by("size")
+        .agg(col("price").sum().alias("price"), col("n").count().alias("rows"))
+        .sort("size")
+    )
+    assert ran
+    assert all(ran)
+
+
 def test_keys_that_are_no_whole_numbers(low_gates):
     sales, days = _tables("numpy", held="float64")
     for table, name in ((sales, "day"), (days, "date")):

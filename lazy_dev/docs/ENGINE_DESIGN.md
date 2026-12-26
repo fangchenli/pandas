@@ -419,7 +419,9 @@ the sketch above:
 - **Join keys read in place.** The keys of the largest table are often no int64
   column: floats with NaN for missing ones, int32, or Arrow columns with a bitmap and
   in pieces. `StoredKeys` turns them into numbers 1,024 rows at a time inside the
-  morsel, where a converted copy was made of the whole column before. A semi or anti
+  morsel, where a converted copy was made of the whole column before. This holds
+  for one key or a pair of the root's keys, also for Arrow integers in several pieces
+  (TPC-DS q88 in Arrow 225 to 140 ms, q21 66 to 37). A semi or anti
   join on one number key marks the shorter side in a table over its range and reads the
   other in place (`join_keys.has_match`).
 - **Joins of two tables.** One inner join is a chain of one step when its keys are

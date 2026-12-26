@@ -364,14 +364,6 @@ class _Integers:
             self._spare = _unused(self._arr)
         return self._spare
 
-    def find_in_place(self, arr: ArrayLike) -> np.ndarray | StoredKeys:
-        """``find``, but for a column that is no int64 column its numbers are made
-        for some rows at a time (``StoredKeys``)."""
-        if is_i64_key(arr) and arr.dtype == np.int64 and not self._has_missing:
-            return arr
-        found = self.stored(arr)
-        return self.find(arr) if found is None else found
-
     def stored(self, arr: ArrayLike) -> StoredKeys | None:
         """The numbers of another column, made as they are asked for."""
         return stored_keys(arr, *self._spares())
@@ -570,14 +562,20 @@ class JoinKeys:
             return None
         return cls(keys)
 
-    def in_place(self, key: ArrayLike) -> np.ndarray | StoredKeys | None:
-        """``numbered`` for the one key of a large table, whose numbers are made as
-        they are asked for; None where that cannot be."""
-        if len(self._each) == 1 and self._times[0] is None and is_number_key(key):
-            each = self._each[0]
-            if isinstance(each, _Integers):
-                return each.find_in_place(key)
-        return None
+    def in_place(self, keys: Sequence[ArrayLike]) -> list[StoredKeys] | None:
+        """``numbered`` for the keys of a large table, whose numbers are made as they
+        are asked for; None where that cannot be."""
+        if self._pairs or any(kind is not None for kind in self._times):
+            return None
+        found = []
+        for each, key in zip(self._each, keys, strict=True):
+            if not (isinstance(each, _Integers) and is_number_key(key)):
+                return None
+            stored = each.stored(key)
+            if stored is None:
+                return None
+            found.append(stored)
+        return found
 
     def numbered(self, keys: Sequence[ArrayLike]) -> list[np.ndarray] | None:
         """The key columns of the other table, or of a batch of it, as the
