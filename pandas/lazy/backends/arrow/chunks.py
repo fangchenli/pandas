@@ -11,10 +11,16 @@ copies).
 
 from __future__ import annotations
 
+import weakref
+
 import numpy as np
 import pyarrow as pa
 
+from pandas._libs.lazy_pieces import Pieces
+
 from pandas.lazy.threads import (
+    elementwise_pool,
+    on_elementwise_thread,
     shared_pool,
     thread_count,
 )
@@ -194,3 +200,57 @@ def _joined_fixed(arr: pa.ChunkedArray) -> pa.Array:
         [_validity(arr, rows), pa.py_buffer(values)],
         null_count=arr.null_count,
     )
+
+
+# id(column) -> (weak reference to it, its pieces). A morsel asks for a few thousand
+# rows of a column, and to look at 100 pieces takes as long as to read them.
+_PIECES: dict[int, tuple[weakref.ref[pa.ChunkedArray], Pieces]] = {}
+# Rows that one thread takes.
+_TAKE_ROWS = 1 << 18
+
+
+def _pieces(arr: pa.ChunkedArray) -> Pieces:
+    known = _PIECES.get(id(arr))
+    if known is not None and known[0]() is arr:
+        return known[1]
+    parts = []
+    for chunk in arr.chunks:
+        if len(chunk):
+            valid, values = chunk.buffers()
+            valid = valid if chunk.null_count else None
+            parts.append((values, valid, chunk.offset, len(chunk)))
+    made = Pieces(arr.type.bit_width // 8, parts)
+    weakref.finalize(arr, _PIECES.pop, id(arr), None)
+    _PIECES[id(arr)] = weakref.ref(arr), made
+    return made
+
+
+def take_numbers(arr: pa.ChunkedArray, rows: np.ndarray) -> pa.ChunkedArray | None:
+    """The numbers, dates or times at the int64 ``rows`` of ``arr``, whose chunks are
+    read in place; -1 is a missing value. None for other types and other rows that are
+    not in the column."""
+    if not _fixed_width(arr.type):
+        return None
+    pieces, n = _pieces(arr), len(rows)
+    width = arr.type.bit_width // 8
+    rows = np.ascontiguousarray(rows)
+    values = np.empty(n * width, dtype=np.uint8)
+    valid = np.empty((n + 7) // 8, dtype=np.uint8)
+
+    def take(lo: int) -> int:
+        hi = min(lo + _TAKE_ROWS, n)
+        return pieces.take(
+            rows[lo:hi], values[lo * width : hi * width], valid[lo // 8 : (hi + 7) // 8]
+        )
+
+    starts = range(0, n, _TAKE_ROWS)
+    if len(starts) < 2 or on_elementwise_thread() or thread_count() < 2:
+        missing = [take(lo) for lo in starts]
+    else:
+        missing = list(elementwise_pool().map(take, starts))
+    if -1 in missing:
+        return None
+    gaps = sum(missing)
+    buffers = [pa.py_buffer(valid) if gaps else None, pa.py_buffer(values)]
+    taken = pa.Array.from_buffers(arr.type, n, buffers, null_count=gaps)
+    return pa.chunked_array([taken])

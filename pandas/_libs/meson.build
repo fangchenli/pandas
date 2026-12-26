@@ -111,6 +111,7 @@ libs_sources = {
         'sources': ['lazy_morsel.pyx'],
         'deps': [lazy_select_dep],
     },
+    'lazy_pieces': {'sources': ['lazy_pieces.pyx']},
     'lazy_radix': {'sources': ['lazy_radix.pyx']},
     'lazy_rows': {'sources': ['lazy_rows.pyx']},
     'lazy_string': {

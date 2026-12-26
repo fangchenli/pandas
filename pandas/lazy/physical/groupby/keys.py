@@ -62,22 +62,20 @@ def groupby_pool() -> LazyPool:
 def _partition_key_arrays(
     table: pa.Table, group_cols: list[str]
 ) -> list[np.ndarray] | None:
-    """Extract the group-key columns as int64 numpy arrays for partitioning.
-
-    Returns a list of int64 arrays, or None if the keys are not cheaply packable
-    (non-integer/temporal dtype, or any nulls — fall back to single group_by).
-    """
+    """The group keys as int64 arrays, of which only the same rows need the same
+    number: a missing key has that of 0. None for keys other than integers, times
+    and bools."""
     arrays = []
     for c in group_cols:
-        chunked = table.column(c)
-        if chunked.null_count:
+        key = in_one_piece(table.column(c))
+        t = key.type
+        if pa.types.is_boolean(t):
+            key = key.cast(pa.int8())
+        elif not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
             return None
-        if isinstance(chunked, pa.ChunkedArray):
-            chunked = in_one_piece(chunked)
-        t = chunked.type
-        if not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
-            return None
-        arrays.append(_whole_numbers(chunked))
+        if key.null_count:
+            key = key.fill_null(0)
+        arrays.append(_whole_numbers(key))
     return arrays
 
 

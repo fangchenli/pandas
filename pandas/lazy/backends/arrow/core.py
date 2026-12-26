@@ -29,7 +29,10 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
-from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.chunks import (
+    one_chunk,
+    take_numbers,
+)
 from pandas.lazy.backends.arrow.regex_compat import (
     PythonRows,
     answer_in_python,
@@ -1243,7 +1246,7 @@ def arrow_array_sort_indices(
 @register_kernel("take", "arrow")
 def arrow_take(
     arr: PyArrowArray,
-    indices: PyArrowArray,
+    indices: PyArrowArray | np.ndarray,
 ) -> PyArrowArray:
     """
     Select elements from array by indices.
@@ -1252,7 +1255,7 @@ def arrow_take(
     ----------
     arr : PyArrowArray
         Source array.
-    indices : PyArrowArray
+    indices : PyArrowArray or np.ndarray
         Indices to select.
 
     Returns
@@ -1264,6 +1267,8 @@ def arrow_take(
         taken = _take_chunked(arr, indices)
         if taken is not None:
             return taken
+    if isinstance(indices, np.ndarray):
+        indices = pa.array(indices)
     return pc.take(arr, indices)
 
 
@@ -1281,6 +1286,9 @@ def _take_chunked(
     idx = np.asarray(indices)
     if idx.dtype.kind not in "iu" or idx.ndim != 1:
         return None
+    taken = take_numbers(arr, idx.astype(np.int64, copy=False))
+    if taken is not None:
+        return taken
     n = len(arr)
     if len(idx) and (idx.min() < 0 or idx.max() >= n):
         return None

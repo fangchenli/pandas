@@ -41,6 +41,7 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     selection_table,
 )
+from pandas.lazy.backends.arrow.core import arrow_take
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.join_keys import (
     JoinKeys,
@@ -1364,7 +1365,7 @@ class TablePipeline(MorselPipeline):
             elif isinstance(arr, np.ndarray):
                 local[name] = arr.take(idx)
             else:
-                local[name] = arr.take(pa.array(idx))
+                local[name] = arrow_take(arr, idx)
         return local
 
     def _post_rows(
@@ -1483,7 +1484,7 @@ class TablePipeline(MorselPipeline):
             elif isinstance(arr, np.ndarray):
                 local[name] = arr.take(idx)
             else:
-                local[name] = arr.take(pa.array(idx))
+                local[name] = arrow_take(arr, idx)
         result = plan.evaluate(local, total)
         partial = self.partial
         ranked = partial is not None and self.rank is not None

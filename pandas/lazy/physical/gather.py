@@ -14,7 +14,10 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends import dispatch_kernel
-from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.chunks import (
+    one_chunk,
+    take_numbers,
+)
 from pandas.lazy.backends.convert import (
     get_array_backend,
     selection_to_arrow,
@@ -304,6 +307,11 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
             out[name] = _all_missing(arr, len(rows))
             continue
         if is_arrow(arr):
+            if isinstance(arr, pa.ChunkedArray) and arr.num_chunks > 1:
+                taken = take_numbers(arr, np.where(missing, -1, rows))
+                if taken is not None:
+                    out[name] = taken
+                    continue
             if arrow_rows is None:
                 arrow_rows = pa.array(rows, mask=missing)
             out[name] = arr.take(arrow_rows)

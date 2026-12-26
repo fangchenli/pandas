@@ -20,6 +20,7 @@ Missing keys match each other, as in ``pd.merge``.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -290,22 +291,30 @@ def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
     if len(chunks) == 1 and not arr.null_count and arr.type == pa.int64():
         return _buffer(chunks[0])
     out = np.empty(len(arr), dtype=np.int64)
-    at = 0
-    for chunk in chunks:
-        _copy(chunk, fill, out[at : at + len(chunk)])
-        at += len(chunk)
+    starts = np.cumsum([0, *map(len, chunks)]).tolist()
+
+    def copy(lo: int, hi: int) -> None:
+        # (a thread copies its share of all chunks)
+        first = bisect_right(starts, lo) - 1
+        for chunk, start in zip(chunks[first:], starts[first:], strict=False):
+            if start >= hi:
+                break
+            a, b = max(lo, start), min(hi, start + len(chunk))
+            _copy(chunk, a - start, b - start, fill, out[a:b])
+
+    by_slices(len(out), copy)
     return out
 
 
-def _copy(chunk: pa.Array, fill: int, out: np.ndarray) -> None:
-    values = _buffer(chunk)
+def _copy(chunk: pa.Array, lo: int, hi: int, fill: int, out: np.ndarray) -> None:
+    from pandas._libs.lazy_pieces import copy_integers
 
-    def copy(lo: int, hi: int) -> None:
-        out[lo:hi] = values[lo:hi]
-        if chunk.null_count:
-            out[lo:hi][_missing(chunk.slice(lo, hi - lo))] = fill
-
-    by_slices(len(chunk), copy)
+    values = _buffer(chunk)[lo:hi]
+    if chunk.null_count and hi > lo:
+        valid = np.frombuffer(chunk.buffers()[0], np.uint8)
+        copy_integers(values, valid, chunk.offset + lo, fill, out)
+    else:
+        out[:] = values
 
 
 def _buffer(chunk: pa.Array) -> np.ndarray:
