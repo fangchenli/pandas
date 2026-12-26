@@ -223,7 +223,8 @@ class TwoWays:
                 ours[name] = self._captured(b)
         for name in used & eager.keys():
             if name not in ours or (
-                failed_too is not None and not isinstance(ours[name], types.ModuleType)
+                # (a module stays, and so does what stands for pandas)
+                failed_too is not None and not isinstance(eager[name], types.ModuleType)
             ):
                 ours[name] = self._captured(eager[name])
         if not events:
