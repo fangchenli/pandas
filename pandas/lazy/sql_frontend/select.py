@@ -205,7 +205,12 @@ class SelectBuilder:
         self.names = statement.names
         ctes = with_ctes(statement, node, ctes)
         self.binder = binder = Binder(statement, ctes, outer)
+        binder.selects_all = any(
+            isinstance(item.this if isinstance(item, exp.Column) else item, exp.Star)
+            for item in node.expressions
+        )
         self.sources = Sources(binder, node)
+        self.has_windows = statement.has(exp.Window)
         self._name_windows(node)
         selected = self._selected(node)
         binder.aliases = {
@@ -260,6 +265,7 @@ class SelectBuilder:
             order=exp.Order(expressions=order) if order else None,
         )
         self.qualify = [exp.EQ(this=number, expression=exp.Literal.number(1))]
+        self.has_windows = True
 
     @property
     def is_plain_aggregate(self) -> bool:
@@ -268,7 +274,7 @@ class SelectBuilder:
             self.sets is None
             and not self.having
             and not self.qualify
-            and not any(windows_in(part) for part in self._parts)
+            and not any(self._windows_in(part) for part in self._parts)
             and self.limit.count != 0
             and not self.limit.offset
         )
@@ -279,17 +285,20 @@ class SelectBuilder:
             bool(self.qualify)
             or bool(self.limit.offset)
             or self.limit.count == 0
-            or any(windows_in(part) for part in self._parts)
+            or any(self._windows_in(part) for part in self._parts)
         )
 
     # ----------------------------------------------------------------------
     # names
     # ----------------------------------------------------------------------
 
+    def _windows_in(self, node: exp.Expr) -> list[exp.Window]:
+        return windows_in(node) if self.has_windows else []
+
     def _name_windows(self, node: exp.Select) -> None:
         """Put the windows of a WINDOW clause where they are used."""
         named_windows = {w.name.lower(): w for w in node.args.get("windows") or []}
-        for window in windows_in(node):
+        for window in self._windows_in(node):
             alias = window.args.get("alias")
             if alias is None or window.parent_select is not node:
                 continue
@@ -404,7 +413,8 @@ class SelectBuilder:
             plain += [
                 node
                 for _, node in self.projections
-                if next(aggregates_in(node), None) is None and not windows_in(node)
+                if next(aggregates_in(node), None) is None
+                and not self._windows_in(node)
             ]
         for node in special:
             each = self._sets_of(node)
@@ -588,7 +598,7 @@ class SelectBuilder:
         for key in absent:
             dtype = values.dtype(values.column(key).expr)
             known[key] = _TypedNull(null_like(dtype), True)
-        for part in self._parts:
+        for part in self._parts if self.statement.has(*GROUPING) else ():
             for inside in parts_of(part):
                 if isinstance(inside, GROUPING):
                     known[inside] = self._grouping(inside, keys, absent)
@@ -691,7 +701,7 @@ class SelectBuilder:
 
     def _finish(self, values: Values) -> Output:
         """Window functions, the select list, DISTINCT, ORDER BY and LIMIT."""
-        windows = [w for part in self._parts for w in windows_in(part)]
+        windows = [w for part in self._parts for w in self._windows_in(part)]
         if windows:
             Windows(values).add(windows)
             self._filter(values, self.qualify)

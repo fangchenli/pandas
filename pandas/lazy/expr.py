@@ -6,6 +6,7 @@ Provides col(), lit(), and the Expr class for building expression trees.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,8 +22,12 @@ from pandas.lazy.ir import (
     Literal,
 )
 from pandas.lazy.naming import extract_output_name  # noqa: F401
+from pandas.lazy.types import column_names
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from pandas import Index
     from pandas.lazy.types import LazyDtype
 
 
@@ -56,7 +61,24 @@ def col(name: str) -> Expr:
     """
     if not isinstance(name, str):
         raise TypeError(f"Column name must be a string, got {type(name).__name__}")
+    return _column(name)
+
+
+@lru_cache(maxsize=4096)
+def _column(name: str) -> Expr:
+    # (the operators that select or rename name every column of their input)
     return Expr(FieldRef(name))
+
+
+def whole_frame(columns: Index) -> tuple[Expr, ...]:
+    """Each column of a frame as it is."""
+    from pandas import StringDtype
+
+    names: Iterable[str] = columns
+    if isinstance(columns.dtype, StringDtype) and not columns.hasnans:
+        # (known from the last query on the frame)
+        names = column_names(columns)
+    return tuple(map(col, names))
 
 
 def lit(value: Any, dtype: LazyDtype | None = None) -> Expr:
@@ -101,15 +123,10 @@ class Expr:
     >>> expr = col("a").alias("new_name")
     """
 
-    __slots__ = ("_node",)
+    __slots__ = ("_ir",)
 
     def __init__(self, node: IRNode) -> None:
-        self._node = node
-
-    @property
-    def _ir(self) -> IRNode:
-        """Return the underlying IR node."""
-        return self._node
+        self._ir = node
 
     def alias(self, name: str) -> Expr:
         """
@@ -132,10 +149,10 @@ class Expr:
         """
         if not isinstance(name, str):
             raise TypeError(f"Alias name must be a string, got {type(name).__name__}")
-        return Expr(Alias(self._node, name))
+        return Expr(Alias(self._ir, name))
 
     def __repr__(self) -> str:
-        return f"Expr({self._node!r})"
+        return f"Expr({self._ir!r})"
 
     # -------------------------------------------------------------------------
     # Arithmetic operators
@@ -143,59 +160,59 @@ class Expr:
 
     def __add__(self, other: Any) -> Expr:
         """Add two expressions: col("a") + col("b") or col("a") + 1"""
-        return Expr(Call("add", (self._node, _to_expr(other)._node)))
+        return Expr(Call("add", (self._ir, _to_expr(other)._ir)))
 
     def __radd__(self, other: Any) -> Expr:
         """Reverse add: 1 + col("a")"""
-        return Expr(Call("add", (_to_expr(other)._node, self._node)))
+        return Expr(Call("add", (_to_expr(other)._ir, self._ir)))
 
     def __sub__(self, other: Any) -> Expr:
         """Subtract: col("a") - col("b") or col("a") - 1"""
-        return Expr(Call("subtract", (self._node, _to_expr(other)._node)))
+        return Expr(Call("subtract", (self._ir, _to_expr(other)._ir)))
 
     def __rsub__(self, other: Any) -> Expr:
         """Reverse subtract: 1 - col("a")"""
-        return Expr(Call("subtract", (_to_expr(other)._node, self._node)))
+        return Expr(Call("subtract", (_to_expr(other)._ir, self._ir)))
 
     def __mul__(self, other: Any) -> Expr:
         """Multiply: col("a") * col("b") or col("a") * 2"""
-        return Expr(Call("multiply", (self._node, _to_expr(other)._node)))
+        return Expr(Call("multiply", (self._ir, _to_expr(other)._ir)))
 
     def __rmul__(self, other: Any) -> Expr:
         """Reverse multiply: 2 * col("a")"""
-        return Expr(Call("multiply", (_to_expr(other)._node, self._node)))
+        return Expr(Call("multiply", (_to_expr(other)._ir, self._ir)))
 
     def __truediv__(self, other: Any) -> Expr:
         """Divide: col("a") / col("b") or col("a") / 2"""
-        return Expr(Call("divide", (self._node, _to_expr(other)._node)))
+        return Expr(Call("divide", (self._ir, _to_expr(other)._ir)))
 
     def __rtruediv__(self, other: Any) -> Expr:
         """Reverse divide: 1 / col("a")"""
-        return Expr(Call("divide", (_to_expr(other)._node, self._node)))
+        return Expr(Call("divide", (_to_expr(other)._ir, self._ir)))
 
     def __floordiv__(self, other: Any) -> Expr:
         """Floor divide: col("a") // col("b") or col("a") // 2"""
-        return Expr(Call("floor_divide", (self._node, _to_expr(other)._node)))
+        return Expr(Call("floor_divide", (self._ir, _to_expr(other)._ir)))
 
     def __rfloordiv__(self, other: Any) -> Expr:
         """Reverse floor divide: 10 // col("a")"""
-        return Expr(Call("floor_divide", (_to_expr(other)._node, self._node)))
+        return Expr(Call("floor_divide", (_to_expr(other)._ir, self._ir)))
 
     def __mod__(self, other: Any) -> Expr:
         """Modulo: col("a") % col("b") or col("a") % 2"""
-        return Expr(Call("modulo", (self._node, _to_expr(other)._node)))
+        return Expr(Call("modulo", (self._ir, _to_expr(other)._ir)))
 
     def __rmod__(self, other: Any) -> Expr:
         """Reverse modulo: 10 % col("a")"""
-        return Expr(Call("modulo", (_to_expr(other)._node, self._node)))
+        return Expr(Call("modulo", (_to_expr(other)._ir, self._ir)))
 
     def __pow__(self, other: Any) -> Expr:
         """Power: col("a") ** 2"""
-        return Expr(Call("power", (self._node, _to_expr(other)._node)))
+        return Expr(Call("power", (self._ir, _to_expr(other)._ir)))
 
     def __rpow__(self, other: Any) -> Expr:
         """Reverse power: 2 ** col("a")"""
-        return Expr(Call("power", (_to_expr(other)._node, self._node)))
+        return Expr(Call("power", (_to_expr(other)._ir, self._ir)))
 
     # -------------------------------------------------------------------------
     # Unary operators
@@ -203,7 +220,7 @@ class Expr:
 
     def __neg__(self) -> Expr:
         """Negate: -col("a")"""
-        return Expr(Call("negate", (self._node,)))
+        return Expr(Call("negate", (self._ir,)))
 
     def __pos__(self) -> Expr:
         """Positive (identity): +col("a")"""
@@ -211,7 +228,7 @@ class Expr:
 
     def __abs__(self) -> Expr:
         """Absolute value: abs(col("a"))"""
-        return Expr(Call("abs", (self._node,)))
+        return Expr(Call("abs", (self._ir,)))
 
     # -------------------------------------------------------------------------
     # Comparison operators
@@ -219,27 +236,27 @@ class Expr:
 
     def __eq__(self, other: object) -> Expr:  # type: ignore[override]
         """Equal: col("a") == col("b") or col("a") == 1"""
-        return Expr(Call("equal", (self._node, _to_expr(other)._node)))
+        return Expr(Call("equal", (self._ir, _to_expr(other)._ir)))
 
     def __ne__(self, other: object) -> Expr:  # type: ignore[override]
         """Not equal: col("a") != col("b") or col("a") != 1"""
-        return Expr(Call("not_equal", (self._node, _to_expr(other)._node)))
+        return Expr(Call("not_equal", (self._ir, _to_expr(other)._ir)))
 
     def __lt__(self, other: Any) -> Expr:
         """Less than: col("a") < col("b") or col("a") < 1"""
-        return Expr(Call("less", (self._node, _to_expr(other)._node)))
+        return Expr(Call("less", (self._ir, _to_expr(other)._ir)))
 
     def __le__(self, other: Any) -> Expr:
         """Less than or equal: col("a") <= col("b") or col("a") <= 1"""
-        return Expr(Call("less_equal", (self._node, _to_expr(other)._node)))
+        return Expr(Call("less_equal", (self._ir, _to_expr(other)._ir)))
 
     def __gt__(self, other: Any) -> Expr:
         """Greater than: col("a") > col("b") or col("a") > 1"""
-        return Expr(Call("greater", (self._node, _to_expr(other)._node)))
+        return Expr(Call("greater", (self._ir, _to_expr(other)._ir)))
 
     def __ge__(self, other: Any) -> Expr:
         """Greater than or equal: col("a") >= col("b") or col("a") >= 1"""
-        return Expr(Call("greater_equal", (self._node, _to_expr(other)._node)))
+        return Expr(Call("greater_equal", (self._ir, _to_expr(other)._ir)))
 
     def __bool__(self) -> bool:
         """Expr has no boolean value — guard against Python ``and``/``or``/``not``.
@@ -261,23 +278,23 @@ class Expr:
 
     def __and__(self, other: Expr) -> Expr:
         """Logical AND: (col("a") > 0) & (col("b") < 10)"""
-        return Expr(Call("and_", (self._node, _to_expr(other)._node)))
+        return Expr(Call("and_", (self._ir, _to_expr(other)._ir)))
 
     def __rand__(self, other: Any) -> Expr:
         """Reverse AND"""
-        return Expr(Call("and_", (_to_expr(other)._node, self._node)))
+        return Expr(Call("and_", (_to_expr(other)._ir, self._ir)))
 
     def __or__(self, other: Expr) -> Expr:
         """Logical OR: (col("a") > 0) | (col("b") < 10)"""
-        return Expr(Call("or_", (self._node, _to_expr(other)._node)))
+        return Expr(Call("or_", (self._ir, _to_expr(other)._ir)))
 
     def __ror__(self, other: Any) -> Expr:
         """Reverse OR"""
-        return Expr(Call("or_", (_to_expr(other)._node, self._node)))
+        return Expr(Call("or_", (_to_expr(other)._ir, self._ir)))
 
     def __invert__(self) -> Expr:
         """Logical NOT: ~(col("a") > 0)"""
-        return Expr(Call("invert", (self._node,)))
+        return Expr(Call("invert", (self._ir,)))
 
     # -------------------------------------------------------------------------
     # Null checks
@@ -285,11 +302,11 @@ class Expr:
 
     def is_null(self) -> Expr:
         """Check if values are null/NA: col("a").is_null()"""
-        return Expr(Call("is_null", (self._node,)))
+        return Expr(Call("is_null", (self._ir,)))
 
     def is_not_null(self) -> Expr:
         """Check if values are not null/NA: col("a").is_not_null()"""
-        return Expr(Call("is_not_null", (self._node,)))
+        return Expr(Call("is_not_null", (self._ir,)))
 
     def isin(self, values: list[Any] | tuple[Any, ...] | set[Any]) -> Expr:
         """
@@ -318,7 +335,7 @@ class Expr:
                 f"values must be a list, tuple, or set, got {type(values).__name__}"
             )
         # Pass values as a kwarg since it's a set, not a column reference
-        return Expr(Call("isin", (self._node,), {"values": values}))
+        return Expr(Call("isin", (self._ir,), {"values": values}))
 
     def fill_null(self, value: Any) -> Expr:
         """
@@ -349,7 +366,7 @@ class Expr:
         >>> col("a").fill_null(0)
         >>> col("a").fill_null(col("b"))
         """
-        return Expr(Call("fill_null", (self._node, _to_expr(value)._node)))
+        return Expr(Call("fill_null", (self._ir, _to_expr(value)._ir)))
 
     def cast(self, dtype: Any) -> Expr:
         """
@@ -373,7 +390,7 @@ class Expr:
         >>> col("a").cast("string")
         """
 
-        return Expr(Cast(self._node, dtype))
+        return Expr(Cast(self._ir, dtype))
 
     # -------------------------------------------------------------------------
     # Aggregation methods
@@ -392,7 +409,7 @@ class Expr:
         --------
         >>> col("a").sum()
         """
-        return Expr(Call("sum", (self._node,), is_aggregate=True))
+        return Expr(Call("sum", (self._ir,), is_aggregate=True))
 
     def mean(self) -> Expr:
         """
@@ -407,7 +424,7 @@ class Expr:
         --------
         >>> col("a").mean()
         """
-        return Expr(Call("mean", (self._node,), is_aggregate=True))
+        return Expr(Call("mean", (self._ir,), is_aggregate=True))
 
     def min(self) -> Expr:
         """
@@ -422,7 +439,7 @@ class Expr:
         --------
         >>> col("a").min()
         """
-        return Expr(Call("min", (self._node,), is_aggregate=True))
+        return Expr(Call("min", (self._ir,), is_aggregate=True))
 
     def max(self) -> Expr:
         """
@@ -437,7 +454,7 @@ class Expr:
         --------
         >>> col("a").max()
         """
-        return Expr(Call("max", (self._node,), is_aggregate=True))
+        return Expr(Call("max", (self._ir,), is_aggregate=True))
 
     def count(self) -> Expr:
         """
@@ -452,7 +469,7 @@ class Expr:
         --------
         >>> col("a").count()
         """
-        return Expr(Call("count", (self._node,), is_aggregate=True))
+        return Expr(Call("count", (self._ir,), is_aggregate=True))
 
     def std(self, ddof: int = 1) -> Expr:
         """
@@ -472,7 +489,7 @@ class Expr:
         --------
         >>> col("a").std()
         """
-        return Expr(Call("std", (self._node,), {"ddof": ddof}, is_aggregate=True))
+        return Expr(Call("std", (self._ir,), {"ddof": ddof}, is_aggregate=True))
 
     def var(self, ddof: int = 1) -> Expr:
         """
@@ -492,7 +509,7 @@ class Expr:
         --------
         >>> col("a").var()
         """
-        return Expr(Call("var", (self._node,), {"ddof": ddof}, is_aggregate=True))
+        return Expr(Call("var", (self._ir,), {"ddof": ddof}, is_aggregate=True))
 
     def corr(self, other: Expr) -> Expr:
         """
@@ -541,7 +558,7 @@ class Expr:
         --------
         >>> col("a").first()
         """
-        return Expr(Call("first", (self._node,), is_aggregate=True))
+        return Expr(Call("first", (self._ir,), is_aggregate=True))
 
     def last(self) -> Expr:
         """
@@ -556,7 +573,7 @@ class Expr:
         --------
         >>> col("a").last()
         """
-        return Expr(Call("last", (self._node,), is_aggregate=True))
+        return Expr(Call("last", (self._ir,), is_aggregate=True))
 
     def n_unique(self) -> Expr:
         """
@@ -571,7 +588,7 @@ class Expr:
         --------
         >>> col("a").n_unique()
         """
-        return Expr(Call("n_unique", (self._node,), is_aggregate=True))
+        return Expr(Call("n_unique", (self._ir,), is_aggregate=True))
 
     def median(self) -> Expr:
         """
@@ -586,7 +603,7 @@ class Expr:
         --------
         >>> col("a").median()
         """
-        return Expr(Call("median", (self._node,), is_aggregate=True))
+        return Expr(Call("median", (self._ir,), is_aggregate=True))
 
     def quantile(self, q: float = 0.5, interpolation: str = "linear") -> Expr:
         """
@@ -611,7 +628,7 @@ class Expr:
         return Expr(
             Call(
                 "quantile",
-                (self._node,),
+                (self._ir,),
                 {"q": q, "interpolation": interpolation},
                 is_aggregate=True,
             )
@@ -630,7 +647,7 @@ class Expr:
         --------
         >>> col("flag").any()
         """
-        return Expr(Call("any", (self._node,), is_aggregate=True))
+        return Expr(Call("any", (self._ir,), is_aggregate=True))
 
     def all(self) -> Expr:
         """
@@ -645,7 +662,7 @@ class Expr:
         --------
         >>> col("flag").all()
         """
-        return Expr(Call("all", (self._node,), is_aggregate=True))
+        return Expr(Call("all", (self._ir,), is_aggregate=True))
 
     def product(self) -> Expr:
         """
@@ -660,7 +677,7 @@ class Expr:
         --------
         >>> col("a").product()
         """
-        return Expr(Call("product", (self._node,), is_aggregate=True))
+        return Expr(Call("product", (self._ir,), is_aggregate=True))
 
     # -------------------------------------------------------------------------
     # General transforms
@@ -684,7 +701,7 @@ class Expr:
         --------
         >>> col("price").round(2)
         """
-        return Expr(Call("round", (self._node,), {"decimals": decimals}))
+        return Expr(Call("round", (self._ir,), {"decimals": decimals}))
 
     def sqrt(self) -> Expr:
         """
@@ -699,7 +716,7 @@ class Expr:
         --------
         >>> col("a").sqrt()
         """
-        return Expr(Call("sqrt", (self._node,)))
+        return Expr(Call("sqrt", (self._ir,)))
 
     def exp(self) -> Expr:
         """
@@ -714,7 +731,7 @@ class Expr:
         --------
         >>> col("a").exp()
         """
-        return Expr(Call("exp", (self._node,)))
+        return Expr(Call("exp", (self._ir,)))
 
     def log(self) -> Expr:
         """
@@ -729,7 +746,7 @@ class Expr:
         --------
         >>> col("a").log()
         """
-        return Expr(Call("log", (self._node,)))
+        return Expr(Call("log", (self._ir,)))
 
     def log2(self) -> Expr:
         """
@@ -744,7 +761,7 @@ class Expr:
         --------
         >>> col("a").log2()
         """
-        return Expr(Call("log2", (self._node,)))
+        return Expr(Call("log2", (self._ir,)))
 
     def log10(self) -> Expr:
         """
@@ -759,7 +776,7 @@ class Expr:
         --------
         >>> col("a").log10()
         """
-        return Expr(Call("log10", (self._node,)))
+        return Expr(Call("log10", (self._ir,)))
 
     def log1p(self) -> Expr:
         """
@@ -774,7 +791,7 @@ class Expr:
         --------
         >>> col("a").log1p()
         """
-        return Expr(Call("log1p", (self._node,)))
+        return Expr(Call("log1p", (self._ir,)))
 
     def floor(self) -> Expr:
         """
@@ -789,7 +806,7 @@ class Expr:
         --------
         >>> col("a").floor()
         """
-        return Expr(Call("floor", (self._node,)))
+        return Expr(Call("floor", (self._ir,)))
 
     def ceil(self) -> Expr:
         """
@@ -804,7 +821,7 @@ class Expr:
         --------
         >>> col("a").ceil()
         """
-        return Expr(Call("ceil", (self._node,)))
+        return Expr(Call("ceil", (self._ir,)))
 
     def clip(self, lower: Any = None, upper: Any = None) -> Expr:
         """
@@ -826,7 +843,7 @@ class Expr:
         --------
         >>> col("a").clip(lower=0, upper=100)
         """
-        return Expr(Call("clip", (self._node,), {"lower": lower, "upper": upper}))
+        return Expr(Call("clip", (self._ir,), {"lower": lower, "upper": upper}))
 
     def diff(self, periods: int = 1) -> Expr:
         """
@@ -847,7 +864,7 @@ class Expr:
         >>> col("a").diff()
         >>> col("a").diff(periods=2)
         """
-        return Expr(Call("diff", (self._node,), {"periods": periods}))
+        return Expr(Call("diff", (self._ir,), {"periods": periods}))
 
     def pct_change(self, periods: int = 1) -> Expr:
         """
@@ -867,7 +884,7 @@ class Expr:
         --------
         >>> col("price").pct_change()
         """
-        return Expr(Call("pct_change", (self._node,), {"periods": periods}))
+        return Expr(Call("pct_change", (self._ir,), {"periods": periods}))
 
     def shift(self, periods: int = 1, fill_value: Any = None) -> Expr:
         """
@@ -891,7 +908,7 @@ class Expr:
         >>> col("a").shift(-1, fill_value=0)
         """
         return Expr(
-            Call("shift", (self._node,), {"periods": periods, "fill_value": fill_value})
+            Call("shift", (self._ir,), {"periods": periods, "fill_value": fill_value})
         )
 
     def between(self, left: Any, right: Any, inclusive: str = "both") -> Expr:
@@ -920,7 +937,7 @@ class Expr:
         return Expr(
             Call(
                 "between",
-                (self._node,),
+                (self._ir,),
                 {"left": left, "right": right, "inclusive": inclusive},
             )
         )
@@ -944,7 +961,7 @@ class Expr:
         >>> col("a").ffill()
         >>> col("a").ffill(limit=2)
         """
-        return Expr(Call("ffill", (self._node,), {"limit": limit}))
+        return Expr(Call("ffill", (self._ir,), {"limit": limit}))
 
     def bfill(self, limit: int | None = None) -> Expr:
         """
@@ -965,7 +982,7 @@ class Expr:
         >>> col("a").bfill()
         >>> col("a").bfill(limit=2)
         """
-        return Expr(Call("bfill", (self._node,), {"limit": limit}))
+        return Expr(Call("bfill", (self._ir,), {"limit": limit}))
 
     # -------------------------------------------------------------------------
     # Window functions
@@ -1005,10 +1022,10 @@ class Expr:
         elif isinstance(partition_by, str):
             partition_nodes = (FieldRef(partition_by),)
         elif isinstance(partition_by, Expr):
-            partition_nodes = (partition_by._node,)
+            partition_nodes = (partition_by._ir,)
         elif isinstance(partition_by, list):
             partition_nodes = tuple(
-                FieldRef(p) if isinstance(p, str) else p._node for p in partition_by
+                FieldRef(p) if isinstance(p, str) else p._ir for p in partition_by
             )
         else:
             type_name = type(partition_by).__name__
@@ -1017,7 +1034,7 @@ class Expr:
         return Expr(
             Call(
                 "window",
-                (self._node,),
+                (self._ir,),
                 {"partition_by": partition_nodes},
             )
         )
@@ -1059,7 +1076,7 @@ class Expr:
             kwargs["method"] = method
         if descending:
             kwargs["ascending"] = False
-        return Expr(Call("rank", (self._node,), kwargs))
+        return Expr(Call("rank", (self._ir,), kwargs))
 
     def dense_rank(self) -> Expr:
         """
@@ -1074,7 +1091,7 @@ class Expr:
         --------
         >>> col("value").dense_rank().over("group")
         """
-        return Expr(Call("dense_rank", (self._node,)))
+        return Expr(Call("dense_rank", (self._ir,)))
 
     def row_number(self) -> Expr:
         """
@@ -1089,7 +1106,7 @@ class Expr:
         --------
         >>> col("value").row_number().over("group")
         """
-        return Expr(Call("row_number", (self._node,)))
+        return Expr(Call("row_number", (self._ir,)))
 
     def lag(self, n: int = 1, default: Any = None) -> Expr:
         """
@@ -1112,8 +1129,8 @@ class Expr:
         >>> col("value").lag(1).over("group")
         >>> col("value").lag(2, default=0).over("group")
         """
-        default_node = _to_expr(default)._node if default is not None else None
-        return Expr(Call("lag", (self._node,), {"n": n, "default": default_node}))
+        default_node = _to_expr(default)._ir if default is not None else None
+        return Expr(Call("lag", (self._ir,), {"n": n, "default": default_node}))
 
     def lead(self, n: int = 1, default: Any = None) -> Expr:
         """
@@ -1136,8 +1153,8 @@ class Expr:
         >>> col("value").lead(1).over("group")
         >>> col("value").lead(2, default=0).over("group")
         """
-        default_node = _to_expr(default)._node if default is not None else None
-        return Expr(Call("lead", (self._node,), {"n": n, "default": default_node}))
+        default_node = _to_expr(default)._ir if default is not None else None
+        return Expr(Call("lead", (self._ir,), {"n": n, "default": default_node}))
 
     def cum_sum(self) -> Expr:
         """
@@ -1152,7 +1169,7 @@ class Expr:
         --------
         >>> col("value").cum_sum().over("group")
         """
-        return Expr(Call("cum_sum", (self._node,)))
+        return Expr(Call("cum_sum", (self._ir,)))
 
     def cum_min(self) -> Expr:
         """
@@ -1167,7 +1184,7 @@ class Expr:
         --------
         >>> col("value").cum_min().over("group")
         """
-        return Expr(Call("cum_min", (self._node,)))
+        return Expr(Call("cum_min", (self._ir,)))
 
     def cum_max(self) -> Expr:
         """
@@ -1182,7 +1199,7 @@ class Expr:
         --------
         >>> col("value").cum_max().over("group")
         """
-        return Expr(Call("cum_max", (self._node,)))
+        return Expr(Call("cum_max", (self._ir,)))
 
     def cum_mean(self) -> Expr:
         """
@@ -1197,7 +1214,7 @@ class Expr:
         --------
         >>> col("value").cum_mean().over("group")
         """
-        return Expr(Call("cum_mean", (self._node,)))
+        return Expr(Call("cum_mean", (self._ir,)))
 
     def cum_prod(self) -> Expr:
         """
@@ -1212,7 +1229,7 @@ class Expr:
         --------
         >>> col("value").cum_prod().over("group")
         """
-        return Expr(Call("cum_prod", (self._node,)))
+        return Expr(Call("cum_prod", (self._ir,)))
 
     # -------------------------------------------------------------------------
     # Rolling Window Operations
@@ -1241,7 +1258,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_sum",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1269,7 +1286,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_mean",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1297,7 +1314,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_min",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1325,7 +1342,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_max",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1357,7 +1374,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_std",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods, "ddof": ddof},
             )
         )
@@ -1389,7 +1406,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_var",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods, "ddof": ddof},
             )
         )
@@ -1417,7 +1434,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_median",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1445,7 +1462,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_argmax",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1473,7 +1490,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_argmin",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1506,7 +1523,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_rank",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods, "pct": pct},
             )
         )
@@ -1534,7 +1551,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_count",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1567,7 +1584,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_quantile",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "quantile": quantile, "min_periods": min_periods},
             )
         )
@@ -1595,7 +1612,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_skew",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1623,7 +1640,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_kurt",
-                (self._node,),
+                (self._ir,),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1658,7 +1675,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_apply",
-                (self._node,),
+                (self._ir,),
                 {
                     "window": window,
                     "func": func,
@@ -1698,7 +1715,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_cov",
-                (self._node, other_expr._node),
+                (self._ir, other_expr._ir),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1733,7 +1750,7 @@ class Expr:
         return Expr(
             Call(
                 "rolling_corr",
-                (self._node, other_expr._node),
+                (self._ir, other_expr._ir),
                 {"window": window, "min_periods": min_periods},
             )
         )
@@ -1781,7 +1798,7 @@ class ExprStringAccessor:
 
     def _make_call(self, func: str, *args: Any, **kwargs: Any) -> Expr:
         """Helper to create a Call node with this expression as first arg."""
-        ir_args = (self._expr._node, *(_to_expr(a)._node for a in args))
+        ir_args = (self._expr._ir, *(_to_expr(a)._ir for a in args))
         return Expr(Call(func, ir_args, kwargs))
 
     def lower(self) -> Expr:
@@ -2502,7 +2519,7 @@ class ExprDatetimeAccessor:
 
     def _make_call(self, func: str) -> Expr:
         """Helper to create a Call node with this expression as first arg."""
-        return Expr(Call(func, (self._expr._node,)))
+        return Expr(Call(func, (self._expr._ir,)))
 
     @property
     def year(self) -> Expr:
@@ -2784,7 +2801,7 @@ class ExprDatetimeAccessor:
         >>> col("timestamp").dt.floor("D")
         >>> col("timestamp").dt.floor("h")
         """
-        return Expr(Call("dt_floor", (self._expr._node,), {"unit": unit}))
+        return Expr(Call("dt_floor", (self._expr._ir,), {"unit": unit}))
 
     def truncate(self, unit: str) -> Expr:
         """
@@ -2806,7 +2823,7 @@ class ExprDatetimeAccessor:
         """
         if unit not in ("month", "quarter", "year"):
             raise ValueError(f"unit must be month, quarter or year, not {unit!r}")
-        return Expr(Call("dt_truncate", (self._expr._node,), {"unit": unit}))
+        return Expr(Call("dt_truncate", (self._expr._ir,), {"unit": unit}))
 
     def month_end(self) -> Expr:
         """
@@ -2842,7 +2859,7 @@ class ExprDatetimeAccessor:
         >>> col("timestamp").dt.ceil("D")
         >>> col("timestamp").dt.ceil("h")
         """
-        return Expr(Call("dt_ceil", (self._expr._node,), {"unit": unit}))
+        return Expr(Call("dt_ceil", (self._expr._ir,), {"unit": unit}))
 
     def round(self, unit: str) -> Expr:
         """
@@ -2863,7 +2880,7 @@ class ExprDatetimeAccessor:
         >>> col("timestamp").dt.round("D")
         >>> col("timestamp").dt.round("h")
         """
-        return Expr(Call("dt_round", (self._expr._node,), {"unit": unit}))
+        return Expr(Call("dt_round", (self._expr._ir,), {"unit": unit}))
 
     def normalize(self) -> Expr:
         """
@@ -2898,7 +2915,7 @@ class ExprDatetimeAccessor:
         --------
         >>> col("timestamp").dt.strftime("%Y-%m-%d")
         """
-        return Expr(Call("dt_strftime", (self._expr._node,), {"format": format}))
+        return Expr(Call("dt_strftime", (self._expr._ir,), {"format": format}))
 
     def tz_convert(self, tz: str | None) -> Expr:
         """
@@ -2922,7 +2939,7 @@ class ExprDatetimeAccessor:
         --------
         >>> col("timestamp").dt.tz_convert("Europe/Berlin")
         """
-        return Expr(Call("dt_tz_convert", (self._expr._node,), {"tz": tz}))
+        return Expr(Call("dt_tz_convert", (self._expr._ir,), {"tz": tz}))
 
     def tz_localize(
         self,
@@ -2967,7 +2984,7 @@ class ExprDatetimeAccessor:
         return Expr(
             Call(
                 "dt_tz_localize",
-                (self._expr._node,),
+                (self._expr._ir,),
                 {"tz": tz, "ambiguous": ambiguous, "nonexistent": nonexistent},
             )
         )
@@ -3146,12 +3163,12 @@ class Then:
         # Build the IR node for the conditional
         # cases: tuple of (condition, value) pairs
         # otherwise_value: the default value
-        cases_ir = tuple((c._node, v._node) for c, v in self._cases)
+        cases_ir = tuple((c._ir, v._ir) for c, v in self._cases)
         return Expr(
             Call(
                 "case_when",
                 (),  # No positional args, all in kwargs
-                {"cases": cases_ir, "otherwise": value_expr._node},
+                {"cases": cases_ir, "otherwise": value_expr._ir},
             )
         )
 
@@ -3181,7 +3198,7 @@ def coalesce(*exprs: Expr | Any) -> Expr:
     if not exprs:
         raise ValueError("coalesce requires at least one expression")
 
-    expr_nodes = tuple(_to_expr(e)._node for e in exprs)
+    expr_nodes = tuple(_to_expr(e)._ir for e in exprs)
     return Expr(Call("coalesce", expr_nodes))
 
 

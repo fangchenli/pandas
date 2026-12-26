@@ -522,7 +522,7 @@ class TestArrayEvaluatorShift:
         with tm.assert_produces_warning(
             LazyFallbackWarning, match="no lag/lead kernel", check_stacklevel=False
         ):
-            return ArrayEvaluator(arrays).evaluate(expr._node)
+            return ArrayEvaluator(arrays).evaluate(expr._ir)
 
     def test_lag_numpy(self):
         from pandas.lazy import col

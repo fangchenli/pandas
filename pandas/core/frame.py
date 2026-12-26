@@ -20776,19 +20776,13 @@ class DataFrame(NDFrame, OpsMixin):
 
         >>> print(df.lazy("a").explain())  # doctest: +SKIP
         """
-        from pandas.lazy import (
-            LazyDataFrame,
-            col,
+        from pandas.lazy import LazyDataFrame
+        from pandas.lazy.expr import (
+            normalize_exprs,
+            whole_frame,
         )
 
-        if not exprs:
-            # Identity projection - all columns
-            exprs = tuple(col(c) for c in self.columns)
-        else:
-            # Normalize string references to col() expressions
-            from pandas.lazy.expr import normalize_exprs
-
-            exprs = normalize_exprs(exprs)
+        exprs = normalize_exprs(exprs) if exprs else whole_frame(self.columns)
 
         return LazyDataFrame._from_dataframe(self, exprs)
 

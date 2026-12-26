@@ -15,11 +15,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 import functools
-import threading
 from typing import (
     TYPE_CHECKING,
     Any,
 )
+import weakref
 
 import numpy as np
 import pyarrow as pa
@@ -76,43 +76,37 @@ def _scalar_agg_dtype(grouped: LazyDtype) -> LazyDtype:
     return grouped
 
 
-# Dtypes of Call nodes inferred during one outermost ``infer_expr_dtype``
-# call, per thread. The helpers below (``_arrow_operand``, ``_na_operand``,
-# ``_operand_dtypes``) each infer a node's operands again, so without it the
-# work doubles or triples per level of nesting (TPC-H q19's predicate:
-# 6,300 inferences and 9 ms for 28 calls). Entries keep their node and
-# schema alive, so an id cannot be reused while the memo exists.
-_INFERRING = threading.local()
+# A schema keeps the types of so many calls over its columns. The helpers below
+# (``_arrow_operand``, ``_na_operand``, ``_operand_dtypes``) each infer a node's
+# operands again, so without it the work doubles or triples per level of nesting
+# (TPC-H q19's predicate: 6,300 inferences and 9 ms for 28 calls), and the
+# optimizer asks again after each pass.
+_CALLS_MAX = 4096
 
 
 def infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     """Infer output dtype of an IR node."""
+    while isinstance(node, Alias):
+        node = node.arg
+    if isinstance(node, FieldRef):
+        return schema[node.name]
     if not isinstance(node, Call):
         return _infer_expr_dtype(node, schema)
-    memo: dict[Any, tuple[LazyDtype, IRNode, Schema]] | None = getattr(
-        _INFERRING, "memo", None
-    )
-    outermost = memo is None
-    if memo is None:
-        memo = _INFERRING.memo = {}
-    try:
-        key = (id(node), id(schema))
-        hit = memo.get(key)
-        if hit is not None:
-            return hit[0]
-        dtype = _infer_call_dtype(node, schema)
-        memo[key] = (dtype, node, schema)
-        return dtype
-    finally:
-        if outermost:
-            _INFERRING.memo = None
+    known = schema.call_dtypes
+    key = id(node), _GROUPED.get()
+    found = known.get(key)
+    # (another call may have got the id of one that is gone)
+    if found is not None and found[0]() is node:
+        return found[1]
+    dtype = _infer_call_dtype(node, schema)
+    if len(known) >= _CALLS_MAX:
+        known.clear()
+    known[key] = weakref.ref(node), dtype
+    return dtype
 
 
 def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
-    if isinstance(node, FieldRef):
-        return schema[node.name]
-
-    elif isinstance(node, Literal):
+    if isinstance(node, Literal):
         if node.dtype:
             return node.dtype
         # Infer from Python value
@@ -142,9 +136,6 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
                 )
             return LazyDtype("object", np.dtype("object"), None, False)
 
-    elif isinstance(node, Call):
-        return _infer_call_dtype(node, schema)
-
     elif isinstance(node, Cast):
         target = _cast_target(node.target_dtype)
         if target.nullable or _is_numpy_number(target, "biu"):
@@ -158,9 +149,6 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
             # (columns of times are not marked)
             may_miss = may_miss or _is_numpy_number(source, "mM")
         return target.with_nullable(True) if may_miss else target
-
-    elif isinstance(node, Alias):
-        return infer_expr_dtype(node.arg, schema)
 
     else:
         return LazyDtype("object", np.dtype("object"), None, True)
@@ -204,18 +192,27 @@ def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
     an integer, and float64 with a missing value once a row has 0 // 0 or x % 0. So is
     a number read off a time or a text, which may be missing (the plan does not look).
     """
-    if isinstance(node, Call) and node.function in ("floor_divide", "modulo"):
-        if _depends_on_second_operand(node, schema) or _reads_a_time(node, schema):
+    nodes = [node]
+    while nodes:
+        part = nodes.pop()
+        if isinstance(part, Call) and _call_may_miss(part, schema):
             return True
-    if isinstance(node, Call) and node.function.startswith("dt_"):
-        if _reads_a_time(node, schema):
+        children = child_nodes(part)
+        if children is None:
             return True
-    if isinstance(node, Call) and node.function in _NUMBERS_OF_TEXT:
-        result = infer_expr_dtype(node, schema)
-        if _is_numpy_number(result, "iu") and not result.nullable:
-            return True
-    children = child_nodes(node)
-    return children is None or any(may_miss_by_value(c, schema) for c in children)
+        nodes += children
+    return False
+
+
+def _call_may_miss(call: Call, schema: Schema) -> bool:
+    if call.function in ("floor_divide", "modulo"):
+        return _depends_on_second_operand(call, schema) or _reads_a_time(call, schema)
+    if call.function.startswith("dt_"):
+        return _reads_a_time(call, schema)
+    if call.function in _NUMBERS_OF_TEXT:
+        result = infer_expr_dtype(call, schema)
+        return _is_numpy_number(result, "iu") and not result.nullable
+    return False
 
 
 def _reads_a_time(node: Call, schema: Schema) -> bool:

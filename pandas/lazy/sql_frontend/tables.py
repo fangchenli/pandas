@@ -24,6 +24,7 @@ from pandas.core.arrays import (
 from pandas.lazy.backends.parquet_files import arrow_schema as arrow_schema_of
 from pandas.lazy.expr import col
 from pandas.lazy.naming import renamed_column
+from pandas.lazy.optimize.passes import selects_whole_frame
 from pandas.lazy.plan import (
     DataFrameSource,
     LogicalPlan,
@@ -41,11 +42,16 @@ from pandas.lazy.threads import (
     elementwise_pool,
     thread_count,
 )
+from pandas.lazy.types import column_names
 
 # from this many rows on, a column is looked at on all threads
 _MANY_ROWS = 500_000
+# and its first rows by themselves
+_FIRST_ROWS = 2_000
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas._typing import ArrayLike
 
     from pandas import DataFrame
@@ -81,7 +87,8 @@ def as_lazy(table: DataFrame | LazyDataFrame) -> LazyDataFrame:
 
     if isinstance(table, LazyDataFrame):
         return table
-    return table.lazy()  # type: ignore[no-untyped-call]
+    source = DataFrameSource(table)
+    return LazyDataFrame(source, source.resolve_schema())
 
 
 def find_table(
@@ -105,11 +112,19 @@ def find_table(
 
 
 def table_relation(
-    frame: LazyDataFrame, names: Names, alias: str, origin: str | None = None
+    frame: LazyDataFrame,
+    names: Names,
+    alias: str,
+    origin: str | None = None,
+    is_read: Callable[[str], bool] | None = None,
 ) -> Relation:
     """``frame`` as a table of the query, each column under a name of its own.
-    ``origin``: the name that every use of this table has in common."""
-    labels, plan = frame.columns, frame._plan
+    ``origin``: the name that every use of this table has in common. ``is_read``:
+    whether the query reads a column; the others are left out of the rows."""
+    everything, plan = frame.columns, frame._plan
+    labels = everything if is_read is None else list(filter(is_read, everything))
+    # (one column, for the number of rows)
+    labels = labels or everything[:1]
     physical = [
         names.fresh(label, partial(may_miss, plan, label, names.looked_at), table=alias)
         for label in labels
@@ -118,15 +133,31 @@ def table_relation(
         held = _held(frame, label)
         if held is not None:
             names.held[name] = held
+    if len(labels) < len(everything):
+        frame = _narrowed(frame, labels)
     if physical != labels:
         frame = frame.select(
             *(col(a).alias(b) for a, b in zip(labels, physical, strict=True))
         )
-    columns = [Column(alias, a, b) for a, b in zip(labels, physical, strict=True)]
+    known = dict(zip(labels, physical, strict=True))
+    columns = [Column(alias, label, known.get(label, label)) for label in everything]
     if origin is None:
         return Relation(frame, columns)
     table = Table(origin, dict(zip(physical, labels, strict=True)))
     return Relation(frame, columns, tables=[table], is_whole=True)
+
+
+def _narrowed(frame: LazyDataFrame, labels: list[str]) -> LazyDataFrame:
+    """The columns ``labels`` of ``frame``."""
+    from pandas.lazy.frame import LazyDataFrame
+
+    plan = frame._plan
+    if isinstance(plan, Project) and selects_whole_frame(plan):
+        plan = plan.input
+    if isinstance(plan, DataFrameSource):
+        source = plan.narrowed(tuple(labels))
+        return LazyDataFrame(source, source.resolve_schema())
+    return frame.select(*labels)
 
 
 def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
@@ -142,11 +173,7 @@ def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
 
 
 def _frame_column(plan: DataFrameSource, name: str) -> ArrayLike:
-    df = plan.df
-    labels = df.columns.tolist()
-    if name not in labels:
-        labels = [str(label) for label in labels]
-    return df._get_column_array(labels.index(name))
+    return plan.df._get_column_array(column_names(plan.df.columns).index(name))
 
 
 def typed(frame: LazyDataFrame) -> LazyDataFrame:
@@ -162,6 +189,9 @@ def typed(frame: LazyDataFrame) -> LazyDataFrame:
         target = None
         if isinstance(plan, DataFrameSource):
             values = _frame_column(plan, name)
+            first = next((v for v in values[:100] if v is not None), None)
+            if type(first) in (str, datetime.date):
+                continue
             some = Series(values[:100]).dropna()
             if len(some) and type(some.iloc[0]) in (str, datetime.date):
                 continue
@@ -204,13 +234,19 @@ def _has_missing(array: ArrayLike) -> bool:
         plain = array.asi8
     else:
         return bool(array._hasna)
-    if plain.dtype.kind not in "fi" or len(plain) < _MANY_ROWS:
+    # (a column with missing values mostly has one early)
+    if isna(array[:_FIRST_ROWS]).any():
+        return True
+    if len(plain) <= _FIRST_ROWS:
+        return False
+    if plain.dtype.kind not in "fi":
         return bool(isna(array).any())
     # The smallest value tells, without a mask: NaN is the least of floats that
     # hold one, and NaT is the least whole number.
-    size = -(-len(plain) // thread_count())
+    n_parts = thread_count() if len(plain) >= _MANY_ROWS else 1
+    size = -(-len(plain) // n_parts)
     parts = [plain[at : at + size] for at in range(0, len(plain), size)]
-    least = elementwise_pool().map(np.min, parts)
+    least = elementwise_pool().map(np.min, parts) if n_parts > 1 else [np.min(plain)]
     if plain.dtype.kind == "f":
         return any(np.isnan(value) for value in least)
     return any(value == iNaT for value in least)

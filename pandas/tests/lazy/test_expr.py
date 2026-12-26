@@ -70,9 +70,9 @@ class TestLit:
 class TestExpr:
     """Tests for Expr class."""
 
-    def test_ir_property(self):
-        expr = col("a")
-        assert expr._ir == expr._node
+    def test_node(self):
+        assert col("a")._ir == FieldRef("a")
+        assert col("a") is col("a")
 
     def test_alias(self):
         expr = col("a").alias("new_name")

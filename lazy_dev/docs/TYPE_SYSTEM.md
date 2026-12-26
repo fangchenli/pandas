@@ -123,9 +123,10 @@ Two details that exist because eager pandas has them:
   column is masked (`Int64` sum stays `Int64`); the same aggregate over
   the whole column is a NumPy scalar. `grouped_aggregates()` is the
   context a group-by or window types its aggregates in.
-- **Memo per outermost call.** The helpers each infer operands again, so
-  inference is memoised for the duration of one outermost call (q19's
-  predicate: 6,300 inferences down to 28).
+- **A schema remembers the types of calls over it** (`Schema.call_dtypes`, by
+  the call's id with a weak reference). The helpers each infer operands again
+  (q19's predicate: 6,300 inferences down to 28), and so does each pass of the
+  optimizer.
 
 Checked against eager on the current tree:
 
@@ -151,6 +152,12 @@ Every logical node resolves a `Schema` (`resolve_schema`, cached per node;
 frame; `Project` / `with_columns` type their expressions against the input
 schema; joins merge the two sides and mark the null-adding side; an
 aggregate types keys and aggregates in the grouped context.
+
+Most passes build nodes again over a new input that has the same schema.
+`Schema.derive` remembers what was made of a schema, by the ids of the
+expressions, so such a node gets the same `Schema` object and nothing is
+inferred twice. A pass that changes no expression must hand on the same tuple
+(`passes._rewritten`). What is remembered is never pickled.
 
 The schema is used for three things:
 

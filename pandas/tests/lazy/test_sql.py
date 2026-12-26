@@ -20,11 +20,15 @@ from pandas.lazy import (
     sql,
 )
 from pandas.lazy.optimize import Optimizer
-from pandas.lazy.plan import Join
+from pandas.lazy.plan import (
+    DataFrameSource,
+    Join,
+)
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 recursion = pytest.importorskip("pandas.lazy.sql_frontend.recursion")
+may_miss = pytest.importorskip("pandas.lazy.sql_frontend.tables").may_miss
 
 NUMPY = {"i": "int64", "f": "float64", "s": "str", "b": "bool"}
 STORAGES = {
@@ -351,6 +355,24 @@ class TestMissingValues:
         assert rows(query, t=df) == [(0, None, None)]
         assert rows(query + " GROUP BY b", t=df) == []
 
+    @pytest.mark.parametrize("n", [10, 5_000, 600_000])
+    @pytest.mark.parametrize("dtype", ["float64", "M8[us]", "object", "Int64"])
+    @pytest.mark.parametrize("at", [0, -1, None])
+    def test_missing_value_anywhere(self, n, dtype, at):
+        if n > 5_000 and dtype == "object":
+            pytest.skip("the same path as fewer rows")
+        x = pd.Series(np.arange(n)).astype(dtype)
+        if at is not None:
+            x.iloc[at] = None
+        t = pd.DataFrame({"x": x})
+        assert rows("SELECT count(*) - count(x) FROM t", t=t) == [
+            (int(at is not None),)
+        ]
+        frame = sql("SELECT x FROM t", t=t)
+        if dtype != "object":
+            # (that one is cast to Int64)
+            assert may_miss(frame._plan, "x", {}) is (at is not None)
+
 
 class TestQueries:
     def test_clauses_together(self, df):
@@ -491,6 +513,39 @@ class TestPlans:
         query = f"SELECT a, b, {function}(x) FROM t GROUP BY ROLLUP (a, b)"
         # below each of the three sets, but for a deviation, which needs the rows
         assert sql(query, t=t).explain().count("group_by=['a', 'b']") == times
+
+    @pytest.mark.parametrize(
+        "query, read",
+        [
+            ("SELECT X FROM t WHERE z > 1", "xz"),
+            ("SELECT count(*) FROM t", "x"),
+            ("SELECT sum(x) FROM t AS a JOIN (SELECT y FROM t) AS b USING (y)", "xy"),
+            ("SELECT x FROM t ORDER BY (SELECT max(z) FROM t)", "xz"),
+            # those that do not name what they read
+            ("SELECT * FROM t WHERE x > 1", "xyz"),
+            ("SELECT t.* FROM t WHERE x > 1", "xyz"),
+            ("SELECT count(*) FROM (SELECT * FROM t)", "xyz"),
+            ("SELECT t.x FROM t NATURAL JOIN u", "xyz"),
+            ("SELECT b FROM t AS t (a, b)", "xyz"),
+        ],
+    )
+    def test_only_named_columns_are_in_the_plan(self, query, read):
+        t = pd.DataFrame({"x": [1, 2], "y": [3, 4], "z": [5, 6]})
+        u = pd.DataFrame({"y": [4], "z": [6], "w": [1]})
+        result = sql(query, t=t, u=u)
+        sources, nodes = [], [result._plan]
+        while nodes:
+            node = nodes.pop()
+            nodes += node.children()
+            if isinstance(node, DataFrameSource) and node.df is t:
+                sources.append(node)
+        assert {name for node in sources for name in node.resolve_schema()} == set(read)
+        result.collect()
+
+    def test_error_names_all_columns(self):
+        t = pd.DataFrame({"x": [1], "y": [2]})
+        with pytest.raises(SQLError, match="no column z; there are: x, y"):
+            sql("SELECT z FROM t", t=t)
 
 
 class TestObjectColumns:

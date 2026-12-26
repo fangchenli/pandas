@@ -134,6 +134,11 @@ but these differ:
 
 ## How it works
 
+A plan starts with only those columns of each table whose names are anywhere in the
+query (`Statement.mentioned`), so that no later step carries the rest. A SELECT with `*`,
+a table whose columns get new names (`t AS t (a, b)`) and a query with a NATURAL JOIN
+take all.
+
 The package is `pandas/lazy/sql_frontend/`:
 
 | Module | Contents |

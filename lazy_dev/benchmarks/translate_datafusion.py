@@ -415,7 +415,7 @@ def _join(left, right, plan) -> D.DataFrame:
 
 
 def _ir(e):
-    return e._node if hasattr(e, "_node") else e
+    return e._ir if hasattr(e, "_ir") else e
 
 
 def register_sources(ctx: SessionContext, tables: dict) -> dict:

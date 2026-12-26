@@ -103,11 +103,16 @@ class AntiJoinRewrite(PlanVisitor):
     """Rewrite left-join-then-null-filter where no right column is read above."""
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
-        self._read = columns_read(plan)
+        self._plan = plan
+        self._read: dict[int, set[str]] | None = None
         return super().optimize(plan)
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
         visited = super().visit_filter(plan)
         assert isinstance(visited, Filter)
+        if not (isinstance(visited.input, Join) and visited.input.how == "left"):
+            return visited
+        if self._read is None:
+            self._read = columns_read(self._plan)
         anti = _as_anti_join(visited, self._read[id(plan)])
         return visited if anti is None else anti

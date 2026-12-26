@@ -211,6 +211,17 @@ has in a filter are taken together: `BETWEEN` keeps what lies between them, not 
 product of both shares. The sample leaves out missing values and stays in the storage of
 the column. A column costs 1 to 5 ms the first time that it is asked for.
 
+### What Planning Costs
+
+The 99 TPC-DS queries take 0.9 s to translate from SQL (0.24 of it in `sqlglot`),
+0.55 s to optimize and 0.14 s to plan physically, of 10.6 s in all (December 26, 2026;
+1.4 and 1.0 s before). What was left out is work done again: types of columns and
+calls ([TYPE_SYSTEM.md](TYPE_SYSTEM.md)), where the columns of a join come from
+(`build_join_column_mapping` keeps it with the join, so it must not be changed),
+whether missing values may hide (`may_hide_missing`, kept per node), and column labels
+(`types.column_names`: labels of `str` type are converted from Arrow each time).
+`ProjectionPruning` and `JoinReorder` are the slowest passes, 0.12 s each.
+
 ### Backends
 
 The optimizer makes no backend decisions. At execution each column runs on

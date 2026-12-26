@@ -2,6 +2,8 @@
 Tests for pandas.lazy.types module - Type system.
 """
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -11,7 +13,14 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
-from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.plan import (
+    Filter,
+    Project,
+)
+from pandas.lazy.type_inference import (
+    grouped_aggregates,
+    infer_expr_dtype,
+)
 from pandas.lazy.types import (
     LazyDtype,
     Schema,
@@ -210,9 +219,53 @@ class TestSchema:
         assert schema["a"].is_numeric()
         assert schema["new_b"].is_numeric()
 
+    def test_same_node_over_another_input_has_the_same_schema(self):
+        lf = pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]}).lazy()
+        plan = lf.select(col("a"), (col("a") + col("b")).alias("c"))._plan
+        again = Project(Filter(plan.input, col("a") > 1), plan.exprs)
+        assert again.resolve_schema() is plan.resolve_schema()
+        # other expressions of the same names
+        other = Project(plan.input, (col("a"), col("a").alias("c")))
+        assert other.resolve_schema()["c"] != plan.resolve_schema()["c"]
+        # all columns as they are
+        whole = Project(plan.input, (col("a"), col("b")))
+        assert whole.resolve_schema() is plan.input.resolve_schema()
+
+    def test_what_is_remembered_is_not_pickled(self):
+        plan = pd.DataFrame({"a": [1, 2]}).lazy((col("a") + 1).alias("b"))._plan
+        schema = plan.input.resolve_schema()
+        plan.resolve_schema()
+        assert schema._derived and schema.call_dtypes
+        loaded = pickle.loads(pickle.dumps(schema))
+        assert loaded == schema
+        assert not loaded._derived and not loaded.call_dtypes
+
+    def test_changed_frame(self):
+        df = pd.DataFrame({"a": [1, 2], "b": [1, 0]})
+        lf = df.lazy(
+            (col("a") // col("b")).alias("c"), (col("a") - col("a")).alias("d")
+        )
+        assert lf.schema["d"].numpy_dtype == "int64"
+        assert lf._plan.may_hide_missing()
+        df["a"], df["b"] = [np.nan, 1.0], [1.0, 1.0]
+        result = lf.collect()
+        assert result["d"].isna().tolist() == [True, False]
+        assert not lf._plan.may_hide_missing()
+
 
 class TestInferExprDtype:
     """Tests for infer_expr_dtype function."""
+
+    def test_type_in_a_group_by_is_another_one(self):
+        schema = Schema({"a": LazyDtype("boolean", np.dtype("bool"), None, False)})
+        node = (col("a").sum() + 1)._ir
+        alone = infer_expr_dtype(node, schema)
+        with grouped_aggregates():
+            grouped = infer_expr_dtype(node, schema)
+        assert infer_expr_dtype(node, schema) == alone
+        with grouped_aggregates():
+            assert infer_expr_dtype(node, schema) == grouped
+        assert len(schema.call_dtypes) == 4
 
     @pytest.fixture
     def sample_schema(self):

@@ -25,7 +25,11 @@ import numpy as np
 from pandas.lazy.naming import extract_output_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
+    import weakref
 
     import pyarrow as pa
 
@@ -38,6 +42,7 @@ if TYPE_CHECKING:
         Index,
     )
     from pandas.lazy.expr import Expr
+    from pandas.lazy.ir import Call
 
 NASemantics = Literal["nan", "na", "arrow"]
 
@@ -396,6 +401,7 @@ _LAZY_DTYPES: dict[tuple[int, bool], tuple[object, LazyDtype]] = {}
 # the column names of a frame's columns Index, as text
 _COLUMN_NAMES: dict[int, tuple[object, list[str]]] = {}
 _CACHE_MAX = 1024
+_DERIVED_MAX = 64
 
 
 def _lazy_dtype_of(dtype: DtypeObj, nulls: bool) -> LazyDtype:
@@ -444,7 +450,7 @@ def arrow_type_of_times(dtype: LazyDtype | None) -> pa.DataType | None:
     return kind if kind is not None and pa.types.is_timestamp(kind) else None
 
 
-def _column_names(columns: Index) -> list[str]:
+def column_names(columns: Index) -> list[str]:
     """The labels of ``columns`` as text, remembered for the Index object
     (an Index is immutable; text labels of Arrow storage cost a
     conversion each time)."""
@@ -535,6 +541,31 @@ class Schema:
     fields: dict[str, LazyDtype]
     index_fields: dict[str, LazyDtype] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self._derived: dict[tuple[int, ...], tuple[tuple[object, ...], Schema]] = {}
+        # by the id of a call over these columns and whether it is one of a group-by:
+        # the call and its type (see type_inference)
+        self.call_dtypes: dict[
+            tuple[int, bool], tuple[weakref.ref[Call], LazyDtype]
+        ] = {}
+
+    def __reduce__(self) -> tuple[type[Schema], tuple[object, ...]]:
+        # (what is remembered goes by the ids of objects)
+        return Schema, (self.fields, self.index_fields)
+
+    def derive(self, parts: tuple[object, ...], make: Callable[[], Schema]) -> Schema:
+        """The schema of a plan node over this one. ``parts``: all else that it
+        depends on. The optimizer builds most nodes again over an input of the same
+        schema, with the same expressions: they get the same schema."""
+        key = tuple(map(id, parts))
+        known = self._derived.get(key)
+        if known is None:
+            if len(self._derived) >= _DERIVED_MAX:
+                self._derived.clear()
+            # (with the parts, so that no other object gets their ids)
+            known = self._derived[key] = parts, make()
+        return known[1]
+
     @property
     def names(self) -> list[str]:
         """Return column names."""
@@ -565,7 +596,7 @@ class Schema:
             # (keyed by the dtype object: hashing an extension dtype is slow,
             # and the objects are alive for the whole loop)
             for col, arr in zip(
-                _column_names(columns), df._iter_column_arrays(), strict=True
+                column_names(columns), df._iter_column_arrays(), strict=True
             ):
                 fields[col] = _lazy_dtype_of(arr.dtype, _cheap_has_nulls(arr))
             return cls(fields, index_fields=_index_fields_from_index(df.index))
@@ -591,6 +622,8 @@ class Schema:
                 )
             dtype = infer_expr_dtype(expr._ir, input_schema)
             fields[name] = dtype
+        if [*fields.items()] == [*input_schema.fields.items()]:
+            return input_schema
         # A projection preserves the row index, so carry it through.
         return cls(fields, index_fields=dict(input_schema.index_fields))
 
@@ -616,12 +649,13 @@ class Schema:
         return Schema(fields, index_fields=dict(self.index_fields))
 
     def __getitem__(self, name: str) -> LazyDtype:
-        if name not in self.fields:
+        try:
+            return self.fields[name]
+        except KeyError:
             raise KeyError(
                 f"Column {name!r} not found in schema. "
                 f"Available: {list(self.fields.keys())}"
-            )
-        return self.fields[name]
+            ) from None
 
     def __contains__(self, name: str) -> bool:
         return name in self.fields

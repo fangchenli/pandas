@@ -79,9 +79,13 @@ from pandas.lazy.type_inference import (
     is_value_dependent,
     may_miss_by_value,
 )
+from pandas.lazy.types import column_names
 
 if TYPE_CHECKING:
-    from collections.abc import Set as AbstractSet
+    from collections.abc import (
+        Callable,
+        Set as AbstractSet,
+    )
 
     from pandas.lazy.optimize.utils import JoinColumnMapping
     from pandas.lazy.types import Schema
@@ -90,18 +94,15 @@ if TYPE_CHECKING:
 MOST_KEPT = 0.9
 
 
-def _exprs_changed(new_exprs: tuple[Expr, ...], old_exprs: tuple[Expr, ...]) -> bool:
-    """Whether an expression rewrite pass produced a changed expression tuple.
-
-    Rewrite helpers return the *same* Expr object when nothing changed and a
-    new Expr when they rewrite, so change detection uses object identity.
-    ``new_exprs != old_exprs`` cannot be used: ``Expr.__eq__`` is overloaded to
-    build a comparison expression (never a bool), so tuple ``!=`` would always
-    report "equal" and silently discard every rewrite.
-    """
-    return len(new_exprs) != len(old_exprs) or any(
-        n is not o for n, o in zip(new_exprs, old_exprs, strict=True)
-    )
+def _rewritten(
+    exprs: tuple[Expr, ...], rewrite: Callable[[Expr], Expr]
+) -> tuple[Expr, ...]:
+    """``rewrite`` of each expression; ``exprs`` itself if it changes none of them
+    (it gives the same object back then: ``==`` of two expressions is a comparison
+    of columns)."""
+    new = tuple(map(rewrite, exprs))
+    same = all(a is b for a, b in zip(new, exprs, strict=True))
+    return exprs if same else new
 
 
 # =============================================================================
@@ -193,10 +194,15 @@ def _counts_on_read_columns(
         )
     if stand_in is None:
         return None
+    replaced = [
+        i
+        for i, name in counted.items()
+        if name not in read and _never_missing(schema, name)
+    ]
+    if not replaced:
+        return None
     new_exprs = list(agg_exprs)
-    for i, name in counted.items():
-        if name in read or not _never_missing(schema, name):
-            continue
+    for i in replaced:
         out = extract_output_name(agg_exprs[i])
         new_exprs[i] = Expr(
             Alias(Call("count", (FieldRef(stand_in),), is_aggregate=True), out)
@@ -204,13 +210,13 @@ def _counts_on_read_columns(
     return tuple(new_exprs)
 
 
-def _selects_whole_frame(plan: Project) -> bool:
+def selects_whole_frame(plan: Project) -> bool:
     """Whether ``plan`` is every column of an unnarrowed frame source, in
     order, unrenamed."""
     source = plan.input
     if not isinstance(source, DataFrameSource) or source.columns is not None:
         return False
-    names = source.df.columns
+    names = column_names(source.df.columns)
     if len(plan.exprs) != len(names):
         return False
     for expr, name in zip(plan.exprs, names, strict=True):
@@ -233,14 +239,14 @@ class ConstantFolding(PlanVisitor):
     """
 
     def visit_project(self, plan: Project) -> LogicalPlan:
-        if _selects_whole_frame(plan):
+        if selects_whole_frame(plan):
             # ``df.lazy()``: every column of the frame as it is. Gone before
             # the other passes walk its expressions (one per column: 105 for
             # ClickBench's table, on every query)
             return plan.input
         new_input = self.visit(plan.input)
-        new_exprs = tuple(self._fold_expr(e) for e in plan.exprs)
-        if new_input is not plan.input or _exprs_changed(new_exprs, plan.exprs):
+        new_exprs = _rewritten(plan.exprs, self._fold_expr)
+        if new_input is not plan.input or new_exprs is not plan.exprs:
             return Project(new_input, new_exprs)
         return plan
 
@@ -253,31 +259,31 @@ class ConstantFolding(PlanVisitor):
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
         new_input = self.visit(plan.input)
-        new_group_by = tuple(self._fold_expr(e) for e in plan.group_by)
-        new_agg_exprs = tuple(self._fold_expr(e) for e in plan.agg_exprs)
+        new_group_by = _rewritten(plan.group_by, self._fold_expr)
+        new_agg_exprs = _rewritten(plan.agg_exprs, self._fold_expr)
         new_agg_exprs = (
             _counts_on_read_columns(new_input, new_group_by, new_agg_exprs)
             or new_agg_exprs
         )
         if (
             new_input is not plan.input
-            or _exprs_changed(new_group_by, plan.group_by)
-            or _exprs_changed(new_agg_exprs, plan.agg_exprs)
+            or new_group_by is not plan.group_by
+            or new_agg_exprs is not plan.agg_exprs
         ):
             return Aggregate(new_input, new_group_by, new_agg_exprs)
         return plan
 
     def visit_sort(self, plan: Sort) -> LogicalPlan:
         new_input = self.visit(plan.input)
-        new_by = tuple(self._fold_expr(e) for e in plan.by)
-        if new_input is not plan.input or _exprs_changed(new_by, plan.by):
+        new_by = _rewritten(plan.by, self._fold_expr)
+        if new_input is not plan.input or new_by is not plan.by:
             return Sort(new_input, new_by, plan.descending)
         return plan
 
     def visit_topk(self, plan: TopK) -> LogicalPlan:
         new_input = self.visit(plan.input)
-        new_by = tuple(self._fold_expr(e) for e in plan.by)
-        if new_input is not plan.input or _exprs_changed(new_by, plan.by):
+        new_by = _rewritten(plan.by, self._fold_expr)
+        if new_input is not plan.input or new_by is not plan.by:
             return TopK(new_input, plan.k, new_by, plan.descending)
         return plan
 
@@ -1262,13 +1268,13 @@ class ProjectionPruning(PlanVisitor):
             source = origin.left_columns.get(col, origin.right_columns.get(col))
             if source is None:
                 continue
-            if source in left_schema.names and source in right_schema.names:
+            if source in left_schema and source in right_schema:
                 # a column that both sides have gets its suffix only as long as
                 # both have it (a key that comes out once is there already)
                 if source not in merged:
                     left_required.add(source)
                     right_required.add(source)
-            elif source in left_schema.names:
+            elif source in left_schema:
                 left_required.add(source)
             else:
                 right_required.add(source)
@@ -1488,6 +1494,8 @@ class CommonSubexpressionElimination(PlanVisitor):
 
         This ensures __cse_* columns are internal and never leak to output.
         """
+        if sum(renamed_column(expr) is None for expr in exprs) < 2:
+            return None
 
         # Build a map of IR node fingerprints to their occurrences
         ir_to_exprs: dict[str, list[tuple[int, Expr, IRNode]]] = {}
@@ -1908,18 +1916,18 @@ class ExpressionSimplification(PlanVisitor):
 
     def __init__(self) -> None:
         self._current_schema: Schema | None = None
-        self._may_hide_missing = False
+        self._plan: LogicalPlan | None = None
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
-        self._may_hide_missing = plan.may_hide_missing()
+        self._plan = plan
         return super().optimize(plan)
 
     def visit_project(self, plan: Project) -> LogicalPlan:
         new_input = self.visit(plan.input)
         # Set schema context for expression simplification
         self._current_schema = new_input.resolve_schema()
-        new_exprs = tuple(self._simplify_expr(e) for e in plan.exprs)
-        if new_input is not plan.input or _exprs_changed(new_exprs, plan.exprs):
+        new_exprs = _rewritten(plan.exprs, self._simplify_expr)
+        if new_input is not plan.input or new_exprs is not plan.exprs:
             return Project(new_input, new_exprs)
         return plan
 
@@ -1936,12 +1944,12 @@ class ExpressionSimplification(PlanVisitor):
         new_input = self.visit(plan.input)
         # Set schema context for expression simplification
         self._current_schema = new_input.resolve_schema()
-        new_group_by = tuple(self._simplify_expr(e) for e in plan.group_by)
-        new_agg_exprs = tuple(self._simplify_expr(e) for e in plan.agg_exprs)
+        new_group_by = _rewritten(plan.group_by, self._simplify_expr)
+        new_agg_exprs = _rewritten(plan.agg_exprs, self._simplify_expr)
         if (
             new_input is not plan.input
-            or _exprs_changed(new_group_by, plan.group_by)
-            or _exprs_changed(new_agg_exprs, plan.agg_exprs)
+            or new_group_by is not plan.group_by
+            or new_agg_exprs is not plan.agg_exprs
         ):
             return Aggregate(new_input, new_group_by, new_agg_exprs)
         return plan
@@ -1950,8 +1958,8 @@ class ExpressionSimplification(PlanVisitor):
         new_input = self.visit(plan.input)
         # Set schema context for expression simplification
         self._current_schema = new_input.resolve_schema()
-        new_by = tuple(self._simplify_expr(e) for e in plan.by)
-        if new_input is not plan.input or _exprs_changed(new_by, plan.by):
+        new_by = _rewritten(plan.by, self._simplify_expr)
+        if new_input is not plan.input or new_by is not plan.by:
             return Sort(new_input, new_by, plan.descending)
         return plan
 
@@ -1959,8 +1967,8 @@ class ExpressionSimplification(PlanVisitor):
         new_input = self.visit(plan.input)
         # Set schema context for expression simplification
         self._current_schema = new_input.resolve_schema()
-        new_by = tuple(self._simplify_expr(e) for e in plan.by)
-        if new_input is not plan.input or _exprs_changed(new_by, plan.by):
+        new_by = _rewritten(plan.by, self._simplify_expr)
+        if new_input is not plan.input or new_by is not plan.by:
             return TopK(new_input, plan.k, new_by, plan.descending)
         return plan
 
@@ -2299,7 +2307,9 @@ class ExpressionSimplification(PlanVisitor):
         """
 
         # Need schema context to determine dtype
-        if self._current_schema is None or self._may_hide_missing:
+        if self._current_schema is None or self._plan is None:
+            return False
+        if self._plan.may_hide_missing():
             return False
         if may_miss_by_value(node, self._current_schema):
             return False

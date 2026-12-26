@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.rolling_time import TimeRollingSpec
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.optimize.cardinality import ColumnStats
+    from pandas.lazy.optimize.utils import JoinColumnMapping
     from pandas.lazy.parquet_pieces import ParquetPieces
 
 import datetime
@@ -89,6 +90,7 @@ from pandas.lazy.type_inference import (
 from pandas.lazy.types import (
     LazyDtype,
     Schema,
+    column_names,
 )
 
 
@@ -185,6 +187,9 @@ class LogicalPlan:
     # data, so slotting them saves ~1 KB against MB-GB row payloads — not worth
     # the per-subclass friction. Slots stay where they pay off: ir.py / types.py.
 
+    # what was found out with a schema, and holds as long as that is the schema
+    _cached_hidden: tuple[Schema, bool] | None = None
+
     def __init__(self) -> None:
         self._cached_schema: Schema | None = None
 
@@ -247,6 +252,13 @@ class LogicalPlan:
         """Whether a column that the schema gives as NumPy integers or bools, which
         have no missing values, may turn out to have some: one read from a file, or
         a division by a column with zeros. Such a column is float64 or object then."""
+        schema = self.resolve_schema()
+        known = self._cached_hidden
+        if known is None or known[0] is not schema:
+            known = self._cached_hidden = schema, self._may_hide_missing()
+        return known[1]
+
+    def _may_hide_missing(self) -> bool:
         return any(child.may_hide_missing() for child in self.children())
 
     def children(self) -> list[LogicalPlan]:
@@ -316,12 +328,12 @@ def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
         entry = (weakref.ref(df), {})
         _FRAME_STATS[key] = entry
         weakref.finalize(df, _FRAME_STATS.pop, key, None)
-    column = df[name]
-    fingerprint = (len(column), str(column.dtype))
+    dtype = df._get_column_array(column_names(df.columns).index(name)).dtype
+    fingerprint = (len(df), dtype)
     cached = entry[1].get(name)
     if cached is not None and cached[0] == fingerprint:
         return cached[1]
-    stats = compute_column_stats(column)
+    stats = compute_column_stats(df[name])
     entry[1][name] = (fingerprint, stats)
     return stats
 
@@ -381,8 +393,8 @@ class DataFrameSource(LogicalPlan):
         # deferred filter along with the columns (physical.base.SELECTION_COL)
         reserved = [
             c
-            for c in self.df.columns
-            if str(c).startswith(INDEX_COL_PREFIX) or str(c) == "__lazy_selection__"
+            for c in column_names(self.df.columns)
+            if c.startswith(INDEX_COL_PREFIX) or c == "__lazy_selection__"
         ]
         if reserved:
             raise NotImplementedError(
@@ -426,11 +438,15 @@ class DataFrameSource(LogicalPlan):
             self._frame_schema.append(Schema.from_dataframe(self.df))
         schema = self._frame_schema[0]
         self._read_from = schema
-        if self.columns is None:
+        columns = self.columns
+        if columns is None:
             return schema
-        return Schema(
-            {name: schema.fields[name] for name in self.columns},
-            index_fields=schema.index_fields,
+        return schema.derive(
+            columns,
+            lambda: Schema(
+                {name: schema.fields[name] for name in columns},
+                index_fields=schema.index_fields,
+            ),
         )
 
     def narrowed(self, columns: tuple[str, ...]) -> DataFrameSource:
@@ -726,7 +742,7 @@ class ParquetSource(LogicalPlan):
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
 
-    def may_hide_missing(self) -> bool:
+    def _may_hide_missing(self) -> bool:
         columns = _whole_numbers_and_bools(self.resolve_schema())
         return not columns.isdisjoint(self._unknown)
 
@@ -960,7 +976,7 @@ class CSVSource(LogicalPlan):
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
 
-    def may_hide_missing(self) -> bool:
+    def _may_hide_missing(self) -> bool:
         # (only the first rows were read)
         return bool(_whole_numbers_and_bools(self.resolve_schema()))
 
@@ -1186,11 +1202,11 @@ class Project(LogicalPlan):
 
     def _resolve_schema_impl(self) -> Schema:
 
-        input_schema = self.input.resolve_schema()
-        return Schema.from_exprs(self.exprs, input_schema)
+        schema = self.input.resolve_schema()
+        return schema.derive(self.exprs, lambda: Schema.from_exprs(self.exprs, schema))
 
-    def may_hide_missing(self) -> bool:
-        return super().may_hide_missing() or _may_miss_by_value(self.exprs, self.input)
+    def _may_hide_missing(self) -> bool:
+        return super()._may_hide_missing() or _may_miss_by_value(self.exprs, self.input)
 
     def children(self) -> list[LogicalPlan]:
         return [self.input]
@@ -1276,8 +1292,11 @@ class Aggregate(LogicalPlan):
         self._cached_schema = None
 
     def _resolve_schema_impl(self) -> Schema:
+        schema = self.input.resolve_schema()
+        parts = *self.group_by, None, *self.agg_exprs
+        return schema.derive(parts, lambda: self._schema_over(schema))
 
-        input_schema = self.input.resolve_schema()
+    def _schema_over(self, input_schema: Schema) -> Schema:
         columns: dict[str, LazyDtype] = {}
 
         def _add(name: str, dtype: LazyDtype) -> None:
@@ -1310,8 +1329,8 @@ class Aggregate(LogicalPlan):
         # later reset_index() reports the leading column like eager pandas.
         return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
 
-    def may_hide_missing(self) -> bool:
-        return super().may_hide_missing() or _may_miss_by_value(
+    def _may_hide_missing(self) -> bool:
+        return super()._may_hide_missing() or _may_miss_by_value(
             (*self.group_by, *self.agg_exprs), self.input
         )
 
@@ -1575,19 +1594,23 @@ class Join(LogicalPlan):
 
     def __post_init__(self) -> None:
         self._cached_schema = None
+        # (the schemas of both sides, and where the columns come from)
+        self._cached_origins: tuple[Schema, Schema, JoinColumnMapping] | None = None
 
     def _resolve_schema_impl(self) -> Schema:
+        left, right = self.left.resolve_schema(), self.right.resolve_schema()
+        parts = right, self.on, self.left_on, self.right_on, self.how, self.suffix
+        return left.derive(parts, lambda: self._schema_over(left, right))
 
+    def _schema_over(self, left_schema: Schema, right_schema: Schema) -> Schema:
         from pandas.errors import MergeError
 
-        left_schema = self.left.resolve_schema()
         if self.how in ("semi", "anti"):
             # only the left rows that (do not) match, with their columns
             return Schema(
                 dict(left_schema.fields),
                 index_fields=_fresh_range_index_fields(set(left_schema.names)),
             )
-        right_schema = self.right.resolve_schema()
         left_names = left_schema.names
         right_names = right_schema.names
         left_set = set(left_names)
@@ -1976,9 +1999,9 @@ class Concat(LogicalPlan):
         # Validate that all inputs have compatible schemas (same column
         # names). Without this check, eager and physical execution produce
         # different (and both wrong) results for mismatched inputs.
-        first_names = set(self.inputs[0].resolve_schema().names)
+        first_names = self.inputs[0].resolve_schema().fields.keys()
         for i, inp in enumerate(self.inputs[1:], start=1):
-            names = set(inp.resolve_schema().names)
+            names = inp.resolve_schema().fields.keys()
             if names != first_names:
                 missing = sorted(first_names - names)
                 extra = sorted(names - first_names)
@@ -1998,7 +2021,11 @@ class Concat(LogicalPlan):
         # input 0. Concatenating an int64 column with a float64 column yields a
         # float column that can hold NaN; reporting input 0's non-nullable int
         # would let the optimizer rewrite ``x - x -> 0`` and lose those NaNs.
-        schemas = [inp.resolve_schema() for inp in self.inputs]
+        base, *others = (inp.resolve_schema() for inp in self.inputs)
+        return base.derive(tuple(others), lambda: self._schema_over([base, *others]))
+
+    @staticmethod
+    def _schema_over(schemas: list[Schema]) -> Schema:
         base = schemas[0]
         fields: dict[str, LazyDtype] = {}
         for name in base.names:

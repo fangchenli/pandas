@@ -252,6 +252,7 @@ class Sources:
     ) -> Relation:
         """(a JOIN b ON ...): the joins in it are made before those around it."""
         binder = type(self.binder)(self.statement, self.binder.ctes, self.binder.outer)
+        binder.selects_all = self.binder.selects_all
         inside = Sources(binder, exp.Select(from_=exp.From(this=node)))
         relation = inside.joined([])
         relation.columns = binder.columns
@@ -294,7 +295,9 @@ class Sources:
             if cte is not None:
                 return cte.relation(self.statement.names, alias or name, names)
             frame, origin = find_table(self.statement, name, quoted)
-        table = table_relation(frame, self.statement.names, alias or name, origin)
+        # (the names of an alias, ``t (a, b)``, go by the position)
+        read = None if names else self.binder.reads
+        table = table_relation(frame, self.statement.names, alias or name, origin, read)
         if names:
             table.columns = [
                 replace(c, name=names[i]) if i < len(names) else c

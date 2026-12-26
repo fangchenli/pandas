@@ -42,10 +42,17 @@ class Statement:
     """What all parts of one statement share."""
 
     def __init__(
-        self, tables: Mapping[str, DataFrame | LazyDataFrame], names: Names
+        self,
+        tables: Mapping[str, DataFrame | LazyDataFrame],
+        names: Names,
+        node: exp.Expr,
     ) -> None:
         self.tables = tables
         self.names = names
+        parts = parts_of(node)
+        # the names that the query has in it, in lower case: of columns and all else
+        self.mentioned = _names_in(parts)
+        self.kinds = set(map(type, parts))
         # by the name of the placeholder
         self.subqueries: dict[str, Subquery] = {}
         # the caller's frames that were read so far, by their names
@@ -62,6 +69,10 @@ class Statement:
             # (with the node, so that no other one gets its id)
             known = self._parts[id(node)] = node, columns, inside
         return known
+
+    def has(self, *kinds: type[exp.Expr]) -> bool:
+        """Whether the query has an expression of one of ``kinds`` anywhere."""
+        return any(issubclass(kind, kinds) for kind in self.kinds)
 
     def references(self, node: exp.Expr) -> set[str]:
         """The columns (names in the plan) that a bound expression reads, those
@@ -88,6 +99,17 @@ def parts_of(node: exp.Expr) -> list[exp.Expr]:
             elif isinstance(value, list):
                 found += [item for item in value if isinstance(item, exp.Expr)]
     return found
+
+
+def _names_in(parts: list[exp.Expr]) -> set[str] | None:
+    """The names in a query; None if it takes columns without naming them."""
+    names = set()
+    for part in parts:
+        if isinstance(part, exp.Join) and part.args.get("method") == "NATURAL":
+            return None
+        if isinstance(this := part.args.get("this"), str):
+            names.add(this.lower())
+    return names
 
 
 def column_node(physical: str) -> exp.Column:
@@ -170,6 +192,13 @@ class Binder:
         # columns of the query around this one that it reads
         self.outer_references: set[str] = set()
         self._expanding: list[str] = []
+        # SELECT *
+        self.selects_all = False
+
+    def reads(self, label: str) -> bool:
+        """Whether the query may read the column ``label`` of a table."""
+        mentioned = self.statement.mentioned
+        return self.selects_all or mentioned is None or label.lower() in mentioned
 
     def bind(self, node: exp.Expr) -> exp.Expr:
         if isinstance(node, exp.Paren):

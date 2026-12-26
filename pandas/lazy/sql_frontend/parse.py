@@ -51,4 +51,4 @@ def translate(
     (node,) = statements
     if not isinstance(node, (exp.Query, exp.Values)):
         raise unsupported(node, "only queries (SELECT) can be run")
-    return labelled(run_query(Statement(tables, Names()), node, {}))
+    return labelled(run_query(Statement(tables, Names(), node), node, {}))

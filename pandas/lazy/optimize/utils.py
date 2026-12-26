@@ -26,7 +26,10 @@ from pandas.lazy.ir import (
     FieldRef,
     IRNode,
 )
-from pandas.lazy.naming import extract_output_name
+from pandas.lazy.naming import (
+    extract_output_name,
+    renamed_column,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
         LogicalPlan,
         Project,
     )
+    from pandas.lazy.types import Schema
 
 
 # =============================================================================
@@ -77,6 +81,9 @@ def get_referenced_columns(expr: Expr) -> set[str]:
         )
 
     columns: set[str] = set()
+    pair = renamed_column(expr)
+    if pair is not None:
+        return {pair[1]}
     collect_columns(expr._ir, columns)
     return columns
 
@@ -363,11 +370,22 @@ class JoinColumnMapping:
 
 
 def build_join_column_mapping(join: Join) -> JoinColumnMapping:
-    """Build mapping from join output columns to their source."""
-    from pandas.lazy.plan import join_merged_keys
-
+    """The mapping from join output columns to their source (not to be changed: it
+    is kept with the join)."""
     left_schema = join.left.resolve_schema()
     right_schema = join.right.resolve_schema()
+    known = join._cached_origins
+    if known is not None and known[0] is left_schema and known[1] is right_schema:
+        return known[2]
+    mapping = _origins(join, left_schema, right_schema)
+    join._cached_origins = left_schema, right_schema, mapping
+    return mapping
+
+
+def _origins(
+    join: Join, left_schema: Schema, right_schema: Schema
+) -> JoinColumnMapping:
+    from pandas.lazy.plan import join_merged_keys
 
     left_cols: dict[str, str] = {}
     right_cols: dict[str, str] = {}
@@ -378,7 +396,7 @@ def build_join_column_mapping(join: Join) -> JoinColumnMapping:
 
     # Map left columns
     for name in left_schema.names:
-        if name in right_schema.names and name not in join_cols:
+        if name in right_schema and name not in join_cols:
             # Overlapping -> gets suffix
             output_name = name + join.suffix[0]
         else:
@@ -389,7 +407,7 @@ def build_join_column_mapping(join: Join) -> JoinColumnMapping:
     for name in right_schema.names:
         if name in join_cols:
             continue  # Skip, already from left
-        if name in left_schema.names:
+        if name in left_schema:
             output_name = name + join.suffix[1]
         else:
             output_name = name

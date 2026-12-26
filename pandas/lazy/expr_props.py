@@ -250,7 +250,7 @@ def child_nodes(ir: IRNode) -> tuple[IRNode, ...] | None:
     if isinstance(ir, (Alias, Cast)):
         return (ir.arg,)
     if isinstance(ir, Call):
-        return tuple(_call_children(ir))
+        return tuple(_call_children(ir)) if ir.kwargs else ir.args
     return None
 
 
