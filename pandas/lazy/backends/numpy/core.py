@@ -627,9 +627,9 @@ def sliced_reduce(name: str, arr: np.ndarray) -> np.generic | None:
 def numpy_count(arr: np.ndarray) -> int:
     """Count non-missing elements (NaN, NaT, None and pd.NA are missing)."""
     if arr.dtype.kind in ("f", "c"):
-        return int(np.sum(~np.isnan(arr)))
+        return len(arr) - int(np.count_nonzero(np.isnan(arr)))
     elif arr.dtype.kind in "mM":
-        return int(np.sum(~np.isnat(arr)))
+        return len(arr) - int(np.count_nonzero(np.isnat(arr)))
     elif arr.dtype.kind == "O":
         import pandas as pd
 

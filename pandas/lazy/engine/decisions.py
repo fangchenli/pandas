@@ -386,8 +386,12 @@ class DecisionLayer:
                         ) + " -> order-free composition"
                     continue
                 sorts: list[PhysicalSort | PhysicalTopK] = []
-                if check_ties and output_order_unobservable(
-                    consumer_pipeline, sink, False, ties=sorts
+                if (
+                    check_ties
+                    and not sink.node.alone
+                    and output_order_unobservable(
+                        consumer_pipeline, sink, False, ties=sorts
+                    )
                 ):
                     for sort in sorts:
                         sort.check_ties = True
@@ -546,7 +550,13 @@ def _sink_hides_order(
                 and not isinstance(after.sink, NodeSink)
                 and all(_op_is_order_transparent(op) for op in after.operators)
             )
-        if isinstance(nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)):
+        if (
+            isinstance(node, PhysicalHashJoin)
+            and node.how in ("semi", "anti")
+            and p.sink_slot == 1
+        ):
+            return True  # its right side is a set of keys
+        if isinstance(node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)):
             return output_order_unobservable(consumer_pipeline, nxt, relaxed, ties=ties)
         return False  # some other order-observing breaker
     # nxt is the terminal collect output. Under the eager

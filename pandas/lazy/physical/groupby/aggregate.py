@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     import pandas as pd
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.physical.groupby.top_groups import TopGroups
+    from pandas.lazy.physical.groupby.totals import MorselTotals
     from pandas.lazy.physical.join.table_keys import TableKeys
     from pandas.lazy.physical.late import LateColumns
 
@@ -288,6 +289,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     order_dropped: OrderDropped = dataclasses.field(
         default_factory=OrderDropped, compare=False
     )
+    # What the join chain below may hand over in place of its rows, for an aggregate
+    # without keys (set by the planner: physical/groupby/totals.py)
+    totals: MorselTotals | None = dataclasses.field(default=None, compare=False)
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[AggSpec]
@@ -458,6 +462,8 @@ class PhysicalHashAggregate(PhysicalPlan):
             return acero_batches.group_batches(self, group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
+        if self.totals is not None and self.totals.made(input_arrays):
+            return self.totals.merged(input_arrays, context)
 
         if self.table_keys and self.chain_number in context.table_keys:
             found = context.table_keys.pop(self.chain_number)
@@ -825,12 +831,18 @@ class PhysicalHashAggregate(PhysicalPlan):
             evaluator = ArrayEvaluator({col_name: arr}, schema=self.input.output_schema)
             value = evaluator.evaluate(call)
             planned = self.schema.fields.get(output_name)
-            if planned is None and isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            if isinstance(arr, np.ndarray):
+                return broadcast_scalar(value, 1, planned)
+            if planned is not None and isna(value):
+                value = None  # (the sum of both infinities is no number)
+            if planned is None:
                 # (of one batch, to be merged: a sum is missing if it is no number)
                 if isinstance(value, pa.Scalar):
                     value = value.as_py()
                 if isna(value):
                     value = float("nan") if agg_func in ("sum", "product") else None
+                if value is None:  # (the least of no value has the column's type)
+                    return pa.nulls(1, arr.type)
                 return self._one_arrow_row(output_name, value)
             return broadcast_scalar(value, 1, planned)
 

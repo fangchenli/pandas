@@ -1317,6 +1317,303 @@ DEF _C_GE = 5
 DEF _MAX_OPS = 64
 
 
+# ---------------------------------------------------------------------------
+# Join keys in a column that is no int64 column
+# ---------------------------------------------------------------------------
+DEF _S_F8 = 0
+DEF _S_I8 = 1
+DEF _S_I4 = 2
+
+ctypedef fused stored_t:
+    double
+    int64_t
+    int32_t
+
+
+cdef struct _Stored:
+    int kind
+    const void* data
+    # Arrow's bits that say where there is a value, the first row's at
+    # ``offset`` (NULL: everywhere)
+    const uint8_t* bits
+    Py_ssize_t offset
+    # the rows of the column that the piece holds
+    Py_ssize_t start
+    Py_ssize_t stop
+
+
+cdef inline int64_t _key_of(
+    stored_t value, int64_t missing, int64_t nowhere
+) noexcept nogil:
+    cdef int64_t key
+    cdef bint fits
+    if stored_t is double:
+        # (no comparison holds for NaN)
+        fits = -9007199254740992.0 < value < 9007199254740992.0
+        key = <int64_t>(value if fits else 0.0)
+        if value != value:
+            return missing
+        return key if fits and <double>key == value and key != missing else nowhere
+    else:
+        return value if value != missing else nowhere
+
+
+cdef enum:
+    # Rows whose keys are made together
+    KEY_BLOCK = 64
+
+
+cdef void _load_floats(
+    const double* values, int64_t missing, int64_t nowhere, int64_t* out
+) noexcept nogil:
+    """The keys of ``KEY_BLOCK`` floats, in steps that the compiler makes SIMD."""
+    cdef:
+        double small[KEY_BLOCK]
+        double again[KEY_BLOCK]
+        int32_t whole[KEY_BLOCK]
+        const int64_t* bits = <const int64_t*>small
+        const int64_t* bits_again = <const int64_t*>again
+        int64_t unlike = 0, key
+        double value
+        Py_ssize_t j
+    for j in range(KEY_BLOCK):
+        # (0.5 is not whole; + 0.0 makes 0.0 of -0.0)
+        value = values[j] + 0.0
+        value = value if value < 2147483648.0 else 0.5
+        value = value if value > -2147483648.0 else 0.5
+        small[j] = value if values[j] == values[j] else 0.0
+    for j in range(KEY_BLOCK):
+        whole[j] = <int32_t>small[j]
+    for j in range(KEY_BLOCK):
+        again[j] = <double>whole[j]
+    for j in range(KEY_BLOCK):
+        unlike |= bits[j] ^ bits_again[j]
+    if unlike:
+        for j in range(KEY_BLOCK):
+            out[j] = _key_of(values[j], missing, nowhere)
+        return
+    for j in range(KEY_BLOCK):
+        key = whole[j]
+        key = key if key != missing else nowhere
+        out[j] = key if values[j] == values[j] else missing
+
+
+cdef void _load_piece(
+    const _Stored* piece, const stored_t* values, const Py_ssize_t* sel,
+    Py_ssize_t lo, Py_ssize_t n, int64_t missing, int64_t nowhere, int64_t* out,
+) noexcept nogil:
+    """The keys of ``n`` rows of one piece, ``lo`` on or those of ``sel``."""
+    cdef Py_ssize_t i, at, blocks = 0
+    cdef const uint8_t* bits = piece.bits
+    if sel == NULL:
+        if bits == NULL:
+            if stored_t is double:
+                blocks = n // KEY_BLOCK
+                for i in range(blocks):
+                    _load_floats(
+                        values + (lo - piece.start + i * KEY_BLOCK), missing, nowhere,
+                        out + i * KEY_BLOCK,
+                    )
+            for i in range(blocks * KEY_BLOCK, n):
+                out[i] = _key_of(values[lo - piece.start + i], missing, nowhere)
+        else:
+            for i in range(n):
+                at = lo - piece.start + i
+                out[i] = _key_of(values[at], missing, nowhere)
+                at += piece.offset
+                if not (bits[at >> 3] >> (at & 7)) & 1:
+                    out[i] = missing
+    else:
+        for i in range(n):
+            if i + _AHEAD < n:
+                LAZY_PREFETCH(&values[sel[i + _AHEAD] - piece.start])
+            at = sel[i] - piece.start
+            out[i] = _key_of(values[at], missing, nowhere)
+            if bits != NULL:
+                at += piece.offset
+                if not (bits[at >> 3] >> (at & 7)) & 1:
+                    out[i] = missing
+
+
+# (a multiple of KEY_BLOCK)
+cdef enum:
+    KEYS_AT_ONCE = 1024
+
+
+cdef class StoredKeys:
+    """The integer keys of a column of floats or of Arrow, made for the rows of a
+    morsel when a probe asks for them.
+
+    ``pieces`` hold the column's rows one after the other: ``(values, bits or
+    None, place of the first row's bit)``. A missing value is the key
+    ``missing``; ``nowhere`` is that of a value that is no whole number below
+    2**53, or ``missing`` itself. The table that is probed has no row with
+    ``nowhere``, and with ``missing`` only its own missing keys."""
+
+    cdef _Stored* pieces
+    cdef int n_pieces
+    cdef Py_ssize_t size
+    cdef int64_t missing
+    cdef int64_t nowhere
+    cdef list keep
+
+    def __cinit__(self, list pieces, int64_t missing, int64_t nowhere):
+        cdef const uint8_t[::1] bits
+        cdef const double[::1] f8
+        cdef const int64_t[::1] i8
+        cdef const int32_t[::1] i4
+        cdef _Stored* piece
+        cdef Py_ssize_t n
+        self.keep = []
+        self.missing = missing
+        self.nowhere = nowhere
+        self.pieces = <_Stored*>malloc(max(len(pieces), 1) * sizeof(_Stored))
+        if self.pieces == NULL:
+            raise MemoryError
+        for values, valid, offset in pieces:
+            n = len(values)
+            if n == 0:
+                continue
+            piece = &self.pieces[self.n_pieces]
+            if values.dtype == np.float64:
+                f8 = values
+                piece.kind = _S_F8
+                piece.data = &f8[0]
+            elif values.dtype == np.int64:
+                i8 = values
+                piece.kind = _S_I8
+                piece.data = &i8[0]
+            else:
+                i4 = values
+                piece.kind = _S_I4
+                piece.data = &i4[0]
+            piece.bits = NULL
+            piece.offset = offset
+            if valid is not None:
+                bits = valid
+                if offset < 0 or bits.shape[0] * 8 < offset + n:
+                    raise ValueError("fewer bits than values")
+                piece.bits = &bits[0]
+            piece.start = self.size
+            self.size += n
+            piece.stop = self.size
+            self.n_pieces += 1
+            self.keep.append((values, valid))
+
+    def __dealloc__(self):
+        free(self.pieces)
+
+    def __len__(self):
+        return self.size
+
+    cdef void _load(
+        self, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n, int64_t* out
+    ) noexcept nogil:
+        cdef Py_ssize_t done = 0, row, stop
+        cdef int p = 0
+        cdef const _Stored* piece
+        while done < n:
+            row = sel[done] if sel != NULL else lo + done
+            if row < self.pieces[p].start:
+                p = 0
+            while row >= self.pieces[p].stop:
+                p += 1
+            piece = &self.pieces[p]
+            # the rows from here on that are in this piece
+            if sel == NULL:
+                stop = min(n, piece.stop - lo)
+            elif piece.start == 0 and piece.stop == self.size:
+                stop = n
+            else:
+                stop = done + 1
+                while stop < n and piece.start <= sel[stop] < piece.stop:
+                    stop += 1
+            if piece.kind == _S_F8:
+                _load_piece(
+                    piece, <const double*>piece.data,
+                    sel + done if sel != NULL else NULL, row, stop - done,
+                    self.missing, self.nowhere, out + done,
+                )
+            elif piece.kind == _S_I8:
+                _load_piece(
+                    piece, <const int64_t*>piece.data,
+                    sel + done if sel != NULL else NULL, row, stop - done,
+                    self.missing, self.nowhere, out + done,
+                )
+            else:
+                _load_piece(
+                    piece, <const int32_t*>piece.data,
+                    sel + done if sel != NULL else NULL, row, stop - done,
+                    self.missing, self.nowhere, out + done,
+                )
+            done = stop
+
+    def load(
+        self, const Py_ssize_t[::1] sel, Py_ssize_t lo, Py_ssize_t n,
+        int64_t[::1] out,
+    ):
+        """Write the keys of ``n`` rows to ``out``: those from ``lo`` on, or the
+        first of ``sel``."""
+        cdef const Py_ssize_t* sel_p = NULL
+        cdef Py_ssize_t i
+        cdef PyThreadState* save
+        if n <= 0:
+            return
+        if out.shape[0] < n or (sel is not None and sel.shape[0] < n):
+            raise ValueError("fewer rows than asked for")
+        if sel is not None:
+            sel_p = &sel[0]
+            for i in range(n):
+                if not 0 <= sel_p[i] < self.size:
+                    raise IndexError("no such row")
+        elif lo < 0 or lo + n > self.size:
+            raise IndexError("no such row")
+        save = _release(n)
+        self._load(sel_p, lo, n, &out[0])
+        _restore(save)
+
+    def mark(self, Py_ssize_t lo, Py_ssize_t hi, int64_t low, uint8_t[::1] table):
+        """Set ``table[key - low]`` for the keys of the rows ``lo:hi`` that it has a
+        place for. Threads may share it."""
+        cdef:
+            int64_t keys[KEYS_AT_ONCE]
+            Py_ssize_t i, m
+            uint64_t at, width = table.shape[0]
+        if not 0 <= lo <= hi <= self.size:
+            raise IndexError("no such rows")
+        with nogil:
+            while lo < hi:
+                m = min(hi - lo, KEYS_AT_ONCE)
+                self._load(NULL, lo, m, keys)
+                for i in range(m):
+                    at = <uint64_t>keys[i] - <uint64_t>low
+                    # (a write takes the cache line from the other threads)
+                    if at < width and not table[at]:
+                        table[at] = 1
+                lo += m
+
+    def marked(
+        self, Py_ssize_t lo, Py_ssize_t hi, int64_t low, const uint8_t[::1] table,
+        uint8_t[::1] out,
+    ):
+        """Write to ``out`` whether ``table`` has a mark for the key, for the rows
+        ``lo:hi``."""
+        cdef:
+            int64_t keys[KEYS_AT_ONCE]
+            Py_ssize_t i, m
+            uint64_t at, width = table.shape[0]
+        if not 0 <= lo <= hi <= self.size or out.shape[0] < hi:
+            raise IndexError("no such rows")
+        with nogil:
+            while lo < hi:
+                m = min(hi - lo, KEYS_AT_ONCE)
+                self._load(NULL, lo, m, keys)
+                for i in range(m):
+                    at = <uint64_t>keys[i] - <uint64_t>low
+                    out[lo + i] = table[at] if at < width else 0
+                lo += m
+
+
 cdef struct _Test:
     int kind
     const void* vals
@@ -1336,6 +1633,8 @@ cdef struct _Probe:
     bint packed
     const int64_t* k1
     const int64_t* k2
+    # keys that are made for the morsel (a StoredKeys), in place of k1
+    void* stored
     int64_t lo1
     int64_t span1
     int64_t lo2
@@ -1446,9 +1745,10 @@ cdef class MorselProgram:
         t.table = &table[0]
 
     cdef _Probe* _new_probe(
-        self, int kind, const int64_t[::1] k1, const int64_t[::1] k2,
+        self, int kind, object keys, const int64_t[::1] k2,
         object pack, bint unique, bint carry,
     ) except NULL:
+        cdef const int64_t[::1] k1
         if self.n_probes >= _MAX_OPS:
             raise ValueError("too many probes")
         cdef _Probe* p = &self.probes[self.n_probes]
@@ -1456,8 +1756,14 @@ cdef class MorselProgram:
         p.kind = kind
         p.unique = unique
         p.carry = carry
-        self.keep.append(k1)
-        p.k1 = &k1[0] if k1.shape[0] else NULL
+        self.keep.append(keys)
+        if isinstance(keys, StoredKeys):
+            if pack is not None:
+                raise ValueError("a packed key has two int64 columns")
+            p.stored = <void*>keys
+        else:
+            k1 = keys
+            p.k1 = &k1[0] if k1.shape[0] else NULL
         if pack is not None:
             if k2 is None:
                 raise ValueError("a packed key has two columns")
@@ -1469,12 +1775,12 @@ cdef class MorselProgram:
         return p
 
     def add_probe_empty(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry
+        self, k1, const int64_t[::1] k2, pack, bint carry
     ):
         self._new_probe(_P_EMPTY, k1, k2, pack, True, carry)
 
     def add_probe_member(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, const int64_t[::1] k2, pack, bint carry,
         const uint8_t[::1] table, int64_t kmin,
     ):
         cdef _Probe* p = self._new_probe(_P_MEMBER, k1, k2, pack, True, False)
@@ -1484,7 +1790,7 @@ cdef class MorselProgram:
         p.kmin = kmin
 
     def add_probe_dense(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, const int64_t[::1] k2, pack, bint carry,
         const int32_t[::1] pos, int64_t kmin,
     ):
         cdef _Probe* p = self._new_probe(_P_DENSE, k1, k2, pack, True, carry)
@@ -1494,7 +1800,7 @@ cdef class MorselProgram:
         p.kmin = kmin
 
     def add_probe_sparse(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, const int64_t[::1] k2, pack, bint carry,
         const int32_t[::1] pos, int64_t kmin, const int64_t[::1] build_keys,
     ):
         cdef _Probe* p = self._new_probe(_P_SPARSE, k1, k2, pack, True, carry)
@@ -1507,7 +1813,7 @@ cdef class MorselProgram:
         p.n_build = <uint64_t>build_keys.shape[0]
 
     def add_probe_unique(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, const int64_t[::1] k2, pack, bint carry,
         const int64_t[::1] slots,
     ):
         cdef _Probe* p = self._new_probe(_P_UNIQUE, k1, k2, pack, True, carry)
@@ -1516,7 +1822,7 @@ cdef class MorselProgram:
         p.span = <uint64_t>(slots.shape[0] // 2 - 1)
 
     def add_probe_multi(
-        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        self, k1, const int64_t[::1] k2, pack, bint carry,
         const int64_t[::1] slots, const int64_t[::1] counts,
         const int64_t[::1] offsets, const int64_t[::1] group_rows,
     ):
@@ -1688,6 +1994,11 @@ cdef class MorselProgram:
                 pk = keys
                 psel = NULL
                 plo = 0
+            elif probe.stored != NULL:
+                (<StoredKeys>probe.stored)._load(sel, lo, n, keys)
+                pk = keys
+                psel = NULL
+                plo = 0
             else:
                 pk = probe.k1
                 psel = sel
@@ -1728,7 +2039,7 @@ cdef class MorselProgram:
             stats[2 * p] = n
             stats[2 * p + 1] = m
             if not (probe.unique and m == n):
-                if probe.packed:
+                if probe.packed or probe.stored != NULL:
                     # the probe saw the morsel's keys in order: back to rows
                     if sel == NULL:
                         for i in range(m):

@@ -146,6 +146,70 @@ def test_missing_keys(dtype):
         tm.assert_frame_equal(result, full)
 
 
+def _colours(seed):
+    """Sales of products in two shops, products with a colour, some days."""
+    rng = np.random.default_rng(seed)
+    products = pd.DataFrame(
+        {"id": np.arange(60), "colour": rng.integers(0, 12, 60) + 0.0}
+    )
+    products.loc[rng.random(60) < 0.1, "colour"] = np.nan
+    shops = [
+        pd.DataFrame(
+            {
+                f"product{i}": rng.integers(0, 90 - 40 * i, 400) + 0.0,
+                f"day{i}": rng.integers(0, 30, 400),
+            }
+        )
+        for i in (0, 1)
+    ]
+    shops[0].loc[rng.random(400) < 0.1, "product0"] = np.nan
+    return products, shops, pd.DataFrame({"day": np.arange(5, 20)})
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("dtype_backend", [None, "pyarrow"])
+def test_no_distinct_below_joins_that_only_ask_for_keys(dtype_backend, how):
+    # which products have a colour that both shops sold on some days (TPC-DS q14)
+    products, shops, days = _colours(0)
+    if dtype_backend:
+        products, days, *shops = (
+            f.convert_dtypes(dtype_backend=dtype_backend)
+            for f in (products, days, *shops)
+        )
+    sold = []
+    for i, shop in enumerate(shops):
+        names = {"id": f"id{i}", "colour": f"colour{i}"}
+        joined = shop.lazy().join(days.lazy(), left_on=f"day{i}", right_on="day")
+        joined = joined.join(
+            products.lazy().rename(names), left_on=f"product{i}", right_on=f"id{i}"
+        )
+        sold.append(joined.select(f"colour{i}"))
+    both = (
+        sold[0].distinct().join(sold[1], left_on="colour0", right_on="colour1", how=how)
+    )
+    wanted = products.lazy().join(both.distinct(), left_on="colour", right_on="colour0")
+    query = products.lazy().join(wanted.select("id"), on="id", how=how)
+    plan = _check(query)
+    assert "Distinct" not in plan
+    # (a day is once among the days, and stays an inner join)
+    assert plan.count("how='inner'") == 2
+    assert "Distinct" in _check(wanted.select("id"))  # (its rows count)
+
+
+def test_sides_with_a_name_in_common_stay():
+    left = pd.DataFrame({"k": [1, 2, 2, 3], "x": [1, 1, 2, 2]}).lazy()
+    right = pd.DataFrame({"j": [1, 2, 3, 3], "x": [5, 6, 7, 8]}).lazy()
+    pairs = left.distinct().join(right.distinct(), left_on="k", right_on="j")
+    asked = pd.DataFrame({"a": [1, 2, 5], "b": [5, 6, 7]}).lazy()
+    query = asked.join(
+        pairs.select("x_x", "x_y"),
+        left_on=["a", "b"],
+        right_on=["x_x", "x_y"],
+        how="semi",
+    )
+    _check(query)
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_random_joins(seed):
     rng = np.random.default_rng(seed)

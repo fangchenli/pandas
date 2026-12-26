@@ -416,6 +416,21 @@ the sketch above:
   the rows that are left (`late.ComputedColumn`). TPC-DS q4 (December 26, 2026, with
   the filter below its nested union and without gathers that nobody reads): 456 to
   240 ms, q11 226 to 156 ms, q74 173 to 134 ms; DuckDB takes 164, 116 and 67.
+- **Join keys read in place.** The keys of the largest table are often no int64
+  column: floats with NaN for missing ones, int32, or Arrow columns with a bitmap and
+  in pieces. `StoredKeys` turns them into numbers 1,024 rows at a time inside the
+  morsel, where a converted copy was made of the whole column before. A semi or anti
+  join on one number key marks the shorter side in a table over its range and reads the
+  other in place (`join_keys.has_match`).
+- **Joins of two tables.** One inner join is a chain of one step when its keys are
+  numbers of which some are floats or in Arrow (`join.memory.reads_keys_in_place`), and
+  its morsels run when the smaller table has at most a 16th of the rows of the larger
+  (`jointree._reads_keys_in_place`). Whole NumPy tables on integer keys are gathered faster
+  as columns (TPC-H q19: 29 against 34 ms). Such a chain keeps its row order for a sort
+  that may see ties, as this costs little and to run the query again everything (TPC-DS
+  q49 ran twice: 240 against 140 ms).
+- **Totals without keys** (`physical/groupby/totals.py`) are added up in the morsels, and
+  no joined row is gathered.
 - **Only where order is unobservable.** A chain takes this path when the
   decision layer has marked its output order free; everything else runs
   as before. `compute.lazy.morsel_pipelines` turns it off.

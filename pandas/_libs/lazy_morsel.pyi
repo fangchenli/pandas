@@ -189,6 +189,22 @@ def strictly_ascending_through(
     order: np.ndarray,
 ) -> bool: ...
 
+class StoredKeys:
+    def __init__(
+        self,
+        pieces: list[tuple[np.ndarray, np.ndarray | None, int]],
+        missing: int,
+        nowhere: int,
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    def load(
+        self, sel: np.ndarray | None, lo: int, n: int, out: np.ndarray
+    ) -> None: ...
+    def mark(self, lo: int, hi: int, low: int, table: np.ndarray) -> None: ...
+    def marked(
+        self, lo: int, hi: int, low: int, table: np.ndarray, out: np.ndarray
+    ) -> None: ...
+
 class MorselProgram:
     @property
     def probe_count(self) -> int: ...
@@ -205,14 +221,14 @@ class MorselProgram:
     def add_code(self, codes: np.ndarray, table: np.ndarray) -> None: ...
     def add_probe_empty(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
     ) -> None: ...
     def add_probe_member(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
@@ -221,7 +237,7 @@ class MorselProgram:
     ) -> None: ...
     def add_probe_dense(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
@@ -230,7 +246,7 @@ class MorselProgram:
     ) -> None: ...
     def add_probe_sparse(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
@@ -240,7 +256,7 @@ class MorselProgram:
     ) -> None: ...
     def add_probe_unique(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,
@@ -248,7 +264,7 @@ class MorselProgram:
     ) -> None: ...
     def add_probe_multi(
         self,
-        k1: np.ndarray,
+        k1: np.ndarray | StoredKeys,
         k2: np.ndarray | None,
         pack: tuple[int, int, int, int] | None,
         carry: bool,

@@ -9,6 +9,8 @@ Two joins below it that repeat rows are not needed then:
   ``x`` are kept, give the ``k`` that have more than one ``x``: a group-by whose
   smallest ``x`` is less than the largest.
 
+Nor is a Distinct below it, also not one further down that only such joins read.
+
 TPC-DS q95 asks for orders that were sent from two warehouses in both ways; the joins
 of the sales of an order with each other had 9 million rows for 720 thousand sales.
 """
@@ -40,6 +42,7 @@ from pandas.lazy.naming import (
     renamed_column,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.join_reorder import rows_of_joins
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     get_referenced_columns,
@@ -119,8 +122,35 @@ class KeySets(PlanVisitor):
             below = self._as_set(plan.input, names)
             return plan if below is plan.input else below
         if isinstance(plan, Join) and plan.how == "inner":
-            return self._as_semi_join(plan, names) or plan
+            return self._as_semi_join(plan, names) or self._of_sets(plan, names)
+        if isinstance(plan, Join) and plan.how in ("semi", "anti"):
+            on = plan.on or plan.left_on or ()
+            left = self._as_set(plan.left, names | set(on))
+            return plan if left is plan.left else replace(plan, left=left)
         return plan
+
+    def _of_sets(self, plan: Join, names: frozenset[str]) -> LogicalPlan:
+        """An inner join with the rows that each side has, however often."""
+        left_on = plan.on or plan.left_on or ()
+        right_on = plan.on or plan.right_on or ()
+        both = {*plan.left.resolve_schema().names} & {
+            *plan.right.resolve_schema().names
+        }
+        if not left_on or not both <= {*(plan.on or ())}:
+            return plan  # (names with a suffix, which another input may not get)
+        origin = build_join_column_mapping(plan)
+        read = [
+            {columns[name] for name in names & columns.keys()} | set(on)
+            for columns, on in (
+                (origin.left_columns, left_on),
+                (origin.right_columns, right_on),
+            )
+        ]
+        left = self._as_set(plan.left, frozenset(read[0]))
+        right = self._as_set(plan.right, frozenset(read[1]))
+        if left is plan.left and right is plan.right:
+            return plan
+        return replace(plan, left=left, right=right)
 
     def _as_semi_join(self, plan: Join, names: frozenset[str]) -> LogicalPlan | None:
         """An inner join of which only columns of one side are read."""
@@ -139,9 +169,12 @@ class KeySets(PlanVisitor):
             if not (names <= here.keys() | _keys_there(there, other_on)):
                 continue
             exprs = _taken_from(side, on, here, other, other_on, there, names)
-            if exprs is None or not _repeats(other, other_on):
+            if exprs is None:
                 continue
+            # (a side that is another as a set may have lost its Distinct)
             keys = self._as_set(other, frozenset(other_on))
+            if keys is other and not _repeats(other, other_on):
+                continue
             read = {name for e in exprs for name in get_referenced_columns(e)}
             kept = self._as_set(side, frozenset(read) | set(on))
             joined = Join(kept, keys, left_on=on, right_on=other_on, how="semi")
@@ -185,7 +218,7 @@ def _taken_from(
 
 def _repeats(plan: LogicalPlan, keys: tuple[str, ...]) -> bool:
     """Whether a key is in several rows of ``plan``, by the estimates."""
-    rows = plan.estimate_row_count()
+    rows = rows_of_joins(plan)
     distinct = 1
     for key in keys:
         stats = plan.column_statistics(key)

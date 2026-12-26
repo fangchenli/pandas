@@ -279,12 +279,11 @@ def shaped(
             with np.errstate(invalid="ignore", divide="ignore"):
                 out[name] = total / count
             if _arrow_out(node, name):
-                # the mean of an Arrow column: missing where no value
-                missing = np.isnan(out[name]) if plan.group_cols else count == 0
-                out[name] = pa.array(out[name], mask=missing)
+                # the mean of an Arrow column: missing where no value, or no number
+                out[name] = pa.array(out[name], mask=np.isnan(out[name]))
         else:
             out[name] = result[plan.names.get(name, name)]
-            if plan.group_cols and isinstance(out[name], (pa.Array, pa.ChunkedArray)):
+            if isinstance(out[name], (pa.Array, pa.ChunkedArray)):
                 # (such as the first value of a group without one)
                 out[name] = mask_nan_to_null(out[name])
     for name, arr in list(out.items()):

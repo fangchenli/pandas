@@ -38,10 +38,15 @@ from pandas.lazy.backends.arrow.text_keys import (
     key_slots,
     ranked_codes,
 )
-from pandas.lazy.backends.numpy.join import by_slices
+from pandas.lazy.backends.numpy.join import (
+    KeyMembers,
+    by_slices,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from pandas._libs.lazy_morsel import StoredKeys
 
     from pandas.lazy.backends.types import (
         ArrayLike,
@@ -278,6 +283,16 @@ def _floats(arr: ArrayLike) -> np.ndarray:
     return arr.astype(np.float64, copy=False)
 
 
+def is_number_key(arr: ArrayLike | None) -> bool:
+    """Whether a join key column is integers or floats, in either storage."""
+    return is_int_key(arr) or is_float_key(arr)
+
+
+# The table of ``has_match`` has at most this many places for each row it is read with.
+_PLACES_PER_ROW = 4
+_MIN_PLACES = 1 << 16
+
+
 def as_i8(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int64)
 
@@ -349,6 +364,18 @@ class _Integers:
             self._spare = _unused(self._arr)
         return self._spare
 
+    def find_in_place(self, arr: ArrayLike) -> np.ndarray | StoredKeys:
+        """``find``, but for a column that is no int64 column its numbers are made
+        for some rows at a time (``StoredKeys``)."""
+        if is_i64_key(arr) and arr.dtype == np.int64 and not self._has_missing:
+            return arr
+        found = self.stored(arr)
+        return self.find(arr) if found is None else found
+
+    def stored(self, arr: ArrayLike) -> StoredKeys | None:
+        """The numbers of another column, made as they are asked for."""
+        return stored_keys(arr, *self._spares())
+
     def find(self, arr: ArrayLike) -> np.ndarray:
         """The numbers of another key column."""
         if not self._has_missing:
@@ -364,6 +391,49 @@ class _Integers:
             # (a column with missing values was copied)
             out[_missing(arr)] = missing
         return out
+
+
+def stored_keys(arr: ArrayLike, missing: int, nowhere: int) -> StoredKeys | None:
+    """The keys of a column that a table with whole numbers for keys is asked for, in
+    the memory of the column; ``missing`` for a missing one, ``nowhere`` for one that
+    the table does not have. None for a type without a kernel."""
+    from pandas._libs.lazy_morsel import StoredKeys
+
+    if isinstance(arr, np.ndarray):
+        if arr.dtype not in _STORED:
+            return None
+        return StoredKeys([(np.ascontiguousarray(arr), None, 0)], missing, nowhere)
+    if arr.type not in (pa.int64(), pa.int32(), pa.float64()):
+        return None
+    pieces = []
+    for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
+        valid = None
+        if chunk.null_count:
+            valid = np.frombuffer(chunk.buffers()[0], np.uint8)
+        pieces.append((_buffer(chunk), valid, chunk.offset))
+    return StoredKeys(pieces, missing, nowhere)
+
+
+_STORED = (np.dtype(np.float64), np.dtype(np.int64), np.dtype(np.int32))
+
+
+def whole_keys(arr: ArrayLike) -> ArrayLike | None:
+    """A key column of floats or integers as integers that a float holds exactly, in
+    Arrow if some are missing; None if one is not."""
+    from pandas._libs.lazy_join import MISSING
+
+    if is_float_key(arr):
+        found = _whole_numbers(arr)
+        if found is None:
+            return None
+        numbers, missing, _ = found
+        return pa.array(numbers, mask=numbers == MISSING) if missing else numbers
+    if isinstance(arr, np.ndarray):
+        low, high = (int(arr.min()), int(arr.max())) if len(arr) else (0, 0)
+    else:
+        ends = pc.min_max(arr)
+        low, high = ends["min"].as_py() or 0, ends["max"].as_py() or 0
+    return arr if -(2**53) < low and high < 2**53 else None
 
 
 def _unused(arr: ArrayLike) -> tuple[int, int]:
@@ -500,6 +570,15 @@ class JoinKeys:
             return None
         return cls(keys)
 
+    def in_place(self, key: ArrayLike) -> np.ndarray | StoredKeys | None:
+        """``numbered`` for the one key of a large table, whose numbers are made as
+        they are asked for; None where that cannot be."""
+        if len(self._each) == 1 and self._times[0] is None and is_number_key(key):
+            each = self._each[0]
+            if isinstance(each, _Integers):
+                return each.find_in_place(key)
+        return None
+
     def numbered(self, keys: Sequence[ArrayLike]) -> list[np.ndarray] | None:
         """The key columns of the other table, or of a batch of it, as the
         same integers; None when they are of another kind."""
@@ -523,6 +602,38 @@ class JoinKeys:
                 one = pair.find(one, col)
             return [one]
         return cols
+
+
+def has_match(left: ArrayLike, right: ArrayLike) -> np.ndarray | None:
+    """Whether the key of each row of ``left`` is in ``right``, for two columns of
+    integers or floats. The shorter one is held, as a table with a place for each number
+    in its range, and the other read in its memory; None if that range is large, or a
+    held value no whole number."""
+    held, other = (left, right) if len(left) < len(right) else (right, left)
+    if not len(held) or not (is_number_key(held) and is_number_key(other)):
+        return None
+    if is_float_key(held) or is_float_key(other):
+        whole = whole_keys(held)
+        if whole is None:
+            return None
+        held = whole
+    keys = _Integers(held)
+    asked = keys.stored(other)
+    if asked is None:
+        return None
+    codes = as_i8(keys.codes)
+    low, high = int(codes.min()), int(codes.max())
+    if high - low >= max(_PLACES_PER_ROW * len(other), _MIN_PLACES):
+        return None
+    members = KeyMembers(low, high - low + 1)
+    table = members.table
+    if len(left) < len(right):
+        by_slices(len(other), lambda lo, hi: asked.mark(lo, hi, low, table))
+        return members.mask(codes)
+    members.mark(codes)
+    out = np.empty(len(other), dtype=np.uint8)
+    by_slices(len(out), lambda lo, hi: asked.marked(lo, hi, low, table, out))
+    return out.view(bool)
 
 
 def paired_keys(

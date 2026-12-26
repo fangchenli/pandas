@@ -45,6 +45,7 @@ from pandas.lazy.physical.projection_plan import (  # noqa: F401
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
+        ArrayDict,
         ArrayLike,
     )
     from pandas.lazy.physical.base import (
@@ -103,6 +104,25 @@ class PartialSums:
 
     keys: tuple[str, ...]
     sums: tuple[str, ...]
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return self.keys + self.sums
+
+    def plan_for(self, rows: ArrayDict) -> bool:
+        """Whether columns of these types can be reduced: told by each morsel."""
+        return True
+
+    def reduced(
+        self, share: ArrayDict, n: int, order: np.ndarray | None
+    ) -> tuple[ArrayDict, np.ndarray | None] | None:
+        """``reduce_sums`` of the ``n`` rows ``share``."""
+        found = reduce_sums(
+            [share[k] for k in self.keys], [share[v] for v in self.sums], n, order
+        )
+        if found is None:
+            return None
+        return dict(zip(self.columns, found[0] + found[1], strict=True)), found[2]
 
 
 def partial_sums(aggregate: PhysicalHashAggregate) -> PartialSums | None:

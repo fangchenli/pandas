@@ -168,3 +168,6 @@ def mask_rows(
     out: np.ndarray,
     at: int,
 ) -> int: ...
+def float_total(
+    values: np.ndarray, valid: np.ndarray | None, offset: int
+) -> tuple[float, int]: ...

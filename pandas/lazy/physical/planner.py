@@ -26,6 +26,7 @@ from pandas.lazy.engine.morsel.project import (
 )
 from pandas.lazy.expr import (
     Expr,
+    col,
     extract_output_name,
 )
 from pandas.lazy.expr_props import is_row_wise
@@ -66,6 +67,7 @@ from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 from pandas.lazy.physical.groupby.reduce import _CODED_DISTINCT_AGGS
 from pandas.lazy.physical.groupby.sorted_keys import _HAVING_OPS
 from pandas.lazy.physical.groupby.top_groups import TopGroups
+from pandas.lazy.physical.groupby.totals import MorselTotals
 from pandas.lazy.physical.join import memory as join_memory
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
@@ -275,6 +277,7 @@ class PhysicalPlanner:
         physical_plan = self._collapse_join_chains(physical_plan)
         physical_plan = self._fuse_filter_aggregates(physical_plan)
         physical_plan = self._fuse_join_aggregates(physical_plan)
+        physical_plan = self._collapse_join_chains(physical_plan, alone=True)
         _mark_deferred_selections(physical_plan)
         _mark_deferred_key_gathers(physical_plan)
         _mark_chain_prefilters(physical_plan)
@@ -298,7 +301,8 @@ class PhysicalPlanner:
                 inner = self._apply_fusion(inner)
             inner = self._collapse_join_chains(inner)
             inner = self._fuse_filter_aggregates(inner)
-            wrapper.inner = self._fuse_join_aggregates(inner)
+            inner = self._fuse_join_aggregates(inner)
+            wrapper.inner = self._collapse_join_chains(inner, alone=True)
             _mark_deferred_selections(wrapper.inner)
             _mark_deferred_key_gathers(wrapper.inner)
             _mark_chain_prefilters(wrapper.inner)
@@ -522,11 +526,15 @@ class PhysicalPlanner:
 
         return translate(fused, agg)
 
-    def _collapse_join_chains(self, plan: PhysicalPlan) -> PhysicalPlan:
+    def _collapse_join_chains(
+        self, plan: PhysicalPlan, alone: bool = False
+    ) -> PhysicalPlan:
         """Collapse left-deep trees of eligible inner joins into one
         PhysicalJoinChain breaker (late materialization — see that class).
         A join on its own becomes a chain of one step when its larger table
-        is a file too big to read whole, which a chain can stream.
+        is a file too big to read whole, which a chain can stream. With
+        ``alone`` (after ``_fuse_join_aggregates``, which takes some of them)
+        also one that may read its keys in place.
 
         Statically eligible step: inner, single-key equi. Runtime gates
         (key dtypes, name overlap, spill/index contexts) live in the chain
@@ -544,11 +552,15 @@ class PhysicalPlanner:
             # nested joins (a chain has no pd.merge inside).
             return len(pairs) == 1 or join_memory.lookup_keys(node)
 
+        def taken_alone(join: PhysicalHashJoin) -> bool:
+            if join_memory.fits_whole(join, self.memory_budget):
+                return alone and join_memory.reads_keys_in_place(join)
+            return join_memory.lookup_keys(join)
+
         def rewrite(node: PhysicalPlan) -> PhysicalPlan:
             inner = _unwrap_materialize(node)
             if is_step(inner) and (
-                is_step(_unwrap_materialize(inner.left))
-                or join_memory.streams_alone(inner, self.memory_budget)
+                is_step(_unwrap_materialize(inner.left)) or taken_alone(inner)
             ):
                 # Collect the maximal left-deep chain bottom-up.
                 steps: list[PhysicalHashJoin] = []
@@ -565,6 +577,7 @@ class PhysicalPlanner:
                     bases=tuple(bases),
                     steps=tuple(steps),
                     schema=inner.output_schema,
+                    alone=alone and len(steps) == 1,
                 )
                 if isinstance(node, PhysicalMaterialize):
                     return dataclasses.replace(node, input=chain)
@@ -1210,6 +1223,7 @@ def _execute_in(
             PhysicalDistinct,
             PhysicalTopK,
             PhysicalHashJoin,
+            PhysicalJoinChain,
         ),
     ) or (
         # several inputs: every NumPy column is a fresh np.concatenate
@@ -1768,20 +1782,33 @@ def _parent_counts(plan: PhysicalPlan) -> dict[int, tuple[PhysicalPlan, int]]:
 
 def _mark_chain_partials(plan: PhysicalPlan) -> None:
     """Tell a join chain whose projection (``PhysicalJoinChain.projection``)
-    is read only by a grouped aggregate made of sums to reduce its morsels
-    for that aggregate (``PhysicalJoinChain.partial``). Runs after
+    is read only by a grouped aggregate made of sums, or by one without keys, to
+    reduce its morsels for that aggregate (``PhysicalJoinChain.partial``). Runs after
     ``_mark_chain_projections``."""
 
     parents = _parent_counts(plan)
     for node, _ in parents.values():
         if not isinstance(node, PhysicalHashAggregate):
             continue
-        consumer: Any = node.input
-        while isinstance(consumer, PhysicalMaterialize):
-            if parents[id(consumer)][1] != 1:
+        owner: Any = node
+        while isinstance(owner.input, PhysicalMaterialize):
+            if parents[id(owner.input)][1] != 1:
                 break
-            consumer = consumer.input
+            owner = owner.input
+        consumer: Any = owner.input
         chain = getattr(consumer, "input", None)
+        totals = MorselTotals.of(node)
+        if totals is not None and isinstance(consumer, PhysicalJoinChain):
+            # an aggregate without keys right above the joins
+            if parents[id(consumer)][1] == 1 and not consumer.deferred:
+                owner.input = dataclasses.replace(
+                    consumer,
+                    projection=(tuple(map(col, totals.columns)),),
+                    picks=True,
+                    partial=totals,
+                )
+                node.totals = totals
+            continue
         if (
             not isinstance(chain, PhysicalJoinChain)
             or not chain.projection
@@ -1791,9 +1818,10 @@ def _mark_chain_partials(plan: PhysicalPlan) -> None:
             or parents[id(chain)][1] != 1
         ):
             continue
-        spec = partial_sums(node)
+        spec = totals or partial_sums(node)
         if spec is not None:
             consumer.input = dataclasses.replace(chain, partial=spec)
+            node.totals = totals
 
 
 def _can_select_for_chain(fused: PhysicalFusedPipeline) -> bool:

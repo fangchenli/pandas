@@ -606,6 +606,8 @@ class SemiJoinReduction(PlanVisitor):
 # The left side of a semi join must be estimated this much smaller than a table on
 # its right for ``SemiJoinSides``.
 _CHAIN_RATIO = 20
+# ... and have at most this share of the keys of that table.
+_MOST_KEYS = 0.5
 
 
 class SemiJoinSides(PlanVisitor):
@@ -653,6 +655,9 @@ def _of_keys(
         rows = plan.estimate_row_count() or 0
         if rows < max(min_rows, _MIN_ROWS) or not _can_filter(plan, name):
             return None
+        stats = plan.column_statistics(name)
+        if stats and stats.ndv and min_rows > _CHAIN_RATIO * _MOST_KEYS * stats.ndv:
+            return None  # (it has hardly another key)
         return _semi_below_filters(plan, name, keys, set(plan.resolve_schema().names))
     if not _is_row_wise(plan):
         return None

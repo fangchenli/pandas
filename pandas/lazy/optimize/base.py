@@ -357,6 +357,7 @@ class Optimizer:
             SemiJoinSides,
         )
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
+        from pandas.lazy.optimize.totals_of_unions import TotalsOfUnions
         from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 
         join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
@@ -406,6 +407,8 @@ class Optimizer:
             EagerCountAggregation(),
             # aggregates with conditions: group before these, and before joins
             EarlyGroups(),
+            # an aggregate without keys for each input of a union
+            TotalsOfUnions(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
             # the one row of a scalar subquery, joined to the groups

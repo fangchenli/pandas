@@ -26,6 +26,7 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.join_keys import (
     comparable,
+    has_match,
     is_arrow_i64_key,
     is_float_key,
     joinable,
@@ -102,6 +103,15 @@ if TYPE_CHECKING:
 def _index_columns(arrays: ArrayDict) -> ArrayDict:
     """The row-index columns among ``arrays`` (``preserve_index``)."""
     return {n: a for n, a in arrays.items() if is_index_col(n)}
+
+
+def _rows_of(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
+    return {
+        n: parallel_index(a, rows)
+        if isinstance(a, np.ndarray)
+        else take_all_columns({n: a}, rows)[n]
+        for n, a in arrays.items()
+    }
 
 
 def _storage(arrays: list[ArrayLike]) -> str:
@@ -287,6 +297,14 @@ class PhysicalHashJoin(PhysicalPlan):
             lkeys = list(self.left_on or ())
             rkeys = list(self.right_on or ())
 
+        if len(lkeys) == 1:
+            pair = values_of_pair(left_data[lkeys[0]], right_data[rkeys[0]])
+            matched = has_match(*pair)
+            if matched is not None:
+                from pandas.lazy.physical.fused import nonzero_rows
+
+                kept = nonzero_rows(matched if self.how == "semi" else ~matched)
+                return _rows_of(left_data, kept)
         lk, rk = {}, {}
         for a, b in zip(lkeys, rkeys, strict=True):
             lk[a], rk[b] = comparable(*values_of_pair(left_data[a], right_data[b]))
@@ -296,12 +314,7 @@ class PhysicalHashJoin(PhysicalPlan):
             keep = _dense_membership_keep(ask, among, self.how == "semi")
             if keep is None:
                 keep = _membership_keep(ask, among, self.how == "semi")
-            return {
-                n: parallel_index(a, keep)
-                if isinstance(a, np.ndarray)
-                else take_all_columns({n: a}, keep)[n]
-                for n, a in left_data.items()
-            }
+            return _rows_of(left_data, keep)
 
         # The rows to keep are found from the key columns only, in their
         # storage; every left column is then gathered in its own storage.

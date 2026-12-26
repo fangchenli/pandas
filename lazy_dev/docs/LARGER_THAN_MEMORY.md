@@ -468,7 +468,7 @@ TPC-H SF-10 at a 500 MB budget: all 22 right, the largest peak 1.5 GB
 (q18).
 
 **Joins of two tables.** An inner join on integer keys with a file scan too
-big to read whole (`join.memory.streams_alone`) is planned as a chain of one
+big to read whole (`join.memory.fits_whole`) is planned as a chain of one
 step, so it streams and splits in the same way. A table streams from a quarter of the budget by
 its decoded size, or half by the size its columns take in memory (dictionary
 coding can hide most of that).

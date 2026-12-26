@@ -301,6 +301,22 @@ def lookup_keys(join: PhysicalHashJoin) -> bool:
     return all(_joinable(left.fields[a], right.fields[b]) for a, b in pairs)
 
 
+def reads_keys_in_place(join: PhysicalHashJoin) -> bool:
+    """Whether a join of two tables alone may be one for the morsels: numbers for keys,
+    in Arrow or as floats (``jointree._reads_keys_in_place`` then sees the tables)."""
+    left, right = join.left.output_schema, join.right.output_schema
+    keys = [
+        dtype
+        for a, b in join.key_pairs() or ()
+        for dtype in (left.fields[a], right.fields[b])
+    ]
+    return all(key.is_numeric() for key in keys) and any(
+        # (a masked column comes in Arrow)
+        key.storage_backend == "arrow" or key.nullable or not _is_integer(key)
+        for key in keys
+    )
+
+
 def _joinable(left: LazyDtype, right: LazyDtype) -> bool:
     if (_is_integer(left) and _is_integer(right)) or (
         is_text_type(left.arrow_type) and is_text_type(right.arrow_type)
@@ -333,15 +349,12 @@ def _is_numbered(dtype: LazyDtype) -> bool:
     return dtype.arrow_type is not None or dtype.na_semantics == "na"
 
 
-def streams_alone(
+def fits_whole(
     join: PhysicalHashJoin, memory_budget: int | str | MemoryBudget | None
 ) -> bool:
-    """Whether a join of two tables, a file scan too big to read whole under
-    ``memory_budget`` among them, can run as a chain that streams it."""
-    if join.how != "inner" or not lookup_keys(join):
-        return False
+    """Whether no table of a join is a file scan too big to read whole."""
     budget = MemoryBudget.from_setting(memory_budget)
-    return budget is not None and _largest_scan(join.children(), budget) is not None
+    return budget is None or _largest_scan(join.children(), budget) is None
 
 
 def _largest_scan(bases: Sequence[PhysicalPlan], budget: MemoryBudget) -> int | None:

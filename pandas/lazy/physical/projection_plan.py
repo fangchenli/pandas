@@ -111,11 +111,14 @@ def passed_through(levels: ProjectionLevels, available: set[str]) -> dict[str, s
 
 
 def plan_projection(
-    levels: ProjectionLevels, schema: Schema | None, available: set[str]
+    levels: ProjectionLevels,
+    schema: Schema | None,
+    available: set[str],
+    selects: bool = False,
 ) -> ProjectionPlan | None:
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
-    when nothing is computed or an expression is not row-wise."""
+    when nothing is computed (unless ``selects``) or an expression is not row-wise."""
 
     maps = _by_name(levels)
     if maps is None:
@@ -125,7 +128,7 @@ def plan_projection(
     passthrough = _passed_through(maps, available)
     computed = [n for n in final_names if n not in passthrough]
     if not computed:
-        return None
+        return ProjectionPlan(final_names, passthrough, [], [], []) if selects else None
 
     schemas = [schema]
     for exprs in levels[:-1]:

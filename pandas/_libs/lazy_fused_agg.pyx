@@ -1563,3 +1563,59 @@ def mask_rows(
     if full:
         raise ValueError("out has no room for the rows")
     return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def float_total(
+    const double[::1] values, const cnp.uint8_t[::1] valid, Py_ssize_t offset
+):
+    """The sum of the values that are not NaN and how many there are. With ``valid``
+    (Arrow's bits, from ``offset`` on) those without a bit are missing as well."""
+    cdef:
+        Py_ssize_t i, at, n = values.shape[0], count = 0
+        int j
+        bint has_bits = valid is not None
+        unsigned int bits
+        double value, total = 0
+        double sums[8]
+        c_int64_t counts[8]
+        bint there
+    if has_bits and (offset < 0 or valid.shape[0] * 8 < offset + n):
+        raise ValueError("fewer bits than values")
+    with nogil:
+        for j in range(8):
+            sums[j] = 0
+            counts[j] = 0
+        for i in range(n // 8):
+            if has_bits:
+                at = offset + i * 8
+                bits = valid[at >> 3] >> (at & 7)
+                if at & 7:
+                    bits |= <unsigned int>valid[(at >> 3) + 1] << (8 - (at & 7))
+                bits &= 255
+                if bits != 255:
+                    for j in range(8):
+                        value = values[i * 8 + j]
+                        there = (value == value) & ((bits >> j) & 1)
+                        sums[j] += value if there else 0.0
+                        counts[j] += there
+                    continue
+            for j in range(8):
+                value = values[i * 8 + j]
+                sums[j] += value if value == value else 0.0
+                counts[j] += value == value
+        for i in range(n // 8 * 8, n):
+            value = values[i]
+            there = value == value
+            if has_bits:
+                at = offset + i
+                there = there and (valid[at >> 3] >> (at & 7)) & 1
+            if there:
+                total += value
+                count += 1
+        for j in range(8):
+            total += sums[j]
+            count += counts[j]
+    return total, count

@@ -172,6 +172,7 @@ def _low_gates(mp):
     mp.setattr(njoin, "_SLICED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._EARLY_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_GROUP", 0)
+    mp.setattr("pandas.lazy.optimize.totals_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._ROWS_PER_PIECE", 1)
     mp.setattr("pandas.lazy.physical.sort_limit.RADIX_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_PARALLEL_MIN_ROWS", 0)
@@ -180,6 +181,7 @@ def _low_gates(mp):
 
     mp.setattr(jointree, "_MIN_ROWS", 0)
     mp.setattr(jointree, "get_morsel_size", lambda: 5)
+    mp.setattr(jointree, "_LONE_MAX_BUILD", 1e9)
     mp.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
     mp.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
     mp.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)

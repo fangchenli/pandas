@@ -948,7 +948,6 @@ class TestJoinChains:
     def test_random_trees_in_written_order(self, seed, how, forced, monkeypatch):
         # nothing above the joins hides their order: the join engine runs
         # them in its own and puts the rows back where eager has them
-        monkeypatch.setattr(jointree, "_RESTORE_SKIPS_FILTERED_FIRST_JOIN", False)
         if how == "compare":
             # as if the rank did not fit a number
             monkeypatch.setattr(jointree, "_RANK_LIMIT", 1)
@@ -1219,15 +1218,17 @@ class TestPartialAggregates:
 
     @pytest.fixture
     def reduced(self, monkeypatch):
-        calls = []
-        orig = jointree.reduce_sums
+        from pandas.lazy.engine.morsel import project
 
-        def spy(keys, values, n, **kwargs):
-            out = orig(keys, values, n, **kwargs)
+        calls = []
+        orig = project.reduce_sums
+
+        def spy(keys, values, n, *args, **kwargs):
+            out = orig(keys, values, n, *args, **kwargs)
             calls.append((n, None if out is None else len(out[0][0])))
             return out
 
-        monkeypatch.setattr(jointree, "reduce_sums", spy)
+        monkeypatch.setattr(project, "reduce_sums", spy)
         return calls
 
     def _tables(self, rng, n=4000):

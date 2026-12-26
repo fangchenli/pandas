@@ -24,6 +24,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     TypeAlias,
+    cast,
 )
 
 import numpy as np
@@ -47,10 +48,13 @@ from pandas.lazy.backends.join_keys import (
     JoinKeys,
     as_i8,
     comparable,
+    is_float_key,
     is_i64_key,
+    is_number_key,
     joinable,
     key_packing,
     packed_keys,
+    whole_keys,
 )
 from pandas.lazy.backends.numpy.join import (
     give_pos,
@@ -61,7 +65,6 @@ from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.engine.morsel.project import (
     concat_pieces,
     plan_projection,
-    reduce_sums,
 )
 from pandas.lazy.engine.morsel.scheduler import (
     MorselPipeline,
@@ -112,6 +115,7 @@ if TYPE_CHECKING:
     )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
+    from pandas.lazy.physical.groupby.totals import MorselTotals
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
@@ -897,7 +901,7 @@ class _Edge:
     """A probe of ``child``'s lookup with ``keys`` (one or two columns of
     the probing table)."""
 
-    def __init__(self, child: TablePipeline, keys: list[np.ndarray]) -> None:
+    def __init__(self, child: TablePipeline, keys: list[_Keys]) -> None:
         self.child = child
         self.keys = keys
         self.seen = 0
@@ -1068,7 +1072,8 @@ class TablePipeline(MorselPipeline):
                 assert lookup is not None
                 pack = edge.child.pack
                 k1 = edge.keys[0]
-                k2 = edge.keys[1] if pack is not None else None
+                # (a pair of keys is two columns of integers)
+                k2 = cast("np.ndarray", edge.keys[1]) if pack is not None else None
                 kind = lookup.kind
                 if kind == "member":
                     if edge.carry:
@@ -1235,9 +1240,12 @@ class TablePipeline(MorselPipeline):
                 packed = edge.child.pack
                 while True:
                     if packed is not None:
-                        k1, k2 = edge.keys
+                        k1, k2 = cast("list[np.ndarray]", edge.keys)
                         lo1, span1, lo2, span2 = packed
                         lm.pack2(k1, k2, sel, lo, n, lo1, span1, lo2, span2, st.keys)
+                        m = lookup.probe(st.keys, None, 0, n, out, st.pos, st.right)
+                    elif isinstance(edge.keys[0], lm.StoredKeys):
+                        edge.keys[0].load(sel, lo, n, st.keys)
                         m = lookup.probe(st.keys, None, 0, n, out, st.pos, st.right)
                     else:
                         m = lookup.probe(
@@ -1252,7 +1260,7 @@ class TablePipeline(MorselPipeline):
                 edge.kept += m
                 if not (lookup.unique and m == n):
                     pos = st.pos[:m]
-                    if packed is not None:
+                    if packed is not None or isinstance(edge.keys[0], lm.StoredKeys):
                         # the probe saw local keys: map back to rows
                         if sel is None:
                             np.add(pos, lo, out=out[:m])
@@ -1485,18 +1493,16 @@ class TablePipeline(MorselPipeline):
                 local[name] = arr.take(idx)
             else:
                 local[name] = arrow_take(arr, idx)
-        result = plan.evaluate(local, total)
         partial = self.partial
         ranked = partial is not None and self.rank is not None
         if partial is not None:
             # the aggregate above reads only its keys and summed columns
-            result = {
-                name: result[name] if source is None else local[source]
-                for name, source in partial[1]
-            }
+            result = _partial_columns(plan, partial[1], local, total)
             if ranked:
                 result[_ROW_RANK] = self._ranks(pending, total)
-        elif len(pending) == 1:
+        else:
+            result = plan.evaluate(local, total)
+        if partial is None and len(pending) == 1:
             out.append((pending[0][0], result))
             return
         start = 0
@@ -1507,19 +1513,12 @@ class TablePipeline(MorselPipeline):
                 share = {name: arr[start : start + n] for name, arr in result.items()}
             if partial is not None:
                 spec = partial[0]
-                reduced = reduce_sums(
-                    [share[k] for k in spec.keys],
-                    [share[v] for v in spec.sums],
-                    n,
-                    order=share[_ROW_RANK] if ranked else None,
-                )
+                reduced = spec.reduced(share, n, share[_ROW_RANK] if ranked else None)
                 if reduced is not None:
-                    share = dict(
-                        zip(spec.keys + spec.sums, reduced[0] + reduced[1], strict=True)
-                    )
+                    share, first = reduced
                     if ranked:
                         # a group's rows stand where its first row stood
-                        share[_ROW_RANK] = reduced[2]
+                        share[_ROW_RANK] = first
             out.append((seq, share))
             start += n
 
@@ -1567,14 +1566,15 @@ class TablePipeline(MorselPipeline):
         if not done:
             # no row survived: typed empty columns
             local = {name: arr[:0] for name, arr, _ in columns}
-            result = plan.evaluate(local, 0)
-            if self.partial is not None:
-                result = {
-                    name: result[name] if source is None else local[source]
-                    for name, source in self.partial[1]
-                }
+            if self.partial is None:
+                result = plan.evaluate(local, 0)
+            else:
+                result = _partial_columns(plan, self.partial[1], local, 0)
                 if self.rank is not None:
                     result[_ROW_RANK] = np.empty(0, dtype=np.int64)
+                if not self.partial[0].keys:
+                    # (sums of no rows)
+                    result, _ = self.partial[0].reduced(result, 0, None)
             done = [(0, result)]
         self.projected = projected = {}
 
@@ -1583,9 +1583,7 @@ class TablePipeline(MorselPipeline):
 
         names = plan.computed
         if self.partial is not None:
-            names = [name for name, _ in self.partial[1]]
-            if self.rank is not None:
-                names.append(_ROW_RANK)
+            names = list(done[0][1])
         return [lambda name=name: column(name) for name in names]
 
     def _build(
@@ -1629,9 +1627,10 @@ def plan_chain(
     """The join tree of a chain as ``(datas, col_map, links, root)``;
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
-    columns)``, integers or text (``_numbered_links``). The root is the
-    largest base unless ``root`` names one. Keys that are floats are made
-    integers by what they hold, so not with ``batches`` of the root."""
+    columns)``, integers or text, or floats where there is one key
+    (``_numbered_links``). The root is the largest base unless ``root`` names
+    one. Keys that are floats are made integers by what they hold, so not with
+    ``batches`` of the root."""
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -1662,9 +1661,10 @@ def plan_chain(
             ra: Any = right.get(rn)
             if la is None or ra is None or (ln == rn and not same_type(la, ra)):
                 return None
-            if not batches:
+            alone = len(pairs) == 1 and is_number_key(la) and is_number_key(ra)
+            if not (batches or alone):
                 la, ra = comparable(la, ra)
-            if not joinable(la, ra):
+            if not joinable(la, ra) and (batches or not alone):
                 return None
             owners.add(owner)
             left_keys.append(la)
@@ -1731,6 +1731,12 @@ def _same(a: list[ArrayLike], b: list[ArrayLike]) -> bool:
     return all(x is y for x, y in zip(a, b, strict=True))
 
 
+# A column of join keys: int64, or made for the rows of a morsel
+_Keys: TypeAlias = "np.ndarray | lm.StoredKeys"
+# A join step as in ``plan_chain``, with keys that the kernels take
+_Link: TypeAlias = "tuple[int, list[_Keys], list[_Keys]]"
+
+
 def _found(keys: JoinKeys, other: list[ArrayLike]) -> list[np.ndarray]:
     cols = keys.numbered(other)
     assert cols is not None, "plan_chain checked the kinds"
@@ -1741,10 +1747,11 @@ def _numbered_links(
     links: list[tuple[int, list[ArrayLike], list[ArrayLike]]],
     root: int,
     numbers: NumberedLinks,
-) -> list[tuple[int, list[np.ndarray], list[np.ndarray]]]:
+) -> list[_Link] | None:
     """The links with keys that the kernels take, one or two NumPy integer
     columns: other ones are numbered in the table that is probed, looked up
-    from the one nearer the root."""
+    from the one nearer the root (for the root as its rows are read). None if a key
+    is integers on one side and fractions on the other."""
     out = list(links)
     seen = {root}
     todo = [root]
@@ -1757,6 +1764,22 @@ def _numbered_links(
             todo.append(child)
             if len(left_keys) <= 2 and all(map(is_i64_key, left_keys + right_keys)):
                 continue
+            if not all(map(joinable, left_keys, right_keys)):
+                # floats on one side or both
+                pair = left_keys[0], right_keys[0]
+                own = whole_keys(pair[here == owner])
+                if own is None or here != root:
+                    pair = comparable(*pair)
+                    if not joinable(*pair):
+                        return None
+                    left_keys, right_keys = [pair[0]], [pair[1]]
+                else:
+                    held = JoinKeys([own])
+                    probed = held.in_place(pair[here != owner])
+                    assert probed is not None
+                    sides = [probed], held.cols
+                    out[i] = (owner, *(sides if here == owner else sides[::-1]))
+                    continue
             parent = None if here == root else here
             if here == owner:
                 right, left = numbers.numbered(i, child, right_keys, parent, left_keys)
@@ -1782,7 +1805,6 @@ _ROW_RANK = "\0rank"
 _UNIQUE_CHECK_ROWS = 65_536
 _UNIQUE_CHECK_MAX_ROWS = 2_000_000
 _RANK_LIMIT = 2**62
-_RESTORE_SKIPS_FILTERED_FIRST_JOIN = True
 # Putting rows back costs a sort of the result and scattered gathers after
 # it (about 50 ns a row), which the join engine earns only on a result much
 # shorter than the table it scans: 571K rows out of 6M lost 5 ms to the
@@ -1791,23 +1813,30 @@ _RESTORE_SKIPS_FILTERED_FIRST_JOIN = True
 # _PILOT_RUN_ROWS rows before the scan starts.
 _RESTORE_MAX_ROWS = 250_000
 _RESTORE_MAX_FRACTION = 1 / 16
+# A join of two tables alone: the most rows of the smaller, as a share of the larger
+_LONE_MAX_BUILD = 1 / 16
 _PILOT_RUNS = 32
 _PILOT_RUN_ROWS = 256
 
 
-def _keys_unique(keys: list[np.ndarray]) -> bool:
+def _keys_unique(keys: list[_Keys]) -> bool:
     from pandas import (
         Index,
         MultiIndex,
     )
 
     if len(keys) == 1:
-        return bool(Index(keys[0]).is_unique)
+        key = keys[0]
+        if isinstance(key, lm.StoredKeys):
+            out = np.empty(len(key), dtype=np.int64)
+            key.load(None, 0, len(out), out)
+            key = out
+        return bool(Index(key).is_unique)
     return bool(MultiIndex.from_arrays(keys).is_unique)
 
 
 def _rank_plan(
-    sizes: list[int], links: list[tuple[int, list[np.ndarray], list[np.ndarray]]]
+    sizes: list[int], links: list[_Link]
 ) -> tuple[list[int], list[int] | None]:
     """How to number the result's rows in the order the joins as written
     give them (eager's): ``(bases, radices)``. That order is the bases'
@@ -2163,7 +2192,7 @@ def _post_filter(
 
 def _partial_sources(
     plan: ProjectionPlan,
-    partial: PartialSums,
+    partial: PartialSums | MorselTotals,
     datas: list[ArrayDict],
     col_map: dict[str, int],
     coded: tuple[str, ...],
@@ -2178,7 +2207,7 @@ def _partial_sources(
     sources = []
     extra: list[tuple[str, np.ndarray, int]] = []
     dictionaries: ArrayDict = {}
-    for name in partial.keys + partial.sums:
+    for name in partial.columns:
         source = plan.passthrough.get(name)
         if source is not None:
             b = col_map[source]
@@ -2199,10 +2228,28 @@ def _partial_sources(
     return sources, extra, dictionaries
 
 
+def _partial_columns(
+    plan: ProjectionPlan,
+    sources: list[tuple[str, str | None]],
+    local: ArrayDict,
+    n: int,
+) -> ArrayDict:
+    """The columns that the partial aggregate reads, for the ``n`` rows ``local``."""
+    result = plan.evaluate(local, n)
+    return {
+        name: result[name] if source is None else local[source]
+        for name, source in sources
+    }
+
+
+def _probing(keys: _Keys) -> _Keys:
+    return keys if isinstance(keys, lm.StoredKeys) else as_i8(keys)
+
+
 def _link_pipelines(
     base_arrays: list[ArrayDict],
     datas: list[ArrayDict],
-    links: list[tuple[int, list[np.ndarray], list[np.ndarray]]],
+    links: list[_Link],
     root: int,
     kept: KeptTables | None = None,
 ) -> TablePipeline:
@@ -2233,7 +2280,7 @@ def _link_pipelines(
                 new.children_done = True
                 kept.pipelines[child] = new
             top.edges.append(
-                _Edge(kept.pipelines[child], [as_i8(k) for k in parent_keys])
+                _Edge(kept.pipelines[child], [_probing(k) for k in parent_keys])
             )
         top.children_done = True
         return top
@@ -2255,7 +2302,7 @@ def _link_pipelines(
             stack.append(child)
             pipelines[child].build_keys = [as_i8(k) for k in child_keys]
             pipelines[parent].edges.append(
-                _Edge(pipelines[child], [as_i8(k) for k in parent_keys])
+                _Edge(pipelines[child], [_probing(k) for k in parent_keys])
             )
     if kept is not None:
         kept.pipelines = pipelines
@@ -2300,6 +2347,32 @@ class KeptTables:
                 pipeline.lookup.release()
 
 
+def _reads_keys_in_place(
+    link: tuple[int, list[ArrayLike], list[ArrayLike]],
+    datas: list[ArrayDict],
+    root: int,
+    fewer: bool,
+) -> bool:
+    """Whether a join of two tables alone is one for the morsels. They gain by keys of
+    the larger table that need no converted copy, of Arrow or floats. NumPy columns that
+    are all joined, not ``fewer`` of them or what is computed from them, are gathered
+    faster whole."""
+    if _n_rows(datas[1 - root]) > _n_rows(datas[root]) * _LONE_MAX_BUILD:
+        return False
+    _, left_keys, right_keys = link
+    sides = (left_keys, right_keys)
+    probed, held = sides[root], sides[1 - root]
+    if not all(map(is_number_key, probed + held)):
+        return False
+    if not all(isinstance(key, np.ndarray) for key in probed):
+        return True
+    return fewer and any(map(is_float_key, probed))
+
+
+def _n_rows(data: ArrayDict) -> int:
+    return len(next(iter(dict.values(data))))
+
+
 def run_chain(
     steps: tuple[PhysicalHashJoin, ...],
     base_arrays: list[ArrayDict],
@@ -2308,7 +2381,7 @@ def run_chain(
     schema: Schema | None = None,
     projection: ProjectionLevels | None = None,
     late: set[str] | None = None,
-    partial: PartialSums | None = None,
+    partial: PartialSums | MorselTotals | None = None,
     coded: tuple[str, ...] = (),
     encode: Callable[..., Any] | None = None,
     restore: bool = False,
@@ -2333,10 +2406,10 @@ def run_chain(
     count is the computed columns'.
 
     ``partial``: the sums-only aggregate that is the projection's only
-    reader (``project.PartialSums``). ``projected`` is then ``(plan,
-    columns, dictionaries)``: just the aggregate's key and summed columns,
-    each morsel's rows reduced to one per group where that pays, and the
-    composite is empty. A string key named in ``coded`` arrives as the
+    reader (``project.PartialSums``), or one without keys (``MorselTotals``).
+    ``projected`` is then ``(plan, columns, dictionaries)``: just the aggregate's
+    key and summed columns, each morsel's rows reduced to one per group where that
+    pays, and the composite is empty. A string key named in ``coded`` arrives as the
     int codes ``encode`` gives it, its dictionary in ``dictionaries``.
 
     ``root`` and ``kept``: the chain run for one batch of base ``root``'s
@@ -2347,31 +2420,42 @@ def run_chain(
 
     if kept is not None and kept.failed:
         return None
+    if partial is not None and not partial.keys:
+        # (no order to restore; batches come as rows)
+        restore = False
+        if kept is not None:
+            partial = None
     planned = plan_chain(steps, base_arrays, root=root, batches=kept is not None)
     if planned is None:
         return None
     datas, col_map, links, root = planned
+    if kept is None and len(links) == 1:
+        fewer = bool(projection) or not (names is None or names >= set(col_map))
+        if not _reads_keys_in_place(links[0], datas, root, fewer):
+            return None
+    # the order-keeping joins shrink the largest table in one step, which is less work
+    # than to put rows back (TPC-H q17, q20)
+    shrinks_first = (
+        restore
+        and kept is None
+        and root == 0
+        and isinstance(base_arrays[1], SelectedArrays)
+    )
+    if shrinks_first and _n_rows(datas[1]) > _UNIQUE_CHECK_ROWS:
+        return None
     rank_bases: list[int] = []
     radices: list[int] | None = None
-    if (
-        restore
-        and root == 0
-        and kept is None  # (a batch goes through the lookups it has)
-        and _RESTORE_SKIPS_FILTERED_FIRST_JOIN
-    ):
-        if isinstance(base_arrays[1], SelectedArrays):
-            # the written order starts at the largest table and its first
-            # join is to a filtered one: the order-keeping joins shrink
-            # the large table in that one step, measured faster than the
-            # morsels' probes (TPC-H q17, q20)
-            return None
     links = _numbered_links(
         links, root, NumberedLinks() if kept is None else kept.numbers
     )
+    if links is None:
+        return None
+    in_order = False
     if restore:
-        rank_bases, radices = _rank_plan(
-            [len(next(iter(dict.values(d)))) for d in datas], links
-        )
+        rank_bases, radices = _rank_plan([_n_rows(data) for data in datas], links)
+        in_order = root == 0 and rank_bases == [0]
+        if shrinks_first and not in_order:
+            return None
         if radices is None:
             # no single number per row for the reduced rows to carry
             partial = None
@@ -2382,21 +2466,30 @@ def run_chain(
     extra: list[tuple[str, np.ndarray, int]] = []
     dictionaries: ArrayDict = {}
     if projection and (prefilter is None or post is not None):
-        plan = plan_projection(projection, schema, set(col_map))
+        plan = plan_projection(
+            projection,
+            schema,
+            set(col_map),
+            selects=partial is not None and not partial.keys,
+        )
         if plan is not None:
             # the computed outputs' inputs are read inside the morsels
             names = set(late or ()) | set(plan.passthrough.values())
         if (
             plan is not None
             and partial is not None
-            and set(partial.keys + partial.sums) <= set(plan.final_names)
+            and set(partial.columns) <= set(plan.final_names)
         ):
-            # every column the aggregate reads comes out of the morsels
-            sources, extra, dictionaries = _partial_sources(
+            sources, more, found = _partial_sources(
                 plan, partial, datas, col_map, coded, encode
             )
-            reduce = (partial, sources)
-            names = set()
+            local = {c: datas[col_map[c]][c][:0] for c in plan.inputs}
+            local.update((name, arr[:0]) for name, arr, _ in more)
+            if partial.plan_for(_partial_columns(plan, sources, local, 0)):
+                # every column the aggregate reads comes out of the morsels
+                extra, dictionaries = more, found
+                reduce = (partial, sources)
+                names = set()
     wanted: set[int] | None = None
     if names is not None and names <= set(col_map) and (names or plan is not None):
         wanted = {col_map[n] for n in names}
@@ -2429,7 +2522,10 @@ def run_chain(
             carried = carried | set(rank_bases)
     _mark_carried(top, carried)
     top.wanted = wanted
-    if not _run_tree(top, restore, kept):
+    most_rows = None
+    if restore and not in_order:
+        most_rows = max(_RESTORE_MAX_ROWS, top.n_rows * _RESTORE_MAX_FRACTION)
+    if not _run_tree(top, most_rows, kept):
         return None
     if restore:
         _restore_order(top, rank_bases, radices, reduce is not None)
@@ -2451,12 +2547,11 @@ def run_chain(
 
 
 def _run_tree(
-    top: TablePipeline, restore: bool, kept: KeptTables | None = None
+    top: TablePipeline, most_rows: float | None, kept: KeptTables | None = None
 ) -> bool:
     """Run the pipelines probing out from ``top``; False when a step is
-    ineligible or, keeping the joins' order, the result would be too
-    large to reorder. With ``kept`` the other tables' lookups stay built
-    (see ``KeptTables``)."""
+    ineligible or the result would have more than ``most_rows``. With ``kept``
+    the other tables' lookups stay built (see ``KeptTables``)."""
     if kept is not None:
         if not kept.built:
             try:
@@ -2484,13 +2579,11 @@ def _run_tree(
             return False
         return True
     try:
-        if restore:
+        if most_rows is not None:
             for edge in top.edges:
                 run_pipelines(edge.child)
             top.children_done = True
-            if top.estimate_rows() > max(
-                _RESTORE_MAX_ROWS, top.n_rows * _RESTORE_MAX_FRACTION
-            ):
+            if top.estimate_rows() > most_rows:
                 return False
         run_pipelines(top)
     except Ineligible:

@@ -91,6 +91,14 @@ class ChainBatch:
     encode: Encoder
 
 
+def _all_materialized(tables: list[ArrayDict]) -> list[ArrayDict]:
+    """The tables of a chain with the rows of their filters taken."""
+    if sum(isinstance(table, SelectedArrays) for table in tables) < 2:
+        return [materialized(table) for table in tables]
+    with LazyPool(max_workers=min(4, len(tables))) as pool:
+        return list(pool.map(materialized, tables))
+
+
 def runs_morsels() -> bool:
     from pandas import get_option
 
@@ -131,6 +139,9 @@ class PhysicalJoinChain(PhysicalPlan):
     # run the chain in its own order and put the rows back in the order
     # of the joins as written (set by engine/decisions.py).
     restore_order: bool = False
+    # A join on its own of tables in memory. Its order costs little to keep, so
+    # it does not let a sort check for ties, which could run the query again.
+    alone: bool = False
     # Columns left ungathered for an aggregate that only needs them at each
     # group's first row (its dependent keys): published to the context as
     # (base array, row indices) instead of gathered for every output row.
@@ -159,6 +170,9 @@ class PhysicalJoinChain(PhysicalPlan):
     # their computed outputs inside its morsels and returns the consumer's
     # finished output (``Projected``).
     projection: ProjectionLevels = ()
+    # That projection only picks the columns that the aggregate right above reads:
+    # no operator waits for it
+    picks: bool = False
     # ``project.PartialSums`` when the only reader of that projection is a
     # grouped aggregate made of sums (set by the planner): the morsels
     # then hand over one row per group, not every joined row.
@@ -218,11 +232,9 @@ class PhysicalJoinChain(PhysicalPlan):
             and not context.preserve_index
             and not context.user_set_index
         )
-        # one join whose row order is seen keeps it at least cost by itself
-        # (not batch by batch: it would build its lookup for each)
-        compose_ok = compose_ok and (
-            self.order_free or len(self.steps) > 1 or batch is not None
-        )
+        # one join has no rows to compose if the morsels do not take it (but not batch
+        # by batch: it would build its lookup for each)
+        alone = len(self.steps) == 1 and batch is None
         restore = self.restore_order and not self.order_free
         split = None
         if compose_ok and batch is None and self.group_keys and self.partial is None:
@@ -256,10 +268,11 @@ class PhysicalJoinChain(PhysicalPlan):
                 return self._finish_projected(
                     context, ran_comp, prefiltered, projected, encode
                 )
-        if not compose_ok:
-            joined = materialized(base_arrays[0])
-            for step, right in zip(self.steps, base_arrays[1:], strict=True):
-                joined = step._join_arrays(context, joined, materialized(right))
+        if alone or not compose_ok:
+            tables = _all_materialized(base_arrays)
+            joined = tables[0]
+            for step, right in zip(self.steps, tables[1:], strict=True):
+                joined = step._join_arrays(context, joined, right)
             return self._with_deferred_out(context, joined)
         self._reduce_first_base(base_arrays)
         comp: CompositeJoin | None = CompositeJoin.from_arrays(base_arrays[0])
@@ -411,9 +424,7 @@ class PhysicalJoinChain(PhysicalPlan):
             context.key_dictionaries.update(
                 {(self.number, name): found for name, found in dictionaries.items()}
             )
-            out = Projected(columns)
-            out.levels = self.projection
-            return out
+            return self._as_projected(columns)
         plan, computed = projected
         late = frozenset(plan.passthrough.values())
         gathered: ArrayDict = {}
@@ -421,15 +432,20 @@ class PhysicalJoinChain(PhysicalPlan):
             gathered = self._finish(
                 context, comp, prefiltered, names=late, encode=encode
             )
-        out = Projected(
-            (
-                name,
-                gathered[plan.passthrough[name]]
+        return self._as_projected(
+            {
+                name: gathered[plan.passthrough[name]]
                 if name in plan.passthrough
-                else computed[name],
-            )
-            for name in plan.final_names
+                else computed[name]
+                for name in plan.final_names
+            }
         )
+
+    def _as_projected(self, columns: ArrayDict) -> ArrayDict:
+        """``columns`` for the consumer that would apply the projection."""
+        if self.picks:
+            return columns
+        out = Projected(columns)
         out.levels = self.projection
         return out
 
