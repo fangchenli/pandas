@@ -283,6 +283,8 @@ class Rows:
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None
+        # the column of ``plain`` that a default index became (``label_column``)
+        self._label: str | None = None
         # rows that have all of these labels, each at least as often
         self._from: Rows | None = None
         # the same rows unsorted, if they are groups in the order of their keys
@@ -712,6 +714,21 @@ class Rows:
                 self._numbered = self._with_added(data.lazy())  # type: ignore[no-untyped-call]
         return self._numbered, index
 
+    def label_column(self) -> Expr:
+        """The labels, of one level, as a column that ``plain`` has too."""
+        if self.index.kind == "range":
+            if self._label is None:
+                self._labelled, index = self.with_labels()
+                (self._label,) = index.columns
+                self.plain = self._labelled
+                self.groups = self._numbered = None
+            return col(self._label)
+        if not self._one_plan:
+            missing = {*self.plain.columns} - {*self.labelled.columns}
+            assert not missing
+            self.plain, self.groups = self.labelled, None
+        return col(self.index.columns[0])
+
     def renumbered(self) -> Rows:
         """These rows numbered from 0, if their labels are ``row_numbers``.
 
@@ -732,10 +749,21 @@ class Rows:
             )
         if not numbers:
             return self
-        rows = Rows(self.plain, self.plain, RANGE)
-        rows._members, rows._count = self._members, self._count
-        rows._tables = self._tables
+        rows = Rows(self.plain, self.plain, RANGE)._with_tests_of(self)
+        rows._count = self._count
         return rows
+
+    def relabelled(
+        self, ldf: LazyDataFrame, index: RowIndex | None, groups: Groups | None = None
+    ) -> Rows:
+        """These rows as ``ldf`` has them, with another index (None: a default one)."""
+        if index is None:
+            return Rows.unlabelled(ldf, groups)._with_tests_of(self)
+        return Rows(ldf, ldf, index)._with_tests_of(self)
+
+    def _with_tests_of(self, other: Rows) -> Rows:
+        self._members, self._tables = other._members, other._tables
+        return self
 
     # --- running ---
 

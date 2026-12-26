@@ -57,7 +57,7 @@ OF_THE_ORDER = frozenset(
         *("row_number", "row_index", "shift", "lag", "lead", "diff"),
         *("cum_sum", "cum_min", "cum_max", "cum_mean", "ffill", "bfill"),
         *("rolling_sum", "rolling_mean", "rolling_min", "rolling_max"),
-        *("rolling_count", "rolling_std", "rolling_var"),
+        *("rolling_count", "rolling_std", "rolling_var", "rolling_time"),
     }
 )
 # (a value of another table is written like a window: once, before its use)
@@ -141,14 +141,22 @@ def window(
     e: exp.Expr,
     keys: Iterable[exp.Expr] = (),
     order: Order | None = None,
-    rows: tuple[int | None, int] | None = None,
+    rows: tuple[int | None, int] | Timedelta | None = None,
 ) -> exp.Expr:
     """``e`` over the rows with equal ``keys``. ``rows``: how many before the row
-    (None: all) and after it (-1: all) it reads."""
+    (None: all) and after it (-1: all) it reads. A length: the rows before the time
+    of the row, by less than that."""
     out = exp.Window(this=e, partition_by=[key.copy() for key in keys])
     if order:
         out.set("order", order_by(order))
-    if rows is not None:
+    if isinstance(rows, Timedelta):
+        least = Timedelta(microseconds=1)
+        spec = exp.WindowSpec(kind="RANGE", start=constant(rows - least))
+        spec.set("start_side", "PRECEDING")
+        spec.set("end", constant(least))
+        spec.set("end_side", "PRECEDING")
+        out.set("spec", spec)
+    elif rows is not None:
         before, after = rows
         spec = exp.WindowSpec(kind="ROWS")
         if before == 0:
@@ -190,7 +198,8 @@ def constant(value: object) -> exp.Expr:
         if seconds % 86400 == 0:
             days = string(str(int(seconds // 86400)))
             return exp.Interval(this=days, unit=exp.Var(this="DAY"))
-        return exp.Interval(this=string(str(seconds)), unit=exp.Var(this="SECOND"))
+        digits = np.format_float_positional(seconds, trim="0")  # (not "1e-06")
+        return exp.Interval(this=string(digits), unit=exp.Var(this="SECOND"))
     if isinstance(value, (datetime.date, np.datetime64)):
         time = Timestamp(value)
         if not isinstance(time, Timestamp):  # (NaT)

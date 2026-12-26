@@ -19,6 +19,9 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+)
 from pandas.lazy.capture.group_values import (
     ARITHMETIC,
     BINARY,
@@ -83,7 +86,7 @@ _BY_ROW = frozenset(
 _WITHIN = frozenset(
     {
         *("cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"),
-        *("ffill", "bfill"),
+        *("ffill", "bfill", "interpolate"),
     }
 )
 # NumPy's functions of a column that go by its method
@@ -273,14 +276,14 @@ class Column(Stand):
             )
             some = trace.size(where)._expr > lit(0)
             # eager gives floats once a group has no such row
-            trace.trouble(some & beyond(found._expr.cast(FLOAT64), 2.0**53))
+            trace.last_digits(some & beyond(found._expr.cast(FLOAT64), 2.0**53))
             number = when(some).then(found._expr.cast(FLOAT64))
             return Value(trace, number.otherwise(lit(np.nan)), "f")
         if name in _LARGEST and kind == "b":
             trace.fail("the largest of true and false")
         if name == "nunique" and kind == "i":
             large = beyond(expr.cast(FLOAT64), 2.0**53)
-            trace.trouble(trace.reduce(large, "any", "b")._expr)
+            trace.last_digits(trace.reduce(large, "any", "b")._expr)
         return trace.reduce(kept_where(where, expr, trace.rows), func, out)
 
     def _picked(self, here: Expr, some: Value | None = None) -> Value:
@@ -468,6 +471,8 @@ class Places(Stand):
         missing = trace.reduce(by, "count", "i")._expr
         if column._where is not None:
             missing = trace.reduce(there & by.is_not_null(), "sum", "i")._expr
+        if UNRUN.get():
+            trace.fail("an end of sorted rows, which may be a missing value")
         trace.trouble(missing != size._expr)
         first = at == 0
         largest = trace.largest(

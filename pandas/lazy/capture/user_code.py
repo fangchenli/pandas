@@ -27,6 +27,10 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.lazy.capture.unrun import (
+    Unknown,
+    length,
+)
 from pandas.lazy.capture.rows import Unsupported
 
 if TYPE_CHECKING:
@@ -58,7 +62,11 @@ def _is_scalar(value: object) -> bool:
         value is None
         or value is NaT
         or isinstance(
-            value, (bool, int, float, str, np.generic, Timestamp, Timedelta, slice)
+            value,
+            (
+                *(bool, int, float, str, np.generic, Timestamp, Timedelta, slice),
+                Unknown,
+            ),
         )
     )
 
@@ -87,6 +95,8 @@ def _allowed(
     """
     if _is_scalar(value):
         return value
+    if value is length:
+        value = len
     if type(value) in (tuple, list):
         return tuple(_allowed(item, instead, inside, changes=changes) for item in value)
     if type(value) in (set, frozenset):

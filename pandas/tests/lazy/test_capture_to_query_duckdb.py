@@ -212,6 +212,12 @@ STEPS = [
     lambda df, other, n: df.assign(v=pd.qcut(df["w"], n % 3 + 2, labels=False)),
     _in_named_quantiles,
     _with_last_before,
+    lambda df, other, n: df.assign(t=df["t"] + pd.to_timedelta(df["w"], unit="h")),
+    lambda df, other, n: df.assign(v=df[["w", "v", "k"]].mean(axis=1)),
+    lambda df, other, n: df.assign(
+        v=df.apply(lambda r: r["w"] * 2.5 if r["k"] > 2 else r["w"] - n, axis=1)
+    ),
+    lambda df, other, n: df[df["w"] * len(df) > n * len(other)],
 ]
 # those for which the rows need an order
 ORDERED_STEPS = [
@@ -230,6 +236,15 @@ ORDERED_STEPS = [
     lambda df, other, n: df.assign(v=df["v"].ffill()),
     lambda df, other, n: df.groupby("k").head(2),
     lambda df, other, n: df[df["row"] != df["row"].iloc[0]],
+    lambda df, other, n: df.drop(df[df["w"] > n].index),
+    lambda df, other, n: df[df.index.isin(df[df["v"] > 0].index) == (n > 0)],
+    lambda df, other, n: df.loc[df.groupby("k")["w"].idxmax()],
+    lambda df, other, n: df.drop(df.groupby("g")["w"].idxmin()),
+    lambda df, other, n: df.assign(v=df[df["w"] > n]["w"] * 0.5),
+    lambda df, other, n: df.assign(v=df["v"].interpolate()),
+    lambda df, other, n: df.assign(
+        v=df.groupby("k")["v"].transform(lambda s: s.interpolate())
+    ),
 ]
 RESULTS = [
     lambda df, n: pd.concat([df[df["w"] > n], df[df["k"] == 2]]).sort_values(
@@ -314,10 +329,60 @@ RESULTS = [
     lambda df, n: df.groupby("k")["v"].describe().round(3).stack(),
     lambda df, n: df.groupby("g")["w"].sum().sort_values(kind="stable").to_frame(),
     lambda df, n: _with_last_of_group(df, None, n),
+    lambda df, n: _by_time(df)["w"].resample(FREQUENCIES[n % 7]).sum(),
+    lambda df, n: _by_time(df)["v"].resample(FREQUENCIES[n % 7]).agg(["mean", "count"]),
+    lambda df, n: (
+        df.resample(FREQUENCIES[n % 7], on="t")
+        .agg({"w": "max", "v": "sum"})
+        .query("w > 1")
+    ),
+    lambda df, n: df.groupby(pd.Grouper(key="t", freq=FREQUENCIES[n % 7])).size(),
+    lambda df, n: _by_time(df).groupby("k").resample(FREQUENCIES[n % 7])["w"].sum(),
+    lambda df, n: (
+        _by_time(df).groupby(["g", "k"]).resample("W")["v"].mean().reset_index()
+    ),
+    lambda df, n: _with_mean_of_weeks(_by_time(df)["w"].resample("D").sum(), n),
+    lambda df, n: _by_time(df)["v"].rolling(f"{abs(n) + 1}D").sum(),
+    lambda df, n: _by_time(df)[["w", "v"]].rolling("90h", min_periods=n % 3 + 1).mean(),
+    lambda df, n: _by_time(df)["v"].rolling("9D").count(),
+    lambda df, n: _by_time(df).groupby("k")["w"].rolling(f"{abs(n) + 1}D").min(),
+    lambda df, n: (
+        _by_time(df).groupby("g")["v"].rolling("20D").max().groupby("g").mean()
+    ),
+    lambda df, n: _least_from_the_top(df, n),
+    lambda df, n: _by_time(df).pipe(lambda d: d[d.index > pd.Timestamp("2024-02-20")]),
+    lambda df, n: _by_time(df.assign(t=df["t"].astype("datetime64[us]"))).pipe(
+        lambda d: d.groupby(d.index.month if n > 0 else d.index.day_name())["w"].sum()
+    ),
+    lambda df, n: df.groupby("k")["w"].sum().rank(pct=True).sort_index(),
+    lambda df, n: df.groupby("g")[["w", "row"]].sum().sum(axis=1),
     lambda df, n: {"n": len(df["w"].unique()) if n > 99 else 1, "v": df["v"].min()},
 ]
 
 
+FREQUENCIES = ["D", "W", "MS", "ME", "QS", "12h", "W-TUE"]
+
+
+def _by_time(df):
+    return df.dropna(subset=["t"]).sort_values(["t", "row"]).set_index("t")
+
+
+def _with_mean_of_weeks(days, n):
+    return pd.DataFrame({"day": days, "week": days.rolling(7, min_periods=3).mean()})
+
+
+def _least_from_the_top(df, n):
+    top = df["w"].max()
+    return df.groupby("k").agg(
+        far=("w", lambda s: (top - s.max()) * n), n=("w", "size")
+    )
+
+
+EAGER_RAISES = (
+    "Bin edges must be unique|positional indexer is out-of-bounds|"
+    # (the first two: ``resample`` of groups by Arrow times)
+    "Setting a MultiIndex dtype|class .pandas.Index.>|__round__"
+)
 COLUMN_VALUES = {
     "g": ["x", "Y ", "z", "x-y"],
     "k": [3, 0, 1, 2, 5, 4],
@@ -408,14 +473,16 @@ def test_random_code(seed, ordered):
         result = code(df, other)
     except KeyError:
         pytest.skip("a column for a value that no row has")
-    except ValueError as err:  # (quantiles that are equal)
-        assert "Bin edges must be unique" in str(err)
+    except (ValueError, IndexError, TypeError) as err:
+        assert re.search(EAGER_RAISES, str(err)), text
         pytest.skip(str(err))
     if isinstance(result, dict):
         result = pd.DataFrame({name: [value] for name, value in result.items()})
     got = run(text, {"df": df, "other": other})
     expected = as_table(result, in_rows="index" in got.columns)
     got = without_unseen_values(got, expected)
+    if len(got) == len(expected) == 0:
+        return  # (eager's index of no groups may have lost its levels)
     assert list(got.columns) == [str(name) for name in expected.columns]
     got, expected = rows(got), rows(expected)
     if not ordered:

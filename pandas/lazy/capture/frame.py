@@ -33,6 +33,7 @@ from pandas.lazy.capture import (
     kinds,
     query as text,
     rowwise,
+    unrun_labels,
     unrun_tables,
 )
 from pandas.lazy.capture.base import (
@@ -59,6 +60,7 @@ from pandas.lazy.capture.numbered import (
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
+    missing_where,
     reduce_by,
 )
 from pandas.lazy.capture.rows import (
@@ -312,6 +314,8 @@ class CaptureFrame(Proxy):
     @property
     @timed
     def index(self) -> Index:
+        if UNRUN.get():
+            return cast("Index", unrun_labels.Labels(self))
         self._settle()
         if self._rows is None or self._eager is not None:
             assert self._eager is not None
@@ -495,6 +499,8 @@ class CaptureFrame(Proxy):
     def _attached(self, key: Hashable, value: Any) -> Expr:
         """A column that eager pandas makes of ``value`` for the labels here."""
         rows, _ = self._plan()
+        if UNRUN.get() and isinstance(value, CaptureSeries):
+            return unrun_labels.beside(rows, value)
         what = "DataFrame[] ="
         if rows.is_ready:
             self._session._record("direct", what, "the rows were ready")
@@ -579,6 +585,8 @@ class CaptureFrame(Proxy):
         return CaptureFrame(self._session, rows, kept)
 
     def _without_labels(self, labels: Any) -> CaptureFrame:
+        if UNRUN.get():
+            return unrun_labels.without(self, labels)
         rows, _ = self._plan()
         kind = self._ready()
         have = rows.labels()
@@ -773,7 +781,10 @@ class CaptureFrame(Proxy):
             for name, expr in columns.items()
         }
         expr, trouble = rowwise.of_rows(func, dtypes, *args, **kwargs)
-        result = CaptureSeries(self._session, None, rows)._with(expr, None)
+        result = CaptureSeries(self._session, None, rows)
+        if UNRUN.get():
+            return result._with(missing_where(trouble, expr), None)
+        result = result._with(expr, None)
         if not rows.has_count():
             rows.compute()
         if rows.count() == 0:
@@ -875,8 +886,8 @@ class CaptureFrame(Proxy):
             with contextlib.suppress(Unsupported):
                 self._plan()  # for the totals to become a column of these rows
             only = {"numeric_only": True} if numeric_only else {}
-            if UNRUN.get() and name == "sum":
-                return self._sums_of_rows(numeric_only)
+            if UNRUN.get() and name in ("sum", "mean", "count"):
+                return self._totals_of_rows(name, numeric_only)
             return self._row_by_row(name, axis=1, **only)
         rows, columns = self._plan()
         if numeric_only:
@@ -912,20 +923,24 @@ class CaptureFrame(Proxy):
             self._session, None, eager=Series(values, index=index, dtype=stored)
         )
 
-    def _sums_of_rows(self, numeric_only: bool) -> CaptureSeries:
-        """``sum(axis=1)`` as a plan: a missing value counts as 0."""
+    def _totals_of_rows(self, name: str, numeric_only: bool) -> CaptureSeries:
+        """``sum(axis=1)`` and others as a plan. They skip missing values."""
         rows, columns = self._plan()
         if numeric_only:
             columns = numbers_only(rows, columns)
-        if not columns or not all(
-            holds_numbers(dtype_of(rows, expr)) for expr in columns.values()
-        ):
+        numbers = all(holds_numbers(dtype_of(rows, e)) for e in columns.values())
+        if not columns or not (numbers or name == "count"):
             raise Unsupported("columns that are not numbers")
-        parts = [
-            expr.fill_null(0) if may_miss(dtype_of(rows, expr)) else expr
-            for expr in columns.values()
-        ]
-        total = functools.reduce(operator.add, parts)
+        there = (e.is_not_null().cast(np.dtype("int64")) for e in columns.values())
+        count = total = functools.reduce(operator.add, there)
+        if name != "count":
+            parts = [
+                expr.fill_null(0) if may_miss(dtype_of(rows, expr)) else expr
+                for expr in columns.values()
+            ]
+            total = functools.reduce(operator.add, parts)
+        if name == "mean":
+            total = when(count > lit(0)).then(total / count).otherwise(lit(None))
         return CaptureSeries(self._session, None, rows)._with(total, None)
 
     @captured
@@ -1205,9 +1220,8 @@ class CaptureFrame(Proxy):
         # the labels of groups are their keys, which stay among the columns
         groups = rows.groups if rows.index.kind == "columns" and not kept else None
         if drop and not kept:
-            return CaptureFrame(
-                self._session, Rows.unlabelled(rows.plain, rows.groups), dict(columns)
-            )
+            out = rows.relabelled(rows.plain, None, rows.groups)
+            return CaptureFrame(self._session, out, dict(columns))
         labelled, index = rows.with_labels()
         labels: dict[Hashable, Expr] = {}
         for i in [] if drop else levels:
@@ -1222,12 +1236,12 @@ class CaptureFrame(Proxy):
                 raise Unsupported("an index name that is not a label")
             labels[name] = col(stored)
         if not kept:
-            out = Rows.unlabelled(labelled, groups)
+            out = rows.relabelled(labelled, None, groups)
         else:
             names, stored_as = zip(
                 *((index.names[i], index.columns[i]) for i in kept), strict=True
             )
-            out = Rows(labelled, labelled, RowIndex("columns", names, stored_as))
+            out = rows.relabelled(labelled, RowIndex("columns", names, stored_as))
         return CaptureFrame(self._session, out, {**labels, **columns})
 
     @captured
@@ -1260,7 +1274,7 @@ class CaptureFrame(Proxy):
         levels = [columns[name] for name in names]
         if append:
             labelled, before = rows.with_labels()
-            rows = Rows(labelled, labelled, before)
+            rows = rows.relabelled(labelled, before)
             levels = [*map(col, before.columns), *levels]
             names = [*before.names, *names]
         index = RowIndex.of(names)

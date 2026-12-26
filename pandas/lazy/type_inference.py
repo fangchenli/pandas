@@ -1491,6 +1491,7 @@ _CALL_DTYPE_RULES = {
     **_by_function(_dtype_of_part, "text_part", "text_group"),
     "as_category": lambda node, schema: TEXT_AS_CATEGORIES,
     "corr": lambda node, schema: _NULLABLE_FLOAT,
+    "rolling_time": lambda node, schema: _NULLABLE_FLOAT,
     "round": lambda node, schema: infer_expr_dtype(node.args[0], schema),
     "diff": _dtype_diff,
     "pct_change": _dtype_pct_change,

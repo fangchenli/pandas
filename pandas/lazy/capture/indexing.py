@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    cast,
+)
 
 import numpy as np
 
@@ -26,7 +29,12 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.unrun import (
     UNRUN,
+    ListOfUnknowns,
     NeedsRows,
+)
+from pandas.lazy.capture.unrun_labels import (
+    Labels,
+    picked,
 )
 from pandas.lazy.capture.values import (
     dtype_of,
@@ -80,6 +88,11 @@ class Indexer:
             return naming.named(self._item(owner, key))
 
     def _item(self, owner: Any, key: Any) -> Any:
+        if UNRUN.get() and self._name == "loc":
+            first = key[0] if type(key) is tuple and len(key) == 2 else key
+            found = _by_labels(owner, first)
+            if found is not None:
+                return found if first is key else Indexer(found, "loc")[:, key[1]]
         try:
             if isinstance(owner, kinds.frame) and type(key) is tuple:
                 if len(key) == 2 and isinstance(key[0], kinds.series):
@@ -229,6 +242,17 @@ def _rows_of(owner: Any, key: CaptureSeries) -> Any:
     out, named = picked(columns)
     columns = {name: named[name] for name in columns}
     return kinds.frame(owner._session, out, columns)
+
+
+def _by_labels(owner: Any, labels: Any) -> Any:
+    """The rows with these labels, in code that is not run. None for a mask."""
+    if isinstance(labels, (Labels, ListOfUnknowns)):
+        return picked(owner, cast("Any", labels.series))
+    if not isinstance(labels, kinds.series) or labels._dtype().is_boolean():
+        return None
+    if labels._picks is not None and labels._picks[0] is owner._rows:
+        return None  # what ``idxmax`` found
+    return picked(owner, labels)
 
 
 def _one_unrun(owner: Any, place: int) -> Any:

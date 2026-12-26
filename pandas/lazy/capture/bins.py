@@ -37,10 +37,8 @@ from pandas.lazy.capture.time_bins import (
     times_of,
 )
 from pandas.lazy.capture.udf import CALLED
-from pandas.lazy.capture.unrun import (
-    UNRUN,
-    NeedsRows,
-)
+from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.unrun_bins import with_every_bin
 from pandas.lazy.capture.values import dtype_of
 
 if TYPE_CHECKING:
@@ -130,7 +128,7 @@ class CaptureBins:
     def _is_sorted(self) -> bool:
         """Whether the times are known, and in order."""
         rows, _ = self.frame._plan()
-        if not rows.has_ready(self.bins.time):
+        if UNRUN.get() or not rows.has_ready(self.bins.time):
             return False
         times = kinds.series(self._session, "time", rows, self.bins.time)
         return times.to_pandas().is_monotonic_increasing
@@ -178,7 +176,7 @@ class CaptureBins:
                 return attr
             return call_eager(self._session, attr, args, kwargs)
 
-    def _cells(self, outputs: dict[Hashable, tuple[Hashable, Any]]) -> DataFrame:
+    def _cells(self, outputs: dict[Hashable, tuple[Hashable, Any]]) -> Any:
         """``outputs``: result column -> (value column, aggregate)."""
         funcs = [func for _, func in outputs.values()]
         if not outputs or not all(
@@ -196,9 +194,18 @@ class CaptureBins:
         grouped = self._grouped() if in_order else self._by_time()
         plan = grouped._aggregate(dict(zip(names, outputs.values(), strict=True)))
         out = self._laid_out(plan, dict(zip(names, funcs, strict=True)))
+        if UNRUN.get():
+            rows, columns = out._plan()
+            named = dict(zip(outputs, columns.values(), strict=True))
+            return kinds.frame(self._session, rows, named)
         return out.set_axis(list(outputs), axis=1)
 
-    def _laid_out(self, plan: CaptureFrame, funcs: dict[str, str]) -> DataFrame:
+    def _laid_out(self, plan: CaptureFrame, funcs: dict[str, str]) -> Any:
+        if UNRUN.get():
+            of_cells: dict[Hashable, str] = {
+                name: _OF_CELLS[func] for name, func in funcs.items()
+            }
+            return with_every_bin(plan, self.bins, of_cells)
         self._session._record("run", "bins of time", "result needed")
         cells = plan.to_pandas()
         if len(cells) == 0:
@@ -329,7 +336,6 @@ def resample(
     options: dict[str, Any],
 ) -> CaptureBins:
     """``source.resample(rule, **options)``; ``frame`` has the same rows."""
-    _refuse_unrun()
     on, given = _options(options)
     source, frame = _as_now(source, frame)
     rows, columns = frame._plan()
@@ -359,20 +365,9 @@ def _as_now(source: Any, frame: CaptureFrame) -> tuple[Any, CaptureFrame]:
     return (now if source is frame else source.copy()), now
 
 
-def _refuse_unrun() -> None:
-    """In code that is not run: the result has a row for each bin between the
-    first and the last, also for those without rows."""
-    if UNRUN.get():
-        raise NeedsRows(
-            "bins of time without rows are part of the result, which is not written "
-            "as SQL (group by dt.to_period(...) or dt.floor(...) to leave them out)"
-        )
-
-
 def grouped_by_time(frame: CaptureFrame, grouper: Any, by: Any) -> CaptureBins:
     """``frame.groupby(by)``, which is ``grouper`` or a list of it."""
     check_grouper(grouper)
-    _refuse_unrun()
     _, frame = _as_now(frame, frame)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, grouper.key)
@@ -393,7 +388,6 @@ def resample_groups(
     grouped: CaptureGroupBy, rule: Any, options: dict[str, Any]
 ) -> CaptureBins:
     """``frame.groupby(by).resample(rule, **options)``"""
-    _refuse_unrun()
     on, given = _options(options)
     frame = grouped._frame
     rows, columns = grouped._plan()

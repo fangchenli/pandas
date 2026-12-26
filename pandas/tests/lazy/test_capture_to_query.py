@@ -363,6 +363,76 @@ def test_parts_of_a_text(orders):
     assert text.count("CASE WHEN") == 1  # b is missing where there is no "-"
 
 
+def test_every_bin_of_time(orders):
+    def by_day(orders):
+        return orders.groupby("city").resample("D", on="day")["price"].sum()
+
+    text = flat(by_day, orders)
+    assert "UNNEST( GENERATE_SERIES(" in text and "INTERVAL '1' DAY" in text
+    assert "LEFT JOIN shared" in text and "COALESCE(shared_2.v0, " in text
+    text = flat(by_day, orders, dialect="postgres")
+    assert "UNNEST" not in text and "GENERATE_SERIES(" in text
+    with pytest.raises(SQLWriteError, match="in this dialect"):
+        to_query(by_day, orders, dialect="snowflake")
+
+
+def test_a_window_by_time(orders):
+    def week(orders):
+        return orders.sort_values("day").set_index("day")["price"].rolling("7D").sum()
+
+    text = flat(week, orders, row_order={"orders": "id"})
+    # the rows of the same time that come later are not in the window
+    assert "PRECEDING AND INTERVAL '0.000001' SECOND PRECEDING" in text
+    assert "PARTITION BY orders.day ORDER BY orders.day ASC, orders.id ASC" in text
+    with pytest.raises(SQLWriteError, match="not sorted by that time first"):
+        to_query(
+            lambda orders: orders.set_index("day")["price"].rolling("7D").sum(),
+            orders,
+            row_order={"orders": "id"},
+        )
+
+
+def test_filled_values_without_ignore_nulls(orders):
+    def filled(orders):
+        return orders.sort_values("id").assign(price=lambda d: d["price"].ffill())
+
+    assert "IGNORE NULLS" in to_query(filled, orders)
+    text = flat(filled, orders, dialect="postgres", not_null=None)
+    assert "IGNORE NULLS" not in text and "MAX(step.price) OVER" in text
+
+
+def test_labels_of_rows(orders):
+    def others(orders):
+        return orders.drop(orders[orders["price"] > 4].index)[["id"]]
+
+    with pytest.raises(SQLWriteError, match="has no row order"):
+        to_query(others, orders)
+    text = flat(others, orders, row_order={"orders": "id"})
+    assert "NOT EXISTS(" in text
+    # labels that are data need no order
+    text = flat(lambda orders: others(orders.set_index("day")), orders)
+    assert "ROW_NUMBER" not in text
+
+
+def test_the_number_of_rows(orders):
+    text = flat(lambda orders: orders[orders["id"] * 2 > len(orders)], orders)
+    assert "(SELECT COUNT(*) AS value FROM orders" in text.replace("( ", "(")
+
+
+def test_several_results(orders):
+    def both(orders):
+        return orders["price"].sum(), orders[["id"]]
+
+    total, ids = to_query(both, orders)
+    assert total == to_query(lambda orders: both(orders)[0], orders)
+    assert ids == to_query(lambda orders: both(orders)[1], orders)
+    named = to_query(lambda t: {"total": both(t)[0], "ids": both(t)[1]}, orders)
+    assert named == {
+        "total": total.replace("orders", "t"),
+        "ids": ids.replace("orders", "t"),
+    }
+
+
 def test_windows_of_windows(orders):
     # SQL has none: the inner one is a column of a step before
     ldf = orders.lazy().sort("id")
@@ -422,7 +492,7 @@ def _to_another_frame(orders):
         (_if_on_a_total, "``bool`` needs a value", 'if orders["price"].sum() > 3'),
         (_swallowed, "``int`` needs a value", 'int(orders["id"].max())'),
         (_to_another_frame, "an array for other rows", 'late["x"] = values'),
-        (lambda orders: len(orders), "number of rows", "len(orders)"),
+        (lambda orders: [1] * len(orders), "index", "len(orders)"),
         (lambda orders: [r + 1 for r in orders["id"]], "Series", 'orders["id"]'),
         (lambda orders: orders["id"].to_numpy(), "needed", "to_numpy"),
         (lambda orders: orders["price"].unique()[0], "getitem", "unique()[0]"),
@@ -465,9 +535,32 @@ def _to_another_frame(orders):
         (lambda orders: np.log(orders["city"]), "not numbers", "np.log"),
         (lambda orders: orders["day"].dt.to_period("W"), "freq 'W'", "to_period"),
         (
-            lambda orders: orders.resample("ME", on="day")["price"].sum(),
-            r"group by dt.to_period",
+            lambda orders: orders.resample("3D", on="day")["price"].sum(),
+            "bins of time by 3D",
             "resample",
+        ),
+        (
+            lambda orders: orders.set_index("day")["price"].rolling("2D").std(),
+            "std of windows by time",
+            "rolling",
+        ),
+        (
+            lambda orders: orders["price"].interpolate("nearest"),
+            "arguments",
+            "interpolate",
+        ),
+        (lambda orders: orders.index + 1, "``add`` of row labels", "orders.index"),
+        (
+            lambda orders: orders.set_index("city").drop(orders["id"]),
+            "labels of type",
+            "drop",
+        ),
+        (
+            lambda orders: orders.assign(
+                x=orders.set_index("city")["price"].drop(["Oslo"])
+            ),
+            "not captured",
+            "drop",
         ),
         (lambda orders: f"{orders['price'].sum()}", "format", "sum()"),
     ],
@@ -488,8 +581,6 @@ def test_wrong_calls(orders):
         to_query(lambda t: t[0], [orders])
     with pytest.raises(ValueError, match="make them one with reset_index"):
         to_query(lambda t: t, orders.set_index("id"))
-    with pytest.raises(SQLWriteError, match="several results"):
-        to_query(lambda t: (t, t), orders)
     with pytest.raises(SQLWriteError, match="returns a int"):
         to_query(lambda t: 1, orders)
     with pytest.raises(SQLWriteError, match="that the code makes itself"):

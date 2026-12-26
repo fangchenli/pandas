@@ -47,6 +47,7 @@ from pandas.lazy.plan import (
     TopK,
     join_merged_keys,
 )
+from pandas.lazy.sql_writer.all_bins import AllBins
 from pandas.lazy.sql_writer.block import (
     Block,
     Column,
@@ -55,6 +56,7 @@ from pandas.lazy.sql_writer.block import (
 from pandas.lazy.sql_writer.errors import SQLWriteError
 from pandas.lazy.sql_writer.pieces import (
     both,
+    cast,
     coalesce,
     conjuncts,
     constant,
@@ -403,7 +405,7 @@ class PlanWriter:
 
     def _project(self, node: Project) -> Block:
         irs = {extract_output_name(e): strip(e._ir) for e in node.exprs}
-        below, exprs = _windows_apart(node.input, [*irs.values()])
+        below, exprs = self._apart(node.input, [*irs.values()])
         if below is not node.input:
             named = [Expr(ir).alias(name) for name, ir in zip(irs, exprs, strict=True)]
             return self._project(Project(below, tuple(named)))
@@ -421,8 +423,15 @@ class PlanWriter:
         block.windows |= windows
         return block
 
+    def _apart(
+        self, plan: LogicalPlan, irs: list[IRNode]
+    ) -> tuple[LogicalPlan, list[IRNode]]:
+        if self.dialect == "postgres":
+            irs = [_filled_by_groups(ir, []) for ir in irs]
+        return _windows_apart(plan, irs)
+
     def _filter(self, node: Filter) -> Block:
-        below, (apart,) = _windows_apart(node.input, [strip(node.predicate._ir)])
+        below, (apart,) = self._apart(node.input, [strip(node.predicate._ir)])
         if below is not node.input:
             kept = Filter(below, Expr(apart))
             return self._project(Project(kept, _all_of(node.input)))
@@ -490,7 +499,7 @@ class PlanWriter:
 
     def _sort(self, node: Sort | TopK) -> Block:
         irs = [strip(e._ir) for e in node.by]
-        below, apart = _windows_apart(node.input, irs)
+        below, apart = self._apart(node.input, irs)
         if below is not node.input:
             by = tuple(map(Expr, apart))
             made = Sort(below, by, node.descending)
@@ -679,6 +688,24 @@ class PlanWriter:
         left.one_row = left.one_row and right.one_row and how != "outer"
         return left
 
+    def _all_bins(self, node: AllBins) -> Block:
+        block = self._visit(node.input)
+        if not block.is_rows:
+            block = self._close(block)
+        size, unit = node.step
+        ends = [
+            cast(block.columns.pop(n).sql, "TIMESTAMP") for n in (node.first, node.last)
+        ]
+        step = exp.Interval(this=string(str(size)), unit=exp.Var(this=unit))
+        if self.dialect not in ("duckdb", "postgres"):
+            raise SQLWriteError("bins of time without rows in this dialect")
+        bins = exp.Anonymous(this="GENERATE_SERIES", expressions=[*ends, step])
+        if self.dialect == "duckdb":
+            bins = exp.Anonymous(this="UNNEST", expressions=[bins])
+        block.columns[node.time] = Column(bins)
+        block.order, block.places = [], {}
+        return self._close(block, "bins")
+
     def _asof_join(self, node: AsofJoin) -> Block:
         """Each row beside the last one of the other table that is not after it."""
         spec = node.spec
@@ -828,6 +855,7 @@ _RULES: dict[type[LogicalPlan], Callable[[PlanWriter, Any], Block]] = {
     ResetIndex: PlanWriter._reset_index,
     Join: PlanWriter._join,
     AsofJoin: PlanWriter._asof_join,
+    AllBins: PlanWriter._all_bins,
 }
 
 
@@ -869,6 +897,28 @@ def _in_one_query(values: dict[str, IRNode]) -> LogicalPlan | None:
 
 def _all_of(plan: LogicalPlan) -> tuple[Expr, ...]:
     return tuple(Expr(FieldRef(name)) for name in plan.resolve_schema().names)
+
+
+def _filled_by_groups(ir: IRNode, keys: list[Any]) -> IRNode:
+    """``ir`` without ``ffill`` and ``bfill``, for databases that cannot skip NULLs in
+    a window: a value and the rows that it fills are a group, which has no other."""
+    if isinstance(ir, Call) and ir.function == "window":
+        inner = strip(ir.args[0])
+        if isinstance(inner, Call) and inner.function in ("ffill", "bfill"):
+            return _filled_by_groups(
+                inner, [Expr(key) for key in ir.kwargs["partition_by"]]
+            )
+    if (
+        not isinstance(ir, Call)
+        or ir.function not in ("ffill", "bfill")
+        or ir.kwargs.get("limit") is not None
+    ):
+        return with_child_nodes(ir, lambda child: _filled_by_groups(child, []))
+    value = Expr(_filled_by_groups(ir.args[0], []))
+    given = value.is_not_null().cast("int64")
+    before = given.cum_sum().over(keys)
+    group = before if ir.function == "ffill" else before - given
+    return value.max().over([*keys, group])._ir
 
 
 def _windows_apart(

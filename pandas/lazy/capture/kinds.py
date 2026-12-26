@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.groupby import CaptureGroupBy
     from pandas.lazy.capture.indexing import Indexer
+    from pandas.lazy.capture.unrun_labels import Labels
     from pandas.lazy.capture.series import (
         CaptureSeries,
         SplitText,
@@ -31,6 +32,7 @@ frame: type[CaptureFrame]
 series: type[CaptureSeries]
 groupby: type[CaptureGroupBy]
 indexer: type[Indexer]
+labels: type[Labels]
 split_text: type[SplitText]
 
 

@@ -13,6 +13,7 @@ from collections import Counter
 import io
 from pathlib import Path
 import random
+import re
 import sys
 
 import numpy as np
@@ -153,14 +154,18 @@ def random_code(cur, first, last):
         else:
             try:
                 result = code(*tables.values())
-            except (KeyError, ValueError):
-                continue  # a column for a value that no row has, or equal quantiles
+            except KeyError:
+                continue  # a column for a value that no row has
+            except (ValueError, IndexError, TypeError) as err:
+                if not re.search(cases.EAGER_RAISES, str(err)):
+                    raise
+                continue
             if isinstance(result, dict):
                 result = pd.DataFrame({k: [v] for k, v in result.items()})
             got = frame(cur)
             want = cases.as_table(result, in_rows="index" in got.columns)
             got = cases.without_unseen_values(got, want)
-            same = rows_of(got) == rows_of(want)
+            same = len(got) == len(want) == 0 or rows_of(got) == rows_of(want)
             state = "same" if same else "WRONG"
         count[state] += 1
         if state != "same" and count[state] == 1:
