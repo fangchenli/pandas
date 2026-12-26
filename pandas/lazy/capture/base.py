@@ -332,6 +332,17 @@ class CapturedClass:
             totals = RowOfTotals.of(data) if table is None else table
             if totals is not None:
                 return totals
+            if len(args) == 1 and not kwargs and isinstance(data, dict):
+                beside = _beside_each_other(data)
+                if beside is not None:
+                    return beside
+        if UNRUN.get() and self.real is Series:
+            values, labels, *_ = *args, *(None,) * 2
+            totals = RowOfTotals.of_series(
+                kwargs.get("data", values), kwargs.get("index", labels)
+            )
+            if totals is not None:
+                return totals
         note_eager(self._session, self.__name__, args, kwargs)
         return call_eager(self._session, self.real, args, kwargs)
 
@@ -395,6 +406,22 @@ def wrap(session: Capture, value: Any, given: Iterable[Proxy] = ()) -> Any:
     if isinstance(value, (BaseGroupBy, BaseWindow)):
         return EagerGroups(session, value)
     return value
+
+
+def _beside_each_other(data: dict[Hashable, Any]) -> CaptureFrame | None:
+    """A frame of ``data``, if that is columns of the same rows."""
+    values = [*data.values()]
+    if not values or not all(isinstance(value, kinds.series) for value in values):
+        return None
+    try:
+        plans = [value._plan() for value in values]
+    except Unsupported:
+        return None
+    rows = plans[0][0]
+    if any(other is not rows for other, _ in plans):
+        return None
+    columns = {name: expr for name, (_, expr) in zip(data, plans, strict=True)}
+    return kinds.frame(values[0]._session, rows, columns)
 
 
 def columns_beside(proxy: Proxy, out: DataFrame) -> CaptureFrame:

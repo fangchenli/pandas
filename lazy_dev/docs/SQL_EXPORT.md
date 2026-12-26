@@ -70,12 +70,12 @@ and may pick differently in two windows.
 
 ## Not written
 
-Row labels (`set_index`, `reset_index()`), `join_asof` with a tolerance or to the
+Row labels (`set_index`, `reset_index()`) of lazy frames, `join_asof` with a tolerance or to the
 nearest row, windows by time, medians of moving windows, quantiles other than linear,
 times with a zone or nanoseconds, and the less common functions of texts and times.
 Regular expressions are written for
 DuckDB and PostgreSQL only, without look-around, `\b` or back references.
-PostgreSQL has no `ffill`, `bfill`, or `//` and `%` of fractions here.
+PostgreSQL has no `//` and `%` of fractions here.
 
 ## Eager code
 
@@ -109,13 +109,22 @@ would be wrong for other rows, so the code cannot depend on it:
 - `df.agg({...})`, `df.isna().sum()` and `quantile([0.25, 0.75])` give one total for
   each label. They can be read by label, added up, or unpacked. Totals of the same
   rows are written as one query.
-- `if`, `len`, `int`, `float` and `print` of such a value raise
+- `len` of a frame or a column is a subquery too.
+- `if`, `int`, `float` and `print` of such a value raise
   `SQLWriteError`, as does all that capture would leave to eager pandas. The error
   names the line of the code. `except` in the code does not catch it.
 
 **The result** may be a frame, a Series or a single value (a column `value`), or
 several totals in a dict or in a frame of one row. Group keys and other labels with
 a meaning become the first columns. Row numbers are left out.
+
+A function that returns several results in a tuple, a list or a dict gives as many
+texts, in a list or a dict, if one of them is a table.
+
+**Row labels** are data once `set_index` or a group-by made them. Labels that are the
+number of the row need an order of the rows, as `shift` does. They can be used to drop
+or pick rows (`df.drop(other.index)`, `df.loc[groups.idxmax()]`), in `isin` and
+comparisons, and to put a column of some of the rows beside all of them.
 
 **Values that become columns.** `pivot_table`, `unstack`, `crosstab` and
 `get_dummies` make a column for each value of another one. Which there are, only the
@@ -146,6 +155,10 @@ Differences from running the code, beside those above:
 - `df[["a", "b"]] = df["x"].str.split(..., expand=True)` takes as many parts as there
   are names, whatever the texts hold.
 - `iloc[0]` and `item()` of a column without rows give NULL, where pandas raises.
+- A function of a row (`apply(axis=1)`) or a group that would raise for one of them,
+  such as `None + 1`, gives NULL there.
+- `df.drop(labels)` and `df.loc[labels]` pass over a label that no row has, where
+  pandas raises.
 - A logarithm of 0 or less, and a root of less than 0, give NULL, where NumPy gives
   minus infinity or NaN.
 - A period (`dt.to_period("M")`) is its text, `2024-01`, and a bin of `cut` is its
@@ -163,8 +176,18 @@ The functions of NumPy for each value are written where SQL has them: `log`, `sq
 `exp`, `floor`, `sign`, `maximum`, `isnan`, the operators and a few more.
 
 Months are written as `dt.to_period(...)`, or as `Grouper(freq="MS")` beside another
-key. `resample`, and a `Grouper` that is the only key, are not: pandas adds a row for
-each month without rows, and a query of the table has none to give.
+key. `resample`, and a `Grouper` that is the only key, also give a row for each bin
+without rows. The text makes them with `GENERATE_SERIES`, from the first to the last
+bin (of each group), so for DuckDB and PostgreSQL only. The bins can be parts of a
+day, days, weeks, months (`MS`, `ME`), quarters and years (`QS`, `YS`), with the usual
+`closed`, `label` and `origin`.
+
+`rolling("2h")` has `sum`, `mean`, `min`, `max` and `count`, for rows sorted by the
+time that is their index. SQL's window by `RANGE` also has the later rows of the same
+time, which pandas leaves out, so the text joins two windows: the times before, and
+the rows of this time so far.
+
+`interpolate()` without arguments is written, for a column or in a function of a group.
 
 `astype("category")` of text has categories that only the rows know. Grouping, sorting
 and comparing do not need them; `.cat`, `value_counts` and `observed=False` do, and
@@ -175,9 +198,9 @@ whose groups always match, without names and choices.
 
 Not written, beside what capture itself does not plan: bins that are named by edges
 that depend on the rows (`cut` with a number, `qcut` without `labels`), a row for each
-category that has none (`observed=False`), and code that returns several frames. 21 of
-the 32 typical scripts of `lazy_dev/capture`
-can be written, and all 22 TPC-H queries.
+category that has none (`observed=False`), `std` of windows by time, bins of several
+days or weeks, and arithmetic with row labels. The 32 typical scripts of
+`lazy_dev/capture` and the 22 TPC-H queries can all be written.
 
 ## How it works
 
@@ -192,6 +215,7 @@ The package is `pandas/lazy/sql_writer/`:
 | `values.py` | expressions, aggregates and windows |
 | `pieces.py` | small parts of SQL |
 | `totals.py` | a value that a plan of its own gives, in an expression |
+| `all_bins.py` | the step that makes a row for each bin of time |
 
 Each step adds its clause to the `SELECT` so far. SQL applies the clauses in one
 order, so a step that comes too late for its clause closes the `SELECT` as a CTE

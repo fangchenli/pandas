@@ -8,6 +8,10 @@ from pandas import CategoricalDtype
 from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.values import dtype_of
+from pandas.lazy.expr import (
+    lit,
+    when,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.rows import Rows
@@ -62,6 +66,13 @@ def check_rows(rows: Rows, trouble: Expr | None) -> None:
     """Leave it to eager pandas if ``trouble`` holds for a row."""
     if trouble is not None and any_row(rows, trouble):
         raise Unsupported("a row for which Python's answer is another one")
+
+
+def missing_where(trouble: Expr | None, expr: Expr) -> Expr:
+    """``expr`` in code that is not run: missing where Python raises an error."""
+    if trouble is None:
+        return expr
+    return when(trouble).then(lit(None)).otherwise(expr)
 
 
 def any_row(rows: Rows, test: Expr) -> bool:

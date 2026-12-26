@@ -37,6 +37,7 @@ from pandas.lazy.capture.unrun import (
     RowOfTotals,
     TableOfTotals,
     Unknown,
+    length,
 )
 from pandas.lazy.capture.unrun_numpy import UnrunNumpy
 from pandas.lazy.capture.unrun_wide import (
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     )
 
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.sql_writer.plans import PlanWriter
 
 Table = pd.DataFrame | LazyDataFrame
 
@@ -76,7 +78,7 @@ def to_query(
     row_order: Mapping[str, str | list[str]] | None = None,
     column_values: Mapping[str, list[Any]] | None = None,
     **kwargs: Any,
-) -> str:
+) -> str | list[str] | dict[str, str]:
     """
     Write a function of eager pandas code as SQL.
 
@@ -88,7 +90,7 @@ def to_query(
     ----------
     func : callable
         A function that takes DataFrames and returns a DataFrame, a Series or a
-        single value, such as a sum.
+        single value, such as a sum, or several of these.
     *args, **kwargs
         What to call it with. A DataFrame stands for the table that has the name of
         its parameter. A dict of DataFrames gives the names of several tables.
@@ -101,9 +103,11 @@ def to_query(
 
     Returns
     -------
-    str
+    str, or a list or dict of str
         One ``SELECT`` statement. The keys of a group-by, and other labels with a
-        meaning, are its first columns. Row numbers are left out.
+        meaning, are its first columns. Row numbers are left out. A function that
+        returns a list, a tuple or a dict with tables in it gives a statement for
+        each. (A dict of single values is one statement, of one row.)
 
     Raises
     ------
@@ -154,15 +158,18 @@ def to_query(
     try:
         positional = map(replacements.of, bound.args)
         result = replacements.of(func)(*positional, **bound.kwargs)
-        table = _table_of(result)
-        row = None if table is not None else _row_of(result)
-        writer = writer_for(tables, dialect, not_null, row_order)
-        if table is not None:
-            query = writer.write_rows(*table)
-        elif row is not None:
-            query = writer.write_row(row)
+
+        def text(result: Any) -> str:
+            writer = writer_for(tables, dialect, not_null, row_order)
+            return _written(result, writer).sql(dialect=dialect, pretty=True)
+
+        query: str | list[str] | dict[str, str]
+        if type(result) in (list, tuple):
+            query = [text(part) for part in result]
+        elif type(result) is dict and any(map(_is_table, result.values())):
+            query = {str(name): text(part) for name, part in result.items()}
         else:
-            query = writer.write(_outputs(result)._plan)
+            query = text(result)
     except NeedsRows as err:
         raise SQLWriteError(_with_line(err)) from None
     except UnnamedTable:
@@ -174,7 +181,21 @@ def to_query(
         UNRUN.reset(token)
         COLUMN_VALUES.reset(values_token)
     values.check_used()
-    return query.sql(dialect=dialect, pretty=True)
+    return query
+
+
+def _is_table(value: object) -> bool:
+    return isinstance(value, (CaptureFrame, CaptureSeries, TableOfTotals, RowOfTotals))
+
+
+def _written(result: Any, writer: PlanWriter) -> Any:
+    table = _table_of(result)
+    if table is not None:
+        return writer.write_rows(*table)
+    row = _row_of(result)
+    if row is not None:
+        return writer.write_row(row)
+    return writer.write(_outputs(result)._plan)
 
 
 class _Unrun(Capture):
@@ -297,10 +318,6 @@ def _row_of(result: Any) -> dict[str, IRNode] | None:
 def _outputs(result: Any) -> LazyDataFrame:
     """The query for what the code returned, with its labels as columns."""
     if type(result) not in (CaptureFrame, CaptureSeries):
-        if type(result) in (list, tuple, dict):
-            raise SQLWriteError(
-                "the function returns several results: write one for each"
-            )
         raise SQLWriteError(
             f"the function returns a {type(result).__name__} that no table gave"
         )
@@ -331,7 +348,7 @@ class _Replacements:
 
     def __init__(self, func: Callable[..., Any], session: Capture) -> None:
         self._names: dict[str, Any] = getattr(func, "__globals__", {})
-        self._changed: dict[str, Any] = {**self._names}
+        self._changed: dict[str, Any] = {"len": length, **self._names}
         # by the id of what they replace
         self._known: dict[int, Any] = {
             id(pd): session.pandas,

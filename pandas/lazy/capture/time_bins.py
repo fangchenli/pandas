@@ -43,6 +43,7 @@ from pandas.lazy.threads import (
 from pandas.tseries.offsets import (
     Day,
     Tick,
+    Week,
 )
 
 if TYPE_CHECKING:
@@ -113,7 +114,30 @@ class TimeBins:
                 return time.month_end()
             if freq.freqstr in _STARTS:
                 return time.truncate(_STARTS[freq.freqstr])
+            if isinstance(freq, Week) and freq.weekday is not None:
+                # the first such day from this one on; 1970 began with a Thursday
+                after = Timedelta(days=(freq.weekday - 3) % 7)
+                days = time.floor("D") + (Timedelta(days=6) - after)
+                return days.dt.floor("7D") + after
         raise Unsupported(f"bins of time by {freq.freqstr}")
+
+    def step_of(self, label: Expr) -> tuple[Expr, tuple[int, str]]:
+        """A time in the bin with this label, and how far from one such time to the
+        next."""
+        freq = self._grouper.freq
+        if self._floors:
+            seconds = Timedelta(freq) // Timedelta(seconds=1)
+            return label, (1, "DAY") if seconds == 86400 else (seconds, "SECOND")
+        if isinstance(freq, Week):
+            return label, (7, "DAY")
+        unit = _STARTS.get(freq.freqstr, "month")
+        months = {"month": 1, "quarter": 3, "year": 12}[unit]
+        return label.dt.truncate(unit), (months, "MONTH")
+
+    def label_of(self, time: Expr) -> Expr:
+        """The label of the bin that a time of ``step_of`` is in."""
+        month_ends = not self._floors and self._grouper.freq.freqstr == "ME"
+        return time.dt.month_end() if month_ends else time
 
     @property
     def fixed(self) -> bool:

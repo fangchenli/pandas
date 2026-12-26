@@ -38,7 +38,13 @@ COLUMN_VALUES = {
     "cross": {"city": _CITIES},
 }
 # (an order that comes twice is there with the same values)
-ROW_ORDER = {name: {"orders": "order_id"} for name in ("clean_orders", "monthly_sales")}
+ROW_ORDER = {
+    "clean_orders": {"orders": "order_id"},
+    "monthly_sales": {"orders": "order_id"},
+    "gaps": {"sensors": ["sensor", "time"]},
+    "row_by_row": {"people": ["joined", "income"]},
+    "best_rows": {"people": ["joined", "income"]},
+}
 
 
 def as_table(result, in_rows=False):
@@ -78,8 +84,25 @@ def tpch(data, shown):
         good += all(ok for ok, _ in checks)
         print(f"q{n}: {checks[0]}, over DECIMAL and DATE {checks[1]}")
         if str(n) in shown:
-            print(text)
+            print(*text, sep="\n\n")
     print(good, "right")
+
+
+def compare(got, result):
+    if isinstance(result, pd.Series) and [*result.index] == [*got.columns]:
+        want = pd.DataFrame([result.to_dict()])  # totals are one row
+    else:
+        want = as_table(result, in_rows="index" in got.columns)
+    by = list(want.columns)
+    got.columns = want.columns = by
+    for name, dtype in want.dtypes.items():
+        if isinstance(dtype, pd.CategoricalDtype):
+            want[name] = want[name].astype("str")
+    tm.assert_frame_equal(
+        got.sort_values(by, ignore_index=True),
+        want.sort_values(by, ignore_index=True),
+        check_dtype=False,
+    )
 
 
 def scripts(shown):
@@ -104,22 +127,15 @@ def scripts(shown):
             print(f"{func.__name__}: refused, {err}")
             count["refused"] += 1
             continue
-        got = con.execute(text).df()
-        want = as_table(func(pd, tables), in_rows="index" in got.columns)
-        by = list(want.columns)
-        got.columns = want.columns = by
-        for name, dtype in want.dtypes.items():
-            if isinstance(dtype, pd.CategoricalDtype):
-                want[name] = want[name].astype("str")
-        tm.assert_frame_equal(
-            got.sort_values(by, ignore_index=True),
-            want.sort_values(by, ignore_index=True),
-            check_dtype=False,
-        )
+        results = func(pd, tables)
+        if not isinstance(text, list):
+            text, results = [text], [results]
+        for query, result in zip(text, results, strict=True):
+            compare(con.execute(query).df(), result)
         print(f"{func.__name__}: right")
         count["right"] += 1
         if func.__name__ in shown:
-            print(text)
+            print(*text, sep="\n\n")
     print(dict(count))
 
 

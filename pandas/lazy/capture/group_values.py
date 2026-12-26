@@ -19,6 +19,10 @@ from pandas import (
 )
 from pandas.api.types import is_bool_dtype
 from pandas.core import nanops
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    Unknown,
+)
 from pandas.lazy.capture.ways import (
     beyond,
     nearest,
@@ -107,6 +111,7 @@ class Stand:
     _trace: Trace
     _like: type | None = None  # what ``isinstance`` takes it for
     _of_rows = False  # whether it has a value for each row
+    takes_totals = True  # whether its operators take an ``Unknown``
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:
@@ -177,6 +182,10 @@ class Value(Stand):
             return value
         if isinstance(value, (np.datetime64, np.timedelta64)):
             value = (Timestamp if value.dtype.kind == "M" else Timedelta)(value)  # type: ignore[arg-type]
+        if isinstance(value, Unknown):
+            kind = kind_of(value.dtype.to_pandas_dtype())
+            # (a time is pandas' own object, any other total one of NumPy)
+            return cls(trace, value.expr, kind, kind in "Mm")
         python = not isinstance(value, np.generic)
         if isinstance(value, np.generic):
             value = value.item()
@@ -296,10 +305,10 @@ class Value(Stand):
         if type(digits) is not int or not 0 <= digits <= 15 or self._python:
             self._trace.fail("round to that many digits")
         scaled = self._expr * lit(10.0**digits)
-        self._trace.trouble(beyond(scaled, 2.0**50))
+        self._trace.last_digits(beyond(scaled, 2.0**50))
         # next to a half, the last bit of a sum decides, which is not the same
         half = abs(scaled - scaled // lit(1.0) - lit(0.5))
-        self._trace.trouble(half <= abs(scaled) * lit(1e-14))
+        self._trace.last_digits(half <= abs(scaled) * lit(1e-14))
         return self._new(nearest(scaled) / lit(10.0**digits), "f")
 
     def round(self, decimals: int = 0) -> Value:
@@ -325,18 +334,22 @@ class Value(Stand):
     def total_seconds(self) -> Value:
         self._numbers("m")
         seconds = self._expr / lit(Timedelta("1s"))
-        self._trace.trouble(self._expr.is_null())
+        if not UNRUN.get():
+            self._trace.trouble(self._expr.is_null())
         return self._new(seconds, "f", python=True)
+
+    def _whole(self, part: Expr) -> Value:
+        """A number of days, months and so on; of a missing time it is NaN."""
+        if not UNRUN.get():
+            self._trace.trouble(self._expr.is_null())
+            part = part.fill_null(0)
+        return self._new(part.cast(INT64), "i", python=True)
 
     def __getattr__(self, name: str) -> Any:
         if name == "days" and self._kind == "m":
-            self._trace.trouble(self._expr.is_null())  # NaN, not a number of days
-            days = self._expr // lit(Timedelta("1D"))
-            return self._new(days.fill_null(0).cast(INT64), "i", python=True)
+            return self._whole(self._expr // lit(Timedelta("1D")))
         if name in _TIME_PARTS and self._kind == "M":
-            self._trace.trouble(self._expr.is_null())
-            part = getattr(self._expr.dt, name).fill_null(0).cast(INT64)
-            return self._new(part, "i", python=True)
+            return self._whole(getattr(self._expr.dt, name))
         return super().__getattr__(name)
 
     def __array_ufunc__(self, ufunc: Any, method: str, *args: Any, **kw: Any) -> Any:

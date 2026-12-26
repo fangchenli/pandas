@@ -15,6 +15,9 @@ from typing import (
 from pandas.core.dtypes.cast import find_common_type
 
 from pandas import Series
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+)
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.base import planned_method
 from pandas.lazy.capture.frame import CaptureFrame
@@ -27,6 +30,7 @@ from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.reductions import (
     AGGREGATES,
     check_rows,
+    missing_where,
 )
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import (
@@ -34,6 +38,7 @@ from pandas.lazy.capture.series import (
     missing_unless,
 )
 from pandas.lazy.capture.udf import Trace
+from pandas.lazy.capture.unrun_filled import interpolated
 from pandas.lazy.capture.values import (
     as_names,
     count_dtype,
@@ -62,6 +67,11 @@ def _trace(grouped: CaptureGroupBy, *, window: bool = False) -> Trace:
             size, func, ddof = args
             expr = one._rolled(size, rows, column._plan()[1], func, ddof)
             return column._with(expr, column.name)
+        if name == "interpolate":
+            if args or kw:
+                raise Unsupported("arguments of interpolate")
+            keys = one._window_keys(rows)
+            return column._with(interpolated(rows, column._plan()[1], keys), None)
         out = planned_method(kinds.groupby, name)(one, *args, **kw)
         return out._with(out._plan()[1], column.name)
 
@@ -84,10 +94,15 @@ def summarize(
         return grouped._aggregate(dict(outputs))
     trace = _trace(grouped)
     values: dict[Hashable, Expr] = {}
+    unrun = UNRUN.get()
     for name, (column, func) in outputs.items():
         group = _group_column(grouped, trace, column)
         if callable(func):
             values[name] = trace.joined(trace.run(func, group))
+            if unrun and trace.troubles:  # (each function has its own)
+                trouble = functools.reduce(operator.or_, trace.troubles)
+                values[name] = missing_where(trouble, values[name])
+                trace.troubles.clear()
         else:
             value = trace.by_name(group._series, cast("str", func))
             values[name] = value._expr
@@ -105,7 +120,11 @@ def _traced(
     )
     assert out._rows is not None
     if trace.troubles:
-        check_rows(out._rows, functools.reduce(operator.or_, trace.troubles))
+        trouble = functools.reduce(operator.or_, trace.troubles)
+        if UNRUN.get():
+            values = {n: missing_where(trouble, expr) for n, expr in values.items()}
+        else:
+            check_rows(out._rows, trouble)
     keys: dict[Hashable, Expr] = {}
     if not grouped._as_index:
         keys = {name: out._columns[name] for name in grouped._keys}
@@ -121,6 +140,8 @@ def _traced_beside_rows(grouped: CaptureGroupBy, trace: Trace, value: Expr) -> E
     """``value``, unless it is another one in eager pandas for some rows."""
     if trace.troubles:
         trouble = functools.reduce(operator.or_, trace.troubles)
+        if UNRUN.get():
+            return missing_where(trace.beside_rows(trouble), value)
         tests = [trace.beside_rows(trouble), *grouped._key_tests(trace.rows)]
         check_rows(trace.rows, functools.reduce(operator.and_, tests))
     dtype_of(trace.rows, value)

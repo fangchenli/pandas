@@ -80,6 +80,7 @@ NumPy 2.5.3.
 | P43 | `merge_asof` with an Arrow text `by` key fails if one side is `string` and the other `large_string` (`MergeError: incompatible merge keys`), and on a key column that has no chunks (`ArrowInvalid: cannot construct ChunkedArray from empty vector`) | error | 1 | not searched (found 2026-12-25 by random SQL queries) |
 | P44 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
 | P45 | `dt` functions of a `timestamp[us, tz=...][pyarrow]` column follow Arrow's zone database: no clock changes after 2037 (`dt.hour` of 2089-07-01 12:00 UTC in London is 12, a NumPy column gives 13), and the seconds of offsets before about 1900 are left out | wrong value (from Arrow) | 1 | not searched |
+| P46 | `groupby(...).resample(...)` fails on an index of `timestamp[pyarrow]`: `df.set_index("t").groupby("k").resample("D")["v"].sum()` raises `TypeError: Setting a MultiIndex dtype to anything other than object is not supported`, also for one group. Without `groupby` it works. `_wrap_result` casts the index of the result, which has two levels | error | 1 | not searched (found 2026-12-26 by random programs) |
 
 ### Output
 

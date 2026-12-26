@@ -35,6 +35,7 @@ from pandas.lazy.capture import (
     kinds,
     parse,
     rowwise,
+    unrun_labels,
     unrun_tables,
     unrun_wide,
 )
@@ -61,6 +62,7 @@ from pandas.lazy.capture.numbered import (
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
+    missing_where,
     quantile_of,
     ranks_over,
     aggregated,
@@ -87,6 +89,7 @@ from pandas.lazy.capture.unrun import (
     Unknown,
 )
 from pandas.lazy.capture.unrun_text import as_category
+from pandas.lazy.capture.unrun_filled import interpolated
 from pandas.lazy.capture.values import (
     stored_type,
     is_whole,
@@ -479,7 +482,7 @@ class CaptureSeries(Proxy):
 
     @captured
     def isin(self, values: Any) -> Any:
-        if isinstance(values, ListOfUnknowns):
+        if isinstance(values, (ListOfUnknowns, unrun_labels.Labels)):
             values = values.series
         if isinstance(values, (CaptureSeries, Series, Index, np.ndarray)):
             return self._is_among(values)
@@ -547,6 +550,13 @@ class CaptureSeries(Proxy):
     @captured
     def ffill(self) -> Any:
         return self._with(self._plan()[1].ffill(), self.name)
+
+    @captured
+    def interpolate(self, *args: Any, **kwargs: Any) -> Any:
+        if args or kwargs:
+            raise Unsupported("arguments of interpolate")
+        rows, expr = self._plan()
+        return self._with(interpolated(rows, expr, None), self.name)
 
     @captured
     def bfill(self) -> Any:
@@ -743,6 +753,8 @@ class CaptureSeries(Proxy):
     @property
     @timed
     def index(self) -> Index:
+        if UNRUN.get():
+            return cast("Index", unrun_labels.Labels(self))
         self._settle()
         labels = self._plan()[0].labels() if self._eager is None else self._eager.index
         return self._lend("index", labels.view())
@@ -1137,6 +1149,8 @@ class CaptureSeries(Proxy):
         rows, expr = self._plan()
         dtype = self._dtype().to_pandas_dtype()
         out, trouble = rowwise.of_values(func, expr, dtype, *args, skip=skip, **kwargs)
+        if UNRUN.get():
+            return self._with(missing_where(trouble, out), self.name)
         result = self._with(out, self.name)
         check_rows(rows, trouble)
         return result

@@ -64,6 +64,7 @@ from pandas.lazy.capture.series import (
     CaptureSeries,
     missing_unless,
 )
+from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.capture.values import (
     stored_type,
     FLOAT64,
@@ -272,7 +273,7 @@ class CaptureGroupBy:
         for value, (_, func) in zip(values.values(), outputs.values(), strict=True):
             reduce_by(rows, value, func)
         keys = self._split_missing(rows, stored)
-        ldf = rows.reading(self._keys.values()).select(
+        ldf = rows.reading([*self._keys.values(), *values.values()]).select(
             *(as_output(expr, name) for name, expr in {**keys, **values}.items())
         )
         funcs = [func for _, func in outputs.values()]
@@ -740,6 +741,8 @@ class CaptureGroupBy:
 
     def _refuse_groups_without(self, rows: Rows, value: Expr) -> None:
         """For a group without a value, eager raises an error."""
+        if UNRUN.get():
+            return
         if not may_miss(dtype_of(rows, value)) or not any_row(rows, value.is_null()):
             return
         counts = value.count().over(self._window_keys(rows))

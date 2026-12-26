@@ -44,6 +44,10 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    Unknown,
+)
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.ways import (
     Branch,
@@ -112,7 +116,8 @@ _REFUSED = {
 
 def _is_constant(value: object) -> bool:
     if value is None or isinstance(
-        value, (bool, int, float, str, np.number, np.bool_, Timestamp, Timedelta)
+        value,
+        (bool, int, float, str, np.number, np.bool_, Timestamp, Timedelta, Unknown),
     ):
         return True
     if type(value) in (tuple, list, set, frozenset):
@@ -272,14 +277,14 @@ class _Trace(Ways):
             self.fail("round to that many digits")
         scale = lit(10.0**digits)
         scaled = value.expr * scale
-        self.trouble(beyond(scaled, 2.0**50))
+        self.last_digits(beyond(scaled, 2.0**50))
         if value.python and digits:
             # NumPy rounds the product, Python the number itself: they differ
             # only for a product next to a half
             past = scaled - scaled // lit(1.0) - lit(0.5)
             error = when(scaled < lit(0.0)).then(-scaled).otherwise(scaled)
             error = error * lit(1e-15)
-            self.trouble((past <= error) & (past >= -error))
+            self.last_digits((past <= error) & (past >= -error))
         return value.new(nearest(scaled) / scale, "f")
 
     # --- reading the code ---
@@ -435,6 +440,7 @@ def _refuse(self: Any, *args: object, **kwargs: object) -> NoReturn:
 
 class _Stand:
     _trace: _Trace
+    takes_totals = True  # its operators take an ``Unknown``
 
     __iter__ = __float__ = __int__ = __index__ = __complex__ = _refuse
     __array__ = __array_ufunc__ = __setitem__ = __delitem__ = _refuse
@@ -469,7 +475,7 @@ class Cell(_Stand):
             self._trace.fail("a method of text of another value")
         self._trace.error_if(self.missing(), error)
         if plain:
-            self._trace.trouble(self.expr.str.contains(_OTHER_TEXT, regex=True))
+            self._trace.last_digits(self.expr.str.contains(_OTHER_TEXT, regex=True))
         return self
 
     def __bool__(self) -> bool:
@@ -505,9 +511,11 @@ class Cell(_Stand):
         if name in _TEXT_METHODS and self.kind == "s":
             return functools.partial(self._text_method, name)
         if self.kind == "M" and name in {*_TIME_PARTS, "weekday"}:
-            self._trace.trouble(self.expr.is_null())  # NaN, not a number of days
             part = getattr(self.expr.dt, _TIME_NAMES.get(name, name))
-            out = self.new(part.fill_null(0).cast(_INT64), "i", python=True)
+            if not UNRUN.get():
+                self._trace.trouble(self.expr.is_null())  # NaN, not a number of days
+                part = part.fill_null(0)
+            out = self.new(part.cast(_INT64), "i", python=True)
             return (lambda: out) if name == "weekday" else out
         if name.startswith("__"):
             raise AttributeError(name)
@@ -530,6 +538,12 @@ class Cell(_Stand):
         if type(other) is Cell:
             return other
         trace = self._trace
+        if isinstance(other, Unknown):
+            dtype = other.dtype.to_pandas_dtype()
+            cell = _cell(trace, other.expr, dtype, False)
+            if cell is None:
+                trace.fail("a total of this type in a function of a row")
+            return cell
         if type(other) in (bool, np.bool_):
             return Cell(trace, lit(other), "b", type(other) is bool)
         if isinstance(other, (int, np.integer)) and abs(int(other)) < 2**53:
@@ -602,7 +616,7 @@ class Cell(_Stand):
             if type(other) is not int or other != 2 or swapped:
                 trace.fail("a power other than the square")
             if kind == "f":  # Python raises an error for a result too large
-                trace.trouble((a > lit(1e154)) | (a < lit(-1e154)))
+                trace.last_digits((a > lit(1e154)) | (a < lit(-1e154)))
             return self._checked(a * a, a, a, "__mul__", kind, python)
         if name in ("__truediv__", "__floordiv__", "__mod__"):
             if type(other) is not Cell and not swapped:
@@ -618,7 +632,7 @@ class Cell(_Stand):
                 b = when(b == lit(0)).then(one).otherwise(b)
             if name == "__truediv__" and kind == "i" and python:
                 for side in (first, second):
-                    trace.trouble(beyond(side.expr.cast(_FLOAT64), 2.0**53))
+                    trace.last_digits(beyond(side.expr.cast(_FLOAT64), 2.0**53))
             if name == "__truediv__":
                 kind = "f"
             return self.new(op(a, b), kind, python)
@@ -630,7 +644,7 @@ class Cell(_Stand):
         """``out``, with integers that need more than 64 bits as trouble."""
         if kind == "i":
             size = getattr(operator, name)(a.cast(_FLOAT64), b.cast(_FLOAT64))
-            self._trace.trouble(beyond(size, 2.0**62))
+            self._trace.last_digits(beyond(size, 2.0**62))
         return self.new(out, kind, python)
 
 

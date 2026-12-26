@@ -6,6 +6,7 @@ from dataclasses import (
     dataclass,
     replace,
 )
+from datetime import timedelta
 import functools
 import operator
 from typing import (
@@ -16,7 +17,10 @@ from typing import (
 
 import numpy as np
 
-from pandas import CategoricalDtype
+from pandas import (
+    CategoricalDtype,
+    Timedelta,
+)
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.base import (
     call_eager,
@@ -31,14 +35,20 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     reason,
 )
-from pandas.lazy.capture.values import (
-    dtype_of,
+from pandas.lazy.capture.time_bins import times_of
+from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.values import dtype_of
+from pandas.lazy.expr import Expr
+from pandas.lazy.ir import Call
+
+from pandas.tseries.frequencies import to_offset
+from pandas.tseries.offsets import (
+    BaseOffset,
+    Day,
+    Tick,
 )
 
 if TYPE_CHECKING:
-    from pandas.lazy.expr import (
-        Expr,
-    )
     from collections.abc import (
         Callable,
         Hashable,
@@ -57,7 +67,7 @@ ROLLED = frozenset({"sum", "mean", "min", "max", "std", "var", "median", "count"
 class Window:
     """The arguments of ``rolling`` that have a plan."""
 
-    size: int
+    size: int | Timedelta  # rows, or how long before each time
     min_periods: int | None
 
     @classmethod
@@ -66,6 +76,13 @@ class Window:
             value is not None for value in options.values()
         ):
             raise Unsupported("windows that are centered, weighted or closed otherwise")
+        if UNRUN.get() and isinstance(window, (str, timedelta, BaseOffset)):
+            window = _length_of(window)
+            if min_periods is not None and (
+                type(min_periods) is not int or min_periods < 0
+            ):
+                raise Unsupported("min_periods outside the window")
+            return cls(window, min_periods)
         if type(window) is not int or window < 1:
             raise Unsupported("windows that are not a number of rows")
         if min_periods is not None and (
@@ -91,8 +108,26 @@ class Window:
             expr = rows.as_column("number", expr.cast(np.dtype("float64")))
         options = {"ddof": ddof} if func in ("std", "var") else {}
         size, least = self.size, self.min_periods
+        if isinstance(size, Timedelta):
+            if func not in ("sum", "mean", "min", "max", "count"):
+                raise Unsupported(f"{func} of windows by time")
+            _, time = times_of(rows, {}, None)
+            time = rows.as_column("time", time)
+            named = {"function": func, "length": size, "min_periods": least}
+            out = Expr(Call("rolling_time", (expr._ir, time._ir), named))
+            return out.over(keys or [])
         out = getattr(expr, f"rolling_{func}")(size, min_periods=least, **options)
         return out if keys is None else out.over(keys)
+
+
+def _length_of(window: Any) -> Timedelta:
+    offset = to_offset(window)
+    if not isinstance(offset, (Tick, Day)):
+        raise Unsupported("windows of months or years")
+    length = cast("Timedelta", Timedelta(offset))
+    if length <= Timedelta(0) or length % Timedelta(microseconds=1):
+        raise Unsupported("windows of this length")
+    return length
 
 
 def ddof_of(func: str, args: Any, kwargs: Any) -> int:

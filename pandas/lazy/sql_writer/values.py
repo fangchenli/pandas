@@ -17,6 +17,7 @@ from sqlglot import (
 )
 
 from pandas import (
+    Timestamp,
     StringDtype,
     Timedelta,
 )
@@ -52,6 +53,8 @@ from pandas.lazy.type_inference import (
     TEXT_AS_CATEGORIES,
     infer_expr_dtype,
 )
+
+from pandas.tseries.frequencies import to_offset
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -751,10 +754,16 @@ class Values:
         return Column(both(exp.Sub, day, number(1)), c.missing)
 
     def _time_floor(self, ir: Call) -> Column:
-        unit = _UNITS.get(ir.kwargs.get("unit", "D"))
-        if unit is None:
-            raise SQLWriteError(f"dt.floor({ir.kwargs['unit']!r})")
+        length = ir.kwargs.get("unit", "D")
+        unit = _UNITS.get(length)
         c = self.column(ir.args[0])
+        if unit is None:
+            name = {"duckdb": "TIME_BUCKET", "postgres": "DATE_BIN"}.get(self.dialect)
+            step = Timedelta(to_offset(length))
+            if name is None or step % Timedelta(seconds=1):
+                raise SQLWriteError(f"dt.floor({length!r})")
+            parts = [constant(step), cast(c.sql, "TIMESTAMP"), constant(Timestamp(0))]
+            return Column(exp.Anonymous(this=name, expressions=parts), c.missing)
         # (of a DATE some databases give a DATE)
         out = exp.TimestampTrunc(this=c.sql, unit=exp.Var(this=unit))
         return Column(out, c.missing)
@@ -1010,6 +1019,8 @@ class Values:
         if f == "row_number":
             return Column(window(exp.RowNumber(), by, order), False)
         c = self.column(ir.args[0])
+        if f == "rolling_time":
+            return self._rolling_time(ir, c.sql, by, order)
         if f in ("ffill", "bfill"):
             if ir.kwargs.get("limit") is not None or self.dialect == "postgres":
                 raise SQLWriteError(f"{f}() with a limit, or in PostgreSQL")
@@ -1058,6 +1069,53 @@ class Values:
         if least <= (1 if what != "count" else 0):
             return Column(out)
         return Column(only_if(both(exp.GTE, known, number(least)), out))
+
+    def _rolling_time(
+        self, ir: Call, x: exp.Expr, by: Sequence[exp.Expr], order: Order
+    ) -> Column:
+        """The rows less than ``length`` before the time of the row, up to the row.
+
+        RANGE has the rows after it at the same time too. So two windows: of the
+        times before, and of the rows with this time up to the row.
+        """
+        time = self.column(ir.args[1])
+        first = [item for item in self.block.order if item[0] not in by][:1]
+        if first != [(time.sql, False)]:
+            raise SQLWriteError(
+                "a window by time of rows that are not sorted by that time first"
+            )
+        what, length = ir.kwargs["function"], ir.kwargs["length"]
+        least = ir.kwargs["min_periods"]
+
+        def both_windows(value: exp.Expr) -> tuple[exp.Expr, exp.Expr]:
+            earlier = window(value, by, [(time.sql, False)], length)
+            return earlier, window(value.copy(), [*by, time.sql], order, (None, 0))
+
+        def total(value: exp.Expr) -> exp.Expr:
+            parts = both_windows(value)
+            return both(exp.Add, *(coalesce(part, number(0)) for part in parts))
+
+        n = total(exp.Count(this=x))
+        if what == "count":
+            out, n = n, total(count_rows())
+        elif what == "sum":
+            out = total(exp.Sum(this=x))
+        elif what == "mean":
+            given = exp.Nullif(this=n, expression=number(0))
+            out = both(exp.Div, total(exp.Sum(this=x)), given)
+        else:
+            kind, pick = {
+                "min": (exp.Min, exp.Least),
+                "max": (exp.Max, exp.Greatest),
+            }[what]
+            earlier, here = both_windows(kind(this=x))
+            out = pick(this=earlier, expressions=[here], ignore_nulls=True)
+        if least is None:
+            least = 0 if what == "count" else 1
+        tests = [both(exp.GTE, n, number(least))] if least > 0 else []
+        if time.missing:
+            tests.append(is_given(time.sql))
+        return Column(only_if(every(tests), out) if tests else out)
 
     def _neighbour(
         self,

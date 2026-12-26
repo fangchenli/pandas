@@ -164,8 +164,25 @@ class RowOfTotals:
             raise NeedsRows("a table of several rows of totals is not written as SQL")
         return cls({name: items[0] for name, items in zip(data, lists, strict=True)})
 
+    @classmethod
+    def of_series(cls, data: object, labels: object) -> RowOfTotals | None:
+        """``pd.Series(data, labels)``, None if no value is a total."""
+        if type(data) in (list, tuple) and type(labels) in (list, tuple):
+            data = dict(zip(labels, data, strict=True))  # type: ignore[call-overload]
+        if type(data) is not dict:
+            return None
+        return cls(data) if any(isinstance(v, Unknown) for v in data.values()) else None
+
+    def reindex(self, labels: list[Hashable]) -> RowOfTotals:
+        """A label that is not there gets a missing value."""
+        if type(labels) not in (list, tuple):
+            raise NeedsRows("reindex of totals by something other than a list")
+        return RowOfTotals({k: self.by_label.get(k, np.nan) for k in labels}, self.name)
+
     def __getitem__(self, label: Hashable) -> object:
-        if isinstance(label, (list, slice)):
+        if isinstance(label, list):
+            return RowOfTotals({k: self.by_label[k] for k in label}, self.name)
+        if isinstance(label, slice):
             raise NeedsRows("part of several totals is not written as SQL")
         return self.by_label[label]
 
@@ -432,9 +449,18 @@ def _operator(name: str, swapped: bool) -> Callable[[Any, object], object]:
     op = getattr(operator, name)
 
     def method(self: Unknown | RowOfTotals, other: object) -> object:
+        if getattr(type(other), "takes_totals", False):
+            return NotImplemented  # a value of a row or a group, which does it
         return self._with(op, other, swapped)
 
     return method
+
+
+def length(value: Any) -> Any:
+    """``len`` in code that is not run."""
+    if isinstance(value, (kinds.frame, kinds.series)):
+        return value._plan()[0].unknown_count()
+    return value.length() if isinstance(value, kinds.labels) else len(value)
 
 
 def _refusal(name: str) -> Callable[..., object]:

@@ -13,6 +13,7 @@ from pandas.lazy.capture.rows import (
     key_of,
     reason,
 )
+from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.expr import (
     lit,
     when,
@@ -69,8 +70,17 @@ class Ways:
         if self.decide(test):
             raise error("a value of a row")
 
+    def last_digits(self, test: Expr) -> None:
+        """Rows for which the plan may differ in the last digits, or is out of the
+        range of a type. In a database that is so for every step."""
+        if not UNRUN.get():
+            self.trouble(test)
+
     def trouble(self, test: Expr | None = None) -> None:
-        """Rows on this way for which ``test`` holds are for eager pandas."""
+        """Rows on this way for which ``test`` holds are for eager pandas.
+
+        In code that is not run, they are the rows for which Python raises.
+        """
         if test is not None and len(self._taken) < len(self._ahead):
             return  # noted when this way was taken before
         for other, answer in reversed(self._taken):
