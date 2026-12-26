@@ -4,6 +4,7 @@
 # This runs pull request code, so it belongs on the benchmark machine. It works in
 # the current folder, where "tools" is a clone of pandas with these scripts, and
 # writes results.json.
+PS4='+ $(date +%T) '  # Show when each step starts
 set -eux
 
 scripts=tools/scripts/pr_benchmarks
@@ -20,11 +21,11 @@ build() {
     )
 }
 
-git clone --quiet "https://github.com/$REPOSITORY" clone
+git clone --quiet tools clone
 # The version number comes from the tags, which a fork may not have.
 git -C clone fetch --quiet --tags https://github.com/pandas-dev/pandas
 # The commit itself, because the author may have pushed again since.
-git -C clone fetch --quiet origin "$HEAD"
+git -C clone fetch --quiet "https://github.com/$REPOSITORY" "$HEAD"
 git -C clone checkout --quiet --detach "$HEAD"
 # asv refuses to start without this branch
 git -C clone branch --force main "$BASE"
