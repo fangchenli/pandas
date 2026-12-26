@@ -434,3 +434,52 @@ class TestMissingKeys:
             assert got["row"].tolist() == rows
         inner = lazy[0].join(lazy[1], on=on, how="inner").collect(**kwargs)
         assert sorted(inner["row"]) == hit
+
+
+_CATEGORICALS = {
+    "a to c": lambda: pd.Categorical(["a", "b", "c", "b"]),
+    "b to d": lambda: pd.Categorical(["d", "b", "c", None], categories=list("dcb")),
+    "none": lambda: pd.Categorical([None] * 4),
+    "all missing": lambda: pd.Categorical([None] * 4, categories=["b"]),
+    "text": lambda: pd.array(["b", "c", "e", None], dtype="str"),
+}
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "semi", "anti"])
+@pytest.mark.parametrize("left", _CATEGORICALS)
+@pytest.mark.parametrize("right", _CATEGORICALS)
+@pytest.mark.parametrize("empty", ["", "left", "right"])
+def test_categories_that_differ(left, right, how, empty):
+    # the text of a row of the right side alone was lost
+    a = pd.DataFrame({"k": _CATEGORICALS[left](), "x": range(4)})
+    b = pd.DataFrame({"k": _CATEGORICALS[right](), "y": range(4)})
+    a, b = a[: 0 if empty == "left" else 4], b[: 0 if empty == "right" else 4]
+    query = a.lazy().join(b.lazy(), on="k", how=how)
+    result = query.collect()
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    by = [c for c in ("x", "y") if c in result]
+
+    def rows(frame):
+        frame = frame.sort_values(by, ignore_index=True).astype(object)
+        return frame.where(frame.notna(), None)
+
+    tm.assert_frame_equal(rows(result), rows(expected), check_dtype=False)
+    if left == "a to c" and right in ("b to d", "text") and how not in ("semi", "anti"):
+        assert result["k"].dtype == "str"
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+def test_categories_of_numbers_that_differ(how):
+    a = pd.DataFrame({"k": pd.Categorical([1, 2, 3]), "x": 1})
+    b = pd.DataFrame({"k": pd.Categorical([2, 3, 4]), "y": 1})
+    result = a.lazy().join(b.lazy(), on="k", how=how).collect()
+    keys = {"inner": [2, 3], "left": [1, 2, 3], "right": [2, 3, 4]}
+    assert result["k"].dtype == np.float64
+    assert result["k"].tolist() == keys.get(how, [1, 2, 3, 4])
+
+
+@pytest.mark.parametrize("how, kept", [("semi", [2]), ("anti", [1, 3])])
+def test_whole_numbers_among_fractions_in_arrow(how, kept):
+    a = pd.DataFrame({"k": pd.array([1, 2, 3], "int64[pyarrow]")})
+    b = pd.DataFrame({"k": pd.array([2, 2.5, None], "double[pyarrow]")})
+    assert a.lazy().join(b.lazy(), on="k", how=how).collect()["k"].tolist() == kept

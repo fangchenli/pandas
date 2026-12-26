@@ -1522,11 +1522,14 @@ class TopK(LogicalPlan):
 JoinHow: TypeAlias = Literal["inner", "left", "right", "outer", "cross", "semi", "anti"]
 
 
-def _in_finer_unit(left: LazyDtype, right: LazyDtype) -> LazyDtype:
-    """The type of a key that both sides of a join have: the left's, in the finer unit
-    if both are pandas times or durations that differ in it, as in ``pd.merge``."""
+def _merged_key_dtype(left: LazyDtype, right: LazyDtype) -> LazyDtype:
+    """The type of a key that both sides of a join have: the left's, but in the finer
+    unit if both are pandas times or durations that differ in it, as in ``pd.merge``,
+    and that of the values if the sides do not have the same categories."""
     from pandas import DatetimeTZDtype
 
+    if left.categorical != right.categorical:
+        return _unify_concat_dtypes([left, right])
     if left.arrow_type is not None or right.arrow_type is not None:
         return left
     zoned = left.pandas_dtype, right.pandas_dtype
@@ -1629,7 +1632,7 @@ class Join(LogicalPlan):
             if name in merged_keys:
                 # a collapsed key holds the key of whichever side has the
                 # row: no join leaves it missing
-                dtype = _in_finer_unit(dtype, right_schema[name])
+                dtype = _merged_key_dtype(dtype, right_schema[name])
             elif left_becomes_nullable:
                 dtype = dtype.after_introducing_nulls()
             _add(name + self.suffix[0] if name in overlap else name, dtype)

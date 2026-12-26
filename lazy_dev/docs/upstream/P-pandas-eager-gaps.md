@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P45) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P47) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -81,6 +81,7 @@ NumPy 2.5.3.
 | P44 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
 | P45 | `dt` functions of a `timestamp[us, tz=...][pyarrow]` column follow Arrow's zone database: no clock changes after 2037 (`dt.hour` of 2089-07-01 12:00 UTC in London is 12, a NumPy column gives 13), and the seconds of offsets before about 1900 are left out | wrong value (from Arrow) | 1 | not searched |
 | P46 | `groupby(...).resample(...)` fails on an index of `timestamp[pyarrow]`: `df.set_index("t").groupby("k").resample("D")["v"].sum()` raises `TypeError: Setting a MultiIndex dtype to anything other than object is not supported`, also for one group. Without `groupby` it works. `_wrap_result` casts the index of the result, which has two levels | error | 1 | not searched (found 2026-12-26 by random programs) |
+| P47 | `merge` on categoricals of numbers with different categories: `how="outer"` raises `AssertionError: Something has gone wrong, please report a bug` when a row of the right side has no match, and integer categories with a missing value beside float ones raise `ValueError: Cannot convert float NaN to integer` | error | 1 | not searched (found 2026-12-26 by random plans) |
 
 ### Output
 
@@ -330,5 +331,6 @@ The rules the engine follows where it does not mirror eager are in
 | P42 | Does **not** mirror: a nullable number times a Timedelta is held as `timedelta64` with NaT (`array_eval._planned_timedelta`) |
 | P43 | Does **not** mirror: Arrow text keys are made `large_string` in one chunk (`backends/asof.py`) |
 | P45 | Does **not** mirror: local times come from pandas' table for every storage (`backends/zones.py`) |
+| P47 | Does **not** mirror: both keys become float64 before the join (`physical/planner._numbers_of_categories`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

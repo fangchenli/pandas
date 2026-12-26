@@ -36,6 +36,7 @@ before a test passes.
 | left / right / outer join and `join_asof`: columns of the side that can come up empty | typed from the data: a NumPy `int64` column stays `int64` when every row found a match and is `float64` when one did not; a NumPy `bool` stays `bool` or becomes object | always the type that can hold a missing row: `float64` for NumPy integers, masked `boolean` for NumPy bools; masked and Arrow columns keep theirs. A key collapsed by `on=` is never missing and keeps its type | A type cannot depend on the values; a masked boolean holds what eager's object column of True / False / NaN holds |
 | whole-column `first` / `last` / `min` / `max` of a categorical column in `select` | the value, broadcast as a `str` (or number) column | a categorical column with the input's categories | A whole-column aggregate keeps its column's storage, as for masked and Arrow columns |
 | `concat` of categoricals with different categories | one plain column typed from the data (`int64` for integer categories without a missing value, `float64` with one; object for bools) | one plain column that can hold a missing value: `str`, `float64`, masked `boolean` | A categorical can hold a missing value whatever its categories; a type cannot depend on the values |
+| join `on=` categoricals with different categories, or one beside a plain column | typed from the data: `int64`, `float64`, `str` or object; an outer join of integer categories raises `AssertionError` (P47) | one plain column, as for `concat` | A type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 | `diff` of a 64-bit integer column | subtracts in the column's type, so it wraps: `[2**63 - 1, -2**63]` gives 1.0, a uint64 `[5, 2]` gives 1.8e19 | the exact difference as float64: int64 subtraction where it does not overflow, float subtraction where it does, uint64 in the direction that does not wrap | A difference is a value, not an overflow accident (record P22) |
 | a NumPy column of the other byte order (`>i8`) | kept; `df[mask]` and `take` of the frame raise `ValueError` | read in the machine's byte order (`int64`), same values | Every operation then works (record P23) |
@@ -144,7 +145,7 @@ decision.
   functions and follows it.)
 - `shift`, `diff` and `pct_change` work with `over()`: in each group what they give for
   its rows alone.
-- An outer join on times in two units puts missing keys last, as with one unit (eager
-  puts them first).
+- An outer join on times in two units, or on a time and other keys, puts missing keys
+  last, as with one time key (eager puts them first).
 - Joins match booleans and times whatever holds them: NumPy, masked or Arrow, in any
   unit. `pd.merge` refuses a NumPy time beside an Arrow one, and `isin` finds none equal.

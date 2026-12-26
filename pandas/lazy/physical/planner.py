@@ -114,6 +114,7 @@ from pandas.lazy.plan import (
     Sort,
     TimeRolling,
     TopK,
+    join_merged_keys,
 )
 from pandas.lazy.types import Schema
 
@@ -141,6 +142,35 @@ def _unwrap_materialize(plan: PhysicalPlan) -> PhysicalPlan:
 # =============================================================================
 # Physical Planner
 # =============================================================================
+
+
+def _numbers_of_categories(join: Join) -> Join:
+    """``join`` with the merged keys of both sides in the type of the result, where
+    that is a number and a side has them as categories: pandas and Arrow cannot join
+    categories of numbers that differ."""
+    if join.how in ("semi", "anti", "cross"):
+        return join
+    fields = join.resolve_schema().fields
+    sides = [join.left, join.right]
+    schemas = [side.resolve_schema() for side in sides]
+    types = {
+        name: fields[name].numpy_dtype
+        for name in join_merged_keys(join)
+        if fields[name].is_numeric()
+        and fields[name].categorical is None
+        and any(schema[name].categorical is not None for schema in schemas)
+    }
+    if not types:
+        return join
+    for i, schema in enumerate(schemas):
+        columns = [
+            Expr(FieldRef(name)).cast(types[name]).alias(name)
+            if name in types
+            else Expr(FieldRef(name))
+            for name in schema.names
+        ]
+        sides[i] = Project(sides[i], tuple(columns))
+    return dataclasses.replace(join, left=sides[0], right=sides[1])
 
 
 class PhysicalPlanner:
@@ -796,6 +826,7 @@ class PhysicalPlanner:
 
     def _plan_join(self, node: Join) -> PhysicalHashJoin:
         """Plan a Join."""
+        node = _numbers_of_categories(node)
         # Get row count estimates for build/probe optimization
         left_rows = node.left.estimate_row_count()
         right_rows = node.right.estimate_row_count()

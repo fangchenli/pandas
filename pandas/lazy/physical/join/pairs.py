@@ -307,6 +307,28 @@ def in_one_storage(left: ArrayLike, right: ArrayLike) -> tuple[ArrayLike, ArrayL
     return a, b
 
 
+def values_of_pair(left: ArrayLike, right: ArrayLike) -> tuple[ArrayLike, ArrayLike]:
+    """A pair of keys, of Arrow categoricals the values if their types differ or have
+    no category. A side without any value gets the type of the other."""
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        return left, right
+    kinds = [
+        key.type.value_type if pa.types.is_dictionary(key.type) else key.type
+        for key in (left, right)
+    ]
+    if left.type == right.type and not pa.types.is_null(kinds[0]):
+        return left, right
+    a, b = left.cast(kinds[0]), right.cast(kinds[1])
+    if kinds[0] != kinds[1]:
+        if a.null_count == len(a):
+            a = pa.nulls(len(a), kinds[1])
+        elif b.null_count == len(b):
+            b = pa.nulls(len(b), kinds[0])
+    if pa.types.is_null(a.type) and pa.types.is_null(b.type):
+        a, b = a.cast(pa.int8()), b.cast(pa.int8())
+    return a, b
+
+
 def in_storage_of(key: ArrayLike, joined: ArrayLike) -> ArrayLike:
     """``joined``, made of the times or booleans ``key`` by ``in_one_storage``, in the
     storage and type of ``key``."""

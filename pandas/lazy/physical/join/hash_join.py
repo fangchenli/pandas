@@ -65,6 +65,7 @@ from pandas.lazy.physical.join.pairs import (
     in_storage_of,
     inner_pairs,
     same_type,
+    values_of_pair,
     with_unmatched,
 )
 from pandas.lazy.physical.late import (
@@ -288,7 +289,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         lk, rk = {}, {}
         for a, b in zip(lkeys, rkeys, strict=True):
-            lk[a], rk[b] = comparable(left_data[a], right_data[b])
+            lk[a], rk[b] = comparable(*values_of_pair(left_data[a], right_data[b]))
         paired = paired_keys([*lk.values()], [*rk.values()])
         if paired is not None:
             ask, among = paired
@@ -309,14 +310,17 @@ class PhysicalHashJoin(PhysicalPlan):
         ]
         left_keys, right_keys = [a for a, _ in pairs], [b for _, b in pairs]
         key_storage = _storage([*left_keys, *right_keys])
-        if key_storage == "arrow":
+        if key_storage == "arrow" and all(
+            same_type(a, b) for a, b in zip(left_keys, right_keys, strict=True)
+        ):
             member = dispatch_kernel(
                 "semi_join", "arrow", *_without_missing_keys(left_keys, right_keys)
             )
         elif key_storage == "numpy":
             member = dispatch_kernel("semi_join", "numpy", left_keys, right_keys)
         else:
-            # mixed key storage: eager pandas membership (``isin``)
+            # mixed key storage, or whole numbers beside fractions: eager pandas
+            # membership (``isin``)
             record_fallback(self.how + "_join", "mixed key storage", "coercion")
             member = members_in_pandas(
                 [array_to_pandas(a) for a in left_keys],
