@@ -70,9 +70,10 @@ and may pick differently in two windows.
 
 ## Not written
 
-Row labels (`set_index`, `reset_index()`), `join_asof`, windows by time, medians of
-moving windows, quantiles other than linear, times with a zone or nanoseconds, and
-the less common functions of texts and times. Regular expressions are written for
+Row labels (`set_index`, `reset_index()`), `join_asof` with a tolerance or to the
+nearest row, windows by time, medians of moving windows, quantiles other than linear,
+times with a zone or nanoseconds, and the less common functions of texts and times.
+Regular expressions are written for
 DuckDB and PostgreSQL only, without look-around, `\b` or back references.
 PostgreSQL has no `ffill`, `bfill`, or `//` and `%` of fractions here.
 
@@ -101,6 +102,10 @@ would be wrong for other rows, so the code cannot depend on it:
 
 - The total of a column, `shape[0]`, `quantile` and `iloc[0]` of a column are
   subqueries. Arithmetic with them, and comparing columns to them, adds to the text.
+- `describe()`, `corr()`, `agg(["min", "max"])` and `pd.DataFrame({"missing":
+  df.isna().sum(), ...})` are tables of totals, a row for each label. Columns and rows
+  can be taken out of them, and they can be rounded, turned (`.T`) and sorted. As a
+  result their labels are a first column `index`.
 - `df.agg({...})`, `df.isna().sum()` and `quantile([0.25, 0.75])` give one total for
   each label. They can be read by label, added up, or unpacked. Totals of the same
   rows are written as one query.
@@ -135,8 +140,12 @@ Differences from running the code, beside those above:
 - Text becomes a time by the rules of the database, and only if it is in ISO form.
   A text that is no time or number is an error of the database.
 - `astype` of a missing value to an integer gives NULL, where pandas raises.
+- `qcut` with quantiles that are equal gives the lower of the bins, where pandas
+  raises. A correlation with a column of one value is NULL.
+- `merge_asof` with several rows of one time in the right table: the database picks.
+- `df[["a", "b"]] = df["x"].str.split(..., expand=True)` takes as many parts as there
+  are names, whatever the texts hold.
 - `iloc[0]` and `item()` of a column without rows give NULL, where pandas raises.
-
 - A logarithm of 0 or less, and a root of less than 0, give NULL, where NumPy gives
   minus infinity or NaN.
 - A period (`dt.to_period("M")`) is its text, `2024-01`, and a bin of `cut` is its
@@ -157,9 +166,17 @@ Months are written as `dt.to_period(...)`, or as `Grouper(freq="MS")` beside ano
 key. `resample`, and a `Grouper` that is the only key, are not: pandas adds a row for
 each month without rows, and a query of the table has none to give.
 
-Not written, beside what capture itself does not plan: bins whose edges depend on
-the rows (`cut` with a number, `qcut`), a row for each category that has none (`observed=False`), and code
-that returns several frames. Twelve of the 32 typical scripts of `lazy_dev/capture`
+`astype("category")` of text has categories that only the rows know. Grouping, sorting
+and comparing do not need them; `.cat`, `value_counts` and `observed=False` do, and
+raise.
+
+For DuckDB only: `str.title` and a quantile of times. `str.extract` takes patterns
+whose groups always match, without names and choices.
+
+Not written, beside what capture itself does not plan: bins that are named by edges
+that depend on the rows (`cut` with a number, `qcut` without `labels`), a row for each
+category that has none (`observed=False`), and code that returns several frames. 21 of
+the 32 typical scripts of `lazy_dev/capture`
 can be written, and all 22 TPC-H queries.
 
 ## How it works

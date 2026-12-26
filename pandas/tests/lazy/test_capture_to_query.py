@@ -318,6 +318,59 @@ def test_wrong_column_values(orders):
         to_query(code, orders, column_values={"city": CITIES, "town": ["Oslo"]})
 
 
+def test_a_table_of_totals(orders):
+    def spread(orders):
+        return orders[["price"]].agg(["min", "max"])
+
+    assert flat(spread, orders) == (
+        "WITH totals AS ( SELECT MIN(orders.price) AS total_0, MAX(orders.price) AS "
+        "total_1 FROM orders ), table_rows AS ( SELECT 'min' AS \"index\", "
+        "totals.total_0 AS price, 0 AS row_number FROM totals UNION ALL SELECT 'max' "
+        'AS "index", totals.total_1 AS price, 1 AS row_number FROM totals ) SELECT '
+        'table_rows."index", table_rows.price FROM table_rows ORDER BY '
+        "table_rows.row_number ASC"
+    )
+
+
+def test_describe_reads_only_what_is_used(orders):
+    text = flat(lambda orders: orders.describe()["price"], orders)
+    assert "QUANTILE_CONT(CAST(orders.price AS DOUBLE), 0.25" in text
+    assert "customer" not in text
+    with pytest.raises(SQLWriteError, match="describe of a column of times"):
+        to_query(lambda orders: orders.describe(), orders)
+
+
+def test_the_last_row_before(orders):
+    def latest(orders):
+        firsts = orders[orders["id"] == 1][["day", "price"]]
+        out = pd.merge_asof(orders[["id", "day"]].sort_values("day"), firsts, on="day")
+        return out[["id", "price"]]
+
+    text = flat(latest, orders)
+    assert "ASOF LEFT JOIN" in text and "orders.day >= " in text
+    text = flat(latest, orders, dialect="postgres")
+    assert "LEFT JOIN LATERAL" in text and "LIMIT 1" in text
+
+
+def test_parts_of_a_text(orders):
+    def parts(orders):
+        out = orders[["id", "city"]].copy()
+        out[["a", "b"]] = out["city"].str.split("-", n=1, expand=True)
+        return out
+
+    text = flat(parts, orders)
+    assert "SPLIT_PART(orders.city, '-', 1) AS a" in text
+    assert text.count("CASE WHEN") == 1  # b is missing where there is no "-"
+
+
+def test_windows_of_windows(orders):
+    # SQL has none: the inner one is a column of a step before
+    ldf = orders.lazy().sort("id")
+    query = ldf.filter(col("price").shift(1).cum_sum() > 3)
+    text = " ".join(query.to_query({"orders": orders}).split())
+    assert "SUM(step.inner_0) OVER" in text and "LAG(orders.price" in text
+
+
 def test_row_order(orders):
     def code(orders):
         return orders.head(2)[["id"]]
@@ -379,7 +432,35 @@ def _to_another_frame(orders):
             "pivot",
         ),
         (lambda orders: pd.cut(orders["price"], 3), "the edges", "pd.cut"),
-        (lambda orders: pd.qcut(orders["price"], 3), "the edges", "pd.qcut"),
+        (lambda orders: pd.qcut(orders["price"], 3), "the names", "pd.qcut"),
+        (lambda orders: orders["city"].str.split(), "at blanks", "str.split"),
+        (
+            lambda orders: orders["city"].str.extract("(a)|(b)")[0],
+            "choices",
+            "str.extract",
+        ),
+        (
+            lambda orders: orders["city"].astype("category").value_counts(),
+            "the categories",
+            "value_counts",
+        ),
+        (
+            lambda orders: orders["city"].astype("category").cat.codes,
+            "the categories",
+            "cat.codes",
+        ),
+        (
+            lambda orders: orders[["price"]].corr().iloc[0],
+            "iloc",
+            "corr",
+        ),
+        (
+            lambda orders: pd.merge_asof(
+                orders, orders, on="day", tolerance=pd.Timedelta("1D")
+            ),
+            "tolerance",
+            "tolerance",
+        ),
         (lambda orders: np.sin(orders["price"]), "numpy.sin", "np.sin"),
         (lambda orders: np.log(orders["city"]), "not numbers", "np.log"),
         (lambda orders: orders["day"].dt.to_period("W"), "freq 'W'", "to_period"),

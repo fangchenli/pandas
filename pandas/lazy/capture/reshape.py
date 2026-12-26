@@ -44,6 +44,7 @@ from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.time_bins import search
 from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.unrun_tables import stacked
 from pandas.lazy.capture.unrun_wide import (
     COLUMN_VALUES,
     normalized,
@@ -341,6 +342,8 @@ def _laid_out(method: str) -> Any:
     little cost, and a plan can start from the result."""
 
     def lay_out(self: CaptureFrame | CaptureSeries, *args: Any, **kwargs: Any) -> Any:
+        if UNRUN.get() and method == "stack" and not args and not kwargs:
+            return planned_method(CaptureFrame, "_stacked")(self)
         kind = self._ready()
         out = getattr(self.to_pandas(), method)(*args, **kwargs)
         self._session._record(kind, f"{self._kind}.{method}", "the rows laid out")
@@ -349,6 +352,7 @@ def _laid_out(method: str) -> Any:
     return lay_out
 
 
+setattr(CaptureFrame, "_stacked", captured(stacked))
 setattr(CaptureFrame, "asfreq", _laid_out("asfreq"))
 setattr(CaptureSeries, "asfreq", _laid_out("asfreq"))
 setattr(CaptureFrame, "stack", _laid_out("stack"))

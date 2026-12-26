@@ -41,12 +41,16 @@ COLUMN_VALUES = {
 ROW_ORDER = {name: {"orders": "order_id"} for name in ("clean_orders", "monthly_sales")}
 
 
-def as_table(result):
+def as_table(result, in_rows=False):
     if not isinstance(result, (pd.DataFrame, pd.Series)):
         return pd.DataFrame({"value": [result]})
     if isinstance(result, pd.Series):
+        labelled = result.index.names == [None] and result.index.dtype == "str"
+        if labelled and not in_rows:
+            return pd.DataFrame([result.to_dict()])  # a row of totals
         result = result.to_frame("value" if result.name is None else result.name)
-    if result.index.names != [None]:
+    # (the rows of a table of totals have names)
+    if result.index.names != [None] or result.index.dtype == "str":
         return result.reset_index()
     return result.reset_index(drop=True)
 
@@ -100,7 +104,8 @@ def scripts(shown):
             print(f"{func.__name__}: refused, {err}")
             count["refused"] += 1
             continue
-        got, want = con.execute(text).df(), as_table(func(pd, tables))
+        got = con.execute(text).df()
+        want = as_table(func(pd, tables), in_rows="index" in got.columns)
         by = list(want.columns)
         got.columns = want.columns = by
         for name, dtype in want.dtypes.items():

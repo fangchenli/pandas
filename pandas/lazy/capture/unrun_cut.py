@@ -1,4 +1,4 @@
-"""``pd.cut`` with given edges, for code that is not run."""
+"""``pd.cut`` with given edges and ``pd.qcut``, for code that is not run."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from pandas.lazy.capture.unrun import (
     NeedsRows,
     Unknown,
 )
+from pandas.lazy.capture.values import literal
 from pandas.lazy.expr import (
     lit,
     when,
@@ -67,6 +68,48 @@ def cut_unrun(
     except REFUSALS as err:
         raise NeedsRows(f"pandas.cut is not written as SQL: {reason(err)}") from None
     return (binned, edges) if retbins else binned
+
+
+def qcut_unrun(
+    x: CaptureSeries,
+    q: Any,
+    labels: Any = None,
+    retbins: bool = False,
+    precision: int = 3,
+    duplicates: str = "raise",
+) -> Any:
+    """Bins at quantiles, by their number or by labels that the code gives.
+
+    Quantiles that are equal are no error, as they are for eager.
+    """
+    if labels is None:
+        raise NeedsRows("the names of the bins of pandas.qcut (pass labels=)")
+    if retbins or duplicates != "raise":
+        raise NeedsRows("the edges that pandas.qcut finds")
+    if isinstance(q, int):
+        if q < 1:
+            raise ValueError("`q` should be a positive integer.")
+        places = np.linspace(0, 1, q + 1)
+        # (as eager does it)
+        inexact = q * places != np.arange(q + 1)
+        places = np.where(inexact, np.nextafter(places, 1), places)
+    else:
+        places = np.asarray(q, dtype="float64")
+    # eager says what the labels are, and what is wrong with the arguments
+    like = pd.cut(pd.Series([0.0]), places, labels=labels, include_lowest=True)
+    try:
+        value = x._plan()[1]
+        if not holds_numbers(x._dtype()):
+            raise Unsupported("bins of a column that is not numbers")
+        names, dtype = _names_of(like, len(places) - 1)
+        edges = [literal(x.quantile(place)) for place in places.tolist()]
+        out: Any = when(value < edges[0]).then(lit(None))
+        for name, edge in zip(names, edges[1:], strict=True):
+            out = out.when(value <= edge).then(lit(name))
+        expr = out.otherwise(lit(None))
+        return x._with(expr if dtype is None else expr.cast(dtype), x.name)
+    except REFUSALS as err:
+        raise NeedsRows(f"pandas.qcut is not written as SQL: {reason(err)}") from None
 
 
 def _between(value: Expr, low: Any, high: Any, right: bool, lowest: bool) -> Expr:

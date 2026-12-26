@@ -65,6 +65,7 @@ from pandas.lazy.capture.series import (
     missing_unless,
 )
 from pandas.lazy.capture.values import (
+    stored_type,
     FLOAT64,
     MissingColumn,
     as_list,
@@ -311,7 +312,7 @@ class CaptureGroupBy:
     def _has_every_category(self, rows: Rows) -> bool:
         """Whether there is a group for each category, with rows or without."""
         return self._given.get("observed", True) is not True and any(
-            isinstance(dtype_of(rows, expr).to_pandas_dtype(), CategoricalDtype)
+            isinstance(stored_type(dtype_of(rows, expr)), CategoricalDtype)
             for expr in self._keys.values()
         )
 
@@ -812,7 +813,7 @@ class CaptureGroupBy:
         if not values or values.keys() & self._keys.keys():
             raise Unsupported("counts of a key")
         if any(
-            isinstance(dtype_of(rows, expr).to_pandas_dtype(), CategoricalDtype)
+            isinstance(stored_type(dtype_of(rows, expr)), CategoricalDtype)
             for expr in (*self._keys.values(), *values.values())
         ):
             raise Unsupported("a categorical")

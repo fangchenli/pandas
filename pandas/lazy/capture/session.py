@@ -39,6 +39,7 @@ from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.concat import stack_rows
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
+from pandas.lazy.capture.joins import asof_unrun
 from pandas.lazy.capture.lines import Lines
 from pandas.lazy.capture.parse import (
     any_numbers,
@@ -54,7 +55,10 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
-from pandas.lazy.capture.unrun_cut import cut_unrun
+from pandas.lazy.capture.unrun_cut import (
+    cut_unrun,
+    qcut_unrun,
+)
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
@@ -227,9 +231,8 @@ class CapturedPandas(_CapturedModule):
     def _binned(self, name: str, x: Any, args: Any, kwargs: dict[str, Any]) -> Any:
         """Bins of a column, which become a column of its rows."""
         if UNRUN.get() and isinstance(x, CaptureSeries):
-            if name != "cut":
-                raise NeedsRows("the edges that pandas.qcut finds")
-            return cut_unrun(x, *args, **kwargs)
+            binned = cut_unrun if name == "cut" else qcut_unrun
+            return binned(x, *args, **kwargs)
         if not isinstance(x, CaptureSeries) or len(args) > 2:
             return super().__getattr__(name)(x, *args, **kwargs)
         args, kwargs = unwrap(args), unwrap(kwargs)
@@ -260,6 +263,13 @@ class CapturedPandas(_CapturedModule):
             return super().__getattr__("get_dummies")(data, *args, **kwargs)
         given = (data, *unwrap(args))
         return self._planned("get_dummies", get_dummies, given, unwrap(kwargs))
+
+    def merge_asof(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
+        if UNRUN.get() and isinstance(left, CaptureFrame):
+            if args or not isinstance(right, CaptureFrame):
+                raise NeedsRows("merge_asof with a table that the code itself makes")
+            return asof_unrun(left, right, **kwargs)
+        return super().__getattr__("merge_asof")(left, right, *args, **kwargs)
 
     def melt(self, frame: Any, *args: Any, **kwargs: Any) -> Any:
         return self._of_frame("melt", frame, args, kwargs)

@@ -33,13 +33,17 @@ def run(text, tables):
         return con.execute(text).df()
 
 
-def as_table(result):
+def as_table(result, in_rows=False):
     """What ``to_query`` promises for a result of eager code."""
     if not isinstance(result, (pd.DataFrame, pd.Series)):
         return pd.DataFrame({"value": [result]})
     if isinstance(result, pd.Series):
+        labelled = result.index.names == [None] and result.index.dtype == "str"
+        if labelled and not in_rows:
+            return pd.DataFrame([result.to_dict()])  # a row of totals
         result = result.to_frame("value" if result.name is None else result.name)
-    if result.index.names != [None]:
+    # (the rows of a table of totals have names)
+    if result.index.names != [None] or result.index.dtype == "str":
         result = result.reset_index()
     texts = {
         name: "str"
@@ -119,6 +123,29 @@ def _binned(df, other, n):
     return df.assign(g=size.astype(df["g"].dtype))
 
 
+def _in_named_quantiles(df, other, n):
+    size = pd.qcut(df["w"], [0, 0.3, 0.9, 1], labels=["low", "mid", "high"])
+    return df.assign(g=size.astype(df["g"].dtype))
+
+
+def _with_last_before(df, other, n):
+    days = df[df["k"] < 3].groupby("t", as_index=False).agg(x=("w", "max"))
+    out = pd.merge_asof(
+        df.dropna(subset=["t"]).sort_values(["t", "row"]),
+        days,
+        on="t",
+        direction="backward" if n % 2 else "forward",
+        allow_exact_matches=n > 0,
+    )
+    return out.assign(v=out["x"] * 1.0).drop(columns="x")
+
+
+def _with_last_of_group(df, other, n):
+    days = df.dropna(subset=["g", "t"]).groupby(["t", "g"], as_index=False)["w"].sum()
+    rows = df.dropna(subset=["t"]).sort_values(["t", "row"])[["row", "t", "g", "w"]]
+    return pd.merge_asof(rows, days, on="t", by="g", allow_exact_matches=n > 0)
+
+
 # steps from a frame to a frame, with columns k, g, v, w, t and row
 STEPS = [
     lambda df, other, n: df[df["w"] > n],
@@ -176,6 +203,15 @@ STEPS = [
     _within_quartiles,
     _share_of_totals,
     _binned,
+    lambda df, other, n: df.assign(g=df["g"].str.title()),
+    lambda df, other, n: df.assign(g=df["g"].str.capitalize()),
+    lambda df, other, n: df.assign(g=df["g"].str.split("-", expand=True)[n % 2]),
+    lambda df, other, n: df.assign(g=df["g"].str.split("-", n=1, expand=True)[1]),
+    lambda df, other, n: df.assign(g=df["g"].str.extract(r"(\w+)-(\w)")[n % 2]),
+    lambda df, other, n: df.assign(g=df["g"].astype("category")),
+    lambda df, other, n: df.assign(v=pd.qcut(df["w"], n % 3 + 2, labels=False)),
+    _in_named_quantiles,
+    _with_last_before,
 ]
 # those for which the rows need an order
 ORDERED_STEPS = [
@@ -264,6 +300,20 @@ RESULTS = [
     lambda df, n: df.assign(
         size=pd.cut(df["w"], [-np.inf, n, np.inf], labels=["low", "high"])
     ),
+    lambda df, n: df[["w", "v", "k"]].describe(),
+    lambda df, n: df[["w", "v"]].describe().round(2).T,
+    lambda df, n: df[["w", "v", "t"]].describe()[["v"]],
+    lambda df, n: df[["w", "v", "k"]].agg(["min", "max", "sum"]),
+    lambda df, n: df[["w", "v", "k"]].corr(),
+    lambda df, n: df[["w", "v", "k"]].corr()["w"].round(3).to_frame("with_w"),
+    lambda df, n: pd.DataFrame(
+        {"missing": df.isna().sum(), "share": df.isna().mean(), "n": df.nunique()}
+    ).sort_values("missing", ascending=n > 0, kind="stable"),
+    lambda df, n: df.groupby("k")[["w", "v"]].max().stack(),
+    lambda df, n: df.groupby(["g", "k"])[["row", "w"]].sum().stack().reset_index(),
+    lambda df, n: df.groupby("k")["v"].describe().round(3).stack(),
+    lambda df, n: df.groupby("g")["w"].sum().sort_values(kind="stable").to_frame(),
+    lambda df, n: _with_last_of_group(df, None, n),
     lambda df, n: {"n": len(df["w"].unique()) if n > 99 else 1, "v": df["v"].min()},
 ]
 
@@ -358,10 +408,14 @@ def test_random_code(seed, ordered):
         result = code(df, other)
     except KeyError:
         pytest.skip("a column for a value that no row has")
+    except ValueError as err:  # (quantiles that are equal)
+        assert "Bin edges must be unique" in str(err)
+        pytest.skip(str(err))
     if isinstance(result, dict):
         result = pd.DataFrame({name: [value] for name, value in result.items()})
-    expected = as_table(result)
-    got = without_unseen_values(run(text, {"df": df, "other": other}), expected)
+    got = run(text, {"df": df, "other": other})
+    expected = as_table(result, in_rows="index" in got.columns)
+    got = without_unseen_values(got, expected)
     assert list(got.columns) == [str(name) for name in expected.columns]
     got, expected = rows(got), rows(expected)
     if not ordered:

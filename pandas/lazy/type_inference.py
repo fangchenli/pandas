@@ -1368,6 +1368,17 @@ def _by_function(
     return dict.fromkeys(functions, handler)
 
 
+# Text whose values become categories, which no plan knows: they sort as text. (The
+# type of its codes tells it from categories of which the order is lost.)
+TEXT_AS_CATEGORIES = LazyDtype(
+    "string", None, pa.dictionary(pa.int64(), pa.large_string()), True
+)
+
+
+def _dtype_of_part(node: Call, schema: Schema) -> LazyDtype:
+    return infer_expr_dtype(node.args[0], schema).with_nullable(True)
+
+
 # Result-dtype rule per function name. A rule returns None when the call's
 # shape is not its own (an operator without arguments); the call then goes
 # on to the aggregate rule and the first-argument rule.
@@ -1476,6 +1487,10 @@ _CALL_DTYPE_RULES = {
     "clip": _dtype_clip,
     # a value of another table, which only ``sql_writer`` knows
     "lookup": lambda node, schema: node.kwargs["dtype"],
+    # functions that only ``sql_writer`` knows
+    **_by_function(_dtype_of_part, "text_part", "text_group"),
+    "as_category": lambda node, schema: TEXT_AS_CATEGORIES,
+    "corr": lambda node, schema: _NULLABLE_FLOAT,
     "round": lambda node, schema: infer_expr_dtype(node.args[0], schema),
     "diff": _dtype_diff,
     "pct_change": _dtype_pct_change,

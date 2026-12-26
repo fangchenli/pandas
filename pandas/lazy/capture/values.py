@@ -49,7 +49,12 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
 )
-from pandas.lazy.capture.unrun import Unknown
+from pandas.lazy.capture.numbered import real_dtype
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+    Unknown,
+)
 from pandas.lazy.expr import (
     lit,
     when,
@@ -149,6 +154,16 @@ def name_of(columns: Index) -> Hashable:
 def check_number(dtype: LazyDtype, value: object) -> None:
     if not holds_numbers(dtype) or not (is_scalar(value) and is_number(value)):
         raise Unsupported("something that is not a number")
+
+
+def stored_type(dtype: LazyDtype) -> DtypeObj:
+    """``dtype`` as eager has it. ``astype("category")`` in code that is not run has
+    categories that only the rows know."""
+    kind = dtype.arrow_type
+    if UNRUN.get() and dtype.categorical is None and kind is not None:
+        if pa.types.is_dictionary(kind):
+            raise NeedsRows("the categories of a column")
+    return real_dtype(dtype.to_pandas_dtype())
 
 
 def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:

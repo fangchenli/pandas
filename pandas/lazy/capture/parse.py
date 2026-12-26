@@ -230,7 +230,7 @@ class Pieces:
             # one character is taken as it is unless it is said to be a pattern
             or (
                 (regex is True or (regex is None and len(pat) > 1))
-                and any(letter in _SPECIAL for letter in pat)
+                and any(letter in SPECIAL for letter in pat)
             )
         ):
             return None
@@ -267,7 +267,7 @@ class Pieces:
         return DataFrame({at: self.get(at) for at in range(width)}, copy=False)
 
 
-_SPECIAL = frozenset(".^$*+?{}[]\\|()")
+SPECIAL = frozenset(".^$*+?{}[]\\|()")
 # more columns than this are for eager pandas
 _MAX_PIECES = 64
 

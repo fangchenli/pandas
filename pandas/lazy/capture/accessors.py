@@ -34,12 +34,17 @@ from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
 )
+from pandas.lazy.capture.unrun_text import (
+    extract_unrun,
+    split_unrun,
+)
 from pandas.lazy.capture.values import (
     dtype_of,
 )
 from pandas.lazy.expr import lit
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any
 
     from pandas.lazy.capture.series import CaptureSeries
@@ -90,6 +95,8 @@ class Accessor:
                 return functools.partial(self._as_text, name)
             if name == "to_period" and dtype.is_datetime():
                 return functools.partial(self._to_period, series)
+            if UNRUN.get() and self._kind == "str" and name in _PARTS:
+                return functools.partial(_PARTS[name], series)
             if self._kind == "str" and name in ("split", "extract", "cat"):
                 return functools.partial(getattr(self, f"_{name}"), series)
             methods = _StrMethods if self._kind == "str" else _DtMethods
@@ -218,6 +225,7 @@ class Accessor:
         return self._eager("__getitem__")(key)
 
 
+_PARTS: dict[str, Callable[..., Any]] = {"split": split_unrun, "extract": extract_unrun}
 _NAMES = {"day_name": "%A", "month_name": "%B"}
 _UNITS = {"M": "month", "Q": "quarter", "Y": "year"}
 
