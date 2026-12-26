@@ -248,7 +248,7 @@ Performance improvements
 - Performance improvement in :func:`infer_freq` and :meth:`DatetimeIndex.union` for values with no regular frequency (:issue:`70884`)
 - Performance improvement in :func:`read_csv` with a dict ``dtype`` on wide files or with a small ``chunksize`` (:issue:`70769`)
 - Performance improvement in :func:`read_csv` with many duplicate column names (:issue:`73173`)
-- Performance improvement in :func:`to_datetime` with strings and a ``format``, and in :func:`isna`, comparisons and string methods on ``object`` dtype, when called from several threads at once on the free-threaded build of Python (:issue:`00000`)
+- Performance improvement in :func:`to_datetime` with strings and an ISO8601 ``format`` such as ``%Y-%m-%d``, and in :func:`isna`, comparisons and some string methods on ``object`` dtype, when called from several threads at once on the free-threaded build of Python (:issue:`00000`)
 - Performance improvement in :meth:`.DataFrameGroupBy.sum` and :meth:`.SeriesGroupBy.sum` with PyArrow-backed string data (:issue:`60861`)
 - Performance improvement in :meth:`DataFrame.astype` with a dict of dtypes (:issue:`63433`)
 - Performance improvement in :meth:`DataFrame.skew` and :meth:`DataFrame.kurt` with types different from ``float64`` (:issue:`66662`)
