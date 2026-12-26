@@ -118,3 +118,6 @@ def values_of_codes(codes: np.ndarray, of_code: np.ndarray, out: np.ndarray) -> 
 def put_objects(
     places: np.ndarray, low: int, table: np.ndarray, out: np.ndarray, start: int
 ) -> None: ...
+def first_of_groups(
+    codes: np.ndarray, order: np.ndarray, k: int, n_groups: int, out: np.ndarray
+) -> None: ...

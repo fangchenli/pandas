@@ -302,21 +302,26 @@ def rewrite_predicate_through_project(
     class _Declined(Exception):
         pass
 
-    def rewrite_node(node: IRNode) -> IRNode:
+    def count(node: IRNode) -> None:
         complexity[0] += 1
         if complexity[0] > max_complexity:
             raise _Declined
+        for child in child_nodes(node) or ():
+            count(child)
+
+    def rewrite_node(node: IRNode) -> IRNode:
         if isinstance(node, FieldRef):
-            # This is the key substitution
-            if node.name in lineage:
-                source_expr = lineage[node.name]
-                # Don't substitute aggregates or complex functions
-                if _contains_aggregate(source_expr):
-                    raise _Declined
-                # Recursively rewrite the source expression
-                return rewrite_node(source_expr)
-            # Column not in lineage - must come from input directly
-            return node
+            source_expr = lineage.get(node.name, node)
+            # Don't substitute aggregates or complex functions
+            if _contains_aggregate(source_expr):
+                raise _Declined
+            # (as it is: its names are those of the input, also one that another
+            # column of the projection has)
+            count(source_expr)
+            return source_expr
+        complexity[0] += 1
+        if complexity[0] > max_complexity:
+            raise _Declined
         if isinstance(node, Call) and node.is_aggregate:
             # Don't rewrite through aggregates
             raise _Declined
@@ -476,8 +481,9 @@ def can_push_predicate_through_join(
         can_push_left = only_left_cols
         can_push_right = only_right_cols
 
-    elif join_how == "left":
-        # Left join: only push predicates on left columns
+    elif join_how in ("left", "semi", "anti"):
+        # Left join: only push predicates on left columns (a semi or anti join
+        # gives rows of the left side)
         # Right side is null-extended, so pushing there changes semantics
         can_push_left = only_left_cols
         can_push_right = False

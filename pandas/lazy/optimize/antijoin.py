@@ -1,100 +1,113 @@
-"""Left join + "right key is null" filter as an anti-join.
+"""Left join + "right column is null" filter as an anti-join.
 
 ``left.join(right, how="left").filter(right_key.is_null())`` keeps the left
 rows with no match: the usual way to write NOT EXISTS / NOT IN with joins
-(TPC-H q16's suppliers without complaints, q22's customers without orders).
-Run as written, the join gathers every column for every left row and the
-filter gathers the kept rows again. When the consumer right above reads no
-right-side column, the pair is exactly an anti-join, which tests key
-membership and gathers the kept left rows once.
+(TPC-H q16's suppliers without complaints, q22's customers without orders,
+TPC-DS q78's sales that were not returned). Run as written, the join gathers
+every column for every left row and the filter gathers the kept rows again. When
+no node above reads a right-side column, the pair is exactly an anti-join, which
+tests key membership and gathers the kept left rows once.
 
-Exact only for a non-nullable integer key pair: the right key is then null
-in the join's output precisely on the unmatched rows, and integer keys have
-no missing values for pd.merge to match to each other. Unmatched rows keep
-their left order in both forms.
+Exact only if the tested column is null on no row with a match: it has no missing
+value, or it is a key whose partner on the left has none (missing keys match each
+other). Unmatched rows keep their left order in both forms.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.key_sets import never_missing
+from pandas.lazy.optimize.passes import (
+    PredicatePushdown,
+    all_of,
+    columns_read,
+)
 from pandas.lazy.optimize.utils import (
+    build_join_column_mapping,
     get_referenced_columns,
-    is_plain_int_key,
 )
 from pandas.lazy.plan import (
-    Aggregate,
     Filter,
     Join,
     LogicalPlan,
-    Project,
 )
 
+if TYPE_CHECKING:
+    from pandas.lazy.ir import IRNode
 
-def _as_anti_join(plan: LogicalPlan, used: set[str]) -> LogicalPlan | None:
-    """``plan`` as an anti-join when it is ``Filter(is_null(right key))``
-    over a single-key left join and ``used`` (the columns read above) are
-    all left columns."""
-    if not isinstance(plan, Filter):
-        return None
+
+def _as_anti_join(plan: Filter, used: set[str]) -> LogicalPlan | None:
+    """``plan`` as an anti-join when it keeps the rows of a left join without a match
+    and ``used`` (the columns read above) are all left columns."""
     join = plan.input
-    ir = plan.predicate._ir
-    if not (
-        isinstance(join, Join)
-        and join.how == "left"
-        and join.on is None
-        and join.left_on is not None
-        and join.right_on is not None
-        and len(join.left_on) == len(join.right_on) == 1
-        and isinstance(ir, Call)
-        and ir.function == "is_null"
-        and len(ir.args) == 1
-        and not ir.kwargs
-        and isinstance(ir.args[0], FieldRef)
-    ):
+    if not (isinstance(join, Join) and join.how == "left"):
         return None
-    lk, rk = join.left_on[0], join.right_on[0]
-    left_names = set(join.left.resolve_schema().names)
-    right_names = set(join.right.resolve_schema().names)
-    if (
-        ir.args[0].name != rk
-        or left_names & right_names  # suffixed columns: names shift
-        or not used <= left_names
-        or not is_plain_int_key(join.left, lk)
-        or not is_plain_int_key(join.right, rk)
-    ):
+    columns = build_join_column_mapping(join)
+    # (a suffix is gone with the other column of the same name)
+    left = {out for out, name in columns.left_columns.items() if out == name}
+    tests: list[IRNode] = []
+    rest: list[IRNode] = []
+    for part in split_conjuncts(plan.predicate._ir):
+        name = _tested_for_null(part)
+        found = name is not None and _shows_no_match(
+            join, columns.right_columns.get(name)
+        )
+        (tests if found else rest).append(part)
+    for part in rest:
+        used = used | get_referenced_columns(Expr(part))
+    if not tests or not used <= left:
         return None
-    return Join(join.left, join.right, left_on=(lk,), right_on=(rk,), how="anti")
+    anti = Join(
+        join.left,
+        join.right,
+        on=join.on,
+        left_on=join.left_on,
+        right_on=join.right_on,
+        how="anti",
+    )
+    # (a merged key has the finer time unit of both sides)
+    before, after = join.resolve_schema(), anti.resolve_schema()
+    if any(before[name] != after[name] for name in used):
+        return None
+    return PredicatePushdown()._push_filter(anti, all_of(rest)) if rest else anti
+
+
+def _tested_for_null(part: IRNode) -> str | None:
+    if isinstance(part, Call) and part.function == "is_null" and not part.kwargs:
+        (tested,) = part.args
+        if isinstance(tested, FieldRef):
+            return tested.name
+    return None
+
+
+def _shows_no_match(join: Join, name: str | None) -> bool:
+    """Whether the column ``name`` of the right side of ``join`` is missing only on
+    rows without a match."""
+    if name is None:
+        return False
+    if never_missing(join.right, name):
+        return True
+    pairs = zip(join.left_on or (), join.right_on or (), strict=True)
+    return any(b == name and never_missing(join.left, a) for a, b in pairs)
 
 
 class AntiJoinRewrite(PlanVisitor):
-    """Rewrite left-join-then-null-filter under an aggregate or projection."""
+    """Rewrite left-join-then-null-filter where no right column is read above."""
 
-    def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        visited = super().visit_aggregate(plan)
-        if not isinstance(visited, Aggregate):
-            return visited
-        plan = visited
-        used: set[str] = set()
-        for e in (*plan.group_by, *plan.agg_exprs):
-            used |= get_referenced_columns(e)
-        anti = _as_anti_join(plan.input, used)
-        if anti is None:
-            return plan
-        return Aggregate(anti, plan.group_by, plan.agg_exprs)
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        self._read = columns_read(plan)
+        return super().optimize(plan)
 
-    def visit_project(self, plan: Project) -> LogicalPlan:
-        visited = super().visit_project(plan)
-        if not isinstance(visited, Project):
-            return visited
-        plan = visited
-        used: set[str] = set()
-        for e in plan.exprs:
-            used |= get_referenced_columns(e)
-        anti = _as_anti_join(plan.input, used)
-        if anti is None:
-            return plan
-        return Project(anti, plan.exprs)
+    def visit_filter(self, plan: Filter) -> LogicalPlan:
+        visited = super().visit_filter(plan)
+        assert isinstance(visited, Filter)
+        anti = _as_anti_join(visited, self._read[id(plan)])
+        return visited if anti is None else anti

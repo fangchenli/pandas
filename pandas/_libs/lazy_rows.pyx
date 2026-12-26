@@ -2205,3 +2205,77 @@ def put_objects(
         Py_INCREF(<object>value)
         Py_XDECREF(target[i])
         target[i] = value
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def first_of_groups(
+    const int64_t[::1] codes,
+    const uint64_t[::1] order,
+    Py_ssize_t k,
+    Py_ssize_t n_groups,
+    uint8_t[::1] out,
+) -> None:
+    """Whether each row is among the first ``k`` of its group by ``order``, the smallest
+    first; so are all rows that tie with the last of them, and rows without a group
+    (code -1). A heap of ``k`` values for each group, the largest on top."""
+    cdef:
+        Py_ssize_t i, at, child, n = codes.shape[0], size = n_groups * k
+        int64_t code
+        uint64_t value, other
+        uint64_t* heap
+        int64_t* count
+        bint bad = False
+    if k < 1 or n_groups < 0 or order.shape[0] != n or out.shape[0] != n:
+        raise ValueError("the arrays do not fit")
+    heap = <uint64_t*>malloc(max(size, 1) * sizeof(uint64_t))
+    count = <int64_t*>calloc(max(n_groups, 1), sizeof(int64_t))
+    if heap == NULL or count == NULL:
+        free(heap)
+        free(count)
+        raise MemoryError
+    with nogil:
+        for i in range(n):
+            code = codes[i]
+            if code < 0:
+                continue
+            if code >= n_groups:
+                bad = True
+                break
+            value = order[i]
+            if count[code] < k:
+                # up from the new end
+                at = count[code]
+                count[code] += 1
+                while at:
+                    child = (at - 1) // 2
+                    other = heap[code * k + child]
+                    if other >= value:
+                        break
+                    heap[code * k + at] = other
+                    at = child
+                heap[code * k + at] = value
+            elif value < heap[code * k]:
+                # down from the top, which goes
+                at = 0
+                while True:
+                    child = 2 * at + 1
+                    if child >= k:
+                        break
+                    other = heap[code * k + child]
+                    if child + 1 < k and heap[code * k + child + 1] > other:
+                        child += 1
+                        other = heap[code * k + child]
+                    if other <= value:
+                        break
+                    heap[code * k + at] = other
+                    at = child
+                heap[code * k + at] = value
+        if not bad:
+            for i in range(n):
+                code = codes[i]
+                out[i] = code < 0 or count[code] < k or order[i] <= heap[code * k]
+    free(heap)
+    free(count)
+    if bad:
+        raise ValueError("a code past the last")

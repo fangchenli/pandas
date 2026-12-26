@@ -134,6 +134,7 @@ def _low_gates(mp):
     from pandas.lazy.backends import zones
     from pandas.lazy.backends.arrow import codes
     import pandas.lazy.backends.arrow.core as acore
+    from pandas.lazy.backends.numpy import first_of_groups
     import pandas.lazy.backends.numpy.core as ncore
     import pandas.lazy.backends.numpy.datetime as ndatetime
     import pandas.lazy.backends.numpy.join as njoin
@@ -197,6 +198,8 @@ def _low_gates(mp):
     )
 
     mp.setattr(distinct, "_PARALLEL_MIN_ROWS", 0)
+    mp.setattr(first_of_groups, "FIRST_MIN_ROWS", 0)
+    mp.setattr(first_of_groups, "FIRST_MIN_TIMES", 0)
     mp.setattr(grouped_rank, "_PARALLEL_MIN_ROWS", 0)
     from pandas.lazy.physical import range_mask
 

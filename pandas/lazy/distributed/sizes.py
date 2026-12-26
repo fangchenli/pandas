@@ -19,6 +19,7 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
+from pandas.lazy.optimize.equal_keys import share_of_repeated
 from pandas.lazy.plan import (
     Filter,
     Join,
@@ -74,7 +75,7 @@ class Sizes:
             left, right = inputs
             if left is None or right is None:
                 return None
-            return _joined(node.how, left, right)
+            return _joined(node.how, left, right, share_of_repeated(node))
         # what the node itself makes of its inputs' sizes
         sized = copy(node)
         for name, value in vars(node).items():
@@ -94,14 +95,15 @@ class Sizes:
         return Size(rows, rows)
 
 
-def _joined(how: str, left: Size, right: Size) -> Size:
+def _joined(how: str, left: Size, right: Size, repeated: float) -> Size:
+    """``repeated``: the share of rows that conditions which both sides have kept."""
     if how == "cross":
         rows = left.rows * right.rows
         return Size(rows, rows)
     if left.unfiltered >= right.unfiltered:
-        matches = left.rows * right.kept
+        matches = left.rows * min(right.kept / repeated, 1.0)
     else:
-        matches = right.rows * left.kept
+        matches = right.rows * min(left.kept / repeated, 1.0)
     unfiltered = max(left.unfiltered, right.unfiltered)
     if how == "inner":
         return Size(max(matches, 1), unfiltered)

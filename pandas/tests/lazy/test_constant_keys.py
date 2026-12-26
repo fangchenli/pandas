@@ -117,3 +117,12 @@ def test_only_constants(table, mode):
     assert len(query.collect(**mode)) == 1
     empty = _groups(table.filter(col("v") > 1_000), 1, ("one",))
     assert len(empty.collect(**mode)) == 0
+
+
+def test_key_with_one_value_in_a_filter(table):
+    # a filter below leaves one value: the group-by goes without the key
+    query = (
+        table.filter(col("g") == 3).group_by("g", "t").agg(col("v").sum().alias("s"))
+    )
+    assert "'g'" not in _keys(query)
+    tm.assert_frame_equal(query.collect(), query.collect(optimize=False))

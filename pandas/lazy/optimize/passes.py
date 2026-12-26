@@ -44,6 +44,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.cardinality import estimate_selectivity
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     build_project_lineage,
@@ -84,6 +85,9 @@ if TYPE_CHECKING:
 
     from pandas.lazy.optimize.utils import JoinColumnMapping
     from pandas.lazy.types import Schema
+
+# A condition that keeps more of the rows than this is not worth a move.
+MOST_KEPT = 0.9
 
 
 def _exprs_changed(new_exprs: tuple[Expr, ...], old_exprs: tuple[Expr, ...]) -> bool:
@@ -500,13 +504,15 @@ class FilterFusion(PlanVisitor):
 
 
 def _and_predicates(first: Expr | None, second: Expr) -> Expr:
-    """``first AND second``; ``second`` alone when there is no ``first``, and
-    ``first`` alone when it implies ``second``."""
+    """``first AND second``, without the conditions of ``second`` that ``first`` has
+    or implies."""
     if first is None:
         return second
-    if _implies(first._ir, second._ir):
+    known = {repr(part) for part in split_conjuncts(first._ir)}
+    new = [part for part in split_conjuncts(second._ir) if repr(part) not in known]
+    if not new or _implies(first._ir, second._ir):
         return first
-    return Expr(Call("and_", (first._ir, second._ir)))
+    return all_of([first._ir, *new])
 
 
 def _implies(known: IRNode, test: IRNode) -> bool:
@@ -532,9 +538,75 @@ def _parts_of_or(node: IRNode) -> list[set[str]]:
     return [{repr(condition) for condition in split_conjuncts(p)} for p in parts]
 
 
-def _all_of(parts: list[IRNode]) -> Expr:
+def all_of(parts: list[IRNode]) -> Expr:
     """The conjunction of ``parts``."""
     return Expr(functools.reduce(lambda x, y: Call("and_", (x, y)), parts))
+
+
+def is_never_true(predicate: Expr) -> bool:
+    """Whether ``predicate`` was found to keep no row."""
+    return isinstance(predicate._ir, Literal) and predicate._ir.value is False
+
+
+def keeps_nothing(plan: LogicalPlan) -> bool:
+    """Whether a filter that is never true leaves ``plan`` without rows."""
+    while isinstance(plan, (Project, Sort, Filter)):
+        if isinstance(plan, Filter) and is_never_true(plan.predicate):
+            return True
+        plan = plan.input
+    return False
+
+
+def folded(predicate: IRNode) -> Expr:
+    """The condition ``predicate`` with its constants put together (``'s' = 'w'`` is
+    False) and each part of an AND or OR once."""
+    return Expr(_without_constants(ConstantFolding()._fold_ir(predicate)))
+
+
+def _present(node: IRNode) -> list[IRNode] | None:
+    """The conditions under which ``node`` is not missing, for what SQL makes of a key
+    that may be: ``CASE WHEN NOT k IS NULL THEN coalesce(k, 0) END``."""
+    if not isinstance(node, Call):
+        return None
+    if node.function == "fill_null" and not node.kwargs:
+        value = node.args[1]
+        filled = isinstance(value, Literal) and isinstance(value.value, (int, str))
+        return [] if filled else None
+    if node.function == "case_when":
+        cases, otherwise = node.kwargs.get("cases", ()), node.kwargs.get("otherwise")
+        if (
+            len(cases) == 1
+            and isinstance(otherwise, Literal)
+            and otherwise.value is None
+        ):
+            ((condition, value),) = cases
+            rest = _present(value)
+            return None if rest is None else [_without_constants(condition), *rest]
+    return None
+
+
+def _without_constants(node: IRNode) -> IRNode:
+    if isinstance(node, Call) and len(node.args) == 1:
+        (arg,) = node.args
+        if node.function == "is_not_null" and (parts := _present(arg)) is not None:
+            return all_of(parts)._ir if parts else Literal(True)
+        if node.function == "invert" and isinstance(arg, Call):
+            if arg.function == "is_null":
+                return Call("is_not_null", arg.args)
+    for function, neutral in (("and_", True), ("or_", False)):
+        parts = split_operands(node, function)
+        if len(parts) == 1:
+            continue
+        kept: dict[str, IRNode] = {}
+        for part in map(_without_constants, parts):
+            if not (isinstance(part, Literal) and isinstance(part.value, bool)):
+                kept.setdefault(repr(part), part)
+            elif part.value is not neutral:
+                return part
+        if not kept:
+            return Literal(neutral)
+        return functools.reduce(lambda x, y: Call(function, (x, y)), kept.values())
+    return node
 
 
 def _drops_rows(plan: LogicalPlan) -> bool:
@@ -545,7 +617,7 @@ def _drops_rows(plan: LogicalPlan) -> bool:
     return isinstance(plan, (Filter, Join))
 
 
-def _rejoin(join: Join, left: LogicalPlan, right: LogicalPlan) -> Join:
+def rejoin(join: Join, left: LogicalPlan, right: LogicalPlan) -> Join:
     """``join`` over new inputs."""
     return dataclasses.replace(join, left=left, right=right)
 
@@ -636,8 +708,8 @@ class PredicatePushdown(PlanVisitor):
             if stays:
                 # what a dropped row could make fail stays above
                 if goes:
-                    input_plan = self._push_filter(input_plan, _all_of(goes))
-                return Filter(input_plan, _all_of(stays))
+                    input_plan = self._push_filter(input_plan, all_of(goes))
+                return Filter(input_plan, all_of(stays))
 
         if isinstance(input_plan, Filter):
             # Combine filters and try to push the combined filter
@@ -688,6 +760,13 @@ class PredicatePushdown(PlanVisitor):
             new_inputs = tuple(
                 self._push_filter(inp, predicate) for inp in input_plan.inputs
             )
+            # (an input that keeps no row still has a say in the types)
+            kept = tuple(inp for inp in new_inputs if not keeps_nothing(inp))
+            if 0 < len(kept) < len(new_inputs):
+                schema = input_plan.resolve_schema()
+                rest = kept[0] if len(kept) == 1 else Concat(kept)
+                if rest.resolve_schema() == schema:
+                    return rest
             return Concat(new_inputs)
 
         # Not below a Limit or TopK (it would change which rows they keep),
@@ -700,32 +779,36 @@ class PredicatePushdown(PlanVisitor):
     ) -> LogicalPlan:
         """``predicate`` below a row-wise projection, in terms of the
         projection's input columns; above it when it cannot be rewritten."""
-        pred_cols = get_referenced_columns(predicate)
         lineage = build_project_lineage(input_plan)
-        can_push, col_mapping = can_push_predicate_through_project(pred_cols, lineage)
-
-        if can_push:
-            # Simple case: all predicate columns are pass-through
-            # Rewrite predicate with input column names
-            new_pred = Expr(substitute_columns(predicate._ir, col_mapping))
-
-            # Recursively try to push further
-            new_input = self._push_filter(input_plan.input, new_pred)
-            return Project(new_input, input_plan.exprs)
-
-        # Advanced case: try expression rewriting for computed columns
-        # This enables pushing filters like `filter(a_plus_b > 10)` through
-        # `with_columns(a_plus_b = col("a") + col("b"))`
-        rewritten_ir = rewrite_predicate_through_project(
-            predicate._ir, lineage, max_complexity=20
-        )
-        if rewritten_ir is not None:
-            # Recursively try to push the rewritten predicate further
-            new_input = self._push_filter(input_plan.input, Expr(rewritten_ir))
-            return Project(new_input, input_plan.exprs)
-
-        # Cannot push through Project
-        return Filter(input_plan, predicate)
+        goes: list[IRNode] = []
+        stays: list[IRNode] = []
+        for part in split_conjuncts(predicate._ir):
+            can_push, col_mapping = can_push_predicate_through_project(
+                get_referenced_columns(Expr(part)), lineage
+            )
+            below = (
+                substitute_columns(part, col_mapping)
+                if can_push
+                # a computed column: `filter(a_plus_b > 10)` goes through
+                # `with_columns(a_plus_b = col("a") + col("b"))`
+                else rewrite_predicate_through_project(part, lineage, max_complexity=20)
+            )
+            if below is None:
+                stays.append(part)
+            else:
+                goes.append(below)
+        if not goes:
+            return Filter(input_plan, predicate)
+        pushed = folded(all_of(goes)._ir)
+        below_plan = input_plan.input
+        if not (isinstance(pushed._ir, Literal) and pushed._ir.value is True):
+            below_plan = (
+                Filter(below_plan, pushed)
+                if is_never_true(pushed)
+                else self._push_filter(below_plan, pushed)
+            )
+        out = Project(below_plan, input_plan.exprs)
+        return Filter(out, all_of(stays)) if stays else out
 
     def _push_filter_through_join(
         self, input_plan: Join, predicate: Expr
@@ -751,12 +834,18 @@ class PredicatePushdown(PlanVisitor):
             }
             new_pred = Expr(substitute_columns(predicate._ir, col_mapping))
             if can_left:
-                return _rejoin(
+                left = input_plan.left
+                if input_plan.how in ("semi", "anti") and MOST_KEPT < (
+                    estimate_selectivity(new_pred._ir, left.column_statistics)
+                ):
+                    # The join leaves fewer rows to copy
+                    return Filter(input_plan, predicate)
+                return rejoin(
                     input_plan,
-                    self._push_filter(input_plan.left, new_pred),
+                    self._push_filter(left, new_pred),
                     input_plan.right,
                 )
-            return _rejoin(
+            return rejoin(
                 input_plan,
                 input_plan.left,
                 self._push_filter(input_plan.right, new_pred),
@@ -831,10 +920,10 @@ class PredicatePushdown(PlanVisitor):
 
         if not changed:
             return None
-        new_join = _rejoin(input_plan, new_left, new_right)
+        new_join = rejoin(input_plan, new_left, new_right)
         if not remainder:
             return new_join
-        return Filter(new_join, _all_of(remainder))
+        return Filter(new_join, all_of(remainder))
 
 
 # =============================================================================
@@ -878,6 +967,41 @@ def _input_needs(
         # without a subset every column decides what is distinct
         return set(plan.input.resolve_schema().names)
     return needed  # Limit
+
+
+def columns_read(plan: LogicalPlan) -> dict[int, set[str]]:
+    """id of each node of ``plan`` -> its columns that the nodes above it read."""
+    order: list[LogicalPlan] = []
+    seen: set[int] = set()
+
+    def walk(node: LogicalPlan) -> None:
+        if id(node) not in seen:
+            seen.add(id(node))
+            for child in node.children():
+                walk(child)
+            order.append(node)
+
+    walk(plan)
+    read: dict[int, set[str]] = {id(node): set() for node in order}
+    read[id(plan)] = set(plan.resolve_schema().names)
+    for node in reversed(order):
+        needed = read[id(node)]
+        if isinstance(node, Join):
+            left, right = ProjectionPruning()._compute_join_required(node, needed)
+            read[id(node.left)] |= left
+            read[id(node.right)] |= right
+        elif isinstance(node, Project):
+            for expr in node.exprs:
+                read[id(node.input)] |= get_referenced_columns(expr)
+        elif isinstance(node, (Filter, Aggregate, Sort, TopK, Limit, Distinct)):
+            read[id(node.input)] |= _input_needs(node, needed)
+        elif isinstance(node, Concat):
+            for source in node.inputs:
+                read[id(source)] |= needed
+        else:
+            for source in node.children():
+                read[id(source)] |= set(source.resolve_schema().names)
+    return read
 
 
 def _names_change(join: Join, pruned: Join, needed: set[str]) -> bool:
@@ -1097,11 +1221,11 @@ class ProjectionPruning(PlanVisitor):
     def _same_columns(
         plan: Concat, inputs: tuple[LogicalPlan, ...]
     ) -> tuple[LogicalPlan, ...]:
-        """The pruned ``inputs`` of ``plan`` with the columns they all have:
+        """The pruned ``inputs`` of ``plan`` with its columns that they all have:
         one that has to keep a column for itself (a sort's key) may hand on
-        more than the others."""
+        more than the others, or under another name (without a join's suffix)."""
         names = [set(source.resolve_schema().names) for source in inputs]
-        common = set.intersection(*names)
+        common = set(plan.resolve_schema().names).intersection(*names)
         kept = tuple(
             Expr(FieldRef(name))
             for name in plan.resolve_schema().names

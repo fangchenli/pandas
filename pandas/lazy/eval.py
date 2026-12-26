@@ -1065,6 +1065,13 @@ def _call_row_number(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return Series(range(1, len(args[0]) + 1), index=args[0].index)
 
 
+def _call_may_be_first(ev: Evaluator, node: Call, args: list[object]) -> pd.Series:
+    # Made by the optimizer: the filter that follows drops the rows.
+    from pandas import Series
+
+    return Series(True, index=ev._df.index)
+
+
 def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # Row index is 0-based by default, with optional offset.
     # Align to the input index so downstream DataFrame construction
@@ -1477,6 +1484,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "dense_rank": lambda ev, node, args: args[0].rank(method="dense"),
     "row_number": _call_row_number,
     "row_index": _call_row_index,
+    "may_be_first": _call_may_be_first,
     "lag": _call_lag,
     "lead": _call_lag,
     "shift": _call_shift,

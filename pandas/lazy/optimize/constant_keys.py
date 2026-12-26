@@ -4,7 +4,8 @@ Constants among the keys of a group-by.
 A key that has the same value in every row makes no groups of its own: the pass
 groups by the other keys and gives the constant to each group (ClickBench q35
 groups by ``1, URL``). Sorts, top rows and filters of the groups stay directly
-above the group-by, where the physical plan looks for them.
+above the group-by, where the physical plan looks for them. A key is also constant
+if a filter below asks for one value of it (the year of TPC-DS q78).
 """
 
 from __future__ import annotations
@@ -16,12 +17,15 @@ from pandas import isna
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     Alias,
+    Call,
     FieldRef,
     IRNode,
     Literal,
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.equal_keys import known_conditions
+from pandas.lazy.optimize.key_sets import never_missing
 from pandas.lazy.optimize.utils import (
     extract_output_name,
     get_referenced_columns,
@@ -43,16 +47,32 @@ if TYPE_CHECKING:
 def _constant(plan: LogicalPlan, name: str) -> Literal | None:
     """The value that every row of ``plan`` has in the column ``name``, if it is known
     and not missing (rows with a missing key are in no group)."""
-    while isinstance(plan, Project):
-        node = next((e._ir for e in plan.exprs if extract_output_name(e) == name), None)
+    column = name
+    source = plan
+    while isinstance(source, Project):
+        node = next(
+            (e._ir for e in source.exprs if extract_output_name(e) == column), None
+        )
         if isinstance(node, Alias):
             node = node.arg
         if isinstance(node, Literal):
             known = isinstance(node.value, (bool, int, float, str))
             return node if known and not isna(node.value) else None
+        if isinstance(node, Call) and node.function == "is_null":
+            (tested,) = node.args
+            if isinstance(tested, FieldRef) and never_missing(
+                source.input, tested.name
+            ):
+                return Literal(False)
         if not isinstance(node, FieldRef):
             return None
-        plan, name = plan.input, node.name
+        source, column = source.input, node.name
+    for part in known_conditions(source, {column: column}):
+        if isinstance(part, Call) and part.function == "equal":
+            for value in part.args:
+                # (a zero may be -0.0, which is written otherwise)
+                if isinstance(value, Literal) and value.value != 0:
+                    return value
     return None
 
 
@@ -105,8 +125,6 @@ class ConstantKeyRemoval(PlanVisitor):
 
     def _rewrite(self, plan: Aggregate) -> Project | None:
         below = plan.input
-        if not isinstance(below, Project):
-            return None
         constants: dict[str, IRNode] = {}
         keys = []
         for key in plan.group_by:
@@ -122,8 +140,13 @@ class ConstantKeyRemoval(PlanVisitor):
         read: set[str] = set()
         for expr in (*keys, *plan.agg_exprs):
             read |= get_referenced_columns(expr)
-        exprs = tuple(e for e in below.exprs if extract_output_name(e) in read)
-        grouped = Aggregate(Project(below.input, exprs), tuple(keys), plan.agg_exprs)
+        if isinstance(below, Project):
+            source, exprs = below.input, below.exprs
+        else:
+            names = below.resolve_schema().names
+            source, exprs = below, tuple(Expr(FieldRef(name)) for name in names)
+        exprs = tuple(e for e in exprs if extract_output_name(e) in read)
+        grouped = Aggregate(Project(source, exprs), tuple(keys), plan.agg_exprs)
         schema = plan.resolve_schema()
         out = self._project(
             grouped,

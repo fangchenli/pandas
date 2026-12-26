@@ -225,9 +225,9 @@ def _keys_of_several(plan: Filter, names: frozenset[str]) -> LogicalPlan | None:
         return None
     # (a missing key is no key of a group-by; a missing value is unequal to all in
     # NumPy, and no row of a filter where it is NA)
-    if not all(_never_missing(join.left, key) for key in left_on):
+    if not all(never_missing(join.left, key) for key in left_on):
         return None
-    if not (_is_na(join.left, a) or _never_missing(join.left, a)):
+    if not (_is_na(join.left, a) or never_missing(join.left, a)):
         return None
     if not _has_an_order(join.left.resolve_schema()[a]):
         return None
@@ -308,23 +308,35 @@ def _is_floating(dtype: LazyDtype) -> bool:
     return dtype.numpy_dtype is not None and dtype.numpy_dtype.kind == "f"
 
 
-def _never_missing(plan: LogicalPlan, name: str) -> bool:
+def never_missing(plan: LogicalPlan, name: str) -> bool:
     """Whether a column has no missing value: integers and booleans of NumPy, columns
     whose frame or file says that it has none, or what a filter ``is_not_null`` kept."""
-    while isinstance(plan, (Project, Filter)):
+    while isinstance(plan, (Project, Filter, Join)):
         if isinstance(plan, Filter):
             if _keeps_present(plan.predicate, name):
                 return True
-        else:
+            plan = plan.input
+        elif isinstance(plan, Project):
             sources = dict(filter(None, map(renamed_column, plan.exprs)))
             if name not in sources:
                 return False
-            name = sources[name]
-        plan = plan.input
+            plan, name = plan.input, sources[name]
+        else:
+            # the side the column is from, if the join adds no missing value to it
+            origin = build_join_column_mapping(plan)
+            if name in origin.left_columns and plan.how not in ("right", "outer"):
+                plan, name = plan.left, origin.left_columns[name]
+            elif name in origin.right_columns and plan.how in ("inner", "right"):
+                plan, name = plan.right, origin.right_columns[name]
+            else:
+                return False
     dtype = plan.resolve_schema()[name]
     if isinstance(plan, DataFrameSource) and not _is_floating(dtype):
         if dtype.arrow_type is not None or dtype.na_semantics == "na":
-            return not _cheap_has_nulls(plan.df[name])
+            values = plan.df[name].array
+            # (categories and text in Python objects do not know it)
+            known = hasattr(values, "_pa_array") or hasattr(values, "_mask")
+            return known and not _cheap_has_nulls(values)
     if isinstance(plan, ParquetSource):
         if plan.predicate is not None and _keeps_present(plan.predicate, name):
             return True

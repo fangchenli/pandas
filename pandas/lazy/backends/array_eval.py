@@ -1730,6 +1730,8 @@ class ArrayEvaluator:
             # Eager pandas evaluates the inner expression per partition, so
             # evaluating it over the whole column first is wasted work.
             return self._evaluate_window(node)
+        if func == "may_be_first":
+            return self._evaluate_may_be_first(node)
         coded = self._coded_test(node)
         if coded is not None:
             column = self._arrays[coded[2]]
@@ -2234,6 +2236,13 @@ class ArrayEvaluator:
             # (a lag or lead of a NumPy column gives a masked array)
             return extract_array(windowed)
         return self._eager_node(node, "window functions run in eager pandas")
+
+    def _evaluate_may_be_first(self, node: Call) -> np.ndarray:
+        """Which rows ``optimize/first_rows.py`` may drop before a sort."""
+        from pandas.lazy.backends.numpy.first_of_groups import first_of_groups
+
+        values, *keys = (self.evaluate(arg) for arg in node.args)
+        return first_of_groups(values, keys, **node.kwargs)
 
     def _partitioned_window(self, node: Call) -> ArrayLike | None:
         """``row_number`` / ``count`` / ``sum`` / ``mean`` / ``min`` / ``max``

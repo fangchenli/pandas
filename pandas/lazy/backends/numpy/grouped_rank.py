@@ -77,7 +77,7 @@ def _key_codes(arr: ArrayLike) -> tuple[np.ndarray, int] | None:
     return codes, len(chunks[-1].dictionary)
 
 
-def _order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
+def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
     """(uint64 integers in the order of the values, equal where they are;
     the valid mask, None when no value is missing)."""
     valid = None
@@ -127,7 +127,7 @@ def _order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
     return values.astype(np.int64, copy=False).view(np.uint64) ^ _SIGN, valid
 
 
-def _group_codes(keys: list[ArrayLike]) -> tuple[np.ndarray, int] | None:
+def group_codes(keys: list[ArrayLike]) -> tuple[np.ndarray, int] | None:
     """The group of each row (-1 when a key is missing) and the number of
     codes there are; None for a key type not covered."""
     if all(isinstance(key, np.ndarray) for key in keys):
@@ -170,7 +170,7 @@ def grouped_rank(
 
     if method not in RANK_METHODS:
         return None
-    ordered = _order_keys(values)
+    ordered = order_keys(values)
     if ordered is None:
         return None
     order, valid = ordered
@@ -178,7 +178,7 @@ def grouped_rank(
     out = np.full(n, np.nan)
     if not n:
         return out
-    grouped = _group_codes(keys)
+    grouped = group_codes(keys)
     if grouped is None:
         return None
     codes, n_groups = grouped

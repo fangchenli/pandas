@@ -328,7 +328,10 @@ class Optimizer:
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
+        from pandas.lazy.optimize.equal_keys import EqualKeys
         from pandas.lazy.optimize.find_missing import FindMissing
+        from pandas.lazy.optimize.first_rows import FirstRows
+        from pandas.lazy.optimize.group_filters import GroupFilters
         from pandas.lazy.optimize.join_reorder import (
             JoinReorder,
             SemiJoinsLater,
@@ -368,6 +371,10 @@ class Optimizer:
             # a sort under a join's right side that no row order shows
             UnseenSortRemoval(),
             PredicatePushdown(),
+            # what they say of a join's keys, on its other side
+            EqualKeys(),
+            # and below the group-bys whose keys they are about
+            GroupFilters(),
             AggregatePushdown(),
             # sum(x + c) for several constants c: one sum and one count
             ShiftedSumRewrite(),
@@ -383,6 +390,8 @@ class Optimizer:
             ProjectionPruning(),
             LimitPushdown(),
             SortLimitToTopK(),
+            # rows that a filter on a row number drops, before the sort
+            FirstRows(),
             # left join + "right key is null" under a consumer that reads
             # only left columns is an anti-join
             AntiJoinRewrite(),

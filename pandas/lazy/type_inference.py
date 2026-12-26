@@ -1460,6 +1460,7 @@ _CALL_DTYPE_RULES = {
     **_by_function(_dtype_rank, *_RANK_FUNCS),
     "row_number": _dtype_row_number,
     "row_index": _dtype_row_number,
+    "may_be_first": _dtype_numpy_bool,
     **_by_function(
         _dtype_rolling,
         "rolling_sum",

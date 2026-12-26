@@ -188,7 +188,8 @@ class TestLeftStreams:
 
     def test_no_row_kept(self, tables, batches):
         def query(a, b):
-            return a.join(b.filter(col("k") > 3_500), on="k", how="semi")
+            # (a condition on the key alone would leave out the left rows too)
+            return a.join(b.filter(col("k") + 1 > 3_501), on="k", how="semi")
 
         assert check(tables, query, ["left", "right"]).empty
         assert len(batches) > 1
