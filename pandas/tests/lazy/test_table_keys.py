@@ -332,3 +332,19 @@ def test_different_rows_of_a_column(compared):
     assert table_keys._all_different(numbers)
     numbers[17] = 18
     assert not table_keys._all_different(numbers)
+
+
+def test_counted_key_that_follows_from_another():
+    # The join handed the column over as a key alone, and it was not found
+    rows = pd.DataFrame({"k": [1, 2, 2, 3]})
+    one, two = (
+        pd.DataFrame({"i": [1, 2, 3], name: ["a", "b", "b"]}) for name in ("one", "two")
+    )
+    query = (
+        rows.lazy()
+        .join(one.lazy(), left_on="k", right_on="i")
+        .join(two.lazy(), left_on="k", right_on="i", suffix=("", "_2"))
+        .group_by("k", "one", "two")
+        .agg(col("one").count().alias("n"))
+    )
+    assert query.collect()["n"].tolist() == [1, 2, 1]

@@ -1542,6 +1542,8 @@ def _mark_deferred_key_gathers(plan: PhysicalPlan) -> None:
             continue
         proj = mat.input
         deps = set(node.dependent_keys)
+        if any(get_referenced_columns(e) & deps for e in node.agg_exprs):
+            continue
         if isinstance(proj, PhysicalJoinChain):
             # no projection in between
             if not proj.deferred and deps <= set(proj.schema.names):
