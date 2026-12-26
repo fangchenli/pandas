@@ -6,7 +6,7 @@ with the commit it started from:
 | Comment | Benchmarks |
 | --- | --- |
 | `/benchmark` | those that run the code the pull request changes |
-| `/benchmark rolling.Methods` | those that match a pattern |
+| `/benchmark rolling.Methods` | those that match a pattern, or contain it |
 | `/benchmark cancel` | none: it stops the runs of this pull request |
 
 The command has to be the first line of the comment. Only maintainers, meaning people
@@ -33,11 +33,13 @@ them. The benchmarks that fail in changed code come first. What it cannot see:
   changes
 - statements at the top level of a Python file other than imports and assignments, such
   as a changed default in `cf.register_option(...)`
+- the time to import pandas, which `/benchmark package.TimeImport` measures
 - options in the build files, and the templates of `Styler`
 - some combinations of parameters, for the few benchmarks that have more than 200. Each
   value is still tried.
 - calls from Cython to a changed `def` function, if its name also appears in Python
   code. It counts only the calls from Python. The comment names these functions.
+- objects that Cython code creates, if only a constructor in Cython changes
 - changed Cython operators and properties, for which every benchmark that uses the
   module counts as related, after all others
 
@@ -91,6 +93,9 @@ Then on GitHub, under Settings:
 
 The variable `MACHINE_SIZE` in the environment changes the machine from the default
 `Standard_D8as_v5`. A new subscription may need a quota increase for its size.
+
+A pull request that started long ago can fail to build, because its base is built with
+the settings of that time. Merge `main` into it first.
 
 GitHub runs comment workflows from the default branch, so `/benchmark` works only once
 these files are on it.

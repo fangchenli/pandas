@@ -141,23 +141,42 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
         lines = [f"No benchmarks {what} in {commits}. {link}", "", *missing]
         return "\n".join(lines).rstrip() + "\n"
 
-    slower, faster = len(groups["slower"]), len(groups["faster"])
-    compared = slower + faster + len(groups["same"])
+    # Rows end with the unit.
+    memory = {
+        name: [row for row in groups[name] if row[-1] == "bytes"]
+        for name in ("slower", "faster")
+    }
+    speed = {
+        name: [row for row in groups[name] if row[-1] != "bytes"] for name in memory
+    }
+    slower, faster = len(speed["slower"]), len(speed["faster"])
+    more, less = len(memory["slower"]), len(memory["faster"])
+    differ = slower + faster + more + less
+    compared = differ + len(groups["same"])
     if not compared:
         summary = "**Nothing could be compared**"
-    elif slower or faster:
-        summary = f"**{slower} slower, {faster} faster**, {len(groups['same'])} same"
+    elif differ:
+        parts = [f"{slower} slower, {faster} faster"] if slower or faster else []
+        if more or less:
+            parts.append(f"{more} with more memory, {less} with less")
+        summary = f"**{', '.join(parts)}**, {len(groups['same'])} same"
     else:
-        summary = "**No change in speed**"
+        summary = "**No change**"
     chosen = f"{compared or total} timings"
+    runs = "run the changed code"
+    if isinstance(changed, dict) and changed.get("unseen"):
+        # A changed operator or property: only its module is known to be used.
+        runs = "may run the changed code"
     if related > total:
         chosen += f" out of {related} that "
-        chosen += "match" if pattern else "run the changed code"
+        chosen += "match" if pattern else runs
     elif not pattern:
-        chosen += " that run the changed code"
+        chosen += f" that {runs}"
     lines = [f"{summary} in {chosen}: {commits}.", ""]
-    lines += table("Slower", groups["slower"])
-    lines += table("Faster", groups["faster"])
+    lines += table("Slower", speed["slower"])
+    lines += table("Faster", speed["faster"])
+    lines += table("More memory", memory["slower"])
+    lines += table("Less memory", memory["faster"])
     if groups["failed"] or groups["unsure"]:
         only_head = sum(head and not base for _, base, head in groups["failed"])
         only_base = sum(base and not head for _, base, head in groups["failed"])
@@ -180,9 +199,9 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
             if len(broken) > MAX_ROWS:
                 lines.append(f"- {len(broken) - MAX_ROWS} more")
             lines.append("")
-    changed, shares = results.get("changed"), results.get("shares")
+    shares = results.get("shares")
     known = isinstance(shares, dict) and isinstance(changed, dict)
-    if known and not (slower or faster):
+    if known and not differ:
         most = max((v for x in shares.values() for v in numbers([x])), default=0)
         # The share is not known if Python can run the changed code without a call.
         if 0 < most < FACTOR - 1 and not changed.get("unseen"):

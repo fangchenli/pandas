@@ -102,6 +102,16 @@ class Watch:
             if self.depth == 0:
                 self.inside += perf_counter() - self.started
 
+    def finish(self) -> None:
+        """
+        Count the time of a call that did not report its end.
+
+        Python does not report it for a Cython method that is called with ``*args``.
+        """
+        if self.depth:
+            self.depth = 1
+            self.leave()
+
     def is_changed_python(self, code) -> bool:
         if (known := self.known.get(code)) is None:
             path = code.co_filename
@@ -150,6 +160,22 @@ class Watch:
         self.near |= known[1]
         return known[0]
 
+    def uses_unseen(self, values) -> bool:
+        """Whether any of these objects has a changed operator or property."""
+        if not self.unseen:
+            return False
+        inside = []
+        for value in values:
+            if isinstance(value, dict):
+                inside += value.values()
+            elif isinstance(value, (list, tuple)):
+                inside += value
+        return any(
+            cls.__module__ in self.unseen
+            for kind in {type(value) for value in [*values, *inside]}
+            for cls in type.mro(kind)
+        )
+
     @contextlib.contextmanager
     def on(self):
         monitoring = sys.monitoring
@@ -169,6 +195,11 @@ class Watch:
             if self.is_changed_python(code):
                 self.leave()
 
+        def throw(code, offset, error):
+            # Closing a generator early resumes it with an error, and unwinds it.
+            if self.is_changed_python(code):
+                self.enter()
+
         def call(code, offset, function, first):
             if self.is_changed_cython(function):
                 self.enter()
@@ -183,6 +214,7 @@ class Watch:
             events.PY_RETURN: stop,
             events.PY_YIELD: stop,
             events.PY_UNWIND: unwind,
+            events.PY_THROW: throw,
         }
         if self.cython:
             callbacks |= {
@@ -194,7 +226,7 @@ class Watch:
         for event, callback in callbacks.items():
             monitoring.register_callback(TOOL, event, callback)
         chosen = events.PY_START | events.PY_RESUME | events.PY_RETURN
-        chosen |= events.PY_YIELD | events.PY_UNWIND
+        chosen |= events.PY_YIELD | events.PY_UNWIND | events.PY_THROW
         if self.cython:
             chosen |= events.CALL
         monitoring.set_events(TOOL, chosen)
@@ -323,11 +355,13 @@ def run_benchmark(
         try:
             if benchmark.do_setup():  # It skips these parameters
                 return False
-            near = watch.near
+            # The objects can also come from the parameters or from setup_cache.
+            near = watch.near or watch.uses_unseen(benchmark._build_params())
             watch.reset()
             began = perf_counter()
             benchmark.func(*benchmark._build_params())
             total = perf_counter() - began
+            watch.finish()
             inside, seen = watch.inside, watch.calls or near or watch.near
             benchmark.do_teardown()
         except Exception:
@@ -432,7 +466,7 @@ def choose_matching(benchmarks: list, pattern: str, limit: int, jobs: int):
         name: (benchmark, i)
         for benchmark in benchmarks
         for i, name in enumerate(full_names(benchmark))
-        if re.search(pattern, name)
+        if re.search(pattern, name) or pattern in name
     }
     names = choose([(name, 0.0) for name in places], len(places))
     chosen: list[str] = []

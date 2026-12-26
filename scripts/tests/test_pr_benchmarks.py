@@ -3,6 +3,10 @@ import multiprocessing
 import subprocess
 import sys
 from textwrap import dedent
+from time import (
+    perf_counter,
+    sleep,
+)
 
 import pytest
 
@@ -230,6 +234,8 @@ cdef enum Kind:
     kind_a = 1
 
 cdef class Table:
+    __module__ = "a"
+    __rand__ = one
     cdef:
         int size
 
@@ -243,12 +249,15 @@ cdef (int64_t, int) pair(int x):
 def other(int x):
     return two(x)
 
+cdef classify(int x):
+    return x * 7
+
 cpdef ndarray[int64_t, ndim=1] typed(int x):
     n = x + 1
     return n
 """
 
-EVERYTHING = {"get", "pair", "other", "typed"}
+EVERYTHING = {"classify", "get", "pair", "other", "typed"}
 
 
 @pytest.mark.parametrize(
@@ -258,10 +267,14 @@ EVERYTHING = {"get", "pair", "other", "typed"}
         ("return one(x), LIMIT", "return one(x), 3", {"pair"}),
         ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
         ("int size", "long size", {"size"}),
+        ("__rand__ = one", "__rand__ = two", {"__rand__"}),
+        ("__rand__ = one", "__rand__ = one\n    __ror__ = one", {"__ror__"}),
+        ('__module__ = "a"', '__module__ = "b"', set()),
         ('    "a": {"b": one},\n', "", {"names"}),
         ("    kind_a = 1", "    kind_a = 2", {"Kind", "kind_a"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
         ("n = x + 1", "n = x + 2", {"typed"}),
+        ("x * 7", "x * 8", {"classify"}),
         ("def other(int x):\n    return two(x)\n", "", {"other"}),
         (
             "cdef class Table:",
@@ -280,6 +293,23 @@ EVERYTHING = {"get", "pair", "other", "typed"}
 def test_changed_cython(old, new, expected):
     assert CYTHON.count(old) == 1
     assert changed_cython(CYTHON, CYTHON.replace(old, new)) == expected
+
+
+def test_changed_decorator_in_a_template():
+    text = """
+@cython.boundscheck(False)
+{{if fast}}
+def take_{{name}}(x):
+{{else}}
+def take_{{name}}(x, y):
+{{endif}}
+    return x
+
+def other_{{name}}(x):
+    return x
+"""
+    changed = changed_cython(text, text.replace("@cython.boundscheck(False)\n", ""))
+    assert changed == {"take_{{name}}", "other_{{name}}"}
 
 
 def test_cython_helper_used_through_its_module(tmp_path, commit):
@@ -360,6 +390,22 @@ def test_method_of_an_imported_class(tmp_path, commit, imported):
         "pandas._libs.index": ["get_loc"],
         "pandas._libs.table": ["get_item"],
     }
+
+
+def test_operator_that_a_function_makes(tmp_path, commit):
+    source = """
+    def _make_operator(name):
+        return name
+
+    cdef class Delta:
+        __add__ = _make_operator("+")
+        other = 1
+    """
+    base = commit({"pandas/_libs/a.pyx": source})
+    head = commit({"pandas/_libs/a.pyx": source.replace("return name", "return 1")})
+    result = changed_code(str(tmp_path), base, head)
+    assert result["cython"] == {"pandas._libs.a": ["__add__", "_make_operator"]}
+    assert result["unseen"] == ["pandas._libs.a"]
 
 
 @pytest.mark.parametrize("decorator", ["property", "cache_readonly"])
@@ -473,6 +519,51 @@ def test_watch_looks_inside_partial_and_base_classes(watch):
     assert not watched.is_changed_cython(partial(len))
 
 
+def test_watch_counts_time_after_a_generator_is_closed(watch):
+    def changed():
+        # any stops early, which closes the generator
+        any(x for x in [1, 2])
+        sleep(0.05)
+
+    watched = watch()
+    for code in (changed.__code__, *changed.__code__.co_consts):
+        if hasattr(code, "co_name"):
+            watched.known[code] = True
+    with watched.on():
+        began = perf_counter()
+        changed()
+        total = perf_counter() - began
+    assert watched.depth == 0
+    assert watched.inside > total / 2
+
+
+def test_watch_counts_a_call_without_an_end(watch):
+    watched = watch()
+    watched.enter()
+    watched.enter()
+    sleep(0.01)
+    watched.finish()
+    assert watched.depth == 0
+    assert watched.inside >= 0.01
+    inside = watched.inside
+    watched.finish()
+    assert watched.inside == inside
+
+
+def test_watch_looks_at_parameters(watch):
+    class Offset: ...
+
+    class Child(Offset): ...
+
+    Offset.__module__ = "pandas._libs.a"
+    watched = watch(unseen=["pandas._libs.a"])
+    assert watched.uses_unseen((1, Child()))
+    assert watched.uses_unseen(({"a": Child()},))
+    assert watched.uses_unseen(([Child()],))
+    assert not watched.uses_unseen((1, "a", [2], Offset))
+    assert not watch().uses_unseen((Child(),))
+
+
 def test_watch_knows_functions_with_a_public_module(watch):
     def function(): ...
 
@@ -582,6 +673,8 @@ def test_pattern_leaves_out_skipped_parameters():
         ["time_a(3)", "time_a(4)"],
     )
     assert choose_matching([Benchmark()], "nothing", 2, 1) == (0, [])
+    # A full name, which does not match itself as a regular expression
+    assert choose_matching([Benchmark()], "time_a(5)", 2, 1) == (1, ["time_a(5)"])
 
 
 def test_failed_modules(tmp_path):
@@ -665,7 +758,7 @@ def test_comment_when_nothing_was_compared():
 
 def test_comment_counts_only_what_was_compared():
     text = comment(("a", [1.0] * 3, [1.0] * 3), ("b", [1.0], [2.0]))
-    assert "**No change in speed** in 1 timings" in text
+    assert "**No change** in 1 timings" in text
     assert "1 ran too few times" in text
 
 
@@ -692,6 +785,21 @@ def test_comment_when_little_time_is_in_changed_code(share, unseen, note):
     assert ("at most 1.4% of their time" in text) == note
     text = comment(("a", [1.0] * 3, [0.5] * 3), shares={"a": share}, changed={})
     assert "of their time" not in text
+
+
+def test_comment_when_only_the_module_is_known():
+    row = ("a", [1.0] * 3, [1.0] * 3)
+    assert "timings that may run the changed" in comment(row, changed={"unseen": ["a"]})
+    assert "timings that run the changed" in comment(row, changed={"unseen": []})
+
+
+def test_comment_about_memory():
+    row = {"name": "a", "unit": "bytes", "base": [2e8] * 3, "head": [3e8] * 3}
+    results = {"timings": [row], "rounds": 3}
+    text = write_comment(results, "b" * 40, "h" * 40, "https://url", "")
+    assert "**1 with more memory, 0 with less**, 0 same" in text
+    assert "### More memory" in text
+    assert "lower" not in text
 
 
 def test_comment_after_running_out_of_time():
