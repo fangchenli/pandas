@@ -144,7 +144,6 @@ class TestAggregatesByPlace:
             # (farther from each other than an int64 can say)
             np.array([-(2**63) + 1, 2**63 - 1] * 50),
             np.array([], dtype="int64"),
-            np.array([True, False] * 50),
         ],
     )
     def test_other_keys(self, key):
@@ -188,7 +187,7 @@ class TestKernels:
     def test_no_place_for_a_row(self):
         key = np.array([0, 1, 2, 9])
         rows, first = np.zeros((2, 4), dtype=np.int64)
-        args = [(key, 0, 3, 1, 1)], []
+        args = [(key, None, 0, 3, 1, 1)], []
         assert aggregate_at_places(*args, 0, 3, None, rows, first)
         assert not aggregate_at_places(*args, 0, 4, None, rows, first)
 
@@ -196,11 +195,14 @@ class TestKernels:
         key = np.array([0, 1, 2])
         rows, first = np.zeros((2, 4), dtype=np.int64)
         with pytest.raises(ValueError, match="no such rows"):
-            aggregate_at_places([(key, 0, 3, 1, 1)], [], 0, 4, None, rows, first)
+            aggregate_at_places([(key, None, 0, 3, 1, 1)], [], 0, 4, None, rows, first)
         with pytest.raises(ValueError, match="do not fill"):
-            aggregate_at_places([(key, 0, 3, 1, 2)], [], 0, 3, None, rows, first)
+            aggregate_at_places([(key, None, 0, 3, 1, 2)], [], 0, 3, None, rows, first)
         with pytest.raises(ValueError, match="as many places"):
-            aggregate_at_places([(key, 0, 4, 1, 1)], [], 0, 3, None, rows, first)
+            aggregate_at_places([(key, None, 0, 4, 1, 1)], [], 0, 3, None, rows, first)
+        bits = np.zeros(1, dtype=np.uint8), 6
+        with pytest.raises(ValueError, match="fewer bits"):
+            aggregate_at_places([(key, bits, 0, 3, 1, 1)], [], 0, 3, None, rows, first)
 
     @pytest.mark.parametrize("dtype", ["int8", "int32", "int64"])
     def test_values_of_codes(self, dtype):

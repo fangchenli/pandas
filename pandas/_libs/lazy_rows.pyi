@@ -1,4 +1,9 @@
+from typing import TypeAlias
+
 import numpy as np
+
+# Arrow's bits of the rows with a value, and the place of the first row's
+_Valid: TypeAlias = tuple[np.ndarray, int]
 
 def hash_column(values: np.ndarray, hashes: np.ndarray, lo: int, hi: int) -> None: ...
 def float_hashes(values: np.ndarray, missing: int, out: np.ndarray) -> None: ...
@@ -48,8 +53,8 @@ def add_at_keys(
     steps: list[tuple[int, np.ndarray, np.ndarray | None]],
 ) -> None: ...
 def aggregate_at_places(
-    keys: list[tuple[np.ndarray, int, int, int, int]],
-    steps: list[tuple[int, np.ndarray, np.ndarray]],
+    keys: list[tuple[np.ndarray, _Valid | None, int, int, int, int]],
+    steps: list[tuple[int, np.ndarray, np.ndarray, _Valid | None]],
     lo: int,
     hi: int,
     selection: np.ndarray | None,

@@ -63,6 +63,7 @@ from pandas.lazy.physical.base import (
     StreamedBatches,
 )
 from pandas.lazy.physical.gather import (
+    is_arrow,
     parallel_index,
     take_all_columns,
 )
@@ -77,6 +78,7 @@ from pandas.lazy.physical.groupby.coded import (
     _is_text,
     _keys_beside_values,
     _quantiles_together,
+    grouped_by_place,
 )
 from pandas.lazy.physical.groupby.keys import (
     _first_appearance_key_codes,
@@ -121,7 +123,6 @@ from pandas.lazy.types import (
 )
 
 if TYPE_CHECKING:
-    from pandas.lazy.physical.groupby.top_groups import TopGroups
     from collections.abc import (
         Callable,
         Iterator,
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
 
     import pandas as pd
     from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.physical.groupby.top_groups import TopGroups
     from pandas.lazy.physical.join.table_keys import TableKeys
     from pandas.lazy.physical.late import LateColumns
 
@@ -885,7 +887,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 arguments=arguments,
             )
             if coded is not None:
-                return self._coded_result(input_arrays, group_cols, coded, context)
+                return self._coded_result(
+                    input_arrays, group_cols, agg_specs, coded, context
+                )
             # keys or columns the codes do not take: pandas groups, with
             # the arguments
             if selection is not None:
@@ -921,7 +925,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             input_arrays, group_cols, agg_specs, top=self.top_groups
         )
         if coded is not None:
-            return self._coded_result(input_arrays, group_cols, coded, context)
+            return self._coded_result(
+                input_arrays, group_cols, agg_specs, coded, context
+            )
         # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
         # frame of the relevant columns (each stays in its own format).
         return self._execute_pandas_groupby(
@@ -951,10 +957,16 @@ class PhysicalHashAggregate(PhysicalPlan):
             )
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
-        if backend == "arrow" and not _coded_beats_acero(
-            input_arrays, group_cols, agg_specs
-        ):
-            return None
+        if backend == "arrow":
+            placed = grouped_by_place(
+                input_arrays, group_cols, agg_specs, selection, self.top_groups
+            )
+            if placed is not None:
+                return self._coded_result(
+                    input_arrays, group_cols, agg_specs, placed, context
+                )
+            if not _coded_beats_acero(input_arrays, group_cols, agg_specs):
+                return None
         coded = _coded_grouped_arrays(
             input_arrays,
             group_cols,
@@ -964,7 +976,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         )
         if coded is None:
             return None
-        return self._coded_result(input_arrays, group_cols, coded, context)
+        return self._coded_result(input_arrays, group_cols, agg_specs, coded, context)
 
     def _grouped_arrow(
         self,
@@ -973,14 +985,23 @@ class PhysicalHashAggregate(PhysicalPlan):
         agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
-        """Grouped aggregation of Arrow columns: on group codes when that
-        beats acero, else acero (Table.group_by), else pandas."""
+        """Grouped aggregation of Arrow columns: by places or on group codes when
+        that beats acero, else acero (Table.group_by), else pandas."""
+        placed = grouped_by_place(
+            input_arrays, group_cols, agg_specs, None, self.top_groups
+        )
+        if placed is not None:
+            return self._coded_result(
+                input_arrays, group_cols, agg_specs, placed, context
+            )
         if _coded_beats_acero(input_arrays, group_cols, agg_specs):
             coded = _coded_grouped_arrays(
                 input_arrays, group_cols, agg_specs, top=self.top_groups
             )
             if coded is not None:
-                return self._coded_result(input_arrays, group_cols, coded, context)
+                return self._coded_result(
+                    input_arrays, group_cols, agg_specs, coded, context
+                )
         if acero.takes(input_arrays, group_cols, agg_specs):
             try:
                 return acero.group_table(
@@ -996,7 +1017,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             input_arrays, group_cols, agg_specs, top=self.top_groups
         )
         if coded is not None:
-            return self._coded_result(input_arrays, group_cols, coded, context)
+            return self._coded_result(
+                input_arrays, group_cols, agg_specs, coded, context
+            )
         return self._execute_pandas_groupby(
             input_arrays, group_cols, agg_specs, context
         )
@@ -1017,11 +1040,18 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
+        agg_specs: list[AggSpec],
         coded: tuple[ArrayDict, np.ndarray],
         context: ExecutionContext,
     ) -> ArrayDict:
         """A coded group-by's values beside the group keys at ``reps``."""
         values, reps = coded
+        for name, column, func in agg_specs:
+            if func == "count" and isinstance(values[name], np.ndarray):
+                # (so that what is computed with it is in one storage)
+                counted = dict.get(input_arrays, column)
+                if isinstance(counted, LateColumn) or is_arrow(counted):
+                    values[name] = pa.array(values[name])
         # (a late key stays late: only the groups' rows are taken)
         keys = take_all_columns(
             {k: dict.get(input_arrays, k) for k in group_cols}, reps

@@ -23,6 +23,8 @@ from cpython.ref cimport (
 from cython cimport Py_ssize_t
 from libc.math cimport NAN
 from libc.stdint cimport (
+    INT64_MAX,
+    INT64_MIN,
     int8_t,
     int16_t,
     int32_t,
@@ -1036,6 +1038,9 @@ cdef enum:
 cdef struct Stored:
     int kind
     const char* data
+    # the bits of the rows with a value, from bit ``offset`` on; NULL: all have one
+    const uint8_t* valid
+    Py_ssize_t offset
 
 
 cdef struct PlacedKey:
@@ -1053,13 +1058,29 @@ _STORED = {
 }
 
 
-cdef Stored _stored(cnp.ndarray values, Py_ssize_t n) except *:
-    cdef Stored out
+cdef Stored _stored(cnp.ndarray values, tuple valid, Py_ssize_t n) except *:
+    """``valid``: None, or the bits of Arrow and the place of the first row's."""
+    cdef:
+        Stored out
+        const uint8_t[::1] bits
     if values.ndim != 1 or len(values) != n or not values.flags.c_contiguous:
         raise ValueError("a column is not one piece with a value for each row")
     out.kind = _STORED[f"{values.dtype.kind}{values.dtype.itemsize}"]
     out.data = cnp.PyArray_BYTES(values)
+    out.valid = NULL
+    out.offset = 0
+    if valid is not None:
+        bits, out.offset = valid
+        if out.offset < 0 or bits.shape[0] * 8 < out.offset + n:
+            raise ValueError("fewer bits than rows")
+        if n:
+            out.valid = &bits[0]
     return out
+
+
+cdef inline bint _has_value(const Stored* column, Py_ssize_t row) noexcept nogil:
+    row += column.offset
+    return (column.valid[row >> 3] >> (row & 7)) & 1
 
 
 ctypedef fused stored_t:
@@ -1109,10 +1130,10 @@ cdef void _load(
 
 @cython.cdivision(True)
 cdef bint _add_places(
-    PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at
+    PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at, uint8_t* dropped
 ) noexcept nogil:
     """Add to ``at`` what each value of ``key`` stands for; False when one has no
-    place."""
+    place. ``dropped`` is set for a missing one."""
     cdef:
         int64_t values[PLACE_BLOCK]
         uint64_t d, code
@@ -1120,6 +1141,11 @@ cdef bint _add_places(
         bint fits = True
         Py_ssize_t j
     _load[int64_t](&key.values, start, m, values)
+    if key.values.valid != NULL:
+        for j in range(m):
+            if not _has_value(&key.values, start + j):
+                values[j] = <int64_t>key.low
+                dropped[j] = 1
     if key.unit == 1:
         for j in range(m):
             d = <uint64_t>values[j] - key.low
@@ -1145,11 +1171,24 @@ cdef void _apply(
         double f[PLACE_BLOCK]
         int64_t* whole = <int64_t*>into
         double* real = <double*>into
+        int64_t neutral
         Py_ssize_t j
+    # (a missing value becomes one that the step does not count)
     if kind in (SUM_INT, MIN_INT, MAX_INT):
         _load[int64_t](column, start, m, v)
+        if column.valid != NULL:
+            neutral = 0
+            if kind == MIN_INT:
+                neutral = INT64_MAX
+            elif kind == MAX_INT:
+                neutral = INT64_MIN
+            for j in range(m):
+                v[j] = v[j] if _has_value(column, start + j) else neutral
     else:
         _load[double](column, start, m, f)
+        if column.valid != NULL:
+            for j in range(m):
+                f[j] = f[j] if _has_value(column, start + j) else NAN
     if kind == SUM_INT:
         for j in range(m):
             whole[at[j]] = <int64_t>(<uint64_t>whole[at[j]] + <uint64_t>v[j])
@@ -1189,12 +1228,14 @@ def aggregate_at_places(
     int64_t[::1] first,
 ):
     """Add the rows ``lo:hi`` to the arrays of ``steps``, at a place for each
-    combination of the keys. A key is ``(values, low, width, unit, stride)``: the
-    value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. A step
-    is as for ``add_at_keys``, with the values as they are stored. ``rows`` gets
-    the rows of each place and ``first`` the first of them. All have one more
-    place than the keys, for the rows not in ``selection``. Returns False, with
-    the arrays of no use, when a row has no place."""
+    combination of the keys. A key is ``(values, valid, low, width, unit, stride)``:
+    the value ``low + i * unit``, for ``i`` below ``width``, adds ``i * stride``. A
+    step is as for ``add_at_keys``, with the values as they are stored and ``valid``.
+    ``valid`` is None, or the bits of the rows that have a value and the place of the
+    first (Arrow's). ``rows`` gets the rows of each place and ``first`` the first of
+    them. All have one more place than the keys, for the rows not in ``selection`` or
+    with a missing key. Returns False, with the arrays of no use, when a row has no
+    place."""
     cdef:
         Py_ssize_t i, j, m, n = len(keys[0][0]), n_keys = len(keys)
         Py_ssize_t n_steps = len(steps), size = 1
@@ -1203,12 +1244,13 @@ def aggregate_at_places(
         int* kinds = NULL
         void** into = NULL
         int64_t at[PLACE_BLOCK]
+        uint8_t dropped[PLACE_BLOCK]
         int64_t[::1] whole
         double[::1] real
-        bint chosen = selection is not None, fits = True
+        bint chosen = selection is not None, fits = True, gaps = False
     if not 0 <= lo <= hi <= n or (chosen and selection.shape[0] != n):
         raise ValueError("no such rows")
-    for _, _, width, unit, stride in keys:
+    for _, _, _, width, unit, stride in keys:
         if width < 1 or unit < 1 or stride != size:
             raise ValueError("the keys do not fill the places")
         size *= width
@@ -1221,21 +1263,22 @@ def aggregate_at_places(
     try:
         if parts == NULL or columns == NULL or kinds == NULL or into == NULL:
             raise MemoryError()
-        for j, (values, low, width, unit, stride) in enumerate(keys):
-            parts[j].values = _stored(values, n)
+        for j, (values, valid, low, width, unit, stride) in enumerate(keys):
+            parts[j].values = _stored(values, valid, n)
+            gaps |= parts[j].values.valid != NULL
             if parts[j].values.kind == AS_DOUBLE:
                 raise TypeError("a key of floats")
             parts[j].low = <uint64_t><int64_t>low
             parts[j].width = width
             parts[j].unit = unit
             parts[j].stride = stride
-        for j, (kind, out, values) in enumerate(steps):
+        for j, (kind, out, values, valid) in enumerate(steps):
             if kind not in (
                 SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT
             ):
                 raise ValueError(f"no step {kind}")
             kinds[j] = kind
-            columns[j] = _stored(values, n)
+            columns[j] = _stored(values, valid, n)
             if len(out) != size + 1:
                 raise ValueError("not as many places as the keys have")
             # (the views check the types; ``steps`` keeps the arrays alive)
@@ -1252,10 +1295,16 @@ def aggregate_at_places(
             while i < hi and fits:
                 m = min(PLACE_BLOCK, hi - i)
                 memset(at, 0, m * sizeof(int64_t))
+                if gaps:
+                    memset(dropped, 0, m)
                 for j in range(n_keys):
-                    fits &= _add_places(&parts[j], i, m, at)
+                    fits &= _add_places(&parts[j], i, m, at, dropped)
                 if not fits:
                     break
+                if gaps:
+                    for j in range(m):
+                        if dropped[j]:
+                            at[j] = size
                 if chosen:
                     for j in range(m):
                         if not selection[i + j]:

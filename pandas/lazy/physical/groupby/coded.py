@@ -20,7 +20,10 @@ import pyarrow.compute as pc
 
 from pandas._libs.lazy_rows import number_keys
 
-from pandas.lazy.backends.arrow.core import grouped_text_extremes
+from pandas.lazy.backends.arrow.core import (
+    arrow_take,
+    grouped_text_extremes,
+)
 from pandas.lazy.backends.convert import (
     in_one_piece,
     mask_nan_to_null,
@@ -135,11 +138,10 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
 def _coded_beats_acero(
     input_arrays: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
 ) -> bool:
-    """Whether an all-Arrow group-by on a text key goes through the coded
-    group-by (parallel text-key codes, counts and means by codes, text
-    min / max by row shares) rather than acero's single-threaded hash
-    group-by: at ``gates.PARALLEL_GROUPBY_MIN_ROWS`` rows or more (ClickBench
-    q29 as the eager capture writes it: 240 -> ~100 ms). A distinct
+    """Whether an all-Arrow group-by of many rows goes through the coded group-by
+    (keys numbered on all threads) rather than acero's hash group-by: on a text key
+    (ClickBench q29 as the eager capture writes it: 240 -> ~100 ms), or on whole
+    numbers with many groups (2.5M rows, 2.1M groups: 464 -> 172 ms). A distinct
     count keeps the hybrid path."""
     if not group_cols or any(f in _CODED_DISTINCT_AGGS for _, _, f in agg_specs):
         return False
@@ -148,11 +150,38 @@ def _coded_beats_acero(
         gates.PARALLEL_GROUPBY_MIN_ROWS
     ):
         return False
-    return any(
-        isinstance(input_arrays.get(c), (pa.Array, pa.ChunkedArray))
-        and _is_text(input_arrays[c])
-        for c in group_cols
-    )
+    keys = [input_arrays.get(c) for c in group_cols]
+    if any(isinstance(k, (pa.Array, pa.ChunkedArray)) and _is_text(k) for k in keys):
+        return True
+    return {f for _, _, f in agg_specs} <= _MANY_GROUP_AGGS and _many_groups(keys)
+
+
+# Aggregates that are faster by codes than in acero with many groups, and the share
+# of a sample of rows that must have a key of its own for that
+_MANY_GROUP_AGGS = {"sum", "count", "mean", "min", "max"}
+_MANY_GROUPS = 0.5
+_KEY_SAMPLE = 8192
+
+
+def _many_groups(keys: list[ArrayLike | None]) -> bool:
+    """Whether a sample of rows shows many groups of ``keys``, which are whole
+    numbers, dates, times or bools of Arrow."""
+    sample = {}
+    for i, key in enumerate(keys):
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return False
+        if not (
+            pa.types.is_integer(key.type)
+            or pa.types.is_date32(key.type)
+            or pa.types.is_timestamp(key.type)
+            or pa.types.is_boolean(key.type)
+        ):
+            return False
+        step = max(len(key) // _KEY_SAMPLE, 1)
+        sample[str(i)] = arrow_take(key, np.arange(0, len(key), step))
+    table = pa.table(sample)
+    groups = table.group_by(table.column_names, use_threads=False).aggregate([])
+    return groups.num_rows >= _MANY_GROUPS * table.num_rows
 
 
 def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
@@ -160,18 +189,18 @@ def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
 
 
 def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
-    """An Arrow integer column with no missing value, or an Arrow float
-    column (a missing value as NaN, which a sum skips and a count or mean
-    does not count), as NumPy for a grouped sum or a float's mean. None
-    otherwise."""
+    """An Arrow integer or float column as NumPy for a grouped sum or mean, a
+    missing value as NaN, which a sum skips and a count or mean does not count.
+    None for others, and for integers with missing values whose sums may not be
+    exact as floats (acero adds them by the codes)."""
     t = v.type
-    if pa.types.is_integer(t):
-        # (with missing values acero sums by the codes: a 0 in place of a
-        # missing value would be counted by a count of the same column)
+    if not v.null_count:
         return _arrow_number_as_numpy(v)
-    if pa.types.is_floating(t):
-        if not v.null_count:
-            return _arrow_number_as_numpy(v)
+    if pa.types.is_integer(t):
+        low, high = (x.as_py() or 0 for x in pc.min_max(v).values())
+        if max(-low, high) * len(v) >= 2**53:
+            return None
+    if pa.types.is_integer(t) or pa.types.is_floating(t):
         if isinstance(v, pa.ChunkedArray):
             return np.concatenate(
                 [c.to_numpy(zero_copy_only=False) for c in v.chunks]
@@ -435,9 +464,9 @@ def _value_columns(
                 continue
             plain = (
                 _arrow_number_for_sum(v)
-                if func == "sum" or (func == "mean" and pa.types.is_floating(v.type))
+                if func in ("sum", "mean")
                 else _arrow_number_as_numpy(v)
-                if func in ("mean", "count")
+                if func == "count"
                 else None
             )
             if plain is not None:
@@ -614,6 +643,20 @@ def _raw_column(input_arrays: ArrayDict, name: str) -> object:
     return dict.get(input_arrays, name) if isinstance(input_arrays, dict) else None
 
 
+def grouped_by_place(
+    input_arrays: ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    selection: np.ndarray | None,
+    top: TopGroups | None,
+) -> tuple[ArrayDict, np.ndarray] | None:
+    """``_coded_grouped_arrays`` where the keys have few possible values."""
+    placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
+    if placed is None or top is None:
+        return placed
+    return _only_top(*placed, top, GroupKeys(input_arrays, group_cols))
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -652,12 +695,10 @@ def _coded_grouped_arrays(
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast
-    if not arguments and not any(
-        isinstance(_raw_column(input_arrays, k), LateColumn) for k in group_cols
-    ):
-        placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
+    if not arguments:
+        placed = grouped_by_place(input_arrays, group_cols, agg_specs, selection, top)
         if placed is not None:
-            return placed if top is None else _only_top(*placed, top, keys)
+            return placed
     cols = _value_columns(input_arrays, agg_specs, arguments)
     if cols is None:
         return None

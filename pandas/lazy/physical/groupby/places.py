@@ -3,7 +3,7 @@ Group-bys whose keys have few possible values: every combination of them has a
 place of its own, and each thread adds its rows to places that only it has.
 
 Nothing is hashed, no row gets a number first, and the columns are read as they
-are stored (``lazy_rows.aggregate_at_places``).
+are stored, NumPy's and Arrow's (``lazy_rows.aggregate_at_places``).
 """
 
 from __future__ import annotations
@@ -15,13 +15,17 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas._libs.lazy_rows import aggregate_at_places
 
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.physical.groupby.keys import (
     min_max,
     numbers_of_key,
 )
+from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
@@ -48,10 +52,19 @@ _STEP_SAMPLE = 64
 _INT64 = np.iinfo(np.int64)
 
 
+class _Column(NamedTuple):
+    """A column's numbers, and the bits of Arrow that say where there is one with the
+    place of the first row's (None: everywhere)."""
+
+    values: np.ndarray
+    valid: tuple[np.ndarray, int] | None = None
+
+
 class _Key(NamedTuple):
     """The key's values are ``low + i * unit``, ``i`` below ``width``."""
 
     values: np.ndarray
+    valid: tuple[np.ndarray, int] | None
     low: int
     width: int
     unit: int
@@ -85,6 +98,8 @@ def aggregates_by_place(
     """The aggregates ``specs`` of each group and its first row, in the order of
     these; on all threads, or on this one if it is the engine's own. None where the
     keys may have many values, or a key or an aggregate has no kernel here."""
+    if not all(_may_have_places(dict.get(arrays, name)) for name in group_cols):
+        return None
     planned = _steps(arrays, specs)
     if planned is None:
         return None
@@ -108,8 +123,8 @@ def aggregates_by_place(
         ]
         rows, first = np.zeros((2, size + 1), dtype=np.int64)
         todo = [
-            (step.kind, out, values)
-            for out, (step, values) in zip(into, steps.values(), strict=True)
+            (step.kind, out, *column)
+            for out, (step, column) in zip(into, steps.values(), strict=True)
         ]
         fits = aggregate_at_places(strided, todo, lo, hi, chosen, rows, first)
         return (into, rows, first) if fits else None
@@ -139,11 +154,28 @@ def aggregates_by_place(
     return {out: make(found) for out, make in outputs.items()}, reps
 
 
+def _may_have_places(key: object) -> bool:
+    """Whether the type of a key is one with places. (Not that of a text that is not
+    gathered yet: it stays so.)"""
+    if isinstance(key, np.ndarray):
+        return key.dtype.kind in "iubmM"
+    return isinstance(key, (pa.Array, pa.ChunkedArray)) and any(
+        test(key.type)
+        for test in (
+            pa.types.is_integer,
+            pa.types.is_boolean,
+            pa.types.is_date32,
+            pa.types.is_timestamp,
+            pa.types.is_duration,
+        )
+    )
+
+
 # Not the name of a step: the rows of each group
 _ROWS = ("", "rows")
 
-_Steps = dict[tuple[str, str], tuple[_Step, np.ndarray]]
-_Outputs = dict[str, "Callable[[dict[tuple[str, str], np.ndarray]], np.ndarray]"]
+_Steps = dict[tuple[str, str], tuple[_Step, _Column]]
+_Outputs = dict[str, "Callable[[dict[tuple[str, str], np.ndarray]], ArrayLike]"]
 
 
 def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] | None:
@@ -151,17 +183,23 @@ def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] |
     made of what was found; None for one without a step."""
     steps: _Steps = {}
     outputs: _Outputs = {}
+    columns: dict[str, _Column] = {}
     for out, col, func in specs:
-        values = arrays[col]
-        if not _is_plain(values):
-            return None
-        values = np.ascontiguousarray(values)
-        floats = values.dtype.kind == "f"
+        if col not in columns:
+            read = _column(arrays[col])
+            if read is None:
+                return None
+            columns[col] = read
+        column, values = columns[col], arrays[col]
+        dtype = column.values.dtype
+        floats = dtype.kind == "f"
 
-        def counted(col: str = col, floats: bool = floats) -> tuple[str, str]:
-            if not floats:
+        def counted(
+            col: str = col, column: _Column = column, floats: bool = floats
+        ) -> tuple[str, str]:
+            if not floats and column.valid is None:
                 return _ROWS
-            steps[col, "count"] = _COUNT_FLOAT, np.ascontiguousarray(arrays[col])
+            steps[col, "count"] = _COUNT_FLOAT, column
             return col, "count"
 
         if func == "count":
@@ -173,27 +211,72 @@ def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] |
                 ("min", False): _MIN_INT,
                 ("max", False): _MAX_INT,
             }[func, floats]
-            steps[col, func] = step, values
-            outputs[out] = _taken((col, func), values.dtype)
+            steps[col, func] = step, column
+            outputs[out] = _taken((col, func), dtype)
         elif func == "sum":
-            steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), values
-            unsigned = values.dtype.kind == "u"
+            steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), column
             outputs[out] = _taken(
-                (col, "sum"), np.dtype(np.uint64) if unsigned else None
+                (col, "sum"), np.dtype(np.uint64) if dtype.kind == "u" else None
             )
-        elif func == "mean" and values.dtype != np.int64:
-            steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), values
+        elif func == "mean" and (
+            dtype != np.int64 or not isinstance(values, np.ndarray)
+        ):
+            # (Arrow's mean of int64 is that of the exact sum, eager NumPy's is not)
+            steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), column
             outputs[out] = _mean_of((col, "sum"), counted())
         else:
             return None
+        if not isinstance(values, np.ndarray):
+            empty = None if floats or func not in ("min", "max") else counted()
+            outputs[out] = _in_arrow(outputs[out], values.type, func, empty)
     return steps, outputs
 
 
-def _is_plain(values: ArrayLike) -> bool:
-    return isinstance(values, np.ndarray) and (
-        values.dtype == np.float64
-        or (values.dtype.kind in "iub" and values.dtype != np.uint64)
-    )
+def _column(values: ArrayLike) -> _Column | None:
+    """The numbers of a column that has a step; None for others."""
+    if isinstance(values, np.ndarray):
+        if values.dtype == np.float64 or (
+            values.dtype.kind in "iub" and values.dtype != np.uint64
+        ):
+            return _Column(np.ascontiguousarray(values))
+        return None
+    kind = values.type
+    if not (pa.types.is_integer(kind) or pa.types.is_float64(kind)) or (
+        pa.types.is_uint64(kind)
+    ):
+        return None
+    return _in_place(one_chunk(values))
+
+
+def _in_place(values: pa.Array) -> _Column:
+    """The buffers of an Arrow column of numbers."""
+    dtype = np.dtype(values.type.to_pandas_dtype())
+    valid, data = values.buffers()
+    numbers = np.empty(0, dtype=dtype)
+    if data is not None and len(values):
+        numbers = np.frombuffer(
+            data, dtype, len(values), values.offset * dtype.itemsize
+        )
+    if not values.null_count:
+        return _Column(numbers)
+    return _Column(numbers, (np.frombuffer(valid, np.uint8), values.offset))
+
+
+def _in_arrow(
+    make: Callable[[dict[tuple[str, str], np.ndarray]], ArrayLike],
+    kind: pa.DataType,
+    func: str,
+    count: tuple[str, str] | None,
+) -> Callable[[dict[tuple[str, str], np.ndarray]], ArrayLike]:
+    """An output of a column of the Arrow type ``kind``, in Arrow; missing where the
+    values ``count`` of the group are none, or it is NaN."""
+
+    def made(found: dict[tuple[str, str], np.ndarray]) -> ArrayLike:
+        mask = None if count is None else found[count] == 0
+        values = pa.array(make(found), mask=mask, from_pandas=True)
+        return _arrow_sum_in_eager_type(values, kind) if func == "sum" else values
+
+    return made
 
 
 def _taken(
@@ -221,12 +304,28 @@ def _placed_keys(
     most = min(most, _MOST_PLACES)
     keys = []
     for name in group_cols:
-        values = arrays[name]
+        values, valid = arrays[name], None
         if not isinstance(values, np.ndarray):
-            values = numbers_of_key(values)
+            days = pa.types.is_date32(values.type)
+            if values.null_count and (days or pa.types.is_integer(values.type)):
+                numbers = one_chunk(values)
+                if days:
+                    numbers = numbers.view(pa.int32())
+                key = _nullable_key(numbers, most)
+                if key is None:
+                    return None
+                most //= key.width
+                keys.append(key)
+                continue
+            if pa.types.is_boolean(values.type):
+                values, valid = _in_place(one_chunk(values.cast(pa.uint8())))
+            else:
+                values = numbers_of_key(values)
         if values is None or not len(values):
             return None
-        if values.dtype.kind in "mM":
+        if values.dtype.kind == "b":
+            values = values.view(np.uint8)
+        elif values.dtype.kind in "mM":
             values = values.view(np.int64)
         elif values.dtype.kind not in "iu" or values.dtype == np.uint64:
             return None
@@ -250,5 +349,21 @@ def _placed_keys(
         if width > most:
             return None
         most //= width
-        keys.append(_Key(values, low, width, unit))
+        keys.append(_Key(values, valid, low, width, unit))
     return keys
+
+
+def _nullable_key(values: pa.Array, most: int) -> _Key | None:
+    """A key of whole numbers of which some are missing; None for more than ``most``
+    places."""
+    if pa.types.is_uint64(values.type):
+        return None
+    some = pc.min_max(values[:: max(len(values) // _STEP_SAMPLE, 1)])
+    ends = [some["min"].as_py(), some["max"].as_py()]
+    if ends[0] is not None and ends[1] - ends[0] >= most:
+        return None
+    ends = [x.as_py() for x in pc.min_max(values).values()]
+    low, high = (0, 0) if ends[0] is None else ends
+    if high - low >= most:
+        return None
+    return _Key(*_in_place(values), low, high - low + 1, 1)

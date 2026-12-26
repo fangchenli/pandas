@@ -83,7 +83,8 @@ it, so the remaining direct calls were audited by hand (see below).
   dtype follows the column's (float64 or int64 on `str`, `Int64` on
   `string`, `int64[pyarrow]` on ArrowDtype).
 - **Group-by.** Storage is computed over the keys and aggregated values only.
-  - All Arrow: acero and the dictionary key cache. With a count-distinct
+  - All Arrow: our kernels on the buffers of the columns for the common aggregates
+    of few or very many groups (KERNELS.md), acero and the dictionary key cache. With a count-distinct
     aggregation, the group codes below are computed in Arrow; `nunique` comes
     from (group, value-code) pairs and the other aggregations run in acero
     keyed by the group id.

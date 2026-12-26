@@ -196,7 +196,11 @@ on Arrow input they now run in eager.
 The path is decided by the storage of the group keys and aggregated values
 only:
 
-- **All Arrow:** acero, the hybrid nunique path, and the parallel string-hash
+- **All Arrow:** sums, counts, means, minima and maxima by a place for each
+  combination of the keys (`places.py`) where there are few, or on numbered keys
+  where a sample shows a group for every second row or more; both read the buffers
+  of the columns and give Arrow columns (2.5M rows, against acero: 20,000 groups 16
+  and 104 ms, 2.1M groups 157 and 464 ms). Else acero, the hybrid nunique path, and the parallel string-hash
   path.
 - **All NumPy:** the direct-address `np.bincount` kernel for a dense
   single-int key.
@@ -360,7 +364,7 @@ result = ldf.collect(use_physical_planner=True)
 | single-pass hash join | `lazy_join.pyx` | CSR-grouped open-addressing build + nogil thread-parallel count/fill probe; selective int-key inner joins (single key, or two int keys packed into one int64); feeds `PhysicalHashJoin._try_cython_join` and `PhysicalJoinChain` steps |
 | text join keys, and integers too far apart to pack, as small integers | `lazy_text_join.pyx` | one open-addressing table entered by all threads (compare-and-swap), 32 hash bits and a row per slot, texts compared exactly, prefetched in blocks; `TextKeys` (`backends/arrow/text_keys.py`) feeds every integer join path |
 | first of equal rows, and rank within groups | `lazy_rows.pyx` | rows hashed over all key columns; an exact open-addressing table a thread, each for its share of the hashes, kept in huge pages; ranks by a counting sort on the group, then insertion, merge or radix sort in each group (`backends/numpy/distinct.py`, `backends/numpy/grouped_rank.py`) |
-| aggregates of keys with few values | `lazy_rows.pyx` | `aggregate_at_places`: a place for each combination of whole-number or date keys, columns read as they are stored, no hashing; 3.4 to 6 ns a row for a count, a sum and the first row (`physical/groupby/places.py`) |
+| aggregates of keys with few values | `lazy_rows.pyx` | `aggregate_at_places`: a place for each combination of whole-number, bool or date keys, columns read as they are stored, NumPy's and Arrow's (with its bits for missing values), no hashing; 3.4 to 6 ns a row for a count, a sum and the first row (`physical/groupby/places.py`) |
 | local times of a zone, and back | `lazy_zones.pyx` | the zone's periods of one offset from pandas' own table, found by one lookup in places of equal width (pandas: a bisection per row); 2M rows in 2 to 3 ms on four threads (`backends/zones.py`) |
 | rows and join keys of Arrow columns in several pieces | `lazy_pieces.pyx` | `read_parquet` gives a piece for each group of rows (96 for TPC-DS inventory); one loop looks up the piece of each row, and keys are copied by equal shares of the column instead of piece by piece (`backends/arrow/chunks.py`, `join_keys.int_values`); 12M rows: keys 8 ms, a tenth of the rows 4 ms (Arrow 9 ms in one piece); the 99 TPC-DS queries on Arrow columns 24.8 → 15.9 s |
 | fused filter+aggregate | `lazy_fused_agg.pyx` | chunk-vectorized single pass: range predicates into an L1-resident 4096-row mask, accumulators consume the masked chunk (sum / sum-of-product / count / min / max, plus grouped variants with `sum(a*(1-b))` forms); ungrouped fusion is ON via `PhysicalFusedFilterAgg` (q6 0.29x controlled, beats Polars); grouped fusion is translation-gated OFF (measured losses — scatter cannot auto-vectorize, fetch copies beat selective baselines) |

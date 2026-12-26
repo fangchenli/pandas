@@ -38,10 +38,11 @@ def test_keys_with_missing_values_and_bools(monkeypatch, missing, keys):
         }
     ).convert_dtypes(dtype_backend="pyarrow")
     frame[keys] = frame[keys].mask(rng.random((n, len(keys))) < missing)
+    # (a standard deviation of Arrow columns is still computed by Arrow)
     query = (
         frame.lazy()
         .group_by(*keys)
-        .agg(col("value").sum().alias("sum"), col("value").count().alias("count"))
+        .agg(col("value").std().alias("std"), col("value").count().alias("count"))
     )
     result = query.collect()
     expected = query.collect(optimize=False, use_physical_planner=False)
