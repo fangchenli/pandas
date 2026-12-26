@@ -1,0 +1,86 @@
+# Upstream issues: where each one stands
+
+Last check: 2026-12-26 (pyarrow 27.0.0, NumPy 2.5.5, pandas 3.1.2, datafusion 56.0.0,
+sqlglot 30.41.0). Every problem we found in a dependency has one line here; the notes
+named in the first column have the details. `check_tracker.py` looks up the numbers and
+prints what changed since the last check: run it, correct this page, set the date.
+
+Rule: nothing is posted, filed or opened upstream without the user's word.
+
+## Our open pull requests
+
+| Note | Problem | Where | Next step |
+|---|---|---|---|
+| AG10 | DataFusion: distinct counts through the DataFrame API miss a rewrite (3.9x slower) | datafusion #27080 (draft), issue datafusion #23401 (open) | user: mark it ready and reply; the fix for the review is pushed |
+| AG9-next | Arrow: `string_view` in the text predicates | arrow #50479 (open), issue arrow #50478 (open) | user: reply to the review; the fix for `main` is pushed |
+| AG18 | Arrow: Substrait `LIMIT` returns no rows, group keys dropped | arrow #50635 (open), issue arrow #50634 (open) | user: reply to the review |
+| P2, P3 | pandas: cumulative functions, `std`, `median` of `bool[pyarrow]` raise | pandas #71106 (open) | review |
+
+## Fixed by us, not submitted
+
+| Note | Problem | Already reported | Our fix |
+|---|---|---|---|
+| AG29 | Arrow: a take of a few rows joins all chunks first (20 ms where 0.7 is enough), and fails if the chunks have more than 2 GB of text together | arrow #25822 (open, "needs champion"); arrow #39565 (closed); an earlier try, arrow #41700 (closed), was given up | fork branch `perf-take-few-from-chunks` |
+| AG29 | Arrow: booleans go to NumPy bit by bit (10.6 ms where 1.3 is enough) | no | fork branch `perf-bool-to-numpy` |
+| SG1 | sqlglot: a percentile inside the order key of another is written to DuckDB as `QUANTILE_CONT(a, a ORDER BY a)` | no | `SG1-sqlglot-nested-percentile.md` |
+
+## Reported by others
+
+| Note | Problem | Where |
+|---|---|---|
+| AG1 | Arrow: `take` crashes on more than 2 GB of text | arrow #25822 (open) |
+| AG30 | Arrow: `take` and `filter` give wrong rows for a slice of a fixed-size list of fixed-size lists | arrow #56338 (open) |
+| AG9 | Arrow: `string_view` kernels, the umbrella; selection | arrow #44336 (open), arrow #50164 (open) |
+| AG20 | DataFusion: Substrait aggregates have no phase | datafusion #25100 (open) |
+| AG26 | NumPy: `np.unique` of integers is slow | numpy #31969 (open), numpy #32873 (open) |
+| P5 | pandas: types of `diff` for small integers | pandas #45562 (open) |
+| P11 | pandas: rolling statistics lose the Arrow type | pandas #61144 (open) |
+| P15 to P19 | pandas: regular expressions, RE2 against Python | pandas #63683 (open) |
+| P21 | pandas: errors of unsupported aggregates | pandas #59580 (open) |
+| P22 | pandas: `diff` of unsigned and very large integers wraps; still so on `main` | pandas #68100 (closed), a pull request that was not merged |
+| P28 | pandas: `%` of Arrow numbers | pandas #72998 (open) |
+| P36 | pandas: `str.split(...).str.get` (the open issue is about Arrow text raising; ours is the object type) | pandas #61431 (open) |
+| P47 | pandas: outer merge on categoricals raises `AssertionError` | pandas #72013 (open) |
+
+## Found, not reported by anyone
+
+Searched on 2026-12-26 or on the date in the note. Wrong values and crashes first.
+
+| Note | Problem | Kind |
+|---|---|---|
+| A21 | Arrow: a grouped aggregate given another function's options returns only nulls | wrong values |
+| AG24 | Arrow: products of decimals do not fit their type and wrap (the half of arrow #35166 (closed) that was left) | wrong values |
+| A24 | Arrow: `make_fragment(row_groups=...)` loses the order | wrong order |
+| P25 | pandas: two groups for `0.0` and `-0.0` of an Arrow key | wrong values |
+| P37 | pandas: `groupby(level=[...])` takes a position for a name | wrong values |
+| P38 | pandas: `groupby().resample(on=)` takes labels for positions | wrong values or error |
+| P40 | pandas: `int64[pyarrow]` with a missing value to `Int64` rounds above 2**53 | wrong values |
+| P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops nanoseconds | wrong values |
+| P24 | pandas: `fillna` of `timestamp[s][pyarrow]` drops the fraction | wrong values |
+| P45 | Arrow, through pandas: no clock changes after 2037 | wrong values |
+| AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
+| AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
+| AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
+| A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
+| AG5' | Arrow: distinct counts are 4 to 5x slower than Polars | speed |
+| AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
+| AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
+| P1, P23, P29, P41, P42, P43, P46 | pandas: errors where another type or order works | errors |
+| P4, P6 to P10, P12, P13, P30, P35, P39, P44 | pandas: types that depend on the storage or the data | inconsistency |
+| P14, P31 to P33 | pandas: float32 sums; speed of `corr`, text to dates, `strftime` | precision, speed |
+| FT1 | CPython without the GIL: `utcoffset` of a `ZoneInfo` and shared `re.Pattern` objects get slower with threads (0.4x and 0.5x with 4) | speed |
+
+P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the note.
+
+## Done
+
+| Note | Problem | How |
+|---|---|---|
+| AG11 | DataFusion: metadata of a cross join | ours, datafusion #27081 (merged) |
+| AG9 | Arrow: `string_view` group keys | ours, arrow #50224 (merged) |
+| E | pandas: sorted joins hold the GIL | ours, pandas #66578 (merged); the parallel join is not submitted |
+| AG13 | datafusion-python: an empty table panics | ours, in 54.1.0 |
+| AG16 | NumPy: `nansum` of durations | numpy #33212 (merged), in 2.6 |
+| AG27 | NumPy: a cast of dates that overflows crashes | 2.5.3 and 2.5.4 crash, 2.5.5 raises; most likely numpy #33224 (merged), "acquire the GIL in nditer and ufunc error paths" |
+| AG17, AG19, AG12 | DataFusion and Arrow: Substrait types and functions, rounding of durations | by others, see `README.md` |
+| AG3, AG6, AG7, AG8, AG14, AG25 | not a defect, or not worth a report | see `README.md` and `../ARROW_GAPS.md` |

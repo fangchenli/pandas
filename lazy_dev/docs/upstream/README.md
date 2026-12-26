@@ -5,6 +5,9 @@ This folder is the home for upstream contributions surfaced by the lazy-pandas
 `../ARROW_GAPS.md`). Each actionable feature has a **self-contained hand-off
 doc** below that a fresh agent can execute end-to-end without prior context.
 
+**Where each item stands today is in `TRACKER.md`**, one line each; `check_tracker.py`
+looks its numbers up. The table below has the longer history.
+
 **Read this playbook first**, then open the hand-off for your feature.
 
 > **Finding new gaps:** two standing discovery instruments —
@@ -73,14 +76,16 @@ What changed since the last pass (July 2026 for most AG rows):
 | E | **pandas** sorted merge-join indexer (`Index.join` inner / `Index.intersection`) single-threaded (GH #51364, still open) | **step 1 merged** (OUR PR #66578, 2026-08-02, GIL release). The rest is unfiled: on the fork only `perf-parallel-join-driver` and `perf-parallel-libjoin` exist (checked 2026-12-21); the `bug-read-csv-interpreter-shutdown` and `cln-shared-worker-count` branches the hand-off names are **not on the fork** (local only, possibly lost). Pending human go-ahead | 3 | `E-parallel-libjoin-freethreading.md` |
 | P1–P21 | **pandas** eager gaps found by comparing the lazy engine with eager on NumPy / masked / Arrow storage | **recorded, reproduced on pandas 3.1.2 + pyarrow 27.0.0 (2026-12-21), nothing new filed.** **P2 + P3 are covered by OUR open PR #71106** ("BUG: treat ArrowDtype boolean as numeric"); P11 is a duplicate of #61144 (open); P15-P19 belong under #63683 (open, RE2 vs Python regex); P4 and P11 also fit OUR umbrella issue #66626; P5 is #45562. P20 (join / categorical concat types from the data) and P21 (grouped `std` of an object string column raises `ValueError`, the Series `TypeError`) are new. In the 3.1.2 **release**, P8 is worse than on `main`: `int64[pyarrow].clip(2.5, 7.5)` silently truncates to `[2, 5, 7]` | 1 (P1) | `P-pandas-eager-gaps.md` |
 | A21 | **Arrow** grouped aggregate given another function's options object returns all nulls silently (`stddev` with `ScalarAggregateOptions`); the scalar function raises | **still reproduces on pyarrow 27.0.0 (2026-12-21)**; second dup search found none; nothing filed | **1** | `P-pandas-eager-gaps.md` |
-| A24 | **pyarrow** `make_fragment(row_groups=...)` puts the row groups in a Python set and can read them in another order | found on pyarrow 27.0.0; existing reports not searched for; nothing filed | 3 | `A24-arrow-make-fragment-row-group-order.md` |
+| A24 | **pyarrow** `make_fragment(row_groups=...)` puts the row groups in a Python set and can read them in another order | found on pyarrow 27.0.0; no report found; nothing filed | 3 | `A24-arrow-make-fragment-row-group-order.md` |
 | A23 | **Arrow** `replace_substring_regex`: for an anchored pattern `max_replacements=1` is ~2x SLOWER than the default with the same result; Arrow's replace costs what an extract costs (ClickBench q29) | **still reproduces on pyarrow 27.0.0** (synthetic 300K URLs, one thread: 729 vs 1,456 ns a row); second search found no report; nothing filed | 3 | `A23-arrow-regex-replace-cost.md` |
 | A22 | **Arrow** `cumulative_*` have no kernel for boolean / duration / timestamp / string | still no kernels on pyarrow 27.0.0; #39233 (closed 2024) did not cover them; no other report found | 4 | `P-pandas-eager-gaps.md` |
 | AG24 | **Arrow** decimal `product` (scalar and hash) never widens precision while `sum` does since pyarrow 21; values overflow the declared type and wrap silently past the physical width | **non-dup, file-able, nothing filed.** Still on pyarrow 27.0.0 (`hash_product` of `decimal128(10, 2)` stays `decimal128(10, 2)`, `sum` gives `(38, 2)`). Unfixed half of #35166 / PR #44184. Was numbered AG20 in `../ARROW_GAPS.md` before 2026-12-21 (clashed with this table's AG20) | 2 | `../ARROW_GAPS.md` (AG24 detail) |
 | AG26 | **NumPy** `np.unique` of integers hashes them (`_unique_hash`) and is 10-30x slower than a sort, superlinear (65,536 int64: 14.6 ms vs 0.6) | **already reported, do not file:** numpy #31969 open; #32096 closed, #32873 open work on it. Lazy pandas sorts instead (`backends/numpy/distinct.py`) | — | `AG26-numpy-unique-integer-hash.md` |
-| AG27 | **NumPy** `astype` of a datetime64 array of about 1,000+ values to a coarser unit segfaults when a value overflows (fewer values raise `OverflowError`) | found on NumPy 2.5.3 (2026-12-23); quick search found no report; nothing filed | 2 | `AG27-numpy-datetime-cast-overflow-segfault.md` |
+| AG27 | **NumPy** `astype` of a datetime64 array of about 1,000+ values to a coarser unit segfaults when a value overflows (fewer values raise `OverflowError`) | **fixed in NumPy 2.5.5** (checked 2026-12-26); nothing to file | — | `AG27-numpy-datetime-cast-overflow-segfault.md` |
 | AG28 | **Arrow** `Table.group_by` with float keys of few digits (0.5, 12.0): its hash hardly differs, the time grows with the square of the rows (100,000 rows, two keys: 4.1 s; as integers 6 ms) | found on pyarrow 26.0.1 (2026-12-26); quick search found no report; the lazy engine reverses the bytes of the keys; nothing filed | 1 | `AG28-arrow-group-by-float-keys.md` |
-| AG29 | **Arrow** `ChunkedArray.take` of a few rows joins all chunks first (65,536 of 12M rows: 0.4 ms from one chunk, 20 ms from ten); `BooleanArray.to_numpy` reads one bit at a time (12M rows 11 ms, `np.unpackbits` 0.9 ms) | found on pyarrow 26.0.1 (2026-12-26); Arrow's issues not yet searched; the lazy engine has kernels of its own for both; nothing filed | 2 | `AG29-arrow-take-and-booleans.md` |
+| AG29 | **Arrow** `ChunkedArray.take` of a few rows joins all chunks first (65,536 of 12M rows: 0.4 ms from one chunk, 20 ms from ten); `BooleanArray.to_numpy` reads one bit at a time (12M rows 11 ms, `np.unpackbits` 0.9 ms) | take is arrow #25822 (open); booleans not reported. **Both fixed on the user's fork, not submitted** (`perf-take-few-from-chunks`, `perf-bool-to-numpy`) | 1 | `AG29-arrow-take-and-booleans.md` |
+| SG1 | **sqlglot** a percentile in the order key of another is written wrongly for DuckDB | fix and test ready, no report found; nothing filed | 2 | `SG1-sqlglot-nested-percentile.md` |
+| AG30 | **Arrow** `take` / `filter` of a slice of nested fixed-size lists give wrong rows | reported by others, arrow #56338 (open) | — | — |
 | F–H | FT overhead; np.argsort; other | **not hand-off-ready** (characterization / needs scoping) | — | tracked in `../ARROW_GAPS.md` + `../PERF_CEILING.md` |
 
 ## Shared playbook (every hand-off assumes these)
@@ -142,6 +147,6 @@ gates green → draft approved by human → filed → **issue/PR number recorded
 in `../ARROW_GAPS.md`** (and here) → optional: offer a PR if the fix is in scope.
 
 ## Maintenance
-New upstream item → add a row above + a hand-off doc here, and a registry row in
+New upstream item → add a line to `TRACKER.md`, a row above + a hand-off doc here, and a registry row in
 `../ARROW_GAPS.md`. This folder is the single source of truth for the upstream
 track's execution; `../ARROW_GAPS.md` is the source of truth for the findings.

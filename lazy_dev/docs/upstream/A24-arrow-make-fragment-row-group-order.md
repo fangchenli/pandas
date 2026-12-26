@@ -1,7 +1,7 @@
 # A24: `ParquetFileFormat.make_fragment(row_groups=...)` loses their order
 
-**Status:** recorded 2026-12-21 on pyarrow 27.0.0. Existing reports not
-searched for. **Nothing filed.** Any outward action needs the human's go-ahead
+**Status:** recorded 2026-12-21 on pyarrow 27.0.0. No report found
+(two searches, 2026-12-26). **Nothing filed.** Any outward action needs the human's go-ahead
 (see README guardrails).
 
 **Substrate:** pyarrow, `python/pyarrow/_dataset_parquet.pyx`.

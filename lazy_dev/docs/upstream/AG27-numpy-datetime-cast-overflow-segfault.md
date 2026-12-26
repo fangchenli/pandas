@@ -21,5 +21,6 @@ print("ok")  # never reached: Segmentation fault
   imported. The crash looks like the error path of the buffered (chunked) cast.
 - Every unit (`s`, `ms`, `us`, `ns`) to `D` crashes.
 
-Status: a quick search (numpy #32688, #33387 are about overflows that are silent or
-raise, not crashes) found no report. Nothing filed.
+Status (2026-12-26): **fixed in NumPy 2.5.5, nothing to file.** 2.5.3 and 2.5.4 crash,
+2.5.5 raises for every length tried (100 to 1,000,000 values). The likely fix is #33224
+"BUG: acquire the GIL in nditer and ufunc error paths" (merged 2026-11-05; not read).

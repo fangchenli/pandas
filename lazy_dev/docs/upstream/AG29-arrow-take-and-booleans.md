@@ -1,7 +1,31 @@
 # AG29: Arrow takes a few rows of a column in chunks slowly, and hands over booleans one by one
 
-Status: found December 26, 2026 with pyarrow 26.0.1. Not filed, and not yet looked up in
-Arrow's issues.
+Status: found December 26, 2026 with pyarrow 26.0.1, the same in 27.0.0. **Both are fixed
+on branches of the user's Arrow fork, nothing is submitted.** Texts to submit:
+project files, `upstream-fixes/`.
+
+- Take is known: arrow #25822 is open and "needs champion"; #39565 was closed as not
+  planned. #41700 tried it with kernels that read chunks, was slower for many indices,
+  and was given up in 2026. In that discussion a reviewer proposed to choose by size.
+- Booleans: no report found (three searches).
+
+## The fixes
+
+`perf-take-few-from-chunks` (C++): if the indices are few for the size of the values, group
+them by chunk, take from each chunk with the kernel that exists, concatenate the small
+results and restore the order. Fixed-width, text and dictionary columns; nested types
+stay as they were, since a take from a slice of nested fixed-size lists is wrong in Arrow
+(#56338). A 2.7 GB `string` column in three chunks, which raised "offset overflow",
+takes 0.3 ms.
+
+`perf-bool-to-numpy` (pyarrow): a byte of bits at a time, by a multiplication.
+
+| 12M rows, ms | pyarrow 27.0.0 | with the fix |
+|---|---:|---:|
+| take 65,536 sorted rows, 10 chunks | 17.5 | 0.66 |
+| the same, 96 chunks | 17.9 | 0.92 |
+| 65,536 rows in random order, 96 chunks | 17.6 | 3.4 |
+| booleans to NumPy | 10.6 | 1.3 |
 
 ## Take from chunks
 

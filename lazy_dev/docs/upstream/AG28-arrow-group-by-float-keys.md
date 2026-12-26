@@ -24,3 +24,6 @@ bytes before every group-by in Arrow and `integers_as_floats` puts them back.
 
 Status: not looked up in Arrow's source; a quick search of the issues found no report.
 Nothing filed.
+
+2026-12-26: the same on pyarrow 27.0.0 (50,000 rows: 1,477 ms, as integers 3 ms); three
+more searches found no report.
