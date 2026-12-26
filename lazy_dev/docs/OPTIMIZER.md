@@ -25,13 +25,14 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 5 | `AggregatePushdown` | Push aggregates through pass-through projects; a filter above such a project goes below it, right above the aggregate |
 | 5b | `ShiftedSumRewrite` (`optimize/shifted_sums.py`) | Two or more `sum(x + c)` of one `int64` expression `x` with integer constants `c` → one `sum(x)`, one `count(x)` and `sum(x) + c * count(x)` in the projection above. Not for narrower integers (they add in their own width) or floats (not exact) |
 | 5c | `JoinReorder` (`optimize/join_reorder.py`) | Inner joins next to one another, also with filters and selections between them, in the order that costs least, where no result shows the order of the rows (see "Join Order"). Off with `compute.lazy.join_reorder` |
-| 5d | `SemiJoinsLater` (same file) | A semi or anti join below an inner join that keeps fewer rows → above it. The rows and their order are the same (TPC-H q16: 18 → 14 ms) |
-| 5e | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1) |
+| 5d | `SemiJoinsLater` (same file) | A semi or anti join below an inner join that keeps fewer rows → above it. The rows and their order are the same (TPC-H q16: 18 → 14 ms). Several of them go up one by one |
+| 5e | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1). In Arrow and masked columns a missing `x` is not unequal to the others and a missing `k` joins, so there both must have no missing value |
 | 6 | `ProjectionPruning` | Drop columns not needed downstream; push column selection into file scans |
 | 7 | `LimitPushdown` | Push `Limit` through `Project`; merge consecutive limits |
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
-| 8a | `SemiJoinReduction` (`optimize/semijoin.py`) | A group-by or distinct joined on its key to a small filtered table reads only the rows of that table's keys: a semi join is put above its input, a frame or a Parquet file. The keys are followed through inner, semi, anti and left joins, filters and distincts. Not for a file whose row groups hold ranges of the key (`ColumnStats.in_ranges`): grouping it is about as cheap as looking the keys up. TPC-H at scale 10 from Parquet: q20 2.1 to 1.2 s, q17 2.0 to 1.5 s |
-| 8b | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key) → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
+| 8a | `SemiJoinReduction` (`optimize/semijoin.py`) | A group-by or distinct joined on its key to a small filtered table reads only the rows of that table's keys: a semi join is put above its input, a frame or a Parquet file. The keys are followed through inner, semi, anti and left joins, filters and distincts. Not for a file whose row groups hold ranges of the key (`ColumnStats.in_ranges`): grouping it is about as cheap as looking the keys up. TPC-H at scale 10 from Parquet: q20 2.1 to 1.2 s, q17 2.0 to 1.5 s. Only through filters and projections that compute each row alone: `s / s.sum()` over the group-by needs all groups |
+| 8b | `SemiJoinSides` (same file) | The right side of a semi or anti join above a chain of joins that is estimated to keep less than a 20th of the rows of a table there is computed for the keys of those rows alone (TPC-DS q95: 110 → 50 ms) |
+| 8c | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key) → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind) |
 | 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics. A CSV source gets the types that an earlier read found (`WithTypes` gives them to a query that starts again) |
@@ -198,6 +199,12 @@ have as many as their range is wide, if that is no more than the rows. Joins and
 concats pass the statistics of their inputs on. They only choose between plans that
 give the same rows: SQL joins the tables of TPC-DS q72 in another order with them
 (over 13 GB before, 0.9 GB now, from files at scale 1).
+
+Times, dates and durations count in seconds (`as_number`), so that `day >= '2001-01-01'`
+is estimated from the histogram like a comparison of numbers. The bounds that one column
+has in a filter are taken together: `BETWEEN` keeps what lies between them, not the
+product of both shares. The sample leaves out missing values and stays in the storage of
+the column. A column costs 1 to 5 ms the first time that it is asked for.
 
 ### Backends
 

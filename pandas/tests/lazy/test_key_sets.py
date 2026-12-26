@@ -176,3 +176,26 @@ def test_random_joins(seed):
         how=str(rng.choice(["semi", "anti"])),
     )
     _check(query)
+
+
+@pytest.mark.parametrize("missing", [(), ("shop",), ("order",), ("shop", "order")])
+@pytest.mark.parametrize("dtype", ["Int64", "int64[pyarrow]", "float64", "str"])
+@pytest.mark.parametrize("parquet", [True, False])
+def test_missing_values_and_keys(tmp_path, dtype, missing, parquet):
+    # a missing shop is unequal to the others in NumPy, and NA elsewhere
+    rng = np.random.default_rng(0)
+    frame = _sales()[["order", "shop"]].astype(dtype)
+    for name in missing:
+        frame[name] = frame[name].mask(rng.random(len(frame)) < 0.2)
+    sales = frame.lazy()
+    if parquet:
+        backend = {"Int64": "numpy_nullable", "int64[pyarrow]": "pyarrow"}.get(dtype)
+        frame.to_parquet(tmp_path / "sales.parquet")
+        sales = scan(tmp_path / "sales.parquet", dtype_backend=backend)
+    for how in ("semi", "anti"):
+        right = _others(sales).select("order")
+        plan = _check(sales.join(right, on="order", how=how))
+        if "order" in missing:
+            assert "Aggregate" not in plan
+        elif dtype in ("Int64", "int64[pyarrow]"):
+            assert "Aggregate" in plan

@@ -36,14 +36,18 @@ and a semi-join need not, and integers have none.
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.join_reorder import rows_of_joins
 from pandas.lazy.optimize.utils import (
+    build_join_column_mapping,
     get_referenced_columns,
     is_plain_int_key,
 )
@@ -57,6 +61,9 @@ from pandas.lazy.plan import (
     ParquetSource,
     Project,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _TABLES = (DataFrameSource, ParquetSource)
 
@@ -188,6 +195,8 @@ def _reduce(
     other side's values. Returns the rewritten plan, or None if no aggregate
     or distinct is reached through projections and filters.
     """
+    if not _is_row_wise(plan):
+        return None  # (a sum of all groups needs all)
     if isinstance(plan, Filter):
         inner = _reduce(plan.input, keys, pushed)
         return None if inner is None else Filter(inner, plan.predicate)
@@ -202,6 +211,8 @@ def _reduce(
         inner = _reduce(plan.input, down, pushed)
         return None if inner is None else Project(inner, plan.exprs)
     if isinstance(plan, Aggregate):
+        if not all(is_row_wise(e._ir) for e in plan.group_by):
+            return None
         down = {}
         for e in plan.group_by:
             f = renamed_column(e)
@@ -277,7 +288,7 @@ def _semi_below_filters(
     src = other.resolve_schema().names[0]
     layers: list[Filter | Project] = []
     base = target
-    while isinstance(base, Filter) or _is_selection(base):
+    while (isinstance(base, Filter) and _is_row_wise(base)) or _is_selection(base):
         layers.append(base)  # type: ignore[arg-type]
         base = base.input  # type: ignore[attr-defined]
     # the semi-join hands on every input column: keep only the ones read
@@ -305,9 +316,19 @@ def _semi_below_filters(
     return reduced
 
 
+def _is_row_wise(plan: LogicalPlan) -> bool:
+    """Whether a filter or projection computes each row from that row alone, so that
+    it gives the same without some of the others. True for any other node."""
+    if isinstance(plan, Filter):
+        return is_row_wise(plan.predicate._ir)
+    if isinstance(plan, Project):
+        return all(is_row_wise(e._ir) for e in plan.exprs)
+    return True
+
+
 def _is_table(plan: LogicalPlan) -> bool:
     """Filters and column selections over one source."""
-    while isinstance(plan, Filter) or _is_selection(plan):
+    while (isinstance(plan, Filter) and _is_row_wise(plan)) or _is_selection(plan):
         plan = plan.input  # type: ignore[attr-defined]
     return isinstance(plan, _TABLES)
 
@@ -339,7 +360,7 @@ def _push_through_joins(
         ):
             return None
         new = _semi_below_filters(plan, name, other, set(plan.resolve_schema().names))
-    elif isinstance(plan, Filter):
+    elif isinstance(plan, Filter) and _is_row_wise(plan):
         inner = _push_through_joins(plan.input, name, other, replaced)
         new = None if inner is None else Filter(inner, plan.predicate)
     elif _is_selection(plan):
@@ -402,6 +423,8 @@ def _use_reduced(
     pairs that key with a column holding nothing but keys of ``rel`` never
     matched those rows.
     """
+    if not _is_row_wise(plan):
+        return plan
     if isinstance(plan, Filter):
         inner = _use_reduced(plan.input, replaced, other)
         return plan if inner is plan.input else Filter(inner, plan.predicate)
@@ -578,3 +601,92 @@ class SemiJoinReduction(PlanVisitor):
         if left is plan.left and right is plan.right:
             return plan
         return replace(plan, left=left, right=right)
+
+
+# The left side of a semi join must be estimated this much smaller than a table on
+# its right for ``SemiJoinSides``.
+_CHAIN_RATIO = 20
+
+
+class SemiJoinSides(PlanVisitor):
+    """The right side of a semi or anti join above a chain of joins that keeps few
+    rows, computed for the keys of those rows alone.
+
+    TPC-DS q95 asks which of a few hundred sales belong to orders that several
+    warehouses sent, a group-by of all 720 thousand. (``_reduce_semi_right`` does this
+    where the keys come from one filtered table.)
+    """
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        visited = super().visit_join(plan)
+        if not isinstance(visited, Join) or visited.how not in ("semi", "anti"):
+            return visited
+        pairs = _pairs(visited)
+        left = visited.left
+        if len(pairs) != 1 or _is_table(left):
+            return visited
+        ((name, right_name),) = pairs
+        rows = rows_of_joins(left)
+        if rows is None or not is_plain_int_key(left, name):
+            return visited
+        keys = Project(left, (Expr(FieldRef(name)),))
+        right = _of_keys(visited.right, right_name, keys, rows * _CHAIN_RATIO)
+        return visited if right is None else replace(visited, right=right)
+
+
+def _pairs(plan: Join) -> list[tuple[str, str]]:
+    if plan.on is not None:
+        return [(name, name) for name in plan.on]
+    return list(zip(plan.left_on or (), plan.right_on or (), strict=True))
+
+
+def _of_keys(
+    plan: LogicalPlan, name: str, keys: Project, min_rows: float
+) -> LogicalPlan | None:
+    """``plan`` without rows whose ``name`` is not in ``keys``, which are dropped from
+    its tables of more than ``min_rows``. None if there is no such table."""
+
+    def below(source: LogicalPlan, column: str) -> LogicalPlan | None:
+        return _of_keys(source, column, keys, min_rows)
+
+    if _is_table(plan):
+        rows = plan.estimate_row_count() or 0
+        if rows < max(min_rows, _MIN_ROWS) or not _can_filter(plan, name):
+            return None
+        return _semi_below_filters(plan, name, keys, set(plan.resolve_schema().names))
+    if not _is_row_wise(plan):
+        return None
+    if isinstance(plan, Filter):
+        inner = below(plan.input, name)
+        return None if inner is None else Filter(inner, plan.predicate)
+    if isinstance(plan, (Project, Aggregate)):
+        given = plan.exprs if isinstance(plan, Project) else plan.group_by
+        if not all(is_row_wise(e._ir) for e in given):
+            return None
+        columns = [renamed_column(e) for e in given]
+        sources = [column[1] for column in columns if column and column[0] == name]
+        inner = below(plan.input, sources[0]) if sources else None
+        return None if inner is None else replace(plan, input=inner)
+    if isinstance(plan, Distinct) and (plan.subset is None or name in plan.subset):
+        inner = below(plan.input, name)
+        return None if inner is None else replace(plan, input=inner)
+    if isinstance(plan, Join) and plan.how in ("inner", "left", "semi", "anti"):
+        return _joined_of_keys(plan, name, below)
+    return None
+
+
+def _joined_of_keys(
+    plan: Join, name: str, below: Callable[[LogicalPlan, str], LogicalPlan | None]
+) -> Join | None:
+    """``_of_keys`` for a join, whose rows are those of the left side with ``name``."""
+    origin = build_join_column_mapping(plan)
+    source = origin.left_columns.get(name)
+    if source is None:
+        return None
+    left, right = below(plan.left, source), None
+    for column, other in _pairs(plan):
+        if column == source and is_plain_int_key(plan.right, other):
+            right = below(plan.right, other)
+    if left is None and right is None:
+        return None
+    return replace(plan, left=left or plan.left, right=right or plan.right)
