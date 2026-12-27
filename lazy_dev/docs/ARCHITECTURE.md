@@ -174,9 +174,12 @@ something reads it.
 After a group-by of texts the column is a `NumberedText`
 (`physical/numbered_texts.py`): a number for each row into the distinct
 texts. The next group-by takes the numbers as its keys, an expression of the
-column is computed once for each text, and a union puts the numbers of its
-inputs together. TPC-DS q67, nine group-bys of the same texts one above the
-other, takes 1.8 s for 3.2 at scale 10.
+column is computed once for each text, a sort takes the ranks of the texts,
+and an outer join and a union number the texts of their inputs alike. TPC-DS
+q67, nine group-bys of the same texts one above the other, takes 1.8 s for 3.2
+at scale 10. Python objects of one kind, such as the dates that
+`pd.read_parquet` makes, are held in the same way if each is there for many
+rows (q51).
 
 ### ChunkedArray Strategy
 

@@ -54,6 +54,7 @@ from pandas.lazy.ir import (
     unaliased,
 )
 from pandas.lazy.physical.gather import take_column
+from pandas.lazy.physical.numbered_texts import as_ranks
 from pandas.lazy.threads import in_parts
 
 if TYPE_CHECKING:
@@ -69,15 +70,17 @@ if TYPE_CHECKING:
 
 
 def sort_keys(
-    arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema
+    arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema, ranks: bool = False
 ) -> list[ArrayLike]:
-    """The keys ``by`` for the rows of ``arrays``."""
+    """The keys ``by`` for the rows of ``arrays``. ``ranks``: numbers in the same order
+    will do, which are not to be compared with those of other rows."""
     evaluator = None
     keys = []
     for expr in by:
         ir = unaliased(expr._ir)
         if isinstance(ir, FieldRef) and ir.name in arrays:
-            keys.append(arrays[ir.name])
+            ranked = as_ranks(dict.get(arrays, ir.name)) if ranks else None
+            keys.append(arrays[ir.name] if ranked is None else ranked)
             continue
         if evaluator is None:
             evaluator = ArrayEvaluator(arrays, schema=schema)
@@ -163,6 +166,8 @@ def _number_key(key: ArrayLike, descending: bool) -> np.ndarray:
     """Numbers that sort upwards as ``key`` does in the wanted direction, missing ones
     last."""
     if isinstance(key, np.ndarray):
+        if key.dtype == bool:
+            return _upwards(key.view(np.uint8), descending)
         if key.dtype.kind == "f":
             # (NaN stays NaN)
             if not descending:
@@ -171,6 +176,9 @@ def _number_key(key: ArrayLike, descending: bool) -> np.ndarray:
         if key.dtype.kind in "iu":
             return _upwards(key, descending)
         if key.dtype.kind in "mM":
+            days = _whole_days(key)
+            if days is not None:
+                return _upwards(days, descending)
             ticks = key.view(np.int64)
             missing = by_slices(
                 len(ticks), bool, lambda lo, hi: ticks[lo:hi] == np.iinfo(np.int64).min
@@ -185,6 +193,26 @@ def _number_key(key: ArrayLike, descending: bool) -> np.ndarray:
         return _codes_upwards(*dictionary_codes(key), descending)
     numbers = _whole_numbers(key, descending)
     return _arrow_ranks(key, descending) if numbers is None else numbers
+
+
+def _whole_days(times: np.ndarray) -> np.ndarray | None:
+    """The day of each time, if all are at midnight and none is missing: small numbers
+    sort faster."""
+    unit, count = np.datetime_data(times.dtype)
+    if unit not in _PER_DAY or count != 1:
+        return None
+    ticks, per_day = times.view(np.int64), _PER_DAY[unit]
+
+    def rests(lo: int, hi: int) -> np.ndarray:
+        # (that of a missing one, the smallest int64, is not 0 either)
+        return ticks[lo:hi] % per_day != 0
+
+    if rests(0, 1024).any() or any_row(len(ticks), rests):
+        return None
+    return by_slices(len(ticks), np.int64, lambda lo, hi: ticks[lo:hi] // per_day)
+
+
+_PER_DAY = {u: 86_400 * 1000**i for i, u in enumerate(("s", "ms", "us", "ns"))}
 
 
 def _upwards(

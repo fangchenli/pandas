@@ -81,10 +81,14 @@ from pandas.lazy.physical.join.pairs import (
     with_unmatched,
 )
 from pandas.lazy.physical.late import (
+    LateColumn,
+    NumberedText,
     raw_items,
     raw_update,
     with_late,
+    without_index,
 )
+from pandas.lazy.physical.numbered_texts import shared_ranks
 from pandas.lazy.plan import join_key_pairs
 from pandas.lazy.threads import (
     LazyPool,
@@ -538,8 +542,8 @@ class PhysicalHashJoin(PhysicalPlan):
         something is missing), datetimes get NaT, Arrow columns get nulls.
         Any other right column (bool, object, ...) returns None.
         """
-        left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
-        right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
+        left_cols = _payload(left_arrays)
+        right_cols = _payload(right_arrays)
         resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
         if resolved is None:
             return None
@@ -549,8 +553,10 @@ class PhysicalHashJoin(PhysicalPlan):
         if renamed is None:
             return None
         left_cols, right_cols = renamed
-        right_gather = {n: a for n, a in right_cols.items() if n not in shared}
-        if not all(map(takes_missing, right_gather.values())):
+        right_gather = with_late(
+            {n: a for n, a in raw_items(right_cols) if n not in shared}
+        )
+        if not all(map(takes_missing, dict.values(right_gather))):
             return None
 
         n_left = len(lk64)
@@ -581,13 +587,17 @@ class PhysicalHashJoin(PhysicalPlan):
         join, then the right rows without a match, put in the order of their
         keys as ``pd.merge`` has them (missing ones last). None when the keys
         or columns need ``pd.merge`` itself."""
-        left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
-        right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
+        left_cols = _payload(left_arrays)
+        right_cols = _payload(right_arrays)
         if not self.pairs_rows(left_cols, right_cols):
             return None
         pairs = self.key_pairs()
         ordered = not self.order_free or self.ties_checked
-        both = [comparable(left_cols[a], right_cols[b], ordered) for a, b in pairs]
+        both = [
+            shared_ranks(dict.get(left_cols, a), dict.get(right_cols, b))
+            or comparable(left_cols[a], right_cols[b], ordered)
+            for a, b in pairs
+        ]
         left_keys, right_keys = [a for a, _ in both], [b for _, b in both]
         if not (
             len(left_keys[0])
@@ -635,8 +645,8 @@ class PhysicalHashJoin(PhysicalPlan):
         return (
             all(same_type(left[k], right[k]) for k in shared)
             and self._suffixed_columns(left, right, set(shared)) is not None
-            and all(map(takes_missing, right.values()))
-            and (self.how != "outer" or all(map(takes_missing, left.values())))
+            and all(map(takes_missing, dict.values(right)))
+            and (self.how != "outer" or all(map(takes_missing, dict.values(left))))
         )
 
     def row_pairs(
@@ -831,3 +841,13 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def children(self) -> list[PhysicalPlan]:
         return [self.left, self.right]
+
+
+def _payload(arrays: ArrayDict) -> ArrayDict:
+    """The columns without those of an index; late ones stay so if
+    ``take_or_missing`` knows them."""
+    out = without_index(arrays)
+    for name, arr in list(raw_items(out)):
+        if isinstance(arr, LateColumn) and type(arr) not in (LateColumn, NumberedText):
+            out[name]  # (reading a late column gathers it)
+    return out

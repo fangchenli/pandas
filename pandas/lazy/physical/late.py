@@ -30,9 +30,15 @@ from typing import (
 
 import numpy as np
 
+from pandas._config import get_option
+
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    taken,
+)
 from pandas.lazy.backends.types import (
     is_index_col,
     is_text_type,
@@ -71,7 +77,7 @@ class LateColumn:
 
     __slots__ = ("rows", "source")
 
-    def __init__(self, source: PyArrowArray, rows: np.ndarray) -> None:
+    def __init__(self, source: ArrayLike, rows: np.ndarray) -> None:
         self.source = source
         self.rows = rows
         stats["made"] += 1
@@ -84,7 +90,35 @@ class LateColumn:
             idx = selection_to_numpy(idx)
         return LateColumn(self.source, self.rows.take(idx))
 
-    def gather(self) -> PyArrowArray:
+    def take_or_missing(
+        self, rows: np.ndarray, missing: np.ndarray
+    ) -> LateColumn | None:
+        """The column at ``rows``, a missing value where ``missing`` is set. None if
+        that would copy more than it saves, or cannot be."""
+        source = self.source
+        if type(self) not in (LateColumn, NumberedText) or not few_values(
+            source, len(rows)
+        ):
+            return None
+        if isinstance(source, pa.ChunkedArray):
+            source = source.combine_chunks()
+        if isinstance(source, np.ndarray):
+            source = np.append(source, np.nan)
+        else:
+            source = pa.concat_arrays([source, pa.nulls(1, source.type)])
+        # (some row for the missing ones, for now)
+        at = by_slices(
+            len(rows),
+            np.int64,
+            lambda lo, hi: np.where(
+                missing[lo:hi],
+                len(source) - 1,
+                self.rows.take(rows[lo:hi], mode="clip"),
+            ),
+        )
+        return type(self)(source, at)
+
+    def gather(self) -> ArrayLike:
         from pandas.lazy.physical.gather import take_all_columns
 
         stats["gathered"] += 1
@@ -102,6 +136,18 @@ class LateColumn:
         return [c.gather() for c in columns]
 
 
+class NumberedText(LateColumn):
+    """A column whose ``source`` has each value once, and maybe missing ones: ``rows``
+    are the numbers of its values (``physical/numbered_texts.py``)."""
+
+    __slots__ = ()
+
+    def take(self, idx: ArrayLike) -> NumberedText:
+        if not isinstance(idx, np.ndarray):
+            idx = selection_to_numpy(idx)
+        return NumberedText(self.source, taken(self.rows, idx))
+
+
 class BlankedText(LateColumn):
     """``when(keep).then(source).otherwise("")`` at ``rows`` of ``source``
     (None: every row of it, in order), not built yet.
@@ -112,6 +158,8 @@ class BlankedText(LateColumn):
     above keeps are ever built. Read any other way, it is built first."""
 
     __slots__ = ("keep",)
+
+    source: PyArrowArray
 
     def __init__(
         self, source: PyArrowArray, rows: np.ndarray | None, keep: np.ndarray
@@ -172,8 +220,6 @@ class ComputedColumn(LateColumn):
 def late_source(arr: ArrayLike) -> bool:
     """Is ``arr`` a column whose gather is worth putting off (an Arrow
     string column in one piece), and is ``compute.lazy.late_gather`` on?"""
-    from pandas import get_option
-
     if not get_option("compute.lazy.late_gather"):
         return False
     if isinstance(arr, pa.ChunkedArray):
@@ -181,6 +227,16 @@ def late_source(arr: ArrayLike) -> bool:
             return False
         arr = arr.chunk(0)
     return isinstance(arr, pa.Array) and is_text_type(arr.type)
+
+
+def few_values(arr: ArrayLike | None, n_rows: int) -> bool:
+    """Is ``arr`` a column of texts or objects of which ``n_rows`` rows have each value
+    twice or more? Then these are worth to be kept as row numbers of it."""
+    if arr is None or 2 * len(arr) > n_rows or n_rows < _LATE_MIN_ROWS:
+        return False
+    if isinstance(arr, np.ndarray):
+        return arr.dtype == object and get_option("compute.lazy.late_gather")
+    return late_source(arr)
 
 
 class LateColumns(dict[Any, Any]):

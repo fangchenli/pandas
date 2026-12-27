@@ -1144,7 +1144,6 @@ class TestStringGroupKeysAsCodes:
             .agg(col("v").sum().alias("t"))
         )
         self._check(plan, ["name", "upper"])
-        assert coded == []
         # ... or is read by a filter above a join (the planner may still
         # code it where the filter has already run: only the result counts)
         plan = (

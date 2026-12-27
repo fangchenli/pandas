@@ -1262,6 +1262,7 @@ def late_text_key_codes(
     n = len(rows)
     if (
         n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or isinstance(source, np.ndarray)
         or source.null_count
         or thread_count() <= 1
         or on_engine_thread()

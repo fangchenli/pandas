@@ -1,6 +1,8 @@
 """Texts stay numbers between a group-by and what reads them
 (physical/numbered_texts.py)."""
 
+import datetime
+
 import numpy as np
 import pytest
 
@@ -12,6 +14,10 @@ from pandas.lazy import (
     lit,
     sql,
     when,
+)
+from pandas.lazy.backends.numpy.sort import (
+    is_ascending,
+    stable_argsort,
 )
 from pandas.lazy.physical import late
 
@@ -138,3 +144,112 @@ def test_text_that_the_filter_reads(groups, having):
         col("all").sum().alias("sum"), col("kind").count().alias("n")
     )
     check(query if having is None else query.filter(having))
+
+
+def day(number):
+    return datetime.date(2020, 1, 1) + datetime.timedelta(int(number))
+
+
+@pytest.fixture
+def days(frames):
+    """Two tables of the sales of each item on each day it has some, the days as
+    objects or as texts."""
+    sales = frames["sales"]
+    sales["on"] = sales["month"] * 30 + sales["sold"] % 30
+    calendar = pd.DataFrame({"number": range(400)})
+    calendar["day"] = [day(i) if i % 50 else None for i in range(400)]
+    calendar["name"] = [f"day {i}" if i % 50 else None for i in range(400)]
+    calendar["name"] = calendar["name"].astype("str")
+    joined = sales.lazy().join(calendar.lazy(), left_on="on", right_on="number")
+    return [
+        joined.filter(test)
+        .group_by(col("sold").alias(f"sold{i}"), col(key).alias(f"day{i}"))
+        .agg(col("paid").sum().alias(f"paid{i}"))
+        for i, (key, test) in enumerate(
+            [
+                ("day", col("paid") > 40),
+                ("day", col("paid") < 60),
+                ("name", col("paid") > 40),
+                ("name", col("paid") < 60),
+            ]
+        )
+    ]
+
+
+@pytest.mark.parametrize("texts", [False, True])
+@pytest.mark.parametrize("how", ["outer", "left"])
+def test_outer_join_and_sort(days, texts, how):
+    # (TPC-DS q51)
+    i, j = (2, 3) if texts else (0, 1)
+    left, right = days[i], days[j]
+    joined = left.join(
+        right,
+        left_on=[f"sold{i}", f"day{i}"],
+        right_on=[f"sold{j}", f"day{j}"],
+        how=how,
+    )
+    there = col(f"day{i}").is_not_null()
+    either = joined.select(
+        when(there).then(col(f"day{i}")).otherwise(col(f"day{j}")).alias("day"),
+        col(f"day{j}").alias("other"),
+        col(f"sold{i}").alias("item"),
+        col(f"paid{i}").alias("first"),
+        col(f"paid{j}").alias("second"),
+    )
+    check(either, 200_000)
+    ordered = either.sort(
+        "day", "item", "second", "first", descending=[True] + 3 * [False]
+    )
+    # (the texts of the join's result and of each group's key are never put together)
+    check(ordered.limit(50), 1_000 if how == "outer" else None)
+    check(either.sort("other", "first", "item").limit(50))
+
+
+def test_objects_that_are_equal_but_not_the_same():
+    # 1 == True == 1.0: the numbers of one must not stand for the others
+    kinds = pd.DataFrame({"key": range(4)})
+    kinds["value"] = pd.Series([1, True, 1.0, None], dtype=object)
+    rows = pd.DataFrame({"at": np.arange(30_000) % 4, "n": np.arange(30_000)})
+    joined = rows.lazy().join(kinds.lazy(), left_on="at", right_on="key")
+    found = joined.filter(col("n") >= 0).select("value", "n").collect()
+    assert found["value"][:4].tolist() == [1, True, 1.0, None]
+    assert list(map(type, found["value"][:3])) == [int, bool, float]
+    query = joined.group_by("value").agg(col("n").count().alias("n"))
+    assert query.collect()["n"].tolist() == [22_500]
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("step", ["D", "h"])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_order_of_days_and_booleans(unit, step, missing, descending):
+    rng = np.random.default_rng(5)
+    times = rng.integers(-900, 900, 30_000).astype(f"timedelta64[{step}]")
+    frame = pd.DataFrame(
+        {
+            "flag": rng.random(30_000) < 0.5,
+            "time": (np.datetime64("1970-01-01") + times).astype(f"M8[{unit}]"),
+            "row": np.arange(30_000),
+        }
+    )
+    if missing:
+        frame.loc[::7, "time"] = pd.NaT
+    by = ["flag", "time", "row"]
+    down = [not descending, descending, False]
+    expected = frame.sort_values(by, ascending=[not d for d in down], ignore_index=True)
+    found = frame.lazy().sort(*by, descending=down)
+    tm.assert_frame_equal(found.collect(), expected)
+    # (rows in order already)
+    again = expected.lazy().sort(*by, descending=down)
+    tm.assert_frame_equal(again.collect(), expected)
+
+
+def test_rows_in_order_are_not_moved():
+    assert not is_ascending(np.array([1, 2, 2, 1]))
+    assert is_ascending(np.array([1, 2, 2, 5]))
+    assert is_ascending(np.array([3]))
+    assert is_ascending(np.array([], dtype=np.int64))
+    late_drop = np.arange(200_000)
+    late_drop[-1] = 0
+    assert not is_ascending(late_drop)
+    assert stable_argsort(late_drop)[:3].tolist() == [0, 199_999, 1]

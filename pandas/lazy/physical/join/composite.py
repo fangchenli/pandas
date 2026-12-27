@@ -26,6 +26,7 @@ from pandas.lazy.physical.gather import (
 )
 from pandas.lazy.physical.late import (
     LateColumn,
+    few_values,
     late_source,
     raw_items,
     with_late,
@@ -273,7 +274,7 @@ class CompositeJoin:
                     late
                     and len(idx) >= late_columns._LATE_MIN_ROWS
                     and isinstance(idx, np.ndarray)
-                    and late_source(a)
+                    and (late_source(a) or few_values(a, len(idx)))
                 ):
                     # a string gather is put off until somebody reads it
                     out[n] = LateColumn(a, idx)

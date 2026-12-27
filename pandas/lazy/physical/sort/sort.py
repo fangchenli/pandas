@@ -165,7 +165,7 @@ class PhysicalSort(PhysicalUnary):
 
     def _order(self, arrays: ArrayDict) -> np.ndarray:
         """The rows of ``arrays`` in the order of the sort."""
-        keys = self._keys(arrays, len(self.by))
+        keys = sort_keys(arrays, self.by, self.input.output_schema, ranks=True)
         return np.asarray(row_order(keys, self.descending))
 
     def _keys(self, arrays: ArrayDict, n: int) -> list[ArrayLike]:

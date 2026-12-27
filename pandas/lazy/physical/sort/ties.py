@@ -85,7 +85,7 @@ def tied_rows(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> np.nda
     if n < 2:
         return np.zeros(0, dtype=bool)
     same = np.ones(n - 1, dtype=bool)
-    for key in sort_keys(arrays, by, schema):
+    for key in sort_keys(arrays, by, schema, ranks=True):
         values = key if isinstance(key, np.ndarray) else array_to_pandas(key)
         missing = np.asarray(pd.isna(values), dtype=bool)
         equal = values[1:] == values[:-1]

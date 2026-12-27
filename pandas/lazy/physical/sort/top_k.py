@@ -8,12 +8,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.types import (
     n_rows,
     slice_rows,
 )
-from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalUnary,
@@ -22,11 +20,7 @@ from pandas.lazy.physical.base import (
     concat_batches,
 )
 from pandas.lazy.physical.gather import take_all_columns
-from pandas.lazy.physical.late import (
-    LateColumn,
-    LateColumns,
-    with_late,
-)
+from pandas.lazy.physical.late import LateColumns
 from pandas.lazy.physical.sort.order import (
     first_in_order,
     sort_keys,
@@ -45,8 +39,6 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import Schema
-
-_LATE_ROWS = "__late_rows__"
 
 # Rows that tie at the cut of a top-k: so many times more rows are looked at until all
 # are seen, and at most so many
@@ -108,36 +100,11 @@ class PhysicalTopK(PhysicalUnary):
             whole = concat_batches(first, self.schema)
             return whole if len(first) == 1 else self._first(whole)
         arrays = self.input.execute(context)
-        if isinstance(arrays, LateColumns):
-            return self._first_of_late(arrays)
         return self._first(arrays)
 
     def _first(self, arrays: ArrayDict) -> ArrayDict:
-        """The first ``k`` rows of ``arrays`` in the order of the sort."""
-        keys = sort_keys(arrays, self.by, self.input.output_schema)
+        """The first ``k`` rows of ``arrays`` in the order of the sort: late columns
+        (physical/late.py) that the sort does not read are taken at these only."""
+        keys = sort_keys(arrays, self.by, self.input.output_schema, ranks=True)
         rows = first_in_order(keys, self.descending, self.k)
-        return take_all_columns(arrays, rows, late=False)
-
-    def _first_of_late(self, arrays: LateColumns) -> ArrayDict:
-        """``_first`` over an input with late columns (physical/late.py): those the sort
-        keys do not read are gathered at the rows kept only."""
-        used = set().union(*map(get_referenced_columns, self.by))
-        late = {
-            name: column
-            for name, column in arrays.raw_items()
-            if isinstance(column, LateColumn) and name not in used
-        }
-        if not late or _LATE_ROWS in arrays:
-            arrays.gather_all()
-            return self._first(dict(arrays))
-        # (reading a late sort key gathers it)
-        plain = {name: arrays[name] for name in arrays if name not in late}
-        plain[_LATE_ROWS] = np.arange(n_rows(arrays), dtype=np.int64)
-        kept = self._first(plain)
-        rows = selection_to_numpy(kept.pop(_LATE_ROWS))
-        return with_late(
-            {
-                name: late[name].take(rows) if name in late else kept[name]
-                for name in arrays
-            }
-        )
+        return take_all_columns(arrays, rows, late=isinstance(arrays, LateColumns))

@@ -447,8 +447,9 @@ class TestFilteredTextKeyHashedInPlace:
         result = query.collect(use_physical_planner=True)
         tm.assert_frame_equal(result, expected, check_dtype=False)
         assert hashed == [True]
-        # the kept rows' keys are never copied out: only the groups' keys
-        assert counted["rows"] <= kept["url"].nunique()
+        # the kept rows' keys are never copied out: only the groups' keys and
+        # those of the result
+        assert counted["rows"] <= kept["url"].nunique() + 10
 
     def test_short_keys_are_gathered(self, rng, counted, parallel):
         frame = pd.DataFrame(

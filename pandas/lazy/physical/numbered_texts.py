@@ -1,41 +1,48 @@
 """
-Text columns held as the numbers of their texts between operators.
+Columns of texts, or of objects such as dates, held as numbers between operators.
 
 A group-by of texts knows a number for each text (its dictionary), and what comes next
 often needs no more than that: TPC-DS q67 groups the same rows by eight columns, then by
 seven of them, and so on, and of 9 million rows that all these have together it ranks
 and returns a hundred. ``NumberedText`` is such a column. It is a ``LateColumn``, so it
-becomes text where an operator reads it that knows nothing of this. Here are the
-operators that do:
+becomes text where an operator reads it that knows nothing of this. Here is what the
+others use:
 
 - a group-by takes the numbers for its keys (``keys_as_numbers``)
-- an expression of one such column is computed once for each text (``late_values``)
+- an expression of one such column is computed once for each text, and one that
+  chooses between two chooses numbers (``late_values``)
+- a sort takes the ranks of the texts (``as_ranks``)
+- a join numbers the texts of both sides alike (``shared_ranks``)
 - a union puts the numbers of its inputs together (``union_of_texts``)
 """
 
 from __future__ import annotations
 
+import datetime
 from typing import (
     TYPE_CHECKING,
     Any,
+    cast,
 )
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+import pandas as pd
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.numpy.objects import codes_of_objects
 from pandas.lazy.backends.numpy.slices import (
     any_missing,
-    as_int64,
     joined,
+    row_numbers,
     taken,
+    where,
 )
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text,
-    is_text_type,
 )
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
@@ -55,10 +62,15 @@ from pandas.lazy.physical import (
     late as late_columns,
     string_keys,
 )
-from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.gather import (
+    take_all_columns,
+    take_column,
+)
 from pandas.lazy.physical.late import (
     LateColumn,
     LateColumns,
+    NumberedText,
+    few_values,
     late_source,
     passed_late,
     raw_items,
@@ -79,23 +91,13 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 
-class NumberedText(LateColumn):
-    """A text column whose ``source`` has each text once (and one missing value, if
-    there are any): ``rows`` are the numbers of the texts."""
-
-    __slots__ = ()
-
-    def take(self, idx: ArrayLike) -> NumberedText:
-        if not isinstance(idx, np.ndarray):
-            idx = selection_to_numpy(idx)
-        return NumberedText(self.source, taken(self.rows, idx))
-
-
-def numbered_text(numbers: np.ndarray, texts: pa.Array) -> NumberedText | pa.Array:
+def numbered_text(numbers: np.ndarray, texts: ArrayLike) -> NumberedText | ArrayLike:
     """The column of ``texts``, all different, at ``numbers``."""
-    if len(numbers) >= late_columns._LATE_MIN_ROWS and late_source(texts):
+    if few_values(texts, len(numbers)) or (
+        len(numbers) >= late_columns._LATE_MIN_ROWS and late_source(texts)
+    ):
         return NumberedText(texts, numbers)
-    return texts.take(pa.array(numbers))
+    return take_column(texts, numbers)
 
 
 def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
@@ -115,54 +117,185 @@ def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
     return with_late(out)
 
 
-def _numbered(texts: pa.Array | pa.ChunkedArray, rows: np.ndarray) -> NumberedText:
-    """``texts``, which may have one text several times, at ``rows``."""
-    if isinstance(texts, pa.ChunkedArray):
-        texts = texts.combine_chunks()
-    coded = pc.dictionary_encode(texts, null_encoding="encode")
-    if len(coded.dictionary) == len(texts):
-        return NumberedText(texts, rows)
-    numbers = coded.indices.to_numpy(zero_copy_only=False).astype(np.int64)
-    return NumberedText(coded.dictionary, taken(numbers, rows))
+# Objects that are equal only if they are the same value (1 == 1.0 == True)
+_KINDS = (datetime.date, str, int, bytes)
+
+
+def _distinct(values: ArrayLike) -> tuple[np.ndarray, ArrayLike] | None:
+    """The number of each of ``values`` among the distinct ones, and these, with one
+    missing value if there are any (the last one of objects). None for objects that are
+    not of one kind."""
+    if isinstance(values, np.ndarray):
+        missing = pd.isna(values)
+        kinds = set(map(type, values[~missing]))
+        none = values[missing]
+        if (
+            len(kinds) > 1
+            or not kinds.issubset(_KINDS)
+            or len(set(map(type, none))) > 1
+        ):
+            return None
+        numbers, distinct = pd.factorize(values)
+        if len(none):
+            numbers = np.where(missing, len(distinct), numbers)
+            distinct = np.append(distinct, none[:1])
+        return numbers.astype(np.int64, copy=False), distinct
+    if isinstance(values, pa.ChunkedArray):
+        values = values.combine_chunks()
+    coded = pc.dictionary_encode(values, null_encoding="encode")
+    numbers = coded.indices.to_numpy(zero_copy_only=False)
+    return numbers.astype(np.int64, copy=False), coded.dictionary
+
+
+def _numbered(values: ArrayLike, rows: np.ndarray) -> NumberedText | None:
+    """``values``, of which some may be equal, at ``rows``."""
+    found = _distinct(values)
+    if found is None:
+        return None
+    numbers, distinct = found
+    return NumberedText(distinct, taken(numbers, rows))
+
+
+def _as_numbered(column: object) -> NumberedText | None:
+    """A late column with its values numbered, if it has few."""
+    if isinstance(column, NumberedText):
+        return column
+    if (
+        type(column) is not LateColumn
+        or not few_values(column.source, len(column))
+        or any_missing(column.rows)
+    ):
+        return None
+    return _numbered(column.source, column.rows)
+
+
+def _in_one(columns: list[NumberedText]) -> list[NumberedText] | None:
+    """The columns with numbers for the same values. None if these are of different
+    types."""
+    sources = {id(column.source): column.source for column in columns}
+    if len(sources) == 1:
+        return columns
+    arrays = [
+        source.combine_chunks() if isinstance(source, pa.ChunkedArray) else source
+        for source in sources.values()
+    ]
+    first = arrays[0]
+    if isinstance(first, np.ndarray):
+        if not all(isinstance(array, np.ndarray) for array in arrays):
+            return None
+        found = _distinct(np.concatenate(arrays))
+    else:
+        if any(
+            isinstance(array, np.ndarray) or array.type != first.type
+            for array in arrays
+        ):
+            return None
+        found = _distinct(pa.concat_arrays(arrays))
+    if found is None:
+        return None
+    numbers, distinct = found
+    ends = np.cumsum([len(array) for array in arrays])
+    of_source = dict(zip(sources, np.split(numbers, ends[:-1]), strict=True))
+    return [
+        NumberedText(distinct, taken(of_source[id(column.source)], column.rows))
+        for column in columns
+    ]
 
 
 def _raw(arrays: ArrayDict, name: str) -> object:
     return dict.get(arrays, name)
 
 
-def _missing(texts: pa.Array | pa.ChunkedArray) -> int | None:
-    """The number of the missing value among ``texts``."""
-    if not texts.null_count:
+def _present(values: ArrayLike) -> np.ndarray | None:
+    """Which of ``values`` are not missing; None if all are."""
+    if isinstance(values, np.ndarray):
+        present = pd.notna(values)
+        return None if present.all() else present
+    return selection_to_numpy(pc.is_valid(values)) if values.null_count else None
+
+
+def _numbers(column: NumberedText, numbers: np.ndarray | None = None) -> np.ndarray:
+    """The number of each row's value (or that of ``numbers`` for it), -1 for a missing
+    one."""
+    present = _present(column.source)
+    if present is None and numbers is None:
+        return column.rows
+    if numbers is None:
+        numbers = np.arange(len(column.source))
+    if present is not None:
+        numbers = np.where(present, numbers, -1)
+    return taken(numbers, column.rows)
+
+
+def _ranks(values: ArrayLike) -> np.ndarray:
+    """The place of each of the distinct ``values`` in their order."""
+    if isinstance(values, np.ndarray):
+        present = pd.notna(values)
+        order = np.flatnonzero(present)[np.argsort(values[present])]
+    else:
+        order = pc.sort_indices(values).to_numpy()
+    ranks = np.zeros(len(values), dtype=np.int64)
+    ranks[order] = np.arange(len(order))
+    return ranks
+
+
+def as_ranks(column: object) -> ArrayLike | None:
+    """Numbers in the order of a late column's values, missing where these are. None if
+    it has many."""
+    numbered = _as_numbered(column)
+    if numbered is None:
         return None
-    return int(np.flatnonzero(selection_to_numpy(pc.is_null(texts)))[0])
+    ranks = _numbers(numbered, _ranks(numbered.source))
+    if not any_missing(ranks):
+        return ranks
+    return pa.array(ranks, mask=ranks < 0)
+
+
+def shared_ranks(a: object, b: object) -> tuple[np.ndarray, np.ndarray] | None:
+    """Two late columns as numbers in the order of their values, equal where these are,
+    missing ones last. None if one has many values."""
+    left, right = _as_numbered(a), _as_numbered(b)
+    if left is None or right is None:
+        return None
+    both = _in_one([left, right])
+    if both is None:
+        return None
+    values = both[0].source
+    ranks = _ranks(values)
+    present = _present(values)
+    if present is not None:
+        ranks = np.where(present, ranks, len(values))
+    return taken(ranks, both[0].rows), taken(ranks, both[1].rows)
 
 
 def keys_as_numbers(
     arrays: ArrayDict, keys: list[str], read: Collection[str]
-) -> tuple[ArrayDict, dict[str, pa.Array]]:
+) -> tuple[ArrayDict, dict[str, ArrayLike]]:
     """``arrays`` with numbers for the ``keys`` that are numbered texts, or texts of
     a much smaller table, -1 for a missing one, and the texts of these. Not for
     columns that are ``read`` as well."""
-    texts = {}
+    texts: dict[str, ArrayLike] = {}
     out: dict[str, Any] = {}
     for name in keys:
         column = _raw(arrays, name)
         if name in read:
             continue
-        if isinstance(column, NumberedText):
-            texts[name] = column.source
-            missing = _missing(column.source)
-            numbers = column.rows
-            if missing is not None:
-                numbers = np.where(numbers == missing, -1, numbers)
-            out[name] = numbers
-        elif type(column) is LateColumn and len(column) >= max(
+        if type(column) is LateColumn and len(column) >= max(
             string_keys.CODE_KEYS_MIN_ROWS, 2 * len(column.source)
         ):
             coded = string_keys.string_codes(column.source)
             if coded is not None and not any_missing(column.rows):
                 out[name] = taken(coded[0], column.rows)
                 texts[name] = coded[1]
+                continue
+            column = _as_numbered(column)
+        if isinstance(column, NumberedText):
+            source = column.source
+            if isinstance(source, np.ndarray):
+                # (no group has a missing key, and these are the last ones)
+                source = source[: np.count_nonzero(pd.notna(source))]
+            texts[name] = source
+            out[name] = _numbers(column)
     if not out:
         return arrays, texts
     return LateColumns(
@@ -177,7 +310,7 @@ def groups_as_numbers(test: IRNode, arrays: ArrayDict) -> ArrayDict:
         return arrays
     keys = [arg.name for arg in test.args[1:] if isinstance(arg, FieldRef)]
     numbers = {
-        name: column.rows
+        name: _numbers(column)
         for name in keys
         if isinstance(column := _raw(arrays, name), NumberedText)
     }
@@ -199,7 +332,7 @@ def late_values(
         if id(expr) not in done:
             value = _of_texts(expr, arrays, schema)
             if value is None:
-                value = _texts_where(expr, arrays, schema)
+                value = _chosen(expr, arrays, schema)
             if value is not None:
                 done[id(expr)] = name, value
     return done
@@ -224,7 +357,7 @@ def _of_texts(
     ):
         return None
     values = ArrayEvaluator({name: column.source}, schema=schema).evaluate(expr._ir)
-    if is_text(values):
+    if is_text(values) or getattr(values, "dtype", None) == object:
         return _numbered(values, column.rows)
     if not isinstance(values, np.ndarray):
         if not is_arrow(values) or not pa.types.is_boolean(values.type):
@@ -233,84 +366,99 @@ def _of_texts(
             return None
         found = taken(selection_to_numpy(values), column.rows)
         return pa.array(found)
-    if values.dtype == object or len(values) != len(column.source):
+    if len(values) != len(column.source):
         return None
     return taken(values, column.rows)
 
 
-def _texts_where(
+def _chosen(
     expr: Expr, arrays: LateColumns, schema: Schema | None
 ) -> NumberedText | None:
-    """``when(test).then(column)`` of a numbered text, without reading the texts."""
+    """``when(test).then(column)``, otherwise another column or a missing value, of
+    numbered texts, without reading these."""
     node = unaliased(expr._ir)
     if not isinstance(node, Call) or node.function != "case_when":
         return None
     cases, otherwise = node.kwargs["cases"], node.kwargs.get("otherwise")
-    if (
-        len(cases) != 1
-        or not isinstance(otherwise, Literal)
-        or otherwise.value is not None
-    ):
+    if len(cases) != 1:
         return None
     ((test, value),) = cases
-    column = _raw(arrays, value.name) if isinstance(value, FieldRef) else None
-    read = get_referenced_columns(Expr(test))
-    if (
-        not isinstance(column, NumberedText)
-        or not is_row_wise(test)
-        or any(isinstance(_raw(arrays, name), LateColumn) for name in read)
-    ):
+    columns = [
+        _raw(arrays, field.name)
+        for field in (value, otherwise)
+        if isinstance(field, FieldRef)
+    ]
+    nothing = isinstance(otherwise, Literal) and otherwise.value is None
+    numbered = [column for column in columns if isinstance(column, NumberedText)]
+    if len(numbered) != 2 - nothing:
         return None
-    found = ArrayEvaluator({n: arrays[n] for n in read}, schema=schema).evaluate(test)
+    keep = _rows_where(test, arrays, schema)
+    if keep is None or len(keep) != len(numbered[0]):
+        return None
+    if keep.all():
+        return numbered[0]
+    if nothing:
+        rows = row_numbers(len(keep))
+        return cast("NumberedText", numbered[0].take_or_missing(rows, ~keep))
+    both = _in_one(numbered)
+    if both is None:
+        return None
+    first, other = both
+    return NumberedText(first.source, where(keep, first.rows, other.rows))
+
+
+def _rows_where(
+    test: IRNode, arrays: LateColumns, schema: Schema | None
+) -> np.ndarray | None:
+    """The rows for which ``test`` holds, if it can be told without late columns."""
+    read = get_referenced_columns(Expr(test))
+    if not is_row_wise(test):
+        return None
+    if any(isinstance(_raw(arrays, name), LateColumn) for name in read):
+        found: Any = _of_texts(Expr(test), arrays, schema)
+    else:
+        found = ArrayEvaluator({n: arrays[n] for n in read}, schema=schema).evaluate(
+            test
+        )
     if not isinstance(found, np.ndarray) and not is_arrow(found):
         return None
     keep = selection_to_numpy(found)
-    if keep.dtype != bool or len(keep) != len(column.rows):
-        return None
-    if keep.all():
-        return column
-    texts, missing = column.source, _missing(column.source)
-    if missing is None:
-        if isinstance(texts, pa.ChunkedArray):
-            texts = texts.combine_chunks()
-        missing = len(texts)
-        texts = pa.concat_arrays([texts, pa.nulls(1, texts.type)])
-    return NumberedText(texts, np.where(keep, column.rows, missing))
+    return keep if keep.dtype == bool else None
 
 
 def union_of_texts(parts: Iterable[object]) -> NumberedText | None:
     """The rows of ``parts`` one after the other, if some are numbered texts and the
     others hold few texts. None: put them together as text."""
     parts = list(parts)
-    numbered = [part for part in parts if isinstance(part, NumberedText)]
-    if not numbered:
+    if not any(isinstance(part, NumberedText) for part in parts):
         return None
-    kind = numbered[0].source.type
-    sources: dict[int, tuple[pa.Array, int]] = {}
-    rows = []
-    total = n_texts = 0
+    columns = []
     for part in parts:
-        if isinstance(part, LateColumn) and not isinstance(part, NumberedText):
-            part = part.gather()
-        if isinstance(part, NumberedText):
-            texts, at = part.source, part.rows
-        elif is_text(part) and part.null_count == len(part):
-            texts, at = pa.nulls(1, part.type), np.zeros(len(part), dtype=np.int64)
-        elif is_text(part):
-            texts, at = part, np.arange(len(part), dtype=np.int64)
-        else:
+        column = _as_numbered(part)
+        if column is None:
+            column = _short(part.gather() if isinstance(part, LateColumn) else part)
+        if column is None:
             return None
-        if texts.type != kind:
-            return None
-        if isinstance(texts, pa.ChunkedArray):
-            texts = texts.combine_chunks()
-        if id(texts) not in sources:
-            sources[id(texts)] = texts, n_texts
-            n_texts += len(texts)
-        first = sources[id(texts)][1]
-        rows.append(as_int64(at, less=-first) if first else at)
-        total += len(at)
-    if 2 * n_texts > total or not is_text_type(kind):
+        columns.append(column)
+    sources = {id(column.source): column.source for column in columns}
+    if 2 * sum(map(len, sources.values())) > sum(map(len, columns)):
         return None
-    texts = pa.concat_arrays([texts for texts, _ in sources.values()])
-    return _numbered(texts, joined(rows))
+    together = _in_one(columns)
+    if together is None:
+        return None
+    return NumberedText(together[0].source, joined([part.rows for part in together]))
+
+
+def _short(values: object) -> NumberedText | None:
+    """A column as it is for ``_in_one``, which sees to equal texts."""
+    if is_text(values):
+        if len(values) and values.null_count == len(values):
+            return NumberedText(
+                pa.nulls(1, values.type), np.zeros(len(values), np.int64)
+            )
+        return NumberedText(values, np.arange(len(values)))
+    if isinstance(values, np.ndarray):
+        found = codes_of_objects(values)
+        if found is not None:
+            return NumberedText(found[1], found[0])
+    return None

@@ -8,6 +8,10 @@ import numpy as np
 
 from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.numpy.slices import (
+    any_row,
+    row_numbers,
+)
 from pandas.lazy.cost import RADIX_MIN_ROWS
 from pandas.lazy.threads import (
     LazyPool,
@@ -177,6 +181,19 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
     return radix_argsort_u64(keys, bits)
 
 
+def is_ascending(arr: np.ndarray) -> bool:
+    """Whether numbers without NaN are in order: those of a join on sorted keys, or of
+    a column sorted before."""
+    n = len(arr) - 1
+
+    def descends(lo: int, hi: int) -> np.ndarray:
+        return arr[lo:hi] > arr[lo + 1 : hi + 1]
+
+    # (the first rows tell of most others)
+    first = min(n, 1024)
+    return n < 1 or not (descends(0, first).any() or any_row(n, descends))
+
+
 def stable_argsort(arr: np.ndarray) -> np.ndarray:
     """Stable argsort, accelerated for large numeric arrays.
 
@@ -189,6 +206,8 @@ def stable_argsort(arr: np.ndarray) -> np.ndarray:
     serial below. ``np.argsort`` handles small or non-numeric arrays.
     """
     if len(arr) >= RADIX_MIN_ROWS and arr.dtype.kind in "iuf":
+        if is_ascending(arr):
+            return row_numbers(len(arr))
         result = _radix_argsort(arr)
         if result is not None:
             return result

@@ -51,6 +51,7 @@ if TYPE_CHECKING:
         AggSpec,
         ArrayDict,
         ArrayLike,
+        PyArrowArray,
     )
 
 # (as in lazy_text_join.pyx)
@@ -204,7 +205,9 @@ class NumberedKeys:
             if late and pa.types.is_large_string(kind):
                 out[name] = LateColumn(texts, rows)
                 continue
-            column = LateColumn(texts, rows).gather()
+            column: PyArrowArray = take_all_columns({name: texts}, rows, late=False)[
+                name
+            ]
             out[name] = column.cast(kind)
         return with_late(out)
 

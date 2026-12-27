@@ -27,6 +27,7 @@ from pandas.lazy.backends.convert import (
 from pandas.lazy.backends.numpy.slices import (
     any_row,
     by_slices,
+    row_numbers,
 )
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
@@ -34,7 +35,10 @@ from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.late import (
     LateColumn,
     LateColumns,
+    few_values,
     late_source,
+    raw_items,
+    with_late,
 )
 from pandas.lazy.threads import (
     LazyPool,
@@ -172,6 +176,12 @@ def take_all_columns(
     """
     if indices is None:
         return input_arrays
+    if (
+        late
+        and isinstance(indices, np.ndarray)
+        and _is_every_row(indices, input_arrays)
+    ):
+        return input_arrays
     moved = _taken_late(input_arrays, indices) if late else {}
     if not moved:
         return _taken_now(input_arrays, indices)
@@ -192,7 +202,7 @@ def _taken_late(input_arrays: ArrayDict, indices: ArrayLike) -> dict[str, LateCo
         if isinstance(arr, LateColumn):
             # still not needed: only its row numbers are selected
             moved[name] = arr.take(indices)
-        elif make and late_source(arr):
+        elif make and (late_source(arr) or few_values(arr, len(indices))):
             if rows is None:
                 rows = indices
                 if not isinstance(rows, np.ndarray):
@@ -265,7 +275,7 @@ def _is_every_row(indices: ArrayLike, input_arrays: ArrayDict) -> bool:
     return (
         n > 0
         and isinstance(indices, np.ndarray)
-        and all(len(a) == n for a in input_arrays.values())
+        and all(len(a) == n for a in dict.values(input_arrays))
         and indices[0] == 0
         and indices[n - 1] == n - 1
         and not any_row(
@@ -334,8 +344,19 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     missing = by_slices(len(rows), bool, lambda lo, hi: rows[lo:hi] < 0)
     if not missing.any():
         return take_all_columns(columns, rows)
-    out: ArrayDict = {}
-    for name, arr in columns.items():
+    out: dict[str, Any] = {}
+    for name, column in raw_items(columns):
+        if isinstance(column, LateColumn) and len(column):
+            found = column.take_or_missing(rows, missing)
+            if found is not None:
+                out[name] = found
+                continue
+        arr = columns[name]
+        if len(arr) and few_values(arr, len(rows)):
+            out[name] = LateColumn(arr, row_numbers(len(arr))).take_or_missing(
+                rows, missing
+            )
+            continue
         if not len(arr):
             # (a table without rows: every row is missing)
             out[name] = _all_missing(arr, len(rows))
@@ -350,7 +371,7 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
             out[name] = taken
             continue
         out[name] = _numbers_or_missing(arr, rows, missing)
-    return out
+    return with_late(out)
 
 
 def _numbers_or_missing(
@@ -385,6 +406,9 @@ def _all_missing(arr: ArrayLike, n: int) -> ArrayLike:
     return np.full(n, np.nan, arr.dtype if arr.dtype.kind in "fO" else np.float64)
 
 
-def takes_missing(arr: ArrayLike) -> bool:
+def takes_missing(arr: LateColumn | ArrayLike) -> bool:
     """Whether ``take_or_missing`` can gather the column."""
+    if isinstance(arr, LateColumn):
+        # (text or objects)
+        return True
     return is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMmO")
