@@ -38,6 +38,7 @@ from pandas.lazy.physical.fused import (
 from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 from pandas.lazy.physical.groupby.totals import MorselTotals
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.types import Schema
 from pandas.lazy.walk import (
@@ -72,7 +73,7 @@ _AGGREGATE_CHAIN_OUTPUTS = True
 
 
 def mark_chain_outputs(plan: PhysicalPlan) -> None:
-    """Tell a join chain which columns the projection right above it reads
+    """Tell a join or a chain of them which columns the projection right above it reads
     (``PhysicalJoinChain.outputs``), so its final gather skips the others.
     Applies under a ``PhysicalProject``, or a fused pipeline whose
     operations reach a projection (filters before it add their columns);
@@ -85,7 +86,10 @@ def mark_chain_outputs(plan: PhysicalPlan) -> None:
         ):
             # an aggregate right above the chain reads its keys and inputs
             owner, chain = chain, chain.input
-        if not isinstance(chain, PhysicalJoinChain) or chain.outputs is not None:
+        if (
+            not isinstance(chain, (PhysicalJoinChain, PhysicalHashJoin))
+            or chain.outputs is not None
+        ):
             continue
         needed: set[str] = set()
         if isinstance(node, PhysicalHashAggregate):
@@ -113,7 +117,7 @@ def mark_chain_outputs(plan: PhysicalPlan) -> None:
                 continue
         else:
             continue
-        if chain.prefilter is not None:
+        if isinstance(chain, PhysicalJoinChain) and chain.prefilter is not None:
             needed |= get_referenced_columns(chain.prefilter)
         if not needed or not needed <= set(chain.schema.names):
             continue

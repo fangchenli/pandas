@@ -9,6 +9,7 @@ from dataclasses import (
     dataclass,
     field,
 )
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     ClassVar,
@@ -49,6 +50,7 @@ from pandas.lazy.backends.numpy.slices import (
     put,
     row_numbers,
 )
+from pandas.lazy.backends.numpy.words import shared_words
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical.base import (
     OrderDropped,
@@ -118,7 +120,7 @@ if TYPE_CHECKING:
 
 def _index_columns(arrays: ArrayDict) -> ArrayDict:
     """The row-index columns among ``arrays`` (``preserve_index``)."""
-    return {n: a for n, a in arrays.items() if is_index_col(n)}
+    return with_late({n: a for n, a in raw_items(arrays) if is_index_col(n)})
 
 
 def _rows_of(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
@@ -185,6 +187,8 @@ class PhysicalHashJoin(PhysicalPlan):
     # an outer join whose order is seen may then run by ranges of its key
     # (physical/join/ranges.py)
     gives_batches: bool = False
+    # The columns that are read above (set by the planner): others need not be there
+    outputs: frozenset[str] | None = None
 
     def key_pairs(self) -> list[tuple[str, str]]:
         return join_key_pairs(self.on, self.left_on, self.right_on)
@@ -283,6 +287,7 @@ class PhysicalHashJoin(PhysicalPlan):
     def _reorder_columns(self, result: ArrayDict) -> ArrayDict:
         """Reorder result columns to match schema order."""
         schema_cols = self.schema.names
+        result = self._read(result)
         raw = dict.__getitem__  # late columns stay late
         # Filter to only columns that exist in result
         ordered = {}
@@ -353,18 +358,27 @@ class PhysicalHashJoin(PhysicalPlan):
         return pairs[0] if self.how == "inner" and len(pairs) == 1 else None
 
     def _join_key_arrays_i64(
-        self, left_get: Callable[..., Any], right_get: Callable[..., Any]
+        self,
+        left_get: Callable[..., Any],
+        right_get: Callable[..., Any],
+        late: tuple[Callable[[str], object], Callable[[str], object]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, str]]] | None:
         """This join's key pairs as one int64 array per side, equal where the
         keys are, with the pairs; None for keys that are neither integers nor
         text (backends/join_keys.py), an empty side, or a shared name whose
-        columns differ in type (``pd.merge`` widens them).
+        columns differ in type (``pd.merge`` widens them). ``late`` gives the columns
+        that are not gathered yet.
         """
         pairs = self.key_pairs()
         if not pairs:
             return None
         larrs, rarrs = [], []
         for ln, rn in pairs:
+            ranks = None if late is None else shared_ranks(late[0](ln), late[1](rn))
+            if ranks is not None:
+                larrs.append(ranks[0])
+                rarrs.append(ranks[1])
+                continue
             la, ra = left_get(ln), right_get(rn)
             if la is None or ra is None or not (len(la) and len(ra)):
                 return None
@@ -375,6 +389,13 @@ class PhysicalHashJoin(PhysicalPlan):
             rarrs.append(ra)
         one = _one_key(larrs, rarrs)
         return None if one is None else (*one, pairs)
+
+    def _join_keys(
+        self, left: ArrayDict, right: ArrayDict
+    ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, str]]] | None:
+        """``_join_key_arrays_i64`` of two tables."""
+        late = partial(dict.get, left), partial(dict.get, right)
+        return self._join_key_arrays_i64(left.get, right.get, late)
 
     def _compose_step(
         self,
@@ -414,7 +435,15 @@ class PhysicalHashJoin(PhysicalPlan):
                 taken = joinable(arr, arr) or is_float_key(arr)
                 return take_column(arr, right_rows) if taken else None
 
-        resolved = self._join_key_arrays_i64(left_comp.column, right_get)
+        def right_late(name: str) -> LateColumn | None:
+            column: object = dict.get(right_arrays, name)
+            if not isinstance(column, LateColumn):
+                return None
+            return column if right_rows is None else column.take(right_rows)
+
+        resolved = self._join_key_arrays_i64(
+            left_comp.column, right_get, (left_comp.late_column, right_late)
+        )
         if resolved is None:
             return None
         lk64, rk64, key_pairs = resolved
@@ -431,6 +460,14 @@ class PhysicalHashJoin(PhysicalPlan):
         right_idx = _selected(right_rows, right_idx)
         return left_comp.extend(
             None if whole else chain_rows, right_arrays, right_idx, shared
+        )
+
+    def _read(self, arrays: ArrayDict) -> ArrayDict:
+        """``arrays``, named as in the result, without those that nobody reads."""
+        if self.outputs is None:
+            return arrays
+        return with_late(
+            {n: a for n, a in raw_items(arrays) if n in self.outputs or is_index_col(n)}
         )
 
     def _suffixed_columns(
@@ -500,9 +537,9 @@ class PhysicalHashJoin(PhysicalPlan):
         """
         if self.how != "inner":
             return None
-        left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
-        right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
-        resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
+        left_cols = without_index(left_arrays)
+        right_cols = without_index(right_arrays)
+        resolved = self._join_keys(left_cols, right_cols)
         if resolved is None:
             return None
         lk64, rk64, key_pairs = resolved
@@ -521,9 +558,11 @@ class PhysicalHashJoin(PhysicalPlan):
         left_idx, right_idx = inner_pairs(lk64, rk64)
 
         out: ArrayDict = {}
-        raw_update(out, take_all_columns(left_cols, left_idx))
-        right_gather = {n: a for n, a in right_cols.items() if n not in shared}
-        raw_update(out, take_all_columns(right_gather, right_idx))
+        raw_update(out, take_all_columns(self._read(left_cols), left_idx))
+        right_gather = with_late(
+            {n: a for n, a in raw_items(right_cols) if n not in shared}
+        )
+        raw_update(out, take_all_columns(self._read(right_gather), right_idx))
         raw_update(out, take_all_columns(_index_columns(left_arrays), left_idx))
         return with_late(out)
 
@@ -544,7 +583,7 @@ class PhysicalHashJoin(PhysicalPlan):
         """
         left_cols = _payload(left_arrays)
         right_cols = _payload(right_arrays)
-        resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
+        resolved = self._join_keys(left_cols, right_cols)
         if resolved is None:
             return None
         lk64, rk64, key_pairs = resolved
@@ -552,7 +591,7 @@ class PhysicalHashJoin(PhysicalPlan):
         renamed = self._suffixed_columns(left_cols, right_cols, shared)
         if renamed is None:
             return None
-        left_cols, right_cols = renamed
+        left_cols, right_cols = map(self._read, renamed)
         right_gather = with_late(
             {n: a for n, a in raw_items(right_cols) if n not in shared}
         )
@@ -593,6 +632,14 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         pairs = self.key_pairs()
         ordered = not self.order_free or self.ties_checked
+        one = None
+        if not ordered:
+            one = shared_words(
+                [dict.get(left_cols, a) for a, _ in pairs],
+                [dict.get(right_cols, b) for _, b in pairs],
+            )
+        if one is not None:
+            return self._outer_rows(left_cols, right_cols, *one)
         both = [
             shared_ranks(dict.get(left_cols, a), dict.get(right_cols, b))
             or comparable(left_cols[a], right_cols[b], ordered)
@@ -613,7 +660,19 @@ class PhysicalHashJoin(PhysicalPlan):
         one = _one_key(left_keys, right_keys)
         if one is None:
             return None
-        lk64, rk64 = one
+        by = (left_keys, right_keys) if ordered else None
+        return self._outer_rows(left_cols, right_cols, *one, by)
+
+    def _outer_rows(
+        self,
+        left_cols: ArrayDict,
+        right_cols: ArrayDict,
+        lk64: np.ndarray,
+        rk64: np.ndarray,
+        by: tuple[list[ArrayLike], list[ArrayLike]] | None = None,
+    ) -> ArrayDict:
+        """The rows of an outer join on keys held as numbers, in the order of the keys
+        ``by`` of its tables."""
         li, ri = inner_join_indexers_i8(lk64, rk64)
         alone = np.ones(len(rk64), dtype=bool)
         put(alone, ri, np.broadcast_to(np.False_, len(ri)))
@@ -626,11 +685,11 @@ class PhysicalHashJoin(PhysicalPlan):
             none = np.full(len(rest), -1, dtype=np.int64)
             left_rows = joined([left_rows, none])
             right_rows = joined([right_rows, rest])
-        if ordered:
+        if by is not None:
             order = _order_by(
                 [
                     joined([parallel_index(lk, left_rows[:n_left]), rk[rest]])
-                    for lk, rk in zip(left_keys, right_keys, strict=True)
+                    for lk, rk in zip(*by, strict=True)
                 ]
             )
             left_rows = parallel_index(left_rows, order)
@@ -662,7 +721,7 @@ class PhysicalHashJoin(PhysicalPlan):
         shared = {a for a, b in self.key_pairs() if a == b}
         renamed = self._suffixed_columns(left, right, shared)
         assert renamed is not None
-        left, right = renamed
+        left, right = map(self._read, renamed)
         out: ArrayDict = {}
         if (
             self.how == "outer"

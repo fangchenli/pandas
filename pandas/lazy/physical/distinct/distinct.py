@@ -12,6 +12,10 @@ from typing import (
 import numpy as np
 
 from pandas.lazy.backends.numpy.distinct import first_rows
+from pandas.lazy.backends.numpy.words import (
+    first_of_words,
+    in_one_word,
+)
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -31,7 +35,10 @@ from pandas.lazy.physical.sort.order import order_by_columns
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
     from pandas.lazy.types import Schema
 
 
@@ -106,12 +113,23 @@ class PhysicalDistinct(PhysicalUnary):
         if not arrays or not names:
             # (an empty input may have no columns)
             return dict(arrays)
-        rows = None
-        first = arrays[names[0]]
-        if len(names) == 1 and isinstance(first, np.ndarray):
-            rows = first_rows_of_numbers(first)
-        if rows is None:
-            rows = first_rows(
-                [c for name in names for c in equality_columns(arrays[name])]
-            )
+        rows = _first_rows([arrays[name] for name in names])
         return take_all_columns(arrays, rows, late=False)
+
+
+def _first_rows(columns: list[ArrayLike]) -> np.ndarray:
+    """The first row of each distinct combination of the ``columns``, ascending."""
+    numbers = [column for column in columns if isinstance(column, np.ndarray)]
+    if len(numbers) == len(columns):
+        if len(columns) == 1:
+            rows = first_rows_of_numbers(numbers[0])
+            if rows is not None:
+                return rows
+        word = in_one_word(numbers)
+        if word is not None:
+            if len(columns) > 1:
+                rows = first_rows_of_numbers(word.view(np.int64))
+                if rows is not None:
+                    return rows
+            return first_of_words(word)
+    return first_rows([c for column in columns for c in equality_columns(column)])

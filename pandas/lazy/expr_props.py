@@ -297,10 +297,23 @@ def is_row_wise(ir: IRNode) -> bool:
     if isinstance(ir, Call):
         if ir.is_aggregate or ir.function not in ROW_WISE_FUNCTIONS:
             return False
+        return _kept(ir, "_row_wise", is_row_wise)
+    return _of_children(ir, is_row_wise)
+
+
+def _of_children(ir: IRNode, holds: Callable[[IRNode], bool]) -> bool:
     children = child_nodes(ir)
-    if children is None:
-        return False
-    return all(is_row_wise(c) for c in children)
+    return children is not None and all(map(holds, children))
+
+
+def _kept(ir: Call, name: str, holds: Callable[[IRNode], bool]) -> bool:
+    """``_of_children``, kept with the call: a plan's expressions are asked again and
+    again (TPC-DS q2: 6,000 times)."""
+    known = ir.__dict__.get(name)
+    if known is None:
+        known = _of_children(ir, holds)
+        object.__setattr__(ir, name, known)
+    return known
 
 
 def is_cheap(ir: IRNode) -> bool:
@@ -338,7 +351,5 @@ def is_order_transparent(ir: IRNode) -> bool:
             return False
         if ir.is_aggregate and fn not in ORDER_FREE_AGGREGATES:
             return False
-    children = child_nodes(ir)
-    if children is None:
-        return False
-    return all(is_order_transparent(c) for c in children)
+        return _kept(ir, "_order_transparent", is_order_transparent)
+    return _of_children(ir, is_order_transparent)

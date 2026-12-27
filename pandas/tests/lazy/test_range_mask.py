@@ -516,7 +516,7 @@ class TestSmallIntIsin:
 
 class TestPackedSortKey:
     def test_matches_lexsort(self):
-        from pandas.lazy.backends.numpy.sort import _keys_in_one_word
+        from pandas.lazy.backends.numpy.words import in_one_word
 
         rng = np.random.default_rng(10)
         n = 5_000
@@ -525,20 +525,19 @@ class TestPackedSortKey:
             rng.integers(-5, 7, n),
             rng.integers(10**9, 10**9 + 30, n).astype(np.int32),
         ]
-        key = _keys_in_one_word(codes, (False,) * len(codes))
+        key = in_one_word(codes)
         tm.assert_numpy_array_equal(
             np.argsort(key, kind="stable"), np.lexsort(codes[::-1])
         )
 
     def test_declines_what_does_not_pack(self):
-        from pandas.lazy.backends.numpy.sort import _keys_in_one_word
+        from pandas.lazy.backends.numpy.words import in_one_word
 
         a = np.arange(10)
-        assert _keys_in_one_word([a], (False,)) is None  # one key: nothing to pack
-        assert _keys_in_one_word([a, a.astype(np.uint64)], (False, False)) is None
+        assert in_one_word([a, a.astype(np.uint64)]) is None
         wide = np.array([0, 2**40] * 5)
-        assert _keys_in_one_word([wide, wide], (False, False)) is None
-        assert _keys_in_one_word([a[:0], a[:0]], (False, False)) is None
+        assert in_one_word([wide, wide]) is None
+        assert in_one_word([a[:0], a[:0]]) is None
 
     def test_sort_by_count_then_string_keys_matches_eager(self):
         rng = np.random.default_rng(11)

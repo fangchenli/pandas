@@ -11,6 +11,8 @@ others use:
 - a group-by takes the numbers for its keys (``keys_as_numbers``)
 - an expression of one such column is computed once for each text, and one that
   chooses between two chooses numbers (``late_values``)
+- a window takes the numbers of what it is partitioned by (``partitions_as_numbers``),
+  a filter tests each text once (``tests_of_texts``)
 - a sort takes the ranks of the texts (``as_ranks``)
 - a join numbers the texts of both sides alike (``shared_ranks``)
 - a union puts the numbers of its inputs together (``union_of_texts``)
@@ -19,6 +21,7 @@ others use:
 from __future__ import annotations
 
 import datetime
+from functools import reduce
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -31,6 +34,7 @@ import pyarrow.compute as pc
 
 import pandas as pd
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.codes import coded_test_column
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.objects import codes_of_objects
 from pandas.lazy.backends.numpy.slices import (
@@ -48,6 +52,7 @@ from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     child_nodes,
     is_row_wise,
+    split_operands,
 )
 from pandas.lazy.ir import (
     Call,
@@ -167,6 +172,15 @@ def _as_numbered(column: object) -> NumberedText | None:
     ):
         return None
     return _numbered(column.source, column.rows)
+
+
+def _numbered_column(arrays: ArrayDict, name: str) -> NumberedText | None:
+    """The column ``name`` if it is late and has few values, numbered from now on."""
+    raw = dict.get(arrays, name)
+    column = _as_numbered(raw)
+    if column is not None and column is not raw:
+        dict.__setitem__(arrays, name, column)
+    return column
 
 
 def _in_one(columns: list[NumberedText]) -> list[NumberedText] | None:
@@ -303,20 +317,90 @@ def keys_as_numbers(
     ), texts
 
 
+def _with_numbers(arrays: ArrayDict, names: Iterable[str]) -> ArrayDict:
+    """``arrays`` with a number for each value of the late columns among ``names``,
+    missing where it is."""
+    numbers: dict[str, Any] = {}
+    for name in names:
+        column = _numbered_column(arrays, name)
+        if column is not None:
+            found = _numbers(column)
+            missing = found is not column.rows and any_missing(found)
+            numbers[name] = pa.array(found, mask=found < 0) if missing else found
+    if not numbers:
+        return arrays
+    return LateColumns({**{n: _raw(arrays, n) for n in dict.keys(arrays)}, **numbers})
+
+
 def groups_as_numbers(test: IRNode, arrays: ArrayDict) -> ArrayDict:
     """``arrays`` to evaluate ``test`` with: the test for the first rows of each group
     (``optimize/first_rows.py``) needs no more of a key than its number."""
     if not isinstance(test, Call) or test.function != "may_be_first":
         return arrays
     keys = [arg.name for arg in test.args[1:] if isinstance(arg, FieldRef)]
-    numbers = {
-        name: _numbers(column)
-        for name in keys
-        if isinstance(column := _raw(arrays, name), NumberedText)
-    }
-    if not numbers:
-        return arrays
-    return LateColumns({**{n: _raw(arrays, n) for n in dict.keys(arrays)}, **numbers})
+    return _with_numbers(arrays, keys)
+
+
+def partitions_as_numbers(exprs: Iterable[Expr], arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` to evaluate ``exprs`` with: a window needs no more of the columns that
+    it is partitioned by than their numbers."""
+    keys: set[str] = set()
+    read: set[str] = set()
+
+    def visit(node: IRNode) -> None:
+        if isinstance(node, FieldRef):
+            read.add(node.name)
+        elif isinstance(node, Call) and node.function == "window":
+            (inner,) = node.args
+            nodes = [n for n in child_nodes(node) or () if n is not inner]
+            by = node.kwargs.get("partition_by") or ()
+            keys.update(n.name for n in by if isinstance(n, FieldRef))
+            rest = [n for n in nodes if not any(n is key for key in by)]
+            rest += [key for key in by if not isinstance(key, FieldRef)]
+            if not isinstance(inner, Call) or inner.function != "row_number":
+                rest.append(inner)
+            for child in rest:
+                visit(child)
+        else:
+            for child in child_nodes(node) or ():
+                visit(child)
+
+    for expr in exprs:
+        visit(expr._ir)
+    return _with_numbers(arrays, sorted(keys - read)) if keys else arrays
+
+
+def _is_column(values: object) -> bool:
+    return isinstance(values, np.ndarray) or is_arrow(values)
+
+
+def tests_of_texts(
+    test: IRNode, arrays: ArrayDict, schema: Schema | None
+) -> tuple[np.ndarray | None, IRNode | None]:
+    """The rows for which those parts of a filter hold that read one numbered column
+    each, tested once for each text, and the rest of the filter."""
+    mask = None
+    rest = []
+    for part in split_operands(test, "and_"):
+        name = coded_test_column(part) or ""
+        column = _raw(arrays, name)
+        if not isinstance(column, NumberedText) or 2 * len(column.source) >= len(
+            column
+        ):
+            rest.append(part)
+            continue
+        values = ArrayEvaluator({name: column.source}, schema=schema).evaluate(part)
+        found = selection_to_numpy(values) if _is_column(values) else None
+        if found is None or found.dtype != bool:
+            rest.append(part)
+        elif not found.all():
+            found = taken(found, column.rows)
+            mask = found if mask is None else mask & found
+        elif mask is None:
+            mask = np.ones(len(column), dtype=bool)
+    if mask is None:
+        return None, test
+    return mask, reduce(lambda a, b: Call("and_", (a, b)), rest) if rest else None
 
 
 def late_values(
@@ -351,10 +435,8 @@ def _of_texts(
     if len(read) != 1 or not is_row_wise(expr._ir) or _casts(expr._ir):
         return None
     (name,) = read
-    column = _raw(arrays, name)
-    if not isinstance(column, NumberedText) or not 0 < 2 * len(column.source) < len(
-        column.rows
-    ):
+    column = _numbered_column(arrays, name)
+    if column is None or not 0 < 2 * len(column.source) < len(column.rows):
         return None
     values = ArrayEvaluator({name: column.source}, schema=schema).evaluate(expr._ir)
     if is_text(values) or getattr(values, "dtype", None) == object:
@@ -383,13 +465,13 @@ def _chosen(
     if len(cases) != 1:
         return None
     ((test, value),) = cases
+    nothing = isinstance(otherwise, Literal) and otherwise.value is None
     columns = [
-        _raw(arrays, field.name)
+        _numbered_column(arrays, field.name)
         for field in (value, otherwise)
         if isinstance(field, FieldRef)
     ]
-    nothing = isinstance(otherwise, Literal) and otherwise.value is None
-    numbered = [column for column in columns if isinstance(column, NumberedText)]
+    numbered = [column for column in columns if column is not None]
     if len(numbered) != 2 - nothing:
         return None
     keep = _rows_where(test, arrays, schema)

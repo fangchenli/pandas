@@ -12,10 +12,10 @@ from pandas.lazy.backends.numpy.slices import (
     any_row,
     row_numbers,
 )
+from pandas.lazy.backends.numpy.words import in_one_word
 from pandas.lazy.cost import RADIX_MIN_ROWS
 from pandas.lazy.threads import (
     LazyPool,
-    in_slices,
     threads_for,
 )
 
@@ -264,80 +264,14 @@ def _stable_order(values: np.ndarray, descending: bool) -> np.ndarray:
     return stable_argsort(values)
 
 
-def _keys_in_one_word(
-    keys: list[np.ndarray], descending: tuple[bool, ...]
-) -> np.ndarray | None:
-    """Keys of whole numbers as one number in the wanted order, missing ones last: one
-    sort in place of one for each. None if a key has other values, or if the number
-    and that of a row do not fit 64 bits."""
-    n = len(keys[0])
-    if len(keys) < 2 or not n:
-        return None
-    ranges = []
-    bits = n.bit_length()
-    for key in keys:
-        found = _whole_range(key)
-        if found is None:
-            return None
-        ranges.append(found)
-        # (one number more, for the missing)
-        bits += (found[1] - found[0] + 1).bit_length()
-    if bits > 64:
-        return None
-    word = np.empty(n, dtype=np.uint64)
-
-    def fill(lo: int, hi: int) -> None:
-        out = np.zeros(hi - lo, dtype=np.int64)
-        for key, (low, high), desc in zip(keys, ranges, descending, strict=True):
-            values = key[lo:hi]
-            if values.dtype.kind == "f":
-                missing = low - 1 if desc else high + 1
-                values = np.where(np.isnan(values), missing, values)
-            values = values.astype(np.int64, copy=False)
-            out <<= (high - low + 1).bit_length()
-            out += (high - values) if desc else (values - low)
-        word[lo:hi] = out.view(np.uint64)
-
-    in_slices(n, fill)
-    return word
-
-
-def _whole_range(key: np.ndarray) -> tuple[int, int] | None:
-    """The smallest and largest of a column of whole numbers below 2 ** 53, also held as
-    floats with gaps; None for others."""
-    if (
-        not (key.dtype.kind in "iu" and key.dtype != np.uint64)
-        and key.dtype != np.float64
-    ):
-        return None
-    floats = key.dtype.kind == "f"
-    found: list[tuple[float, float]] = []
-
-    def part(lo: int, hi: int) -> None:
-        values = key[lo:hi]
-        if not floats:
-            found.append((values.min(), values.max()))
-            return
-        low, high = np.fmin.reduce(values), np.fmax.reduce(values)
-        whole = (np.rint(values) == values) | np.isnan(values)
-        # (below it for a column of other numbers)
-        found.append((low, high) if whole.all() else (-np.inf, np.inf))
-
-    if floats and np.rint(key[0]) != key[0] and not np.isnan(key[0]):
-        return None
-    in_slices(len(key), part)
-    low = np.fmin.reduce([low for low, _ in found])
-    high = np.fmax.reduce([high for _, high in found])
-    if not (-(2**53) < low <= high < 2**53):  # (also if all are missing)
-        return None
-    return int(low), int(high)
-
-
 def radix_lexsort(keys: list[np.ndarray], descending: tuple[bool, ...]) -> np.ndarray:
     """The rows in the order of several keys of numbers, the first of them the most
     significant: by one word for all keys where they fit, else by one stable sort for
     each, the last key first (Knuth, TAOCP vol. 3, 5.2.5)."""
-    word = _keys_in_one_word(keys, descending)
+    # (beside a row number)
+    word = None
+    if len(keys) > 1:
+        word = in_one_word(keys, 64 - len(keys[0]).bit_length(), descending)
     if word is not None:
         return stable_argsort(word)
     perm: np.ndarray | None = None

@@ -1010,7 +1010,7 @@ class TestKeysInOneWord:
             keys = [key.astype(np.float64) for key in keys]
             for key in keys:
                 key[rng.random(n) < 0.1] = np.nan
-        assert nsort._keys_in_one_word(keys, descending) is not None
+        assert nsort.in_one_word(keys, 54, descending) is not None
         got = nsort.radix_lexsort(keys, descending)
         frame = pd.DataFrame(dict(enumerate(keys)))
         by = [-frame[i] if desc else frame[i] for i, desc in enumerate(descending)]
@@ -1032,7 +1032,7 @@ class TestKeysInOneWord:
     def test_other_values(self, key):
         # (the last but one: 2 ** 52 and the other key do not fit)
         other = np.array([0, 2**12, 5])
-        assert nsort._keys_in_one_word([key, other], (False, False)) is None
+        assert nsort.in_one_word([key, other], 62) is None
 
 
 @pytest.mark.parametrize("dtype", ["int64", "float32", "float64", "M8[us]", "m8[ns]"])

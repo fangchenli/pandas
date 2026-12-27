@@ -30,6 +30,10 @@ from pandas.lazy.backends.numpy.join import (
 )
 from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.numpy.sort import stable_argsort
+from pandas.lazy.backends.numpy.words import (
+    int_range,
+    shared_words,
+)
 from pandas.lazy.physical.gather import (
     chunks_of,
     is_arrow,
@@ -144,6 +148,10 @@ def _one_key(
     both sides, so a side's distinct keys stay distinct. What does not fit,
     and the other kinds, are numbered by one side's keys, -1 for any that it
     does not have."""
+    pairs = [
+        (a, b) for a, b in zip(left, right, strict=True) if not _one_value(a, b)
+    ] or [(left[0], right[0])]
+    left, right = [a for a, _ in pairs], [b for _, b in pairs]
     if len(left) == 1 and is_i64_key(left[0]) and is_i64_key(right[0]):
         return as_i8(left[0]), as_i8(right[0])
     if len(left) == 2 and all(map(is_i64_key, [*left, *right])):
@@ -151,18 +159,25 @@ def _one_key(
         packing = _shared_packing(*cols)
         if packing is not None:
             return packed_keys(cols[0], packing), packed_keys(cols[1], packing)
+    if len(left) > 2:
+        words = shared_words(left, right)
+        if words is not None:
+            return words
     return paired_keys(left, right)
+
+
+def _one_value(a: ArrayLike, b: ArrayLike) -> bool:
+    """Whether whole numbers are the same one in all rows of two tables."""
+    if not (is_i64_key(a) and is_i64_key(b) and len(a) and len(b) and a[0] == b[0]):
+        return False
+    ends = int_range(a)
+    return ends[0] == ends[1] and ends == int_range(b)
 
 
 def _shared_packing(left: list[np.ndarray], right: list[np.ndarray]) -> Packing | None:
     """``key_packing`` of two key columns over the rows of both tables."""
     first, second = (
-        np.array(
-            [
-                min(int(a.min()), int(b.min())),
-                max(int(a.max()), int(b.max())),
-            ]
-        )
+        np.array([*int_range(a), *int_range(b)])
         for a, b in zip(left, right, strict=True)
     )
     return key_packing(first, second)

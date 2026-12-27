@@ -16,6 +16,7 @@ from functools import partial
 import numpy as np
 
 from pandas.lazy.backends.numpy.join import by_slices
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
@@ -89,4 +90,4 @@ def first_rows(columns: list[np.ndarray]) -> np.ndarray:
             range(n_tasks),
         )
     )
-    return np.flatnonzero(first)
+    return nonzero_rows(first.view(bool))

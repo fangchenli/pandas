@@ -253,3 +253,82 @@ def test_rows_in_order_are_not_moved():
     late_drop[-1] = 0
     assert not is_ascending(late_drop)
     assert stable_argsort(late_drop)[:3].tolist() == [0, 199_999, 1]
+
+
+@pytest.fixture
+def months(frames):
+    """Sums by a kind that some items do not have and a month, as SQL has it."""
+    return sql(
+        "SELECT kind, name, month, sum(paid) total FROM sales, items"
+        " WHERE sold = item GROUP BY kind, name, month",
+        frames,
+    )
+
+
+def test_windows_by_texts(months):
+    query = months.with_columns(col("kind").fill_null("").alias("known"))
+    query = query.with_columns(
+        col("total").mean().over(["kind", "name"]).alias("mean"),
+        col("total").max().over(["known", "name", "month"]).alias("most"),
+        col("total").cum_sum().over("name").alias("running"),
+    )
+    plain = query.collect()
+    assert plain["mean"].isna().equals(plain["kind"].isna())
+    check(query.group_by("kind").agg(col("most").sum().alias("m")), 100)
+
+
+def test_window_of_the_text_that_it_is_partitioned_by(months):
+    check(
+        months.with_columns(
+            col("name").count().over("name").alias("rows"),
+            col("name").min().over("kind").alias("first"),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        col("kind").is_not_null(),
+        col("kind").is_not_null() & (col("name") > "the item with number 2"),
+        (col("kind") != "k1") & (col("total") > 50) & col("name").is_not_null(),
+        (col("kind") == "k2") | (col("total") > 200),
+        col("kind").isin(["k1", "k3"]),
+        ~(col("kind") == "k1"),
+        col("kind") == "none like this",
+    ],
+)
+def test_filter_of_texts(months, test):
+    check(months.filter(test))
+    check(months.filter(test).group_by("month").agg(col("total").sum().alias("sum")))
+
+
+def test_filter_reads_each_text_once(months):
+    test = col("kind").is_not_null() & (col("name") > "the item with number 2")
+    query = months.filter(test).group_by("month").agg(col("total").sum().alias("sum"))
+    check(query, 0)
+
+
+@pytest.mark.parametrize("min_rows", [0, 10**9])
+@pytest.mark.parametrize("same", [False, True])
+def test_inner_join_on_texts(months, min_rows, same, monkeypatch):
+    # (TPC-DS q47; as morsels and as whole columns)
+    monkeypatch.setattr("pandas.lazy.engine.morsel.jointree._MIN_ROWS", min_rows)
+    before = months.select(
+        col("kind").alias("kind" if same else "kind2"),
+        col("name").alias("name" if same else "name2"),
+        (col("month") + 1).alias("next"),
+        col("total").alias("before"),
+    )
+    after = before.rename({"next": "last", "before": "after"})
+    after = after.with_columns((col("last") - 2).alias("last"))
+    left = ["kind", "name", "month"]
+    query = months.filter(col("month") > 2)
+    for table, name in ((before, "next"), (after, "last")):
+        right = [*(left[:2] if same else ["kind2", "name2"]), name]
+        query = query.join(table, left_on=left, right_on=right)
+        query = query.select(
+            *left, "total", "before", *(["after"] if name == "last" else [])
+        )
+    check(query)
+    check(query.sort("total", "kind", "name", "month").head(20), 200)

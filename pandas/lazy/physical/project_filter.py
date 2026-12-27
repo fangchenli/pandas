@@ -38,7 +38,10 @@ from pandas.lazy.physical.late import (
     LateColumns,
     raw_items,
 )
-from pandas.lazy.physical.numbered_texts import late_values
+from pandas.lazy.physical.numbered_texts import (
+    late_values,
+    partitions_as_numbers,
+)
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -122,7 +125,7 @@ class PhysicalProject(PhysicalUnary):
                 # a late column gathers it)
                 rest = tuple(e for e in self.exprs if id(e) not in passed)
                 done = dataclasses.replace(self, exprs=rest)._project_batch(
-                    input_arrays, context
+                    partitions_as_numbers(rest, input_arrays), context
                 )
                 out = LateColumns()
                 for name in dict.keys(done):
@@ -136,6 +139,7 @@ class PhysicalProject(PhysicalUnary):
                         name = extract_output_name(e)
                         dict.__setitem__(out, name, dict.__getitem__(done, name))
                 return out
+            input_arrays = partitions_as_numbers(self.exprs, input_arrays)
 
         result: ArrayDict = {}
 

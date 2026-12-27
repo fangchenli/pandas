@@ -306,7 +306,7 @@ def _arrow_ranks(arr: PyArrowArray, descending: bool) -> np.ndarray:
 
 # Fewer rows are sorted whole, and so are those that are not this many times as many as
 # are wanted
-_TOPK_PREFILTER_MIN_ROWS = 65_536
+_TOPK_PREFILTER_MIN_ROWS = 2_000
 _TOPK_PREFILTER_MIN_RATIO = 16
 _TOPK_PREFILTER_CHUNK_ROWS = 262_144
 

@@ -44,6 +44,7 @@ from pandas.lazy.backends.join_keys import (
     joinable,
     whole_keys,
 )
+from pandas.lazy.backends.numpy.words import shared_words
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.engine.morsel.key_lookup import (
     KeyLookup,
@@ -84,6 +85,7 @@ from pandas.lazy.physical.late import (
     raw_items,
     with_late,
 )
+from pandas.lazy.physical.numbered_texts import shared_ranks
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -156,6 +158,8 @@ def plan_chain(
         if n == 0:
             return None
         sizes.append(n)
+    if root is None and max(sizes) < _MIN_ROWS:
+        return None
     col_map = dict.fromkeys(datas[0], 0)
     links = []
     for i, step in enumerate(steps, start=1):
@@ -169,6 +173,14 @@ def plan_chain(
             owner = col_map.get(ln)
             if owner is None:
                 return None
+            numbers = None
+            if not batches:
+                numbers = shared_ranks(dict.get(datas[owner], ln), dict.get(right, rn))
+            if numbers is not None:
+                owners.add(owner)
+                left_keys.append(numbers[0])
+                right_keys.append(numbers[1])
+                continue
             la: Any = datas[owner].get(ln)
             ra: Any = right.get(rn)
             if la is None or ra is None or (ln == rn and not same_type(la, ra)):
@@ -192,8 +204,6 @@ def plan_chain(
         links.append((owners.pop(), left_keys, right_keys))
     if root is None:
         root = max(range(len(sizes)), key=sizes.__getitem__)
-        if sizes[root] < _MIN_ROWS:
-            return None
     return datas, col_map, links, root
 
 
@@ -253,12 +263,15 @@ def _found(keys: JoinKeys, other: list[ArrayLike]) -> list[np.ndarray]:
 def _numbered_links(
     links: list[tuple[int, list[ArrayLike], list[ArrayLike]]],
     root: int,
-    numbers: NumberedLinks,
+    numbers: NumberedLinks | None,
 ) -> list[Link] | None:
     """The links with keys that the kernels take, one or two NumPy integer
     columns: other ones are numbered in the table that is probed, looked up
     from the one nearer the root (for the root as its rows are read). None if a key
-    is integers on one side and fractions on the other."""
+    is integers on one side and fractions on the other. ``numbers``: those of the
+    batches before, if there are batches."""
+    batches = numbers is not None
+    numbers = numbers or NumberedLinks()
     out: list[Link] = list(links)
     seen = {root}
     todo = [root]
@@ -270,6 +283,12 @@ def _numbered_links(
             seen.add(child)
             todo.append(child)
             if len(left_keys) <= 2 and all(map(is_i64_key, left_keys + right_keys)):
+                continue
+            words = None
+            if len(left_keys) > 2 and not batches:
+                words = shared_words(left_keys, right_keys)
+            if words is not None:
+                out[i] = (owner, [words[0]], [words[1]])
                 continue
             if not all(map(joinable, left_keys, right_keys)):
                 # floats on one side or both
@@ -676,9 +695,7 @@ def run_chain(
         return None
     rank_bases: list[int] = []
     radices: list[int] | None = None
-    links = _numbered_links(
-        links, root, NumberedLinks() if kept is None else kept.numbers
-    )
+    links = _numbered_links(links, root, None if kept is None else kept.numbers)
     if links is None:
         return None
     in_order = False

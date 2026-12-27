@@ -182,6 +182,15 @@ class CompositeJoin:
         data = with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
         return cls([data], [selected_rows(arrays)], dict.fromkeys(data, 0))
 
+    def late_column(self, name: str) -> LateColumn | None:
+        """One column that is late in its table, at the joined rows."""
+        b = self.col_map.get(name)
+        column = None if b is None else dict.get(self.bases[b], name)
+        if b is None or not isinstance(column, LateColumn):
+            return None
+        idx = self.indices[b]
+        return column if idx is None else column.take(idx)
+
     def column(self, name: str) -> ArrayLike | None:
         """The (gathered) values of one column — used for join keys only."""
         b = self.col_map.get(name)

@@ -97,6 +97,8 @@ from pandas.lazy.physical.numbered_texts import (
     decode_group_keys,
     groups_as_numbers,
     late_values,
+    partitions_as_numbers,
+    tests_of_texts,
 )
 from pandas.lazy.physical.range_mask import (
     as_range,
@@ -990,6 +992,15 @@ class PhysicalFusedPipeline(PhysicalUnary):
         when ``rows_ok``) the positions of the kept rows."""
         if isinstance(arrays, LateColumns):
             arrays = groups_as_numbers(op.filter_ir, arrays)
+            of_texts, rest = tests_of_texts(op.filter_ir, arrays, schema)
+            if of_texts is not None:
+                if rest is None:
+                    return of_texts
+                op = dataclasses.replace(op, predicate=Expr(rest))
+                found = self._filter_mask(op, arrays, schema, rows_ok)
+                if found.dtype == bool:
+                    return found & of_texts
+                return found[of_texts[found]]
         new_mask = None
         if rows_ok:
             # a lone range predicate. A pipeline that may hand its
@@ -1062,7 +1073,6 @@ class PhysicalFusedPipeline(PhysicalUnary):
             current_arrays = self._apply_mask(current_arrays, current_mask)
             current_mask = None  # Mask is now applied
 
-        evaluator = ArrayEvaluator(current_arrays, schema=schema)
         # Keep index columns
         result: ArrayDict = {
             name: arr for name, arr in raw_items(current_arrays) if is_index_col(name)
@@ -1072,6 +1082,10 @@ class PhysicalFusedPipeline(PhysicalUnary):
         passed = {}
         if isinstance(current_arrays, LateColumns) and current_mask is None:
             passed = late_values(op.projection, current_arrays, schema)
+            current_arrays = partitions_as_numbers(
+                [e for e in op.projection if id(e) not in passed], current_arrays
+            )
+        evaluator = ArrayEvaluator(current_arrays, schema=schema)
         blanking = current_mask is not None and bool(self.blanked_text)
         for expr in op.projection:
             name = extract_output_name(expr)

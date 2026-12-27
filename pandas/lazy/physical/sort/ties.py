@@ -10,10 +10,17 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
-from pandas.lazy.backends.convert import array_to_pandas
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.convert import (
+    array_to_pandas,
+    selection_to_numpy,
+)
+from pandas.lazy.backends.types import (
+    is_arrow,
+    n_rows,
+)
 from pandas.lazy.physical.base import TiesSeen
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.sort.order import sort_keys
@@ -86,6 +93,20 @@ def tied_rows(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> np.nda
         return np.zeros(0, dtype=bool)
     same = np.ones(n - 1, dtype=bool)
     for key in sort_keys(arrays, by, schema, ranks=True):
+        if is_arrow(key) and not (
+            pa.types.is_floating(key.type)
+            or pa.types.is_nested(key.type)
+            or pa.types.is_dictionary(key.type)
+        ):
+            key = one_chunk(key)
+            equal: ArrayLike = selection_to_numpy(pc.equal(key[1:], key[:-1]))
+            if key.null_count:
+                missing = selection_to_numpy(key.is_null())
+                equal |= missing[1:] & missing[:-1]
+            same &= equal
+            if not same.any():
+                break
+            continue
         values = key if isinstance(key, np.ndarray) else array_to_pandas(key)
         missing = np.asarray(pd.isna(values), dtype=bool)
         equal = values[1:] == values[:-1]
