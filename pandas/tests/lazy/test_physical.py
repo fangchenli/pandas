@@ -1173,16 +1173,14 @@ class TestParallelExecutionPaths:
         result = (
             df.lazy()
             .group_by("group")
-            .agg(col("value1").sum().alias("total"))
+            .agg(col("value1").max().alias("total"))
             .collect(use_physical_planner=True)
         )
 
         assert bool(calls) is arrow_path
-        expected = df.groupby("group")["value1"].sum().sort_index()
+        expected = df.groupby("group")["value1"].max().sort_index()
         got = result.sort_values("group")["total"].to_numpy(dtype="float64")
-        # Approximate: Arrow's multi-threaded sum accumulates in a
-        # different order than pandas' sequential sum
-        assert np.allclose(got, expected.to_numpy(dtype="float64"))
+        tm.assert_numpy_array_equal(got, expected.to_numpy(dtype="float64"))
 
     def test_fused_filter_select_prunes_before_masking(self):
         # Regression: the fused pipeline applied the deferred filter mask

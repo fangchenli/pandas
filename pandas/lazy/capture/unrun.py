@@ -463,7 +463,7 @@ def length(value: Any) -> Any:
 
 
 def _refusal(name: str) -> Callable[..., object]:
-    def method(self: object, *args: object) -> object:
+    def method(self: object, *args: object, **kwargs: object) -> object:
         _refuse(f"``{name.strip('_')}``")
 
     return method

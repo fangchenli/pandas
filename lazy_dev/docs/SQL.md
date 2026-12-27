@@ -56,6 +56,8 @@ the compiled parser, about four times as fast.
   where the shorter month does: January 31 plus a month is the last of February.
   `INTERVAL (x) DAY` counts the whole days of a fraction, `x * INTERVAL 1 DAY` the
   fraction too, as in DuckDB.
+- Object columns are read by what they hold: as text, also if there are numbers
+  among the texts, as numbers, booleans or dates. The result has that type.
 - Times with a time zone: `AT TIME ZONE`, `TIMESTAMPTZ`, and all that is done with
   other times. See below.
 - `CASE`, `CAST`, `TRY_CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the

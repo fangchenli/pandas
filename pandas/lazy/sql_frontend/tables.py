@@ -61,6 +61,8 @@ if TYPE_CHECKING:
 
 # what an object column is read as, by what it holds
 _OBJECT_TYPES = {
+    "string": "str",
+    "mixed-integer": "str",
     "boolean": "boolean",
     "integer": "Int64",
     "floating": "float64",
@@ -172,30 +174,49 @@ def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
     return plan, name
 
 
+def _source_of_objects(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
+    """The table that the objects in column ``name`` come from, below steps that pass
+    them on, and the name of the column there."""
+    while True:
+        plan, name = _behind(plan, name)
+        from_plans = [
+            child
+            for child in plan.children()
+            if (dtype := child.resolve_schema().fields.get(name)) is not None
+            and dtype.category == "object"
+        ]
+        if len(from_plans) != 1 or isinstance(plan, Project):
+            return plan, name
+        plan = from_plans[0]
+
+
 def _frame_column(plan: DataFrameSource, name: str) -> ArrayLike:
     return plan.df._get_column_array(column_names(plan.df.columns).index(name))
 
 
 def typed(frame: LazyDataFrame) -> LazyDataFrame:
-    """``frame`` with a type for its object columns of booleans or numbers, which
-    pandas has no other place for when some are missing."""
+    """``frame`` with a type for its object columns of text, or of booleans or numbers,
+    which pandas has no other place for when some are missing."""
     from pandas import Series
 
     casts = []
     for label, dtype in frame.schema.fields.items():
         if dtype.category != "object":
             continue
-        plan, name = _behind(frame._plan, label)
+        plan, name = _source_of_objects(frame._plan, label)
         target = None
         if isinstance(plan, DataFrameSource):
             values = _frame_column(plan, name)
             first = next((v for v in values[:100] if v is not None), None)
-            if type(first) in (str, datetime.date):
+            if type(first) is datetime.date:
                 continue
             some = Series(values[:100]).dropna()
-            if len(some) and type(some.iloc[0]) in (str, datetime.date):
+            if len(some) and type(some.iloc[0]) is datetime.date:
                 continue
-            target = _OBJECT_TYPES.get(infer_dtype(values, skipna=True))
+            kind = infer_dtype(values, skipna=True)
+            target = _OBJECT_TYPES.get(kind)
+            if kind == "mixed" and any(type(value) is str for value in values):
+                target = "str"  # as DuckDB reads text among other values
         elif isinstance(plan, ParquetSource):
             if pa.types.is_boolean(arrow_schema_of(plan._files()[0]).field(name).type):
                 target = "boolean"
@@ -210,7 +231,7 @@ def _held(frame: LazyDataFrame, label: str) -> str | None:
     dtype = frame.schema[label]
     if dtype.arrow_type is not None or dtype.category != "object":
         return None
-    plan, name = _behind(frame._plan, label)
+    plan, name = _source_of_objects(frame._plan, label)
     if isinstance(plan, ParquetSource):
         stored = arrow_schema_of(plan._files()[0]).field(name).type
         if pa.types.is_nested(stored):

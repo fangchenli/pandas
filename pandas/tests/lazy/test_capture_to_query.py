@@ -295,6 +295,11 @@ def _pivoted(orders, **options):
             "may be there twice",
         ),
         (lambda orders: orders[["price"]].mean().to_frame(""), 'named ""'),
+        (
+            lambda orders: orders.assign(n=np.arange(1, len(orders) + 1)),
+            "only the database knows",
+        ),
+        (lambda orders: orders[["price", "city"]].stack(), "several types"),
     ],
 )
 def test_tables_that_are_not_written(orders, code, message):

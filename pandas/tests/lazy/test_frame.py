@@ -649,8 +649,14 @@ class TestLazyDataFrameWithColumns:
             .with_columns((col("a") * 2).alias("a"))  # Replace "a"
             .collect(use_physical_planner=False)
         )
-        expected = pd.DataFrame({"b": [4, 5, 6], "a": [2, 4, 6]})
+        expected = pd.DataFrame({"a": [2, 4, 6], "b": [4, 5, 6]})
         tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize("name", ["a", "c"])
+    def test_one_name_twice(self, name):
+        df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+        with pytest.raises(ValueError, match="Duplicate output column name"):
+            df.lazy().with_columns(col("a").alias(name), col("b").alias(name))
 
     def test_with_columns_requires_alias(self):
         df = pd.DataFrame({"a": [1, 2, 3]})

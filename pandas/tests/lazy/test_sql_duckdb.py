@@ -5,6 +5,7 @@ two small tables, and random ones over tables with NULLs in every storage.
 shows its query.
 """
 
+import datetime
 import os
 import random
 
@@ -30,17 +31,28 @@ pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 duckdb = pytest.importorskip("duckdb")
 
-from pandas.lazy import sql
+from pandas.lazy import (
+    col,
+    sql,
+)
 from pandas.lazy.optimize import join_reorder
 
 # (a join of two storages converts the key of one)
 pytestmark = pytest.mark.allow_conversion
 
 
-@pytest.mark.parametrize("backend", ["as written", "pyarrow"])
+def _with_objects(table):
+    """Text and booleans as pandas before version 3 kept them."""
+    texts = table.select_dtypes(["string", "boolean"])
+    return table.assign(**{name: texts[name].astype(object) for name in texts})
+
+
+@pytest.mark.parametrize("backend", ["as written", "pyarrow", "objects"])
 @pytest.mark.parametrize("query", QUERIES)
 def test_written_query(query, backend):
     tables = written_tables()
+    if backend == "objects":
+        tables = {name: _with_objects(table) for name, table in tables.items()}
     if backend == "pyarrow":
         tables = {
             name: table.convert_dtypes(dtype_backend="pyarrow")
@@ -73,6 +85,64 @@ def test_random_query(seed, tmp_path, monkeypatch):
         pytest.skip(f"DuckDB: {err}")
     result = lazy_rows(query, lazy)
     assert in_any_order(result) == in_any_order(expected), query
+
+
+@pytest.mark.parametrize("step", ["", "sort", "filter", "join"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT i FROM t WHERE x = '2019-03-05'",
+        "SELECT i FROM t WHERE x <> '2019-03-05'",
+        "SELECT i FROM t WHERE x IN ('2019-03-05', '2019-03-09')",
+        "SELECT i FROM t WHERE x >= '2019-03-06'",
+        "SELECT i FROM t WHERE x BETWEEN '2019-03-01' AND '2019-03-08'",
+        "SELECT CASE WHEN x = '2019-03-05' THEN '2000-01-01' ELSE x END FROM t",
+        "SELECT coalesce(x, '2019-01-01'), nullif(x, '2019-03-05') FROM t",
+        "SELECT max(x), count(DISTINCT x) FROM t",
+    ],
+)
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["2019-03-09", "2019-03-05", None],
+        ["2019-03-05", 5, None],
+        [1.5, None, "2019-03-05"],
+        [None, datetime.date(2019, 3, 5), datetime.date(2019, 3, 9)],
+        [None, None, None],
+    ],
+    ids=["text", "text and a number", "a number and text", "dates", "nothing"],
+)
+def test_objects_beside_text_that_looks_like_a_date(values, query, step):
+    t = pd.DataFrame({"x": pd.Series(values, dtype=object), "i": range(3)})
+    given = t.lazy()
+    if step == "sort":
+        given = given.sort("i")
+    elif step == "filter":
+        given = given.filter(col("i") >= 0)
+    elif step == "join":
+        given = given.join(t[["i"]].assign(j=1).lazy(), on="i")
+
+    def rows(cells):
+        return in_any_order([tuple(map(_as_text, row)) for row in cells])
+
+    got = sql(query, t=given).collect()
+    assert rows(got.itertuples(index=False)) == rows(duckdb.sql(query).fetchall())
+
+
+def _as_text(cell):
+    return None if pd.isna(cell) else str(cell)
+
+
+@pytest.mark.parametrize("pattern", ["2019%", "%-05", "%9-03%"])
+def test_like_of_objects(pattern):
+    values = ["2019-03-09", "2020-03-05", None]
+    t = pd.DataFrame({"x": pd.Series(values, dtype=object), "i": range(3)})
+    for query in (
+        f"SELECT i FROM t WHERE x LIKE '{pattern}'",
+        f"SELECT i FROM t WHERE NOT x LIKE '{pattern}'",
+    ):
+        got = sql(query, t=t).collect()["i"].tolist()
+        assert got == [i for (i,) in duckdb.sql(query).fetchall()]
 
 
 _FREE_JOINS = "t JOIN u ON t.a = u.a JOIN v ON u.b = v.b JOIN w ON t.c = w.c"

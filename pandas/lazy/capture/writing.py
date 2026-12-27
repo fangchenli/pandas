@@ -170,7 +170,7 @@ def to_query(
             query = {str(name): text(part) for name, part in result.items()}
         else:
             query = text(result)
-    except NeedsRows as err:
+    except (NeedsRows, Unsupported) as err:
         raise SQLWriteError(_with_line(err)) from None
     except UnnamedTable:
         raise SQLWriteError(
@@ -205,7 +205,7 @@ class _Unrun(Capture):
         raise NeedsRows(f"{what} is not written as SQL: {why}")
 
 
-def _with_line(err: NeedsRows) -> str:
+def _with_line(err: BaseException) -> str:
     """Its message, and the line of the code that led to it."""
     trace, line = err.__traceback__, ""
     while trace is not None:

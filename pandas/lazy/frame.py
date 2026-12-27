@@ -374,7 +374,8 @@ class LazyDataFrame:
         Returns
         -------
         LazyDataFrame
-            A new LazyDataFrame with the new columns added.
+            A new LazyDataFrame with the new columns at the end. A column that is
+            replaced keeps its place.
 
         Examples
         --------
@@ -396,19 +397,15 @@ class LazyDataFrame:
                     f"Use col('name') or (expr).alias('name')."
                 )
 
-        # Build expression list: all existing columns + new columns
-        # New columns can replace existing ones with the same name
-        existing_names = self._schema.names
-        new_names = set()
-        for e in exprs:
-            name = extract_output_name(e)
-            new_names.add(name)
-
-        # Keep existing columns that aren't being replaced
-        all_exprs = [col(name) for name in existing_names if name not in new_names]
-
-        # Add new columns
-        all_exprs.extend(exprs)
+        # a column that is there is replaced in its place, as ``assign`` does
+        named = [(extract_output_name(e), e) for e in exprs]
+        new = dict(named)
+        existing = self._schema.names
+        all_exprs = [new[name] if name in new else col(name) for name in existing]
+        # (one name twice is an error of the plan)
+        all_exprs += [
+            e for name, e in named if name not in existing or new[name] is not e
+        ]
 
         new_plan = Project(self._plan, tuple(all_exprs))
         return LazyDataFrame(new_plan, new_plan.resolve_schema())

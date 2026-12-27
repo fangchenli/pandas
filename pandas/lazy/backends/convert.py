@@ -950,9 +950,12 @@ def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     """
     A selection vector (boolean mask or take indices) as a NumPy array.
 
-    Arrow boolean masks have their nulls treated as False (filter semantics).
+    Missing values of a boolean mask, in Arrow or in an array of objects, are
+    treated as False (filter semantics).
     """
     if isinstance(sel, np.ndarray):
+        if sel.dtype == object and sel.ndim:
+            return np.where(isna(sel), False, sel).astype(bool)
         return sel
     if isinstance(sel, (pa.Array, pa.ChunkedArray)):
         record_conversion("selection", "arrow->numpy", len(sel))

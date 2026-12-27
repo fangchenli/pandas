@@ -1755,7 +1755,8 @@ class TestKeyEncodingCache:
     def _query(self, df):
         from pandas.lazy import col
 
-        return df.lazy().group_by("g").agg(col("v").sum().alias("s"))
+        # (sums of floats go another way, which makes up for rounding)
+        return df.lazy().group_by("g").agg(col("v").max().alias("s"))
 
     def test_lifecycle_and_correctness(self):
         import numpy as np
@@ -1781,7 +1782,7 @@ class TestKeyEncodingCache:
             assert keycache.cache_stats() == {"encoded": 1, "candidates": 0}
             r3 = q.collect(use_physical_planner=True)
 
-            eager = df.groupby("g")["v"].sum().sort_index()
+            eager = df.groupby("g")["v"].max().sort_index()
             for r in (r1, r2, r3):
                 assert str(r["g"].dtype) in ("string", "str")  # decoded back
                 got = r.sort_values("g")["s"].to_numpy(dtype="float64")
