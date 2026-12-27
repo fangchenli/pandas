@@ -41,6 +41,7 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     spread,
 )
+from pandas.lazy.backends.arrow.core import parallel_elementwise
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     arrow_times,
@@ -89,6 +90,7 @@ from pandas.lazy.threads import (
     elementwise_pool,
     in_parts,
     on_elementwise_thread,
+    on_engine_thread,
     threads_for,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
@@ -684,7 +686,7 @@ def _arrow_case_when(
             condition = pc.fill_null(condition, False)
         if not is_arrow(value):
             value = _arrow_scalar(value)
-        result = pc.if_else(condition, value, result)
+        result = parallel_elementwise(pc.if_else, condition, value, result)
     return result
 
 
@@ -2278,8 +2280,9 @@ class ArrayEvaluator:
         if not self._use_numexpr:
             return False
 
-        # Only worthwhile for large arrays
-        if self._array_size < _NUMEXPR_MIN_ELEMENTS:
+        # Only worthwhile for large arrays, and not beside other threads of the engine:
+        # NumExpr with threads of its own runs one expression at a time in a process
+        if self._array_size < _NUMEXPR_MIN_ELEMENTS or on_engine_thread():
             return False
 
         # Storage decides: NumExpr only ever sees NumPy columns. A mixed frame

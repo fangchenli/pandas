@@ -25,6 +25,7 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    cast,
 )
 
 import numpy as np
@@ -70,6 +71,7 @@ from pandas.lazy.engine.morsel.table_pipeline import (
     Edge,
     Ineligible,
     Keys,
+    KeysAbove,
     TablePipeline,
     partial_columns,
     with_python_tests,
@@ -353,6 +355,9 @@ def _mark_carried(pipeline: TablePipeline, wanted: set[int] | None) -> bool:
     pipeline.wanted = wanted
     any_wanted = wanted is None or pipeline.base in wanted
     for edge in pipeline.edges:
+        if isinstance(edge.child, KeysAbove):
+            edge.carry = _mark_carried(edge.child, set())
+            continue
         edge.carry = _mark_carried(edge.child, wanted)
         edge.child.member_only = not edge.carry
         any_wanted = any_wanted or edge.carry
@@ -556,7 +561,65 @@ def _link_pipelines(
             )
     if kept is not None:
         kept.pipelines = pipelines
+    else:
+        for edge in pipelines[root].edges:
+            _filter_by_keys_above(edge.child)
     return pipelines[root]
+
+
+# A table is filtered by the keys of the one that probes it (``KeysAbove``) if it has at
+# least so many rows, and so many times as many
+_KEYS_ABOVE_MIN_ROWS = 100_000
+_KEYS_ABOVE_TIMES = 4
+
+
+def _filter_by_keys_above(parent: TablePipeline) -> None:
+    """Have the long tables that ``parent`` probes read only rows with keys that its
+    filters leave, and so on below them."""
+    below = parent.edges.copy()
+    for edge in below:
+        child = edge.child
+        _filter_by_keys_above(child)
+        if child.n_rows < max(_KEYS_ABOVE_MIN_ROWS, _KEYS_ABOVE_TIMES * parent.n_rows):
+            continue
+        assert child.build_keys is not None
+        above = KeysAbove(
+            parent.base, parent.data, parent.table_rows, parent.rows, parent.tests
+        )
+        above.build_keys = [cast("np.ndarray", key) for key in edge.keys]
+        above.edges = [
+            Edge(_filter_of(other.child), other.keys)
+            for other in below
+            if other.child.n_rows * _KEYS_ABOVE_TIMES <= child.n_rows
+            and _has_filter(other.child)
+        ]
+        child.edges.append(Edge(above, list(child.build_keys)))
+
+
+def _has_filter(pipeline: TablePipeline) -> bool:
+    return (
+        bool(pipeline.tests)
+        or pipeline.rows is not None
+        or any(_has_filter(edge.child) for edge in pipeline.edges)
+    )
+
+
+def _filter_of(pipeline: TablePipeline) -> TablePipeline:
+    """A copy of ``pipeline`` and those below it, only to tell which keys it has."""
+    copy = TablePipeline(
+        pipeline.base,
+        pipeline.data,
+        pipeline.table_rows,
+        pipeline.rows,
+        pipeline.tests,
+    )
+    copy.build_keys = pipeline.build_keys
+    copy.edges = [
+        Edge(_filter_of(edge.child), edge.keys)
+        for edge in pipeline.edges
+        if _has_filter(edge.child) and not isinstance(edge.child, KeysAbove)
+    ]
+    return copy
 
 
 class KeptTables:
@@ -604,9 +667,9 @@ def _reads_keys_in_place(
     fewer: bool,
 ) -> bool:
     """Whether a join of two tables alone is one for the morsels. They gain by keys of
-    the larger table that need no converted copy, of Arrow or floats. NumPy columns that
-    are all joined, not ``fewer`` of them or what is computed from them, are gathered
-    faster whole."""
+    the larger table that need no converted copy, of Arrow or floats, and by rows that
+    they skip (``_mostly_outside``). Other NumPy columns that are all joined, not
+    ``fewer`` of them or what is computed from them, are gathered faster whole."""
     if _n_rows(datas[1 - root]) > _n_rows(datas[root]) * _LONE_MAX_BUILD:
         return False
     _, left_keys, right_keys = link
@@ -616,7 +679,22 @@ def _reads_keys_in_place(
         return False
     if not all(isinstance(key, np.ndarray) for key in probed):
         return True
+    if any(map(_mostly_outside, probed, held)):
+        return True
     return fewer and any(map(is_float_key, probed))
+
+
+# How many keys are looked at to tell whether most are outside a range
+_RANGE_SAMPLE = 1000
+
+
+def _mostly_outside(probed: ArrayLike, held: ArrayLike) -> bool:
+    """Whether most of ``probed`` are below or above all of ``held``."""
+    if not (is_i64_key(probed) and is_i64_key(held) and len(held)):
+        return False
+    least, most = lm.minmax_i8(np.ascontiguousarray(held))
+    some = np.asarray(probed)[:: max(len(probed) // _RANGE_SAMPLE, 1)]
+    return bool(2 * np.count_nonzero((some >= least) & (some <= most)) < len(some))
 
 
 def _n_rows(data: ArrayDict) -> int:

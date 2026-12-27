@@ -4,7 +4,10 @@ A chain of inner joins run as one operator (``PhysicalJoinChain``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     ClassVar,
@@ -76,6 +79,9 @@ def streamed_slot(base_arrays: list[ArrayDict | StreamedBatches]) -> int | None:
             return i
     return None
 
+
+# A chain is run in two (``_joins_first``) for the join to a table of so many rows.
+_IN_TWO_MIN_ROWS = 100_000
 
 # A string column's int64 codes and dictionary (``string_codes``), or None
 Encoder: TypeAlias = "Callable[[ArrayLike], tuple[np.ndarray, pa.Array] | None]"
@@ -263,6 +269,9 @@ class PhysicalJoinChain(PhysicalPlan):
                 return self._finish_projected(
                     context, ran_comp, prefiltered, projected, encode
                 )
+            first = None if batch is not None else self._joins_first(base_arrays)
+            if first is not None:
+                return self._execute_in_two(context, base_arrays, first)
         if alone or not compose_ok:
             tables = _all_materialized(base_arrays)
             joined = tables[0]
@@ -291,6 +300,54 @@ class PhysicalJoinChain(PhysicalPlan):
             )
         assert acc is not None
         return self._with_deferred_out(context, acc)
+
+    def _joins_first(self, base_arrays: list[ArrayDict]) -> int | None:
+        """How many of the joins to run as a chain of their own, for the morsels to
+        take the others: those before one whose keys are columns of several tables.
+        None if there is no such join to a long table (TPC-DS q72 joins catalog sales
+        and its dates to inventory by item and date)."""
+        owners = dict.fromkeys(base_arrays[0], 0)
+        for i, step in enumerate(self.steps):
+            right = base_arrays[i + 1]
+            keys = [left for left, _ in step.key_pairs()]
+            if not all(key in owners for key in keys):
+                return None
+            if i and len({owners[key] for key in keys}) > 1:
+                n = len(next(iter(dict.values(right)), ()))
+                return i if n >= _IN_TWO_MIN_ROWS else None
+            for name in right:
+                owners.setdefault(name, i + 1)
+        return None
+
+    def _execute_in_two(
+        self, context: ExecutionContext, base_arrays: list[ArrayDict], first: int
+    ) -> ArrayDict:
+        """The result of the ``first`` joins as the left-most table of the others."""
+        names = None
+        if self.outputs is not None:
+            read = set(self.outputs) | set(self.deferred) | set(self.coded)
+            if self.prefilter is not None:
+                read |= get_referenced_columns(self.prefilter)
+            for step in self.steps[first:]:
+                read |= {left for left, _ in step.key_pairs()}
+            have = {name for arrays in base_arrays[: first + 1] for name in arrays}
+            names = frozenset(read & have)
+        head = replace(
+            self,
+            bases=self.bases[: first + 1],
+            steps=self.steps[:first],
+            outputs=names,
+            deferred=(),
+            prefilter=None,
+            coded=(),
+            projection=(),
+            picks=False,
+            partial=None,
+            group_keys=(),
+        )
+        joined = head.execute_arrays(context, base_arrays[: first + 1])
+        rest = replace(self, bases=self.bases[first:], steps=self.steps[first:])
+        return rest.execute_arrays(context, [joined, *base_arrays[first + 1 :]])
 
     def _execute_bases(
         self, context: ExecutionContext

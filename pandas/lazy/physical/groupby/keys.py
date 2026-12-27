@@ -1740,6 +1740,16 @@ def text_codes(
     return _hashed_string_key_codes(arr, ordered, min_bytes=0)
 
 
+def _numbered(keys: np.ndarray) -> tuple[np.ndarray, int]:
+    """Codes of the int64 ``keys``, in any order, and how many there are."""
+    import pandas as pd
+
+    if _parallel_factorize_fits(keys):
+        return _parallel_factorize(keys, ordered=False)
+    codes, uniques = pd.factorize(keys, sort=False)
+    return codes, len(uniques)
+
+
 def _combine_key_codes(
     code_list: list[np.ndarray], n_list: list[int], n: int, counted: bool = False
 ) -> tuple[np.ndarray, int] | None:
@@ -1783,8 +1793,11 @@ def _combine_key_codes(
         if space * k > 2**62:
             # compress the keys combined so far to their observed tuples
             # (as pandas' get_group_index does) so many keys fit int64
-            sub, uniques = pd.factorize(mixed_radix(terms, n)[0], sort=False)
-            space = max(len(uniques), 1)
+            so_far, any_null = mixed_radix(terms, n)
+            sub, n_unique = _numbered(so_far)
+            if any_null:
+                sub = where(so_far < 0, -1, sub)
+            space = max(n_unique, 1)
             terms = [(sub, space)]
             if space * k > 2**62:
                 return None

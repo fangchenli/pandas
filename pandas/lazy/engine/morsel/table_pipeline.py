@@ -20,6 +20,7 @@ from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.core import arrow_take
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.join_keys import (
+    as_i8,
     key_packing,
     packed_keys,
 )
@@ -207,10 +208,35 @@ class Edge:
             return self.kept / self.seen
         return 1.0
 
+    def rank(self) -> float:
+        """The place among the steps of a morsel, smallest first: the share of the
+        rows that the probe drops for the time it takes."""
+        lookup = self.child.lookup
+        assert lookup is not None
+        if not lookup.unique:
+            return 1.0
+        return (self.rate() - 1.0) / lookup.probe_cost()
+
+
+class _Test:
+    """A test of a table's own rows in a compiled morsel, and what it keeps."""
+
+    def __init__(self) -> None:
+        self.seen = 0
+        self.kept = 0
+
+    def rank(self) -> float:
+        # (the first morsel runs the tests first, in the order given)
+        return self.kept / self.seen - 1.0 if self.seen else -1.0
+
 
 # A probe known to keep at most this share of the rows runs before the tests that
 # no kernel runs.
 _SELECTIVE = 0.5
+
+
+# The tests that no kernel runs wait for so many rows of a worker's morsels.
+_TESTED_AT_ONCE = 1 << 16
 
 
 # One morsel whose projection is evaluated later, with others:
@@ -228,15 +254,19 @@ _STEP_ROWS = 8192
 class _State:
     """A worker's scratch buffers and its share of the sink."""
 
-    def __init__(self, cap: int, n_edges: int = 0, compiled: bool = False) -> None:
+    def __init__(self, cap: int, n_edges: int = 0, n_steps: int | None = None) -> None:
         self.pieces: list[Any] = []
         self.computed: list[Any] = []
         self.pending: list[_Pending] = []
         self.pending_rows = 0
+        self.untested: list[
+            tuple[int, int, np.ndarray, list[tuple[Edge, np.ndarray]]]
+        ] = []
+        self.untested_rows = 0
         self.cap = 0
-        if compiled:
-            # the order the probes run in, and the buffers of the kernel
-            self.order = np.arange(n_edges, dtype=np.int32)
+        if n_steps is not None:
+            # the order the tests and probes run in, and the buffers of the kernel
+            self.order = np.arange(n_steps, dtype=np.int32)
             self.scratch = lm.MorselScratch(n_edges, _STEP_ROWS)
         else:
             self.grow(cap)
@@ -269,6 +299,7 @@ class TablePipeline(MorselPipeline):
         self.data = data
         self.rows = rows  # a selection resolved up front, or None
         self.tests = tests
+        self.table_rows = n_rows
         self.n_rows = n_rows if rows is None else len(rows)
         self.morsel_size = _morsel_rows(self.n_rows)
         if any(test[0] == "expr" for test in tests):
@@ -305,12 +336,28 @@ class TablePipeline(MorselPipeline):
         # first morsel has asked for it
         self._program: tuple[Any, bool] | None = None
         self._carrying: list[Edge] = []
+        self._steps: list[_Test | Edge] = []
+        self._python_tests: list[ExprTest] = []
 
     @property
     def deps(self) -> tuple[TablePipeline, ...]:  # type: ignore[override]
         if self.children_done:
             return ()
         return tuple(e.child for e in self.edges)
+
+    def prepare(self) -> None:
+        edges = []
+        for edge in self.edges:
+            above = edge.child
+            if (
+                isinstance(above, KeysAbove)
+                and above.share_of(cast("list[np.ndarray]", edge.keys))
+                > _KEYS_ABOVE_SHARE
+            ):
+                above.release()
+            else:
+                edges.append(edge)
+        self.edges = edges
 
     def estimate_rows(self) -> int:
         """About how many rows this pipeline will give, from a few short
@@ -325,15 +372,16 @@ class TablePipeline(MorselPipeline):
             for i in range(_PILOT_RUNS):
                 lo = i * step
                 self.run_morsel(st, lo, lo + _PILOT_RUN_ROWS)
+            self._run_python_tests(st)
         finally:
             self.project = project
         kept = sum((p[1] - p[0]) if p[2] is None else len(p[2]) for p in st.pieces)
         return int(kept * (n / (_PILOT_RUNS * _PILOT_RUN_ROWS)))
 
     def new_state(self) -> _State:
-        return _State(
-            self.morsel_size, len(self.edges), self._compiled()[0] is not None
-        )
+        prog = self._compiled()[0]
+        steps = None if prog is None else prog.step_count
+        return _State(self.morsel_size, len(self.edges), steps)
 
     def _compiled(self) -> tuple[lm.MorselProgram | None, bool]:
         """What ``_compile`` gives, asked for once the children are built."""
@@ -344,9 +392,9 @@ class TablePipeline(MorselPipeline):
 
     def _compile(self) -> tuple[lm.MorselProgram | None, bool]:
         """This pipeline's tests and probes as one kernel call per morsel:
-        ``(program, whether it also applies post)``; the program is None
-        when a step only runs in Python (a test that evaluates an
-        expression). The children's lookups are built by now."""
+        ``(program, whether it also applies post)``; the program is None if it
+        cannot be one. Tests that evaluate an expression run after it
+        (``_python_tests``). The children's lookups are built by now."""
         if not _COMPILED_MORSELS:
             return None, False
         prog = lm.MorselProgram()
@@ -361,8 +409,6 @@ class TablePipeline(MorselPipeline):
                     prog.add_code(test[1], test[2])
                 elif kind == "empty":
                     prog.add_empty()
-                else:
-                    return None, False
             for edge in self.edges:
                 lookup = edge.child.lookup
                 assert lookup is not None
@@ -402,6 +448,11 @@ class TablePipeline(MorselPipeline):
                 else:
                     prog.add_probe_empty(k1, k2, pack, edge.carry)
             self._carrying = [edge for edge in self.edges if edge.carry]
+            self._python_tests = [test for test in self.tests if test[0] == "expr"]
+            n_tests = len(self.tests) - len(self._python_tests)
+            self._steps = [*(_Test() for _ in range(n_tests)), *self.edges]
+            if not self._steps:
+                return None, False
             return prog, self._compile_post(prog)
         except (TypeError, ValueError):
             # an array the kernels do not take as it is, or too many steps
@@ -442,19 +493,29 @@ class TablePipeline(MorselPipeline):
         )
         return True
 
+    def _in_one_call(self) -> bool:
+        """Whether the next morsel goes through the program: if there are tests that it
+        leaves for later, only once few rows are known to be left for them."""
+        if not self._python_tests:
+            return True
+        share = 1.0
+        for edge in self.edges:
+            share *= edge.rate()
+        return share <= _SELECTIVE
+
     def _run_compiled(
         self, prog: Any, st: _State, lo: int, hi: int
     ) -> tuple[int, np.ndarray | None, None, list[tuple[Edge, np.ndarray]]]:
         """The morsel through ``prog``: ``(rows left, sel, buf, refs)`` as
         the steps of ``_run_steps`` leave them."""
-        edges = self.edges
-        if len(edges) > 1:
-            st.order[:] = sorted(range(len(edges)), key=lambda i: edges[i].rate())
+        steps = self._steps
+        if len(steps) > 1:
+            st.order[:] = sorted(range(len(steps)), key=lambda i: steps[i].rank())
         rows = None if self.rows is None else self.rows[lo:hi]
         n, kept, built, seen = prog.run(rows, lo, hi, st.order, st.scratch)
-        for i, edge in enumerate(edges):
-            edge.seen += seen[2 * i]
-            edge.kept += seen[2 * i + 1]
+        for i, step in enumerate(steps):
+            step.seen += seen[2 * i]
+            step.kept += seen[2 * i + 1]
         if n == 0:
             return 0, None, None, []
         # (arrays of the morsel's own: nothing is left in scratch)
@@ -471,6 +532,8 @@ class TablePipeline(MorselPipeline):
         every row of the range), ``buf`` is the scratch buffer it lives in
         (None: not scratch), ``refs`` the build rows per carrying edge."""
         n = hi - lo
+        if n > st.cap:
+            st.grow(n)
         sel = None if self.rows is None else self.rows[lo:hi]
         buf = None  # the scratch buffer ``sel`` lives in, if any
         edges = self.edges
@@ -574,10 +637,56 @@ class TablePipeline(MorselPipeline):
 
     def run_morsel(self, st: _State, lo: int, hi: int) -> int:
         prog, post_done = self._compiled()
-        if prog is not None:
+        if prog is not None and self._in_one_call():
             n, sel, buf, refs = self._run_compiled(prog, st, lo, hi)
+            if n and self._python_tests:
+                # (a few rows at a time, the threads would wait for each other)
+                if sel is None:
+                    sel = np.arange(lo, hi, dtype=np.intp)
+                st.untested.append((lo, hi, sel, refs))
+                st.untested_rows += n
+                if st.untested_rows >= _TESTED_AT_ONCE:
+                    self._run_python_tests(st)
+                return n
         else:
+            post_done = False
             n, sel, buf, refs = self._run_steps(st, lo, hi)
+        return self._keep(st, lo, hi, n, sel, buf, refs, post_done)
+
+    def _run_python_tests(self, st: _State) -> None:
+        """The tests that no kernel runs, for the rows of several morsels."""
+        held, st.untested, st.untested_rows = st.untested, [], 0
+        if not held:
+            return
+        _, post_done = self._compiled()
+        sel = np.concatenate([h[2] for h in held])
+        keep = None
+        for test in self._python_tests:
+            rows = sel if keep is None else sel.take(keep)
+            passed = np.flatnonzero(expr_mask(test, rows, 0, len(rows)))
+            keep = passed if keep is None else keep.take(passed)
+        assert keep is not None
+        starts = np.cumsum([0, *(len(h[2]) for h in held)])
+        cuts = np.searchsorted(keep, starts).tolist()
+        for i, (lo, hi, rows, refs) in enumerate(held):
+            at = keep[cuts[i] : cuts[i + 1]] - starts[i]
+            if len(at) < len(rows):
+                rows = rows.take(at)
+                refs = [(edge, ref.take(at)) for edge, ref in refs]
+            self._keep(st, lo, hi, len(rows), rows, None, refs, post_done)
+
+    def _keep(
+        self,
+        st: _State,
+        lo: int,
+        hi: int,
+        n: int,
+        sel: np.ndarray | None,
+        buf: np.ndarray | None,
+        refs: list[tuple[Edge, np.ndarray]],
+        post_done: bool,
+    ) -> int:
+        """Collect the ``n`` rows left of a morsel; how many pass ``post`` too."""
         if n and self.post is not None and not post_done:
             keep = self._post_rows(sel, lo, n, refs)
             if len(keep) < n:
@@ -660,6 +769,7 @@ class TablePipeline(MorselPipeline):
         return np.flatnonzero(mask)
 
     def flush(self, st: _State) -> None:
+        self._run_python_tests(st)
         # a few leftover rows per worker are cheaper evaluated together in
         # ``finalize`` than in several short evaluations side by side
         if st.pending_rows >= _FLUSH_MIN_ROWS:
@@ -669,6 +779,8 @@ class TablePipeline(MorselPipeline):
             self._evaluate(pending, st.computed)
 
     def finalize(self, states: list[_State]) -> None:
+        for st in states:
+            self._run_python_tests(st)
         tasks: list[Callable[..., Any]] = []
         pieces = sorted((p for st in states for p in st.pieces), key=lambda p: p[0])
         identity = self.rows is None and all(p[2] is None for p in pieces)
@@ -884,6 +996,49 @@ class TablePipeline(MorselPipeline):
             self.lookup.release()
         for edge in self.edges:
             edge.child.release()
+
+
+class KeysAbove(TablePipeline):
+    """The join keys of a table's rows after its own filters, for a longer table that
+    it probes: that one keeps only the rows with one of these keys, before its lookup
+    is built. (TPC-DS q82 has 15 items of 102,000: a lookup of 4,114 sales, not of
+    28.8M.)"""
+
+    def finalize(self, states: list[_State]) -> None:
+        assert self.build_keys is not None
+        for st in states:
+            self._run_python_tests(st)
+        pieces = [p for st in states for p in st.pieces]
+        cols = [
+            np.concatenate(
+                [k[:0], *(k[p[0] : p[1]] if p[4] is None else p[4][i] for p in pieces)]
+            )
+            for i, k in enumerate(self.build_keys)
+        ]
+        self.n_out = len(cols[0])
+        keys = cols[0]
+        if len(cols) > 1:
+            packing = key_packing(*cols)
+            if packing is None:
+                return
+            self.pack = packing
+            keys = packed_keys(cols, packing)
+        self.lookup = Lookup.any_of(as_i8(keys))
+
+    def share_of(self, keys: list[np.ndarray]) -> float:
+        """About which share of ``keys``, the columns of the longer table, are among
+        these."""
+        if self.lookup is None:
+            return 1.0
+        step = max(len(keys[0]) // _SHARE_SAMPLE, 1)
+        some = [np.ascontiguousarray(key[::step]) for key in keys]
+        found = some[0] if self.pack is None else packed_keys(some, self.pack)
+        return len(self.lookup.matches(found)[0]) / len(found)
+
+
+# So many keys tell whether ``KeysAbove`` keep few enough rows to be worth a probe
+_SHARE_SAMPLE = 2_000
+_KEYS_ABOVE_SHARE = 0.5
 
 
 # A column of join keys: int64, or made for the rows of a morsel

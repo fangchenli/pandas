@@ -351,6 +351,22 @@ class TestDenseMembership:
         )
         assert len(_dense_membership_keep(empty, left, True)) == 0
 
+    @pytest.mark.parametrize("semi", [True, False])
+    @pytest.mark.parametrize(
+        "n_left, n_right", [(0, 5), (5, 0), (3, 1), (20_000, 300), (300_000, 50_000)]
+    )
+    def test_wide_ranges_by_a_hash_table(self, semi, n_left, n_right):
+        from pandas.lazy.physical.join.pairs import _membership_keep
+
+        rng = np.random.default_rng(0)
+        info = np.iinfo(np.int64)
+        keys = rng.integers(info.min, info.max, 2 * n_right + 1)
+        keys = np.concatenate([[info.min, -1, 0, info.max], keys])
+        left, right = rng.choice(keys, n_left), rng.choice(keys, n_right)
+        keep = _membership_keep(left, right, semi)
+        expected = np.flatnonzero(np.isin(left, right) == semi)
+        tm.assert_numpy_array_equal(keep, expected, check_dtype=False)
+
 
 class TestEagerCount:
     def _frames(self, dup_left):

@@ -85,4 +85,5 @@ P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the no
 | AG16 | NumPy: `nansum` of durations | numpy #33212 (merged), in 2.6 |
 | AG27 | NumPy: a cast of dates that overflows crashes | 2.5.3 and 2.5.4 crash, 2.5.5 raises; most likely numpy #33224 (merged), "acquire the GIL in nditer and ufunc error paths" |
 | AG17, AG19, AG12 | DataFusion and Arrow: Substrait types and functions, rounding of durations | by others, see `README.md` |
+| - | NumExpr (2.14.2): with more than one thread of its own, one expression at a time in a process, so parallel callers wait | by design; the engine's own threads use NumPy |
 | AG3, AG6, AG7, AG8, AG14, AG25 | not a defect, or not worth a report | see `README.md` and `../ARROW_GAPS.md` |

@@ -15,6 +15,7 @@ from functools import partial
 
 import numpy as np
 
+from pandas.lazy.backends.numpy import slices
 from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.threads import (
@@ -48,6 +49,15 @@ def distinct_count(arr: np.ndarray) -> int:
     return len(sorted_distinct(arr))
 
 
+def _one_zero(arr: np.ndarray) -> np.ndarray:
+    """``arr`` as float64 with one kind of zero and one of NaN."""
+    values = arr.astype(np.float64, copy=False) + 0.0
+    nan = np.isnan(values)
+    if nan.any():
+        values[nan] = np.nan
+    return values
+
+
 def equality_values(arr: np.ndarray) -> np.ndarray | None:
     """An int64 for each value of ``arr``, the same for two values where
     they are one to ``np.unique`` (-0.0 and 0.0, every NaN, every NaT); None
@@ -58,11 +68,10 @@ def equality_values(arr: np.ndarray) -> np.ndarray | None:
     elif kind in "iub":
         out = arr.astype(np.int64, copy=False)
     elif kind == "f" and arr.dtype.itemsize <= 8:
-        values = arr.astype(np.float64, copy=False) + 0.0
-        nan = np.isnan(values)
-        if nan.any():
-            values[nan] = np.nan
-        out = values.view(np.int64)
+        out = slices.by_slices(
+            len(arr), np.float64, lambda lo, hi: _one_zero(arr[lo:hi])
+        )
+        out = out.view(np.int64)
     else:
         return None
     return np.ascontiguousarray(out)

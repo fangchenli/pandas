@@ -1085,3 +1085,46 @@ def test_many_places(rng):
     assert found and found[0] is not None
     expected = frame.groupby(["g", "h"], sort=False, as_index=False)["v"].sum()
     tm.assert_frame_equal(got, expected)
+
+
+@pytest.mark.parametrize("function", ["var", "std", "sem"])
+@pytest.mark.parametrize("n_groups", [1, 3, 5_000])
+def test_spreads_by_ranges_of_groups(rng, monkeypatch, function, n_groups):
+    from pandas.lazy.physical.groupby import reduce
+
+    monkeypatch.setattr(reduce, "_SPREAD_ON_THREADS_MIN_ROWS", 10)
+    gid = rng.integers(-1, n_groups, 20_000)
+    values = rng.normal(1e6, 1, len(gid))
+    values[::7] = np.nan
+    result = reduce._grouped_spread(gid, values, n_groups, function)
+    rows = gid >= 0
+    expected = getattr(pd.Series(values[rows]).groupby(gid[rows]), function)()
+    expected = expected.reindex(range(n_groups)).to_numpy()
+    tm.assert_numpy_array_equal(result, expected)
+
+
+def test_zeros_and_nans_have_one_equality_value(rng):
+    from pandas.lazy.backends.numpy.distinct import equality_values
+
+    values = rng.choice([0.0, -0.0, np.nan, -np.nan, 1.5], 200_000)
+    result = equality_values(values)
+    assert len(np.unique(result)) == 3
+    tm.assert_numpy_array_equal(result == 0, values == 0)
+
+
+def test_missing_keys_of_a_wide_key_space(rng):
+    # five keys of 40,000 values each do not fit one int64: the first ones are
+    # numbered again, and a row with one of those missing must still be dropped
+    n = 60_000
+    df = pd.DataFrame({f"k{i}": rng.integers(0, 40_000, n) for i in range(6)})
+    for name in ("k0", "k1", "k5"):
+        df[name] = df[name].where(rng.random(n) > 0.1)
+    df = pd.concat([df, df[::3]], ignore_index=True)
+    keys = list(df.columns)
+    df["v"] = np.arange(len(df))
+    result = df.lazy().group_by(*keys).agg(pd.lazy.col("v").sum().alias("v")).collect()
+    expected = df.groupby(keys, as_index=False)["v"].sum()
+    tm.assert_frame_equal(
+        result.sort_values(keys, ignore_index=True),
+        expected.sort_values(keys, ignore_index=True),
+    )

@@ -372,6 +372,12 @@ class TestKernels:
 # ---------------------------------------------------------------------------
 
 
+def packed_pairs(first, second, pack):
+    out = np.empty(len(first), dtype=np.int64)
+    lm.pack2(first, second, None, 0, len(first), *pack, out)
+    return out
+
+
 class TestMorselProgram:
     """``lm.MorselProgram`` itself (the join-chain tests compare each of
     its morsels with the step-by-step run)."""
@@ -383,14 +389,96 @@ class TestMorselProgram:
         prog = lm.MorselProgram()
         prog.add_range_i8(vals, 20, 60)
         prog.add_range_f8(other, 0.0, np.inf, True, False)
-        order = np.empty(0, dtype=np.int32)
-        n, kept, built, seen = prog.run(
-            None, 100, 300, order, lm.MorselScratch(0, rows)
-        )
         want = np.flatnonzero((vals >= 20) & (vals <= 60) & (other > 0))
         want = want[(want >= 100) & (want < 300)]
-        assert (n, built, seen) == (len(want), [], [])
+        first = [
+            np.count_nonzero((vals[100:300] >= 20) & (vals[100:300] <= 60)),
+            np.count_nonzero(other[100:300] > 0),
+        ]
+        for a, b in ((0, 1), (1, 0)):
+            order = np.array([a, b], dtype=np.int32)
+            n, kept, built, seen = prog.run(
+                None, 100, 300, order, lm.MorselScratch(0, rows)
+            )
+            assert (n, built) == (len(want), [])
+            assert seen[2 * a : 2 * a + 2] == [200, first[a]]
+            assert seen[2 * b : 2 * b + 2] == [first[a], len(want)]
+            tm.assert_numpy_array_equal(kept, want)
+
+    @pytest.mark.parametrize("rows", [1, 7, 64, 8192])
+    @pytest.mark.parametrize("given", [False, True])
+    def test_a_test_after_probes_that_carry_rows(self, rng, rows, given):
+        n_rows = 1000
+        vals = rng.integers(0, 100, n_rows)
+        keys = rng.integers(0, 60, n_rows)
+        others = rng.integers(0, 60, n_rows)
+        build = rng.permutation(np.arange(10, 40))
+        lookup = key_lookup.Lookup(build)
+        assert lookup.kind == "dense"
+        chosen = np.flatnonzero(rng.random(n_rows) < 0.7) if given else None
+        live = np.arange(n_rows) if chosen is None else chosen
+        prog = lm.MorselProgram()
+        prog.add_range_i8(vals, 20, 60)
+        prog.add_probe_dense(keys, None, None, True, lookup.pos, lookup.kmin)
+        prog.add_probe_dense(others, None, None, True, lookup.pos, lookup.kmin)
+        keep = (vals >= 20) & (vals <= 60) & np.isin(keys, build)
+        keep &= np.isin(others, build)
+        want = live[keep[live]]
+        for order in itertools.permutations(range(3)):
+            n, kept, built, _ = prog.run(
+                chosen,
+                0,
+                len(live),
+                np.array(order, dtype=np.int32),
+                lm.MorselScratch(2, rows),
+            )
+            assert n == len(want)
+            tm.assert_numpy_array_equal(kept, want)
+            tm.assert_numpy_array_equal(build[built[0]], keys[want])
+            tm.assert_numpy_array_equal(build[built[1]], others[want])
+
+    @pytest.mark.parametrize("rows", [1, 7, 64, 8192])
+    @pytest.mark.parametrize("packed", [False, True])
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_runs_of_rows_with_keys_outside_the_build_side(
+        self, rng, rows, packed, stored
+    ):
+        # (keys in order but for a few: a run's first, middle and last rows can be
+        # outside while others are not)
+        n_rows = 1000
+        keys = np.sort(rng.integers(0, 100, n_rows))
+        keys[rng.integers(0, n_rows, 30)] = 50
+        others = rng.integers(0, 4, n_rows)
+        build = np.array([45, 50, 52, 55], dtype=np.int64)
+        pack = None
+        if packed:
+            pack = (45, 11, 1, 2)
+            build = packed_pairs(build, np.array([1, 2, 1, 2]), pack)
+        lookup = key_lookup.Lookup(build)
+        assert lookup.kind == "dense"
+
+        def column(values):
+            if not stored:
+                return values
+            return lm.StoredKeys([(values.astype("f8"), None, 0)], -7, -8)
+
+        prog = lm.MorselProgram()
+        prog.add_probe_dense(
+            column(keys),
+            column(others) if packed else None,
+            pack,
+            True,
+            lookup.pos,
+            lookup.kmin,
+        )
+        live = packed_pairs(keys, others, pack) if packed else keys
+        want = np.flatnonzero(np.isin(live, build))
+        n, kept, built, seen = prog.run(
+            None, 0, n_rows, np.zeros(1, dtype=np.int32), lm.MorselScratch(1, rows)
+        )
+        assert (n, seen) == (len(want), [n_rows, len(want)])
         tm.assert_numpy_array_equal(kept, want)
+        tm.assert_numpy_array_equal(build[built[0]], live[want])
 
     @pytest.mark.parametrize("rows", [2, 64])
     def test_nothing_to_do_reports_the_whole_range(self, rows):
@@ -407,7 +495,7 @@ class TestMorselProgram:
         vals = np.array([1, 1, 1, 1, 0, 1, 1, 0], dtype=np.int64)
         prog = lm.MorselProgram()
         prog.add_range_i8(vals, 1, 1)
-        order = np.empty(0, dtype=np.int32)
+        order = np.zeros(1, dtype=np.int32)
         chosen = np.array([0, 2, 3, 4, 5, 7], dtype=np.intp) if given else None
         n, kept, _, _ = prog.run(
             chosen, 0, 6 if given else 8, order, lm.MorselScratch(0, rows)
@@ -448,9 +536,9 @@ class TestMorselProgram:
         scratch = lm.MorselScratch(1)
         with pytest.raises(ValueError, match="fewer probes"):
             prog.run(None, 0, 8, one, lm.MorselScratch(0))
-        with pytest.raises(ValueError, match="every probe once"):
+        with pytest.raises(ValueError, match="every test and probe once"):
             prog.run(None, 0, 8, np.empty(0, dtype=np.int32), scratch)
-        with pytest.raises(ValueError, match="every probe once"):
+        with pytest.raises(ValueError, match="every test and probe once"):
             prog.run(None, 0, 8, np.ones(1, dtype=np.int32), scratch)
         with pytest.raises(ValueError, match="morsel's rows"):
             prog.run(np.arange(3, dtype=np.intp), 0, 8, one, scratch)
@@ -458,6 +546,24 @@ class TestMorselProgram:
             lm.MorselScratch(-1)
         n, kept, built, seen = prog.run(None, 0, 8, one, scratch)
         assert (n, kept.tolist(), built, seen) == (0, [], [], [8, 0])
+
+    def test_refuses_a_test_after_a_fan_out_probe(self):
+        keys = np.zeros(4, dtype=np.int64)
+        lookup = key_lookup.Lookup(keys)
+        prog = lm.MorselProgram()
+        prog.add_range_i8(keys, 0, 1)
+        prog.add_probe_multi(
+            keys,
+            None,
+            None,
+            False,
+            lookup.slots,
+            lookup.counts,
+            lookup.offsets,
+            lookup.group_rows,
+        )
+        with pytest.raises(ValueError, match="after a fan-out probe"):
+            prog.run(None, 0, 4, np.array([1, 0], dtype=np.int32), lm.MorselScratch(1))
 
     def test_post_needs_a_probe_that_keeps_its_build_rows(self):
         keys = np.arange(8, dtype=np.int64)

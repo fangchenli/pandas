@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
 
 # Below this many bytes one thread copies as fast.
-_PARALLEL_MIN_BYTES = 64 << 20
+_PARALLEL_MIN_BYTES = 16 << 20
 
 
 def _one_dictionary(arr: pa.ChunkedArray) -> pa.Array:

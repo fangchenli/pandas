@@ -24,10 +24,17 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.numpy.slices import (
+    any_row,
+    nonzero_rows,
+    put,
+    taken,
+)
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby.exact_sums import exact_total
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
+    in_slices,
     on_engine_thread,
     shared_pool,
     thread_count,
@@ -205,23 +212,41 @@ def aggregates_by_place(
     if len(done) < len(parts):
         return None
     places, rows, first = done[0]
-    for i, (step, _) in enumerate(steps.values()):
-        some = [part[0][i] for part in done]
-        if step is _SUM_FLOAT:
-            places[i] = exact_total([part.reshape(2, -1) for part in some])
-            continue
-        for more in some[1:]:
-            step.merge(places[i], more, out=places[i])
-    for _, more_rows, more_first in done[1:]:
-        first = np.where(rows == 0, more_first, first)
-        rows += more_rows
-    at = np.flatnonzero(rows[:size])
-    reps = first[at]
-    if not (reps[1:] > reps[:-1]).all():
+    kinds = [step for step, _ in steps.values()]
+    if len(done) > 1:
+        in_slices(size + 1, lambda lo, hi: _merge(done, kinds, lo, hi))
+    places = [values[: size + 1] for values in places]
+    at = nonzero_rows(rows[:size] > 0)
+    reps = taken(first, at)
+    if any_row(len(reps) - 1, lambda lo, hi: reps[lo:hi] >= reps[lo + 1 : hi + 1]):
         at, reps = _in_row_order(at, reps, n)
-    found = {name: values[at] for name, values in zip(steps, places, strict=True)}
-    found[_ROWS] = rows[at]
+    found = {
+        name: taken(values, at) for name, values in zip(steps, places, strict=True)
+    }
+    found[_ROWS] = taken(rows, at)
     return {out: make(found) for out, make in outputs.items()}, reps
+
+
+def _merge(
+    parts: list[tuple[list[np.ndarray], np.ndarray, np.ndarray]],
+    steps: list[_Step],
+    lo: int,
+    hi: int,
+) -> None:
+    """Put what all threads found for the places ``lo:hi`` into the first of
+    ``parts``."""
+    places, rows, first = parts[0]
+    for i, step in enumerate(steps):
+        if step is _SUM_FLOAT:
+            some = [part[0][i].reshape(2, -1)[:, lo:hi] for part in parts]
+            some[0][0] = exact_total(some)
+            continue
+        into = places[i][lo:hi]
+        for part in parts[1:]:
+            step.merge(into, part[0][i][lo:hi], out=into)
+    for _, more_rows, more_first in parts[1:]:
+        np.copyto(first[lo:hi], more_first[lo:hi], where=rows[lo:hi] == 0)
+        rows[lo:hi] += more_rows[lo:hi]
 
 
 def _within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int]]:
@@ -241,11 +266,11 @@ def _in_row_order(
         order = np.argsort(reps)
         return at[order], reps[order]
     is_first = np.zeros(n, dtype=bool)
-    is_first[reps] = True
+    put(is_first, reps, np.ones(len(reps), dtype=bool))
     place = np.empty(n, dtype=np.int64)
-    place[reps] = at
-    reps = np.flatnonzero(is_first)
-    return place[reps], reps
+    put(place, reps, at)
+    reps = nonzero_rows(is_first)
+    return taken(place, reps), reps
 
 
 def _may_have_places(key: object) -> bool:

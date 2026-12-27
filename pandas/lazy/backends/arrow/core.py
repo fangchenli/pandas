@@ -113,6 +113,8 @@ def _fill_dictionary_nulls(arr: pa.DictionaryArray, value: Any) -> pa.Array:
 # never nests inside an already-parallel stage. Measured on TPC-H SF-1:
 # string ``isin``/``==`` over 6M-row columns (q12, q19).
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
+# (a text takes longer than a number; the parts of so few rows are joined again)
+_PARALLEL_TEXTS_MIN_ROWS = 50_000
 
 
 def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArray:
@@ -120,13 +122,14 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     across threads when the array operands are large. Scalars and
     non-Arrow operands are passed to every slice unchanged."""
     arrays = [op for op in operands if is_arrow(op)]
-    n_threads = (
-        threads_for(len(arrays[0]), _PARALLEL_ELEMENTWISE_MIN_ROWS) if arrays else 1
-    )
+    least = _PARALLEL_ELEMENTWISE_MIN_ROWS
+    if any(is_text_type(op.type) for op in arrays):
+        least = min(least, _PARALLEL_TEXTS_MIN_ROWS)
+    n_threads = threads_for(len(arrays[0]), least) if arrays else 1
     if (
         not arrays
         or n_threads < 2
-        or len(arrays[0]) < _PARALLEL_ELEMENTWISE_MIN_ROWS
+        or len(arrays[0]) < least
         # not from inside the pool: waiting on it there can deadlock
         or on_elementwise_thread()
         or any(len(a) != len(arrays[0]) for a in arrays)
@@ -144,7 +147,13 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     chunks: list[pa.Array] = []
     for r in results:
         chunks.extend(r.chunks if isinstance(r, pa.ChunkedArray) else [r])
-    return pa.chunked_array(chunks, type=results[0].type)
+    out = pa.chunked_array(chunks, type=results[0].type)
+    if n >= _PARALLEL_ELEMENTWISE_MIN_ROWS:
+        return out
+    whole = out.combine_chunks()
+    if any(isinstance(op, pa.ChunkedArray) for op in arrays):
+        return pa.chunked_array([whole])
+    return whole
 
 
 def _to_the_nanosecond(

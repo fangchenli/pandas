@@ -309,7 +309,7 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
 
 # Bytes from which NumPy parts are joined on several threads: most of the
 # time goes to the output's fresh pages (900 MB of them: 0.35 s on one core)
-_PARALLEL_JOIN_MIN_BYTES = 1 << 24
+_PARALLEL_JOIN_MIN_BYTES = 1 << 22
 
 
 def _copied(values: Any) -> Any:

@@ -225,7 +225,9 @@ operands when needed. It integrates:
 - **NumExpr fusion** (`backends/numexpr_fusion.py`) — arithmetic/comparison
   subtrees over large NumPy arrays (≥100K elements) are compiled into a single
   multi-threaded NumExpr evaluation, avoiding intermediate allocations
-  (2–10x for complex expressions).
+  (2–10x for complex expressions). Not on the engine's own threads: with more than
+  one thread of its own, NumExpr runs one expression at a time in a process, and the
+  others wait (four callers took as long as one). NumPy does those morsels.
 
 ## Operations pandas computes
 
@@ -282,6 +284,27 @@ evaluator and every optimizer pass already knows them.
   memory (each pair itself via `pd.merge`), and both tables are
   merged whole on pathological skew (`physical/join/grace.py`).
 - **Parallel side execution** — left and right subplans execute concurrently.
+
+### What a Chain of Joins Skips
+
+A chain reads its largest table in morsels and looks each row up in the smaller
+ones (`engine/morsel/table_pipeline.py`, `_libs/lazy_morsel.pyx`):
+
+- **Runs of rows outside a join's keys.** The build side knows its least and greatest
+  key. If the first, middle or last key of a morsel is outside, the morsel is cut to the
+  rows inside before any lookup. Fact tables are stored about in the order of time, so a
+  month of dates skips most of the table (TPC-DS q82, q37).
+- **The most selective step first.** Tests and lookups run in the order of the share of
+  rows each keeps, for what it costs, as measured on the morsels before.
+- **Rows without a partner further up.** Where a table joins one at least 4 times
+  longer (`_KEYS_ABOVE_TIMES`), the longer one is first cut to the keys that the shorter
+  one has after its filters (`KeysAbove`). A sample of 2,000 keys decides whether
+  that pays.
+- **Chains in two.** A join whose keys come from several earlier tables cannot be looked
+  up from the largest table alone. The joins before it run as a chain of their own, and
+  the rest starts from their result (`physical/join/chain.py`, q72).
+- **Tests in Python** (texts, `CASE`) wait until 65,536 rows have come together from several
+  morsels, so that threads do not take turns in many short steps.
 
 ### Windows and Distinct Out of Core
 
@@ -386,7 +409,12 @@ from happening:
   process wait for each other there. Everything goes back when the last query ends.
 - **Steps that ran on one thread** are cut into slices
   (`backends/numpy/slices.py`): row numbers, gathers, checks for missing values,
-  the order in which groups first appear.
+  the order in which groups first appear, anti joins by a hash table, variances
+  (each thread has a range of the groups), and totals found by several threads.
+
+TPC-DS at scale 10 in memory on 4 cores took 28.2 s in December 2026, DuckDB 22.2 s. The
+processor time was less than DuckDB's (74 s against 79 s): 2.6 cores were busy on
+average, DuckDB's 3.6. What is left is short steps on one thread between the long ones.
 
 Milliseconds in total, all queries, tables in memory (16 vCPU Threadripper
 7960X, 8 cores):

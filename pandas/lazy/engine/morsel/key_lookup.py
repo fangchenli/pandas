@@ -384,6 +384,36 @@ class Lookup:
         self.offsets = offsets
         self.group_rows = group_rows
 
+    def probe_cost(self) -> int:
+        """About how long a probe of a row takes, in tests of a number: longer for a
+        table that does not fit in a core's caches."""
+        if self.kind == "empty":
+            return 1
+        if self.kind == "member":
+            size = self.table.nbytes
+        elif self.kind in ("dense", "sparse"):
+            size = self.pos.nbytes
+        else:
+            size = self.slots.nbytes
+        return 2 if size <= 1 << 20 else 4 if size <= 1 << 25 else 8
+
+    @classmethod
+    def any_of(cls, keys: np.ndarray) -> Lookup:
+        """A lookup that tells whether a key is among ``keys``, which may repeat."""
+        if len(keys):
+            kmin, kmax = map(int, lm.minmax_i8(keys))
+            span = kmax - kmin + 1
+            if span <= _DENSE_MIN_SLOTS:
+                table = np.empty(span, dtype=np.uint8)
+                lm.member_build_range(keys, kmin, 0, span, table)
+                self = cls(keys[:0])
+                self.n = len(keys)
+                self.kind = "member"
+                self.table = table
+                self.kmin = kmin
+                return self
+        return cls(np.unique(keys), member=True)
+
     @classmethod
     def member_of(cls, pieces: list[np.ndarray]) -> Lookup | None:
         """A membership lookup over the keys in ``pieces`` (contiguous

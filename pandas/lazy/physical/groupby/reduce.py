@@ -16,11 +16,13 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import threads
 from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.join import strictly_increasing
 from pandas.lazy.backends.numpy.slices import (
+    as_int64,
     nonzero_rows,
     where,
 )
@@ -493,17 +495,40 @@ def _grouped_spread(
     or fewer is NaN)."""
     from pandas._libs import groupby as libgroupby
 
+    n = len(gid)
     out = np.empty((n_groups, 1), dtype=np.float64)
-    counts = np.zeros(n_groups, dtype=np.int64)
-    libgroupby.group_var(
-        out,
-        counts,
-        np.ascontiguousarray(v, dtype=np.float64).reshape(-1, 1),
-        gid.astype(np.intp, copy=False),
-        ddof=ddof,
-        name=func,
-    )
+    values = np.ascontiguousarray(v, dtype=np.float64).reshape(-1, 1)
+    gid = gid.astype(np.intp, copy=False)
+
+    def run(first: int, last: int) -> None:
+        """Groups ``first:last``, from all rows (in their order)."""
+        labels = gid
+        if last - first < n_groups:
+            labels = np.empty(n, dtype=np.intp)
+            for lo in range(0, n, threads.SLICE_ROWS):
+                part = labels[lo : lo + threads.SLICE_ROWS]
+                np.subtract(gid[lo : lo + threads.SLICE_ROWS], first, out=part)
+                part[(part < 0) | (part >= last - first)] = -1
+        libgroupby.group_var(
+            out[first:last],
+            np.zeros(last - first, dtype=np.int64),
+            values,
+            labels,
+            ddof=ddof,
+            name=func,
+        )
+
+    nt = min(threads_for(n, _SPREAD_ON_THREADS_MIN_ROWS), n_groups)
+    if nt < 2 or on_engine_thread():
+        run(0, n_groups)
+    else:
+        cuts = [n_groups * i // nt for i in range(nt + 1)]
+        list(groupby_pool().map(run, cuts[:-1], cuts[1:]))
     return out[:, 0]
+
+
+# Spreads of so many rows are found by several threads
+_SPREAD_ON_THREADS_MIN_ROWS = 200_000
 
 
 _PARALLEL_NUNIQUE_MIN_ROWS = 200_000
@@ -797,7 +822,7 @@ def _bincount_totals(
         results.insert(sizes_job, known)
     else:
         results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
-    as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
+    as_counts = {j: as_int64(results[j]) for j in set(count_job.values())}
 
     sums: dict[str, np.ndarray] = {}
     wide_sums: dict[str, np.ndarray] = {}

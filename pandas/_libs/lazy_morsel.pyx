@@ -1626,6 +1626,25 @@ cdef struct _Test:
     bint b_strict
 
 
+cdef Py_ssize_t _run_test(
+    const _Test* test, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n,
+    Py_ssize_t* out,
+) noexcept nogil:
+    """The rows that pass, in ``out``; gives their number."""
+    if test.kind == _T_RANGE_I8:
+        return _range_i8(
+            <const int64_t*>test.vals, sel, lo, n, test.lo, test.hi, out
+        )
+    if test.kind == _T_RANGE_F8:
+        return _range_f8(
+            <const double*>test.vals, sel, lo, n, test.a, test.b,
+            test.a_strict, test.b_strict, out,
+        )
+    if test.kind == _T_CODE:
+        return _code_sel(<const uint8_t*>test.vals, test.table, sel, lo, n, out)
+    return 0
+
+
 cdef struct _Probe:
     int kind
     bint unique
@@ -1648,6 +1667,48 @@ cdef struct _Probe:
     const int64_t* counts
     const int64_t* offsets
     const int64_t* group_rows
+
+
+cdef bint _outside(
+    const int64_t* vals, void* stored, int64_t least, uint64_t span, Py_ssize_t lo,
+    Py_ssize_t n,
+) noexcept nogil:
+    """Whether the first, the middle and the last of the keys are all outside
+    ``least`` and the ``span - 1`` numbers after it."""
+    cdef Py_ssize_t rows[3]
+    cdef int64_t keys[3]
+    cdef int i
+    rows[0] = lo
+    rows[1] = lo + n // 2
+    rows[2] = lo + n - 1
+    if stored != NULL:
+        (<StoredKeys>stored)._load(rows, 0, 3, keys)
+    else:
+        for i in range(3):
+            keys[i] = vals[rows[i]]
+    for i in range(3):
+        if <uint64_t>keys[i] - <uint64_t>least < span:
+            return False
+    return True
+
+
+cdef Py_ssize_t _in_range(
+    const int64_t* vals, void* stored, int64_t least, uint64_t span, Py_ssize_t lo,
+    Py_ssize_t n, int64_t* keys, Py_ssize_t* out,
+) noexcept nogil:
+    """The rows whose keys are ``least`` or one of the ``span - 1`` numbers after it,
+    in ``out``; gives their number."""
+    cdef Py_ssize_t i, m
+    cdef int64_t most = <int64_t>(<uint64_t>least + span - 1)
+    if span == 0:
+        return 0
+    if stored == NULL:
+        return _range_i8(vals, NULL, lo, n, least, most, out)
+    (<StoredKeys>stored)._load(NULL, lo, n, keys)
+    m = _range_i8(keys, NULL, 0, n, least, most, out)
+    for i in range(m):
+        out[i] += lo
+    return m
 
 
 cdef struct _Operand:
@@ -1763,8 +1824,9 @@ cdef class MorselProgram:
         self.keep = []
 
     @property
-    def probe_count(self):
-        return self.n_probes
+    def step_count(self):
+        """The number of tests and probes."""
+        return self.n_tests + self.n_probes
 
     cdef _Test* _new_test(self, int kind) except NULL:
         if self.n_tests >= _MAX_OPS:
@@ -1934,6 +1996,46 @@ cdef class MorselProgram:
         self._set_operand(&self.post_right, right, right_probe, right_below)
         self.post = compare
 
+    cdef void _follow(
+        self, Py_ssize_t* ref0, Py_ssize_t stride, const bint* ran, int but,
+        const Py_ssize_t* pos, Py_ssize_t m,
+    ) noexcept nogil:
+        """Keep the places ``pos`` of the build rows of the probes that ``ran``, except
+        probe ``but``. (``pos`` ascends and never runs ahead of its place.)"""
+        cdef Py_ssize_t i
+        cdef Py_ssize_t* ref
+        cdef int q
+        for q in range(self.n_probes):
+            if q == but or not ran[q] or not self.probes[q].carry:
+                continue
+            ref = ref0 + q * stride
+            for i in range(m):
+                ref[i] = ref[pos[i]]
+
+    cdef Py_ssize_t _near(
+        self, const _Probe* probe, Py_ssize_t lo, Py_ssize_t n, int64_t* keys,
+        Py_ssize_t* out,
+    ) noexcept nogil:
+        """The rows ``lo:lo + n`` whose keys are not below or above all those of the
+        build side, in ``out``; gives their number. -1, at the price of a few reads,
+        if they may be many. (A table in the order of its dates has long runs without
+        one.)"""
+        if probe.packed:
+            if _outside(probe.k1, probe.stored, probe.lo1, probe.span1, lo, n):
+                return _in_range(
+                    probe.k1, probe.stored, probe.lo1, probe.span1, lo, n, keys, out
+                )
+            if _outside(probe.k2, probe.stored2, probe.lo2, probe.span2, lo, n):
+                return _in_range(
+                    probe.k2, probe.stored2, probe.lo2, probe.span2, lo, n, keys, out
+                )
+        elif probe.kind in (_P_MEMBER, _P_DENSE, _P_SPARSE):
+            if _outside(probe.k1, probe.stored, probe.kmin, probe.span, lo, n):
+                return _in_range(
+                    probe.k1, probe.stored, probe.kmin, probe.span, lo, n, keys, out
+                )
+        return -1
+
     @cython.boundscheck(False)
     @cython.wraparound(False)
     cdef Py_ssize_t _step(
@@ -1952,7 +2054,9 @@ cdef class MorselProgram:
         fan-out probe needs if the buffers are too short."""
         cdef Py_ssize_t cap = into.cap, stride = into.cap
         cdef Py_ssize_t i, m, row
-        cdef int t, e, p, q
+        cdef Py_ssize_t k
+        cdef int e, p, q
+        cdef bint carried = False
         cdef Py_ssize_t* a = into.buffers
         cdef Py_ssize_t* b = a + cap
         cdef Py_ssize_t* pos = b + cap
@@ -1965,7 +2069,6 @@ cdef class MorselProgram:
         cdef const int64_t* pk
         cdef const Py_ssize_t* psel
         cdef Py_ssize_t plo
-        cdef _Test* test
         cdef _Probe* probe
         cdef bint ran[_MAX_OPS]
         cdef int64_t lv, rv
@@ -1973,32 +2076,38 @@ cdef class MorselProgram:
 
         for p in range(self.n_probes):
             ran[p] = False
-        for t in range(self.n_tests):
-            if n == 0:
+        if sel == NULL:
+            for e in range(self.n_tests + self.n_probes):
+                p = order[e] - self.n_tests
+                m = self._near(&self.probes[p], lo, n, keys, a) if p >= 0 else -1
+                if m < 0:
+                    continue
+                stats[2 * order[e]] += n - m
+                sel = a
+                n = m
                 break
-            test = &self.tests[t]
-            out = b if sel == a else a
-            if test.kind == _T_RANGE_I8:
-                n = _range_i8(
-                    <const int64_t*>test.vals, sel, lo, n, test.lo, test.hi, out
-                )
-            elif test.kind == _T_RANGE_F8:
-                n = _range_f8(
-                    <const double*>test.vals, sel, lo, n, test.a, test.b,
-                    test.a_strict, test.b_strict, out,
-                )
-            elif test.kind == _T_CODE:
-                n = _code_sel(
-                    <const uint8_t*>test.vals, test.table, sel, lo, n, out
-                )
-            else:
-                n = 0
-            sel = out
 
-        for e in range(self.n_probes):
+        for e in range(self.n_tests + self.n_probes):
             if n == 0:
                 break
-            p = order[e]
+            if order[e] < self.n_tests:
+                out = b if sel == a else a
+                m = _run_test(&self.tests[order[e]], sel, lo, n, out)
+                stats[2 * order[e]] += n
+                stats[2 * order[e] + 1] += m
+                if m < n and carried:
+                    # both lists ascend: where the rows left were
+                    k = 0
+                    for i in range(m):
+                        while (sel[k] if sel != NULL else lo + k) != out[i]:
+                            k += 1
+                        pos[i] = k
+                        k += 1
+                    self._follow(ref0, stride, ran, -1, pos, m)
+                sel = out
+                n = m
+                continue
+            p = order[e] - self.n_tests
             probe = &self.probes[p]
             out = b if sel == a else a
             out_right = ref0 + p * stride if probe.carry else right
@@ -2062,8 +2171,9 @@ cdef class MorselProgram:
             else:
                 m = 0
             ran[p] = True
-            stats[2 * p] += n
-            stats[2 * p + 1] += m
+            carried = carried or probe.carry
+            stats[2 * order[e]] += n
+            stats[2 * order[e] + 1] += m
             if not (probe.unique and m == n):
                 if probe.packed or probe.stored != NULL:
                     # the probe saw the morsel's keys in order: back to rows
@@ -2075,15 +2185,13 @@ cdef class MorselProgram:
                             out[i] = sel[pos[i]]
                 sel = out
                 # the earlier probes' build rows follow the surviving rows
-                for q in range(self.n_probes):
-                    if q == p or not ran[q] or not self.probes[q].carry:
-                        continue
-                    ref = ref0 + q * stride
-                    if probe.unique:
-                        # ``pos`` ascends and never runs ahead of its place
-                        for i in range(m):
-                            ref[i] = ref[pos[i]]
-                    else:
+                if probe.unique:
+                    self._follow(ref0, stride, ran, p, pos, m)
+                else:
+                    for q in range(self.n_probes):
+                        if q == p or not ran[q] or not self.probes[q].carry:
+                            continue
+                        ref = ref0 + q * stride
                         for i in range(m):
                             right[i] = ref[pos[i]]
                         memcpy(ref, right, m * sizeof(Py_ssize_t))
@@ -2131,17 +2239,18 @@ cdef class MorselProgram:
         MorselScratch scratch,
     ):
         """Run the morsel ``lo:hi`` (``rows``: its rows when the table came with a
-        selection, else None), its probes in the ``order`` given, a few thousand rows
-        at a time.
+        selection, else None), a few thousand rows at a time. ``order`` lists the
+        tests (0 on, as added), and the probes after them, as they are to run; no
+        test comes after a fan-out probe.
 
         Returns ``(n, kept, built, seen)``: the number of rows left, these rows (None:
         all of the morsel's), the build rows of each carrying probe, and for each
-        probe how many rows it saw and kept, one after the other."""
+        test and probe how many rows it saw and kept, one after the other."""
         cdef Py_ssize_t n = hi - lo, done = 0, total = 0, m, k, i
-        cdef int e, p
-        cdef bint listed = False, failed = False
-        cdef bint ran[_MAX_OPS]
-        cdef int64_t stats[2 * _MAX_OPS]
+        cdef int e, p, n_ops = self.n_tests + self.n_probes
+        cdef bint listed = False, failed = False, fanned = False
+        cdef bint ran[2 * _MAX_OPS]
+        cdef int64_t stats[4 * _MAX_OPS]
         cdef const Py_ssize_t* given = NULL
         cdef const Py_ssize_t* sel
         cdef const Py_ssize_t* live = NULL
@@ -2156,24 +2265,28 @@ cdef class MorselProgram:
             if rows.shape[0] != n:
                 raise ValueError("rows must hold the morsel's rows")
             given = &rows[0] if n else NULL
-        for p in range(self.n_probes):
+        if order.shape[0] != n_ops:
+            raise ValueError("order must list every test and probe once")
+        for p in range(n_ops):
             ran[p] = False
             stats[2 * p] = 0
             stats[2 * p + 1] = 0
-        for e in range(order.shape[0]):
+        for e in range(n_ops):
             p = order[e]
-            if p < 0 or p >= self.n_probes or ran[p]:
-                raise ValueError("order must list every probe once")
+            if p < 0 or p >= n_ops or ran[p]:
+                raise ValueError("order must list every test and probe once")
             ran[p] = True
-        if order.shape[0] != self.n_probes:
-            raise ValueError("order must list every probe once")
+            if p >= self.n_tests:
+                fanned = fanned or not self.probes[p - self.n_tests].unique
+            elif fanned:
+                raise ValueError("a test after a fan-out probe")
 
         save = _release(n)
         while done < n:
             m = min(scratch.rows, n - done)
             sel = given + done if given != NULL else NULL
             k = self._step(
-                sel, lo + done, m, &order[0] if self.n_probes else NULL, scratch,
+                sel, lo + done, m, &order[0] if n_ops else NULL, scratch,
                 stats, &live,
             )
             if k < 0:
@@ -2209,7 +2322,7 @@ cdef class MorselProgram:
         if failed:
             raise MemoryError
         kept, built = self._copies(total, listed, scratch)
-        seen = [stats[p] for p in range(2 * self.n_probes)]
+        seen = [stats[p] for p in range(2 * n_ops)]
         return total, kept, built, seen
 
     cdef tuple _copies(self, Py_ssize_t n, bint listed, MorselScratch scratch):
