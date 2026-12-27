@@ -100,6 +100,27 @@ def test_as_eager(df, name):
     assert name in PLANNED or "run" not in kinds_of(session)
 
 
+@pytest.mark.parametrize("name", [None, "n", 0])
+@pytest.mark.parametrize("given", [(), (None,), ("x",)])
+def test_name_of_the_column_of_a_series(name, given):
+    def program(d):
+        return [
+            series(d).to_frame(*given)
+            for series in (
+                lambda d: d.iloc[:, 0].rename(name),
+                lambda d: (d.iloc[:, 0] * 2).rename(name),
+                lambda d: d.mean(),
+                lambda d: d.groupby("a").size(),
+            )
+        ]
+
+    df = pd.DataFrame({"a": [3.0, 1.0]})
+    for left, right in zip(
+        unwrap(program(Capture().frame(df))), program(df), strict=True
+    ):
+        tm.assert_frame_equal(left, right)
+
+
 def test_a_missing_column(df):
     with pytest.raises(KeyError, match="nope"):
         Capture().frame(df)["nope"]

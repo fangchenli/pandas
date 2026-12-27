@@ -971,9 +971,9 @@ class CaptureSeries(Proxy):
         return Now(lambda: total_of(rows, reduced))
 
     def to_frame(self, name: Any = no_default) -> Any:
-        label = self.name if name is no_default else name
         if is_small(self):
-            return self._at_once("to_frame", (), {"name": label})
+            return self._at_once("to_frame", (), {"name": name})
+        label = self.name if name is no_default else name
         try:
             if not is_label(label):
                 raise Unsupported("arguments")
