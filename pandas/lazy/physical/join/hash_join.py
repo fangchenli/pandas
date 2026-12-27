@@ -42,6 +42,13 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     members_in_pandas,
 )
+from pandas.lazy.backends.numpy.slices import (
+    any_missing,
+    joined,
+    nonzero_rows,
+    put,
+    row_numbers,
+)
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical.base import (
     OrderDropped,
@@ -297,8 +304,6 @@ class PhysicalHashJoin(PhysicalPlan):
             pair = values_of_pair(left_data[lkeys[0]], right_data[rkeys[0]])
             matched = has_match(*pair)
             if matched is not None:
-                from pandas.lazy.physical.fused import nonzero_rows
-
                 kept = nonzero_rows(matched if self.how == "semi" else ~matched)
                 return _rows_of(left_data, kept)
         lk, rk = {}, {}
@@ -559,15 +564,10 @@ class PhysicalHashJoin(PhysicalPlan):
             ri, li = swapped
             order, counts = groupsort_indexer(li.astype(np.intp, copy=False), n_left)
             ri = parallel_index(ri, order)
-            matches = counts[1:]
-            li = np.repeat(np.arange(n_left, dtype=np.int64), matches)
+            li = np.repeat(np.arange(n_left, dtype=np.int64), counts[1:])
         else:
-            info: dict[str, bool] = {}
-            li, ri = inner_join_indexers_i8(lk64, rk64, info=info)
-            matches = None
-            if not info.get("right_unique"):
-                matches = np.bincount(li, minlength=n_left)
-        left_rows, right_rows = with_unmatched(li, ri, n_left, matches)
+            li, ri = inner_join_indexers_i8(lk64, rk64)
+        left_rows, right_rows = with_unmatched(li, ri, n_left)
         out: ArrayDict = {}
         raw_update(out, take_all_columns(left_cols, left_rows))
         raw_update(out, take_or_missing(right_gather, right_rows))
@@ -604,25 +604,22 @@ class PhysicalHashJoin(PhysicalPlan):
         if one is None:
             return None
         lk64, rk64 = one
-        info: dict[str, bool] = {}
-        li, ri = inner_join_indexers_i8(lk64, rk64, info=info)
+        li, ri = inner_join_indexers_i8(lk64, rk64)
         alone = np.ones(len(rk64), dtype=bool)
-        alone[ri] = False
-        matches = None
-        if not info.get("right_unique"):
-            matches = np.bincount(li, minlength=len(lk64))
-        left_rows, right_rows = with_unmatched(li, ri, len(lk64), matches)
-        del li, ri, matches  # (as long as the result each)
-        n_left = len(left_rows)
+        put(alone, ri, np.broadcast_to(np.False_, len(ri)))
+        rows, right_rows = with_unmatched(li, ri, len(lk64))
+        del li, ri  # (as long as the result each)
+        n_left = len(right_rows)
+        left_rows = row_numbers(n_left) if rows is None else rows
         rest = np.flatnonzero(alone)
         if len(rest):
             none = np.full(len(rest), -1, dtype=np.int64)
-            left_rows = np.concatenate([left_rows, none])
-            right_rows = np.concatenate([right_rows, rest])
+            left_rows = joined([left_rows, none])
+            right_rows = joined([right_rows, rest])
         if ordered:
             order = _order_by(
                 [
-                    np.concatenate([parallel_index(lk, left_rows[:n_left]), rk[rest]])
+                    joined([parallel_index(lk, left_rows[:n_left]), rk[rest]])
                     for lk, rk in zip(left_keys, right_keys, strict=True)
                 ]
             )
@@ -645,19 +642,24 @@ class PhysicalHashJoin(PhysicalPlan):
     def row_pairs(
         self,
         left: ArrayDict,
-        left_rows: np.ndarray,
+        left_rows: np.ndarray | None,
         right: ArrayDict,
         right_rows: np.ndarray,
     ) -> ArrayDict:
         """The rows of a left or outer join from its row pairs, -1 for a row
-        without a match. A key named alike on both sides comes from the row
-        there is."""
+        without a match (None for the left: all rows, each once). A key named alike on
+        both sides comes from the row there is."""
         shared = {a for a, b in self.key_pairs() if a == b}
         renamed = self._suffixed_columns(left, right, shared)
         assert renamed is not None
         left, right = renamed
         out: ArrayDict = {}
-        if self.how == "outer" and len(left_rows) and left_rows.min() < 0:
+        if (
+            self.how == "outer"
+            and left_rows is not None
+            and len(left_rows)
+            and any_missing(left_rows)
+        ):
             keys = with_late({n: a for n, a in raw_items(left) if n in shared})
             others = with_late({n: a for n, a in raw_items(left) if n not in shared})
             for name in keys:

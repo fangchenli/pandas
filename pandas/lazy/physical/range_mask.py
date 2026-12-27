@@ -41,6 +41,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -290,7 +291,8 @@ def _by_rows[T](run: Callable[[_Piece, int, int], T], pieces: list[_Piece]) -> l
     sizes = [len(piece.spec[1]) for piece in pieces]
     n = sum(sizes)
     parallel = n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread()
-    step = max(-(-n // elementwise_pool()._max_workers), 1) if parallel else max(n, 1)
+    threads = threads_for(n, _PARALLEL_RANGE_MIN_ROWS) if parallel else 1
+    step = max(-(-n // threads), 1)
     parts = [
         (piece, lo, min(lo + step, size))
         for piece, size in zip(pieces, sizes, strict=True)
@@ -468,7 +470,7 @@ def compare_keep_rows(
 
     if n >= _COMPARE_KEEP_PARALLEL_MIN_ROWS and not on_elementwise_thread():
         pool = elementwise_pool()
-        step = -(-n // pool._max_workers)
+        step = -(-n // threads_for(n, _COMPARE_KEEP_PARALLEL_MIN_ROWS))
         return np.concatenate(list(pool.map(kernel, range(0, n, step))))
     step = max(n, 1)
     return kernel(0).copy()
@@ -498,7 +500,7 @@ def compare_rows(arrays: ArrayDict, node: IRNode) -> np.ndarray | None:
     run: Callable[..., Iterable[int]]
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
         pool = elementwise_pool()
-        step = -(-n // pool._max_workers)
+        step = -(-n // threads_for(n, _PARALLEL_RANGE_MIN_ROWS))
         run = pool.map
     else:
         step = n

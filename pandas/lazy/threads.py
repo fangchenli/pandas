@@ -15,8 +15,12 @@ from concurrent.futures import (
 )
 from contextlib import contextmanager
 from contextvars import copy_context
-from functools import partial
+from functools import (
+    cache,
+    partial,
+)
 import os
+from pathlib import Path
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -51,11 +55,44 @@ def usable_cpus() -> int:
         return os.cpu_count() or 1
 
 
+@cache
+def usable_cores() -> int:
+    """The processor cores behind ``usable_cpus``: often two of these are the two
+    hardware threads of one core. As many as those where that is not known."""
+    try:
+        cores = {
+            Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            .read_text(encoding="ascii")
+            .strip()
+            for cpu in os.sched_getaffinity(0)
+        }
+    except (AttributeError, OSError):
+        return usable_cpus()
+    return max(1, len(cores))
+
+
 def thread_count() -> int:
     """Threads a parallel stage may use."""
     if _configured is not None:
         return _configured
     return min(MAX_WORKERS, usable_cpus())
+
+
+# The rows from which a stage pays for threads were measured on this many of them.
+_GATES_MEASURED_ON = 4
+
+
+def threads_for(n: int, min_rows: int) -> int:
+    """Threads for a stage over ``n`` rows that pays for them from ``min_rows`` on:
+    none has fewer rows than each of four threads has there. (Sixteen threads on
+    the rows of four took longer: TPC-DS at scale 1, 4.3 s against 3.6.) Nor more than
+    one for each core: such a stage waits for memory, and a core's second thread only
+    adds to that (scale 10, 8 cores: 17.9 s on 8 threads, 18.7 on 16). The morsel
+    scheduler, whose work is in the processor's cache, does use it."""
+    if n < min_rows:
+        return 1
+    most = min(thread_count(), usable_cores())
+    return min(most, max(2, _GATES_MEASURED_ON * n // max(min_rows, 1)))
 
 
 # Every pool of the engine names its threads ``lazy-...``; the elementwise
@@ -78,7 +115,8 @@ INPUTS_PREFIX = f"{_ENGINE_PREFIX}inputs"
 _standing_in = threading.local()
 
 
-def _pool_name() -> str:
+def pool_name() -> str:
+    """The name of the thread that the caller runs on, or stands in for."""
     return getattr(_standing_in, "prefix", None) or threading.current_thread().name
 
 
@@ -87,18 +125,18 @@ def on_engine_thread() -> bool:
     caller runs its work inline: waiting on a pool from inside it can
     deadlock, and its siblings already hold the cores. (Not one that runs an input of
     a join: it may wait for the pools, and the other inputs often leave cores free.)"""
-    name = _pool_name()
+    name = pool_name()
     return name.startswith(_ENGINE_PREFIX) and not name.startswith(INPUTS_PREFIX)
 
 
 def on_elementwise_thread() -> bool:
     """Is the caller a worker of the elementwise pool or the morsel
     scheduler?"""
-    return _pool_name().startswith(_ELEMENTWISE_PREFIX)
+    return pool_name().startswith(_ELEMENTWISE_PREFIX)
 
 
 @contextmanager
-def _standing_in_for(prefix: str) -> Iterator[None]:
+def standing_in_for(prefix: str) -> Iterator[None]:
     """Mark the calling thread as running one of the pool ``prefix``'s
     tasks (an empty prefix: no pool of the engine)."""
     before = getattr(_standing_in, "prefix", None)
@@ -174,7 +212,7 @@ class LazyPool(ThreadPoolExecutor):
         first: list[_T] = []
         failed: BaseException | None = None
         try:
-            with _standing_in_for(self._thread_name_prefix or ""):
+            with standing_in_for(self._thread_name_prefix or ""):
                 first.append(copy_context().run(fn, *calls[0]))
         except BaseException as err:  # raised in order, like a worker's
             failed = err
@@ -211,11 +249,12 @@ def shared_pool(
     prefix: str, limit: int | None = None, workers: int | None = None
 ) -> LazyPool:
     """The engine's pool whose threads are named ``prefix...``, created on
-    first use. It has ``thread_count()`` workers (at most ``limit``), or
+    first use. It has ``thread_count()`` workers (at most ``limit``, and one for each
+    core: ``threads_for``), or
     ``workers`` when given, and is replaced when that number changes: the
     old pool finishes its running tasks and winds down."""
     if workers is None:
-        workers = thread_count()
+        workers = min(thread_count(), usable_cores())
         if limit is not None:
             workers = min(workers, limit)
     pool = _pools.get(prefix)
@@ -245,11 +284,11 @@ def in_parts[T](
     part_rows: int | None = None,
 ) -> list[T]:
     """What ``run(lo, hi)`` returns for each part of ``n`` rows, by the threads of
-    ``pool``: parts of ``part_rows`` rows, or one for each thread. One call for all rows
-    if they are fewer than ``min_rows``, or if the caller is itself a worker of one of
-    the engine's pools."""
-    threads = thread_count()
-    if n < max(min_rows, 1) or threads < 2 or on_engine_thread():
+    ``pool``: parts of ``part_rows`` rows, or one for each thread (``threads_for``). One
+    call for all rows if they are fewer than ``min_rows``, or if the caller is itself a
+    worker of one of the engine's pools."""
+    threads = threads_for(n, max(min_rows, 1))
+    if threads < 2 or on_engine_thread():
         return [run(0, n)]
     size = part_rows or -(-n // threads)
     return list(pool().map(lambda lo: run(lo, min(lo + size, n)), range(0, n, size)))
@@ -271,4 +310,12 @@ SLICE_ROWS = 1 << 16
 
 def in_slices(n: int, run: Callable[[int, int], object]) -> None:
     """``run(lo, hi)`` for each slice of ``n`` rows, or once for a short column."""
-    in_parts(n, run, SLICED_MIN_ROWS, part_rows=SLICE_ROWS)
+    if n < max(SLICED_MIN_ROWS, 1):
+        run(0, n)
+        return
+
+    def part(lo: int, hi: int) -> None:
+        for at in range(lo, hi, SLICE_ROWS):
+            run(at, min(at + SLICE_ROWS, hi))
+
+    in_parts(n, part, SLICED_MIN_ROWS)

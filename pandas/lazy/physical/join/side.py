@@ -51,13 +51,13 @@ from pandas.lazy.backends.join_keys import (
     is_int_key,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
     empty_schema_arrays,
 )
-from pandas.lazy.physical.fused import nonzero_rows
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.join import ranges as join_ranges
 from pandas.lazy.physical.join.composite import materialized
@@ -392,13 +392,10 @@ class HeldSide:
         assert self.lookup is not None
         n_left = len(cols[0])
         left_rows, right_rows = self.lookup.matches(cols)
-        matches = None
-        if not self.lookup.unique:
-            matches = np.bincount(left_rows, minlength=n_left)
         if self.matched is not None:
             self.matched[right_rows] = True
-        left_rows, right_rows = with_unmatched(left_rows, right_rows, n_left, matches)
-        return self.join.row_pairs(left, left_rows, self.arrays, right_rows)
+        rows, right_rows = with_unmatched(left_rows, right_rows, n_left)
+        return self.join.row_pairs(left, rows, self.arrays, right_rows)
 
     def finds_unmatched(self, left: ArrayDict) -> bool:
         """Whether batches like ``left`` go through the lookup, so that the

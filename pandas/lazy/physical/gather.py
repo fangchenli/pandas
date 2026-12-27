@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy import threads
 from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
@@ -22,6 +23,10 @@ from pandas.lazy.backends.convert import (
     get_array_backend,
     selection_to_arrow,
     selection_to_numpy,
+)
+from pandas.lazy.backends.numpy.slices import (
+    any_row,
+    by_slices,
 )
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
@@ -34,9 +39,9 @@ from pandas.lazy.physical.late import (
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
-    in_slices,
     on_elementwise_thread,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -80,7 +85,7 @@ def parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
 
     pool = elementwise_pool()
     out = np.empty(n, dtype=arr.dtype)
-    step = -(-n // pool._max_workers)
+    step = -(-n // threads_for(n, floor))
 
     def run(lo: Any) -> None:
         np.take(arr, idx[lo : lo + step], out=out[lo : lo + step], mode="clip")
@@ -153,18 +158,20 @@ _SPLIT_STRING_TAKE_MIN_ROWS = 20_000
 
 
 def take_all_columns(
-    input_arrays: ArrayDict, indices: ArrayLike, late: bool = True
+    input_arrays: ArrayDict, indices: ArrayLike | None, late: bool = True
 ) -> ArrayDict:
     """
     Apply gather indices to every column, in parallel for large data.
 
     indices may be a NumPy array or an Arrow array; it is converted once
-    for the backends that need it rather than per column.
+    for the backends that need it rather than per column. None: all rows, as they are.
 
     String columns come back as ``LateColumn``s in a ``LateColumns`` dict
     (physical/late.py) unless ``late`` is False: their values are gathered
     when somebody reads them.
     """
+    if indices is None:
+        return input_arrays
     moved = _taken_late(input_arrays, indices) if late else {}
     if not moved:
         return _taken_now(input_arrays, indices)
@@ -261,7 +268,9 @@ def _is_every_row(indices: ArrayLike, input_arrays: ArrayDict) -> bool:
         and all(len(a) == n for a in input_arrays.values())
         and indices[0] == 0
         and indices[n - 1] == n - 1
-        and bool((indices[1:] > indices[:-1]).all())
+        and not any_row(
+            n - 1, lambda lo, hi: indices[lo:hi] >= indices[lo + 1 : hi + 1]
+        )
     )
 
 
@@ -322,7 +331,7 @@ def _taken_in_pieces(
 def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     """``columns`` at ``rows``, missing where the row is -1: NumPy numbers
     as float64 with NaN, times with NaT, Arrow columns with nulls."""
-    missing = rows < 0
+    missing = by_slices(len(rows), bool, lambda lo, hi: rows[lo:hi] < 0)
     if not missing.any():
         return take_all_columns(columns, rows)
     out: ArrayDict = {}
@@ -347,13 +356,21 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
 def _numbers_or_missing(
     arr: np.ndarray, rows: np.ndarray, missing: np.ndarray
 ) -> np.ndarray:
-    # (some row for the missing ones, for now)
-    out = parallel_index(arr, rows)
-    if arr.dtype.kind in "iu":
-        out = out.astype(np.float64)
     none = np.array("NaT", arr.dtype) if arr.dtype.kind in "mM" else np.nan
-    in_slices(len(out), lambda lo, hi: np.putmask(out[lo:hi], missing[lo:hi], none))
-    return out
+    dtype = np.dtype(np.float64) if arr.dtype.kind in "iu" else arr.dtype
+
+    # (some row for the missing ones, for now)
+    if len(rows) < threads.SLICED_MIN_ROWS:
+        out = parallel_index(arr, rows).astype(dtype, copy=False)
+        np.putmask(out, missing, none)
+        return out
+
+    def values(lo: int, hi: int) -> np.ndarray:
+        part = np.take(arr, rows[lo:hi], mode="clip").astype(dtype, copy=False)
+        np.putmask(part, missing[lo:hi], none)
+        return part
+
+    return by_slices(len(rows), dtype, values)
 
 
 def chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:

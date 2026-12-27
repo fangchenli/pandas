@@ -16,6 +16,9 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.distinct import equality_values
+from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.numpy.slices import by_slices
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.physical.sort.order import dictionary_codes
 
 if TYPE_CHECKING:
@@ -54,15 +57,18 @@ def equality_columns(arr: ArrayLike) -> list[np.ndarray]:
 def _distinct_codes(arr: ArrayLike) -> np.ndarray:
     """Equality codes of one column, computed in its storage (nulls coded)."""
     if isinstance(arr, np.ndarray):
-        import pandas as pd
-
-        codes, _ = pd.factorize(arr, use_na_sentinel=False)
-        return codes
+        codes, values = factorized(arr)
+        return _with_missing_as_value(codes, len(values))
     if pa.types.is_dictionary(arr.type):
         # dictionary_encode leaves a dictionary column as is (per-chunk
         # indices): unify the chunks, and code null as its own value
-        codes, k = dictionary_codes(arr)
-        return np.where(codes < 0, k, codes)
+        return _with_missing_as_value(*dictionary_codes(arr))
+    if is_text_type(arr.type):
+        from pandas.lazy.physical.groupby.keys import text_codes
+
+        found = text_codes(arr)
+        if found is not None:
+            return _with_missing_as_value(*found)
     if pa.types.is_floating(arr.type):
         # Arrow hashes floats by bits: -0.0 + 0.0 is 0.0, one value
         arr = pc.add(arr, 0.0)
@@ -74,6 +80,16 @@ def _distinct_codes(arr: ArrayLike) -> np.ndarray:
             or [np.array([], dtype=np.int32)]
         )
     return selection_to_numpy(encoded.indices)
+
+
+def _with_missing_as_value(codes: np.ndarray, k: int) -> np.ndarray:
+    """``codes`` below ``k``, that of a missing value too (it is -1)."""
+
+    def rows(lo: int, hi: int) -> np.ndarray:
+        part = codes[lo:hi]
+        return part if part.dtype.kind == "u" else np.where(part < 0, k, part)
+
+    return by_slices(len(codes), np.int64, rows)
 
 
 def first_rows_of_numbers(arr: np.ndarray) -> np.ndarray | None:

@@ -139,6 +139,7 @@ def _low_gates(mp):
         core as ncore,
         first_of_groups,
         reductions,
+        slices,
     )
     import pandas.lazy.backends.numpy.datetime as ndatetime
     import pandas.lazy.backends.numpy.join as njoin
@@ -179,6 +180,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.optimize.early_groups._EARLY_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_GROUP", 0)
     mp.setattr("pandas.lazy.optimize.totals_of_unions._UNION_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.optimize.joins_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._ROWS_PER_PIECE", 1)
     mp.setattr("pandas.lazy.engine.key_filters._MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.sort.order.RADIX_MIN_ROWS", 0)
@@ -193,6 +195,7 @@ def _low_gates(mp):
 
     mp.setattr(jointree, "_MIN_ROWS", 0)
     mp.setattr(table_pipeline, "get_morsel_size", lambda: 5)
+    mp.setattr(table_pipeline, "_STEP_ROWS", 3)
     mp.setattr(jointree, "_LONE_MAX_BUILD", 1e9)
     mp.setattr(table_pipeline, "_PARALLEL_COLLECT_MIN_ROWS", 0)
     mp.setattr(key_lookup, "_PARALLEL_SPARSE_MIN_KEYS", 0)
@@ -240,7 +243,14 @@ def _low_gates(mp):
     from pandas.lazy.physical.sort import order
 
     for mod, names in (
-        (gb_reduce, ("_PARALLEL_NUNIQUE_MIN_ROWS", "_BY_PLACE_MIN_ROWS")),
+        (
+            gb_reduce,
+            (
+                "_PARALLEL_NUNIQUE_MIN_ROWS",
+                "_BY_PLACE_MIN_ROWS",
+                "_GROUP_RANGES_MIN_GROUPS",
+            ),
+        ),
         (gb_gates, ("PARALLEL_FACTORIZE_MIN_ROWS",)),
         (gb_keys, ("_SLICED_ENCODE_MIN_ROWS",)),
         (key_lookup, ("_PARALLEL_MEMBER_MIN_KEYS", "_PARALLEL_BUILD_MIN_SLOTS")),
@@ -273,10 +283,14 @@ def _low_gates(mp):
         (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
         (
             fused,
+            ("_CHAIN_PENDING_MIN_ROWS",),
+        ),
+        (
+            slices,
             (
                 "_KERNEL_NONZERO_MIN_ROWS",
                 "_PARALLEL_NONZERO_MIN_ROWS",
-                "_CHAIN_PENDING_MIN_ROWS",
+                "_PARALLEL_NONZERO_MIN_KEPT",
             ),
         ),
         (

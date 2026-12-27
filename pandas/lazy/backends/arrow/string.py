@@ -30,7 +30,7 @@ from pandas.lazy.threads import (
     elementwise_pool,
     in_parts,
     on_elementwise_thread,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -370,9 +370,9 @@ def grouped_text_extremes(
         )
         pieces.append((offsets, data, valid, codes[base : base + len(ch)], base))
         base += len(ch)
-    n_parts = thread_count()
-    if n_parts < 2 or len(codes) < _CHAIN_MIN_ROWS or on_elementwise_thread():
-        n_parts = 1
+    n_parts = 1
+    if not on_elementwise_thread():
+        n_parts = threads_for(len(codes), _CHAIN_MIN_ROWS)
     best = np.full((n_parts, n_groups), -1, dtype=np.int64)
     best_ptr = np.zeros((n_parts, n_groups), dtype=np.uint64)
     best_len = np.zeros((n_parts, n_groups), dtype=np.int64)

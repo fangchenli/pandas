@@ -899,6 +899,54 @@ def first_appearance_offset_codes(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def first_row_of_codes(
+    const int_key_t[::1] keys, Py_ssize_t lo, Py_ssize_t hi, int64_t kmin,
+    uint32_t[::1] table
+):
+    """Lower ``table[key - kmin]`` to the first row with that key among rows ``lo`` to
+    ``hi``. Keys below ``kmin`` are skipped; whether there were any."""
+    cdef:
+        Py_ssize_t i, space = table.shape[0]
+        int64_t c
+        bint ok = 0 <= lo and hi <= keys.shape[0], missing = False
+    if not ok or keys.shape[0] >= 2**32 - 1:
+        raise ValueError("rows outside the keys, or too many")
+    with nogil:
+        for i in range(lo, hi):
+            c = <int64_t>keys[i] - kmin
+            if c < 0:
+                missing = True
+            elif c >= space:
+                ok = False
+                break
+            elif table[c] > i:
+                table[c] = <uint32_t>i
+    if not ok:
+        raise ValueError("a key outside the table")
+    return missing
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def codes_in_table(
+    const int_key_t[::1] keys, Py_ssize_t lo, Py_ssize_t hi, int64_t kmin,
+    const int64_t[::1] table, int64_t[::1] out
+):
+    """``out[i] = table[keys[i] - kmin]`` for rows ``lo`` to ``hi`` that
+    ``first_row_of_codes`` has read, -1 for a key below ``kmin``."""
+    cdef:
+        Py_ssize_t i, space = table.shape[0]
+        int64_t c
+    if lo < 0 or hi > keys.shape[0] or hi > out.shape[0]:
+        raise ValueError("rows outside the keys")
+    with nogil:
+        for i in range(lo, hi):
+            c = <int64_t>keys[i] - kmin
+            out[i] = table[c] if 0 <= c < space else -1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 @cython.cdivision(True)
 def first_appearance_stepped_codes(
     const int64_t[::1] ticks, int64_t least, int64_t step, Py_ssize_t space
@@ -1070,11 +1118,14 @@ def grouped_int_sum(
     Py_ssize_t lo,
     Py_ssize_t hi,
     int64_t[::1] out,
+    int64_t first=0,
+    bint others=False,
 ):
     """Add ``values[lo:hi]`` into ``out`` at their rows' codes, in int64
     (exact; the caller rules out overflow). Codes must lie in
     ``0..len(out)-1``. Without the GIL, so row ranges run side by side,
-    each into its own ``out``."""
+    each into its own ``out``. This holds the groups from ``first`` on; the rows of
+    ``others`` are left out if there may be any."""
     cdef:
         Py_ssize_t i
         uint64_t m = <uint64_t>out.shape[0]
@@ -1084,8 +1135,10 @@ def grouped_int_sum(
         raise ValueError("rows do not fit the columns")
     with nogil:
         for i in range(lo, hi):
-            c = codes[i]
+            c = codes[i] - first
             if <uint64_t>c >= m:
+                if others:
+                    continue
                 bad = True
                 break
             out[c] += <int64_t>values[i]
@@ -1102,6 +1155,8 @@ def grouped_float_sum(
     Py_ssize_t hi,
     double[::1] out,
     double[::1] lost,
+    int64_t first=0,
+    bint others=False,
 ):
     """As ``grouped_int_sum``, for floats, in the order of the rows. ``lost`` holds what
     rounding has added to each of ``out`` (see ``add_exactly``)."""
@@ -1116,8 +1171,10 @@ def grouped_float_sum(
         raise ValueError("not as many slots for the digits lost")
     with nogil:
         for i in range(lo, hi):
-            c = codes[i]
+            c = codes[i] - first
             if <uint64_t>c >= m:
+                if others:
+                    continue
                 bad = True
                 break
             add_exactly(&out[c], &lost[c], values[i])
@@ -1128,7 +1185,12 @@ def grouped_float_sum(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def grouped_row_count(
-    const int64_t[::1] codes, Py_ssize_t lo, Py_ssize_t hi, int64_t[::1] out
+    const int64_t[::1] codes,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] out,
+    int64_t first=0,
+    bint others=False,
 ):
     """Count rows ``lo:hi`` into ``out`` at their codes (``grouped_int_sum``
     of ones)."""
@@ -1141,8 +1203,10 @@ def grouped_row_count(
         raise ValueError("rows do not fit the codes")
     with nogil:
         for i in range(lo, hi):
-            c = codes[i]
+            c = codes[i] - first
             if <uint64_t>c >= m:
+                if others:
+                    continue
                 bad = True
                 break
             out[c] += 1
@@ -1568,6 +1632,8 @@ def factorize_part_i8(
     Py_ssize_t part,
     Py_ssize_t n_parts,
     int64_t[::1] codes,
+    const int64_t[::1] starts=None,
+    Py_ssize_t n_rows=0,
 ):
     """Factorize the keys of one part: a key belongs to part ``hash(key) *
     n_parts >> 32``, so ``n_parts`` calls, one per thread, cover every row
@@ -1576,7 +1642,8 @@ def factorize_part_i8(
     first appearance; returns the row where each of those keys first
     appears (increasing) and how many rows hold it. ``merge_ranks_of_run``
     and ``remap_rows_i8`` then turn the ranks into codes over all the
-    parts."""
+    parts. Where each key stands for a run of equal ones among ``n_rows`` rows,
+    ``starts`` is where the runs start, and the rows of the runs are counted."""
     cdef Py_ssize_t i, n = keys.shape[0]
     cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
     cdef uint64_t h, slot, cap = 4096, mask
@@ -1587,8 +1654,12 @@ def factorize_part_i8(
     cdef int64_t* sizes = NULL
     cdef bint oom = False
     cdef cnp.ndarray[int64_t, ndim=1] out, out_sizes
+    cdef bint runs = starts is not None
+    cdef int64_t rows = 1
     if codes.shape[0] < n:
         raise ValueError("codes is shorter than keys")
+    if runs and starts.shape[0] != n:
+        raise ValueError("a start for each run is needed")
     if n_parts < 1 or part < 0 or part >= n_parts:
         raise ValueError("part outside the parts")
     with nogil:
@@ -1608,6 +1679,8 @@ def factorize_part_i8(
                 h = ((<uint64_t>key * GOLDEN) >> 32) * parts >> 32
                 if h != want:
                     continue
+                if runs:
+                    rows = (starts[i + 1] if i + 1 < n else n_rows) - starts[i]
                 # (the low bits: the high ones chose the part)
                 slot = (<uint64_t>key * GOLDEN2) >> shift
                 while table[2 * slot + 1] != -1 and table[2 * slot] != key:
@@ -1623,7 +1696,7 @@ def factorize_part_i8(
                             oom = True
                             break
                     firsts[n_unique] = i
-                    sizes[n_unique] = 1
+                    sizes[n_unique] = rows
                     codes[i] = n_unique
                     n_unique += 1
                     if <uint64_t>(2 * n_unique) > cap:
@@ -1636,7 +1709,7 @@ def factorize_part_i8(
                         mask = cap - 1
                 else:
                     codes[i] = table[2 * slot + 1]
-                    sizes[codes[i]] += 1
+                    sizes[codes[i]] += rows
     if oom:
         free(table)
         free(firsts)

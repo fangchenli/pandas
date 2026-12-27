@@ -56,6 +56,10 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.domain import outside_kernel_domain
 from pandas.lazy.backends.numpy.core import UFUNCS
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    where,
+)
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
@@ -85,6 +89,7 @@ from pandas.lazy.threads import (
     elementwise_pool,
     in_parts,
     on_elementwise_thread,
+    threads_for,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.types import (
@@ -683,50 +688,29 @@ def _arrow_case_when(
     return result
 
 
-def _where(condition: np.ndarray, value: np.ndarray, other: np.ndarray) -> np.ndarray:
-    """``np.where``, numbers on several threads."""
-    if other.dtype.kind not in "iufmM" or condition.shape != other.shape:
-        return np.where(condition, value, other)
-    from pandas.lazy.threads import in_slices
-
-    out = np.empty(other.shape, dtype=np.result_type(value, other))
-
-    def fill(lo: int, hi: int) -> None:
-        some = value[lo:hi] if value.ndim else value
-        np.copyto(out[lo:hi], other[lo:hi])
-        np.copyto(out[lo:hi], some, where=condition[lo:hi])
-
-    in_slices(len(out), fill)
-    return out
-
-
 def _numpy_case_when(
     otherwise: Any, cases: list[tuple[ArrayLike, object]], known: list[Any], n: int
 ) -> ArrayLike:
     """``when`` of NumPy columns and constants; ``cases`` from the last to the first,
     ``known`` the values that are not the constant None. Rows that take None are
     missing in the type of the others: integers and booleans become a masked column."""
-    missing = None
+    # which rows are missing: of each row, or one value for all
+    missing: np.ndarray | bool | None = None
     if len(known) <= len(cases):
-        missing = np.full(n, _is_missing(otherwise))
-        if _is_missing(otherwise):
+        missing = _is_missing(otherwise)
+        if missing:
             first = next((v for v in known if isinstance(v, np.ndarray)), known[0])
-            otherwise = np.zeros(n, dtype=np.asarray(first).dtype)
-    if not isinstance(otherwise, np.ndarray):
-        otherwise = np.full(n, otherwise)
-    result = otherwise
+            otherwise = np.zeros((), dtype=np.asarray(first).dtype)
+    result = np.asarray(otherwise)
     for condition, value in cases:
         # a missing condition is False (it falls through to otherwise)
         condition = _condition_to_bool_array(condition)
-        if _is_missing(value):
-            assert missing is not None
-            missing |= condition
-            continue
         if missing is not None:
-            missing &= ~condition
+            missing = _missing_after(missing, condition, _is_missing(value))
+        if _is_missing(value):
+            continue
         if not isinstance(value, np.ndarray):
             # a fraction taken into an int column makes it float
-            # (full_like would cut 1.5 to 1)
             try:
                 # a text value by its own width (NumPy takes a
                 # Python str as weak: "positive" into <U4 is "posi")
@@ -736,19 +720,40 @@ def _numpy_case_when(
                 common = np.result_type(result, own)
             except TypeError:
                 common = result.dtype
-            value = np.full(len(result), value, dtype=common)
-        result = _where(condition, value, result)
+            value = np.asarray(value, dtype=common)
+        result = where(condition, value, result)
+    if not result.ndim:
+        result = np.full(n, result)
     if missing is None:
         return result
-    result = np.asarray(result)
+    if isinstance(missing, bool):
+        missing = np.full(n, missing)
     if result.dtype.kind in "iub":
         return pa.array(result, mask=missing)
     if result.dtype.kind in "fmM":
         gap = np.nan if result.dtype.kind == "f" else "NaT"
-        return _where(missing, np.array(gap, dtype=result.dtype), result)
+        return where(missing, np.array(gap, dtype=result.dtype), result)
     result = result.astype(object)
     result[missing] = None
     return result
+
+
+def _missing_after(
+    missing: np.ndarray | bool, condition: np.ndarray, takes_none: bool
+) -> np.ndarray | bool:
+    """Which rows are missing once those of ``condition`` take None, or a value."""
+    if isinstance(missing, bool):
+        if missing == takes_none:
+            return missing
+        return condition if takes_none else ~condition
+    before = missing
+
+    def rows(lo: int, hi: int) -> np.ndarray:
+        if takes_none:
+            return before[lo:hi] | condition[lo:hi]
+        return before[lo:hi] & ~condition[lo:hi]
+
+    return by_slices(len(condition), bool, rows)
 
 
 def _columns_read(node: IRNode) -> set[str] | None:
@@ -1523,7 +1528,7 @@ class ArrayEvaluator:
             if inline:
                 compiled.mask_parts(out, range(0, n, step), step)
                 return out
-            workers = pool._max_workers
+            workers = threads_for(n, _CHUNKED_PREDICATE_MIN_ROWS)
             list(
                 pool.map(
                     lambda p: compiled.mask_parts(

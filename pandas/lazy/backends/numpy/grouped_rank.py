@@ -23,6 +23,7 @@ import pyarrow.compute as pc
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.numpy.grouped_window import partition_codes
+from pandas.lazy.backends.numpy.slices import by_slices
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -30,7 +31,7 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -104,9 +105,6 @@ def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
             zero = pa.scalar(False if pa.types.is_boolean(arr.type) else 0, arr.type)
             arr = arr.fill_null(zero)
         values = np.asarray(arr.to_numpy(zero_copy_only=False))
-        if values.dtype.kind == "f":
-            # a NaN that is not missing ranks last, all with one another
-            values = np.where(np.isnan(values), np.nan, values)
     elif isinstance(arr, np.ndarray) and arr.dtype.kind in "iufbmM":
         values = arr.view(np.int64) if arr.dtype.kind in "mM" else arr
         missing = missing_values(arr)
@@ -114,24 +112,30 @@ def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
             valid = ~missing
     else:
         return None
-    if values.dtype.kind == "f":
-        # the bits of a float order as integers do, but for the sign:
-        # below zero they are turned over, above it the sign is set
-        bits = (values.astype(np.float64, copy=False) + 0.0).view(np.int64)
-        flip = (bits >> 63).view(np.uint64) | _SIGN
-        return bits.view(np.uint64) ^ flip, valid
     if values.dtype.kind in "ub":
         return values.astype(np.uint64, copy=False), valid
-    return values.astype(np.int64, copy=False).view(np.uint64) ^ _SIGN, valid
+
+    def rows(lo: int, hi: int) -> np.ndarray:
+        part = values[lo:hi]
+        if values.dtype.kind != "f":
+            return part.astype(np.int64, copy=False).view(np.uint64) ^ _SIGN
+        # the bits of a float order as integers do, but for the sign:
+        # below zero they are turned over, above it the sign is set
+        part = part.astype(np.float64) + 0.0
+        # (a NaN that is not missing ranks last, all with one another)
+        part[np.isnan(part)] = np.nan
+        bits = part.view(np.int64)
+        return bits.view(np.uint64) ^ ((bits >> 63).view(np.uint64) | _SIGN)
+
+    return by_slices(len(values), np.uint64, rows), valid
 
 
 def group_codes(keys: list[ArrayLike]) -> tuple[np.ndarray, int] | None:
     """The group of each row (-1 when a key is missing) and the number of
     codes there are; None for a key type not covered."""
-    if all(isinstance(key, np.ndarray) for key in keys):
-        found = partition_codes(keys)
-        if found is not None:
-            return found[0].view(np.int64), found[1]
+    found = partition_codes(keys)
+    if found is not None:
+        return found[0].view(np.int64), found[1]
     group = np.zeros(len(keys[0]), dtype=np.int64)
     missing = np.zeros(len(group), dtype=bool)
     span = 1
@@ -189,7 +193,7 @@ def grouped_rank(
     codes = np.ascontiguousarray(codes)
     n_tasks = 1
     if n >= _PARALLEL_MIN_ROWS and not on_engine_thread():
-        n_tasks = min(thread_count(), n_groups)
+        n_tasks = min(threads_for(n, _PARALLEL_MIN_ROWS), n_groups)
     bounds = np.linspace(0, n_groups, n_tasks + 1).astype(np.int64)
     list(
         shared_pool("lazy-rank").map(

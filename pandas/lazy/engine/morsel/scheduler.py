@@ -8,22 +8,31 @@ dispatch themselves: each claims the next morsel of a ready pipeline, runs
 the pipeline's whole operator chain on it and hands the result to the
 pipeline's sink, keeping its own state per pipeline. The worker that
 finishes a pipeline's last morsel finalizes it and readies its parent.
-No thread hands work to another, and every query shares the same threads,
-so the thread budget holds however many pipelines are in flight.
+The thread that asked is the first worker; those of the pool, which all
+queries share, join as there is work for them.
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+import itertools
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
+from pandas.lazy import cost
 from pandas.lazy.threads import (
+    pool_name,
     shared_pool,
+    standing_in_for,
     thread_count,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from concurrent.futures import Future
 
     from pandas.lazy.threads import LazyPool
 
@@ -38,11 +47,11 @@ def worker_count() -> int:
 
 
 def on_worker() -> bool:
-    return threading.current_thread().name.startswith(WORKER_PREFIX)
+    return pool_name().startswith(WORKER_PREFIX)
 
 
 def _pool() -> LazyPool:
-    return shared_pool(WORKER_PREFIX)
+    return shared_pool(WORKER_PREFIX, workers=worker_count())
 
 
 class MorselPipeline:
@@ -66,22 +75,30 @@ class MorselPipeline:
         sink's thread-local part)."""
         return None
 
-    def run_morsel(self, state: Any, seq: int, lo: int, hi: int) -> None:
-        """Run the operator chain on source rows ``lo:hi`` (morsel number
-        ``seq``) and hand the result to the sink's part in ``state``."""
+    def run_morsel(self, state: Any, lo: int, hi: int) -> int:
+        """Run the operator chain on source rows ``lo:hi`` and hand the result to
+        the sink's part in ``state``. How many rows it kept."""
         raise NotImplementedError
 
     def flush(self, state: Any) -> None:
         """Runs on a worker, with its own state, when it finds the source
         exhausted after a morsel: work the state still holds back (a
         partial batch) is done here, by several workers at once, not in
-        ``finalize``. Not every state is flushed: a worker that moved on
-        before the last morsel was claimed never comes back."""
+        ``finalize``. Maybe more than once, if parts of a long morsel come up. Not
+        every state is flushed: a worker that moved on before the last morsel was
+        claimed never comes back."""
 
     def finalize(self, states: list[Any]) -> None:
         """Runs once, on one thread, after the last morsel: merge the
         workers' states into the pipeline's result. Independent parts of
         the merge go through ``fork`` to use the idle workers."""
+
+
+# A morsel of so many times the least rows is given back in parts, of so many times
+# these, if its first ones keep at least this share
+_LONG_FROM = 4
+_PART = 2
+_MANY_KEPT = 1 / 8
 
 
 class _Group:
@@ -115,6 +132,7 @@ class _Node:
         "in_flight",
         "n_morsels",
         "parent",
+        "parts",
         "pending",
         "pipeline",
         "states",
@@ -126,19 +144,53 @@ class _Node:
         self.pending = len(pipeline.deps)
         self.cursor = 0
         self.n_morsels = 0
+        self.parts: list[tuple[int, int]] = []  # of long morsels, to be claimed
         self.in_flight = 0
         self.finalizing = False
         self.states: dict[int, Any] = {}
 
+    def has_rows(self) -> bool:
+        """Whether there is a morsel to claim, or a part of one."""
+        return self.cursor < self.n_morsels or bool(self.parts)
+
+    def claim(self) -> tuple[int, int]:
+        """The rows of the next one. (Under the lock.)"""
+        self.in_flight += 1
+        if self.parts:
+            return self.parts.pop()
+        size = max(1, int(self.pipeline.morsel_size))
+        lo = self.cursor * size
+        self.cursor += 1
+        return lo, min(lo + size, self.pipeline.n_rows)
+
 
 class _Run:
-    def __init__(self) -> None:
+    """Pipelines being run by the thread that asked for them and by workers of the
+    pool, which join as there is work for them: at most ``n_threads`` in all."""
+
+    def __init__(self, n_threads: int = 1) -> None:
         self.cond = threading.Condition()
+        # (for those that wait for the tasks of their ``fork``)
+        self.joined = threading.Condition(self.cond._lock)  # type: ignore[attr-defined]
+        self.idle = 1  # those that wait for work, at first the thread itself
+        self.spare = n_threads - 1  # the workers that have not been asked to join
+        self.workers: list[Future[None]] = []
         self.ready: list[_Node] = []
         self.error: BaseException | None = None
         self.done = False
         self.tasks: list[Any] = []
         self.inline = False
+
+    def _call_workers(self, n: int) -> None:
+        """Get ``n`` more threads to work, if there are as many. (Under the lock.)"""
+        woken = min(n, self.idle)
+        self.idle -= woken
+        self.cond.notify(woken)
+        joining = min(n - woken, self.spare)
+        if joining > 0:
+            self.spare -= joining
+            pool = _pool()
+            self.workers.extend(pool.submit(self.work) for _ in range(joining))
 
     def fork(self, tasks: list[Callable[..., Any]]) -> list[int | None]:
         if self.inline:
@@ -148,7 +200,8 @@ class _Run:
             self.tasks.extend(
                 (group, i, task) for i, task in enumerate(reversed(tasks))
             )
-            self.cond.notify_all()
+            self._call_workers(len(tasks) - 1)
+            self.joined.notify_all()
         while True:
             with self.cond:
                 while True:
@@ -158,7 +211,7 @@ class _Run:
                     if group.remaining == 0 or self.error is not None:
                         item = None
                         break
-                    self.cond.wait()
+                    self.joined.wait()
             if item is None:
                 break
             self._run_task(item)
@@ -178,7 +231,8 @@ class _Run:
         finally:
             with self.cond:
                 group.remaining -= 1
-                self.cond.notify_all()
+                if group.remaining == 0:
+                    self.joined.notify_all()
 
     def activate(self, node: _Node) -> None:
         """Prepare a node whose dependencies are done and make its morsels
@@ -191,7 +245,9 @@ class _Run:
             if node.n_morsels:
                 with self.cond:
                     self.ready.append(node)
-                    self.cond.notify_all()
+                    # (a worker that came here goes on with one of them)
+                    working = getattr(_current, "run", None) is self
+                    self._call_workers(node.n_morsels - working)
                 return
             pipeline.finalize([])
             parent = self._finished(node)
@@ -218,6 +274,7 @@ class _Run:
             if self.error is None:
                 self.error = exc
             self.cond.notify_all()
+            self.joined.notify_all()
 
     def work(self) -> None:
         previous = getattr(_current, "run", None)
@@ -226,6 +283,27 @@ class _Run:
             self._work()
         finally:
             _current.run = previous
+
+    def _run_morsel(self, node: _Node, state: Any, lo: int, hi: int) -> None:
+        """Run a morsel, or its first rows: the others go back in parts if most of the
+        work is still to come. (Where a filter keeps the rows of one month, few morsels
+        have nearly all of it, and one thread each would be left with them.)"""
+        run = node.pipeline.run_morsel
+        first = cost.MORSEL_SIZE
+        if self.inline or hi - lo < _LONG_FROM * first:
+            run(state, lo, hi)
+            return
+        # (by the rows, not by the time: sums of floats are the same every time)
+        kept = run(state, lo, lo + first)
+        lo += first
+        if kept < _MANY_KEPT * first:
+            run(state, lo, hi)
+            return
+        n = (hi - lo) // (_PART * first)
+        cuts = [lo + (hi - lo) * i // n for i in range(n + 1)]
+        with self.cond:
+            node.parts.extend(itertools.pairwise(cuts))
+            self._call_workers(n - 1)
 
     def _work(self) -> None:
         ident = threading.get_ident()
@@ -240,14 +318,13 @@ class _Run:
                         break
                     node = None
                     for cand in self.ready:
-                        if cand.cursor < cand.n_morsels:
+                        if cand.has_rows():
                             node = cand
                             break
                     if node is not None:
-                        seq = node.cursor
-                        node.cursor += 1
-                        node.in_flight += 1
+                        lo, hi = node.claim()
                         break
+                    self.idle += 1
                     self.cond.wait()
             if task is not None:
                 self._run_task(task)
@@ -258,16 +335,14 @@ class _Run:
                 state = node.states.get(ident)
                 if state is None:
                     state = node.states[ident] = pipeline.new_state()
-                size = max(1, int(pipeline.morsel_size))
-                lo = seq * size
-                pipeline.run_morsel(state, seq, lo, min(lo + size, pipeline.n_rows))
-                if node.cursor >= node.n_morsels:
+                self._run_morsel(node, state, lo, hi)
+                if not node.has_rows():
                     # no morsel left to claim: this state is complete
                     pipeline.flush(state)
                 with self.cond:
                     node.in_flight -= 1
                     last = (
-                        node.cursor >= node.n_morsels
+                        not node.has_rows()
                         and node.in_flight == 0
                         and not node.finalizing
                     )
@@ -285,7 +360,11 @@ class _Run:
 
 def run_pipelines(root: MorselPipeline, n_threads: int | None = None) -> None:
     """Run ``root`` and everything it depends on to completion."""
-    run = _Run()
+    if n_threads is None:
+        n_threads = worker_count()
+    if on_worker():
+        n_threads = 1
+    run = _Run(n_threads)
     leaves: list[_Node] = []
 
     # depth first, as a recursion would (a closure that calls itself is a
@@ -303,17 +382,13 @@ def run_pipelines(root: MorselPipeline, n_threads: int | None = None) -> None:
             run.activate(leaf)
     except BaseException as exc:
         run.fail(exc)
-    if n_threads is None:
-        n_threads = worker_count()
-    if n_threads <= 1 or on_worker():
-        # nested or single-threaded: this thread is the only worker
-        run.inline = True
+    # (nested or single-threaded: this thread is the only worker)
+    run.inline = n_threads <= 1
+    with nullcontext() if on_worker() else standing_in_for(WORKER_PREFIX):
         run.work()
-    else:
-        pool = _pool()
-        futures = [pool.submit(run.work) for _ in range(n_threads)]
-        for fut in futures:
-            fut.result()
+    for worker in run.workers:
+        if not worker.cancel():
+            worker.result()
     if run.error is not None:
         raise run.error
     if not run.done:  # pragma: no cover - a scheduler bug, never a user error

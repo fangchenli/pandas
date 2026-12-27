@@ -46,7 +46,7 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.threads import (
     shared_pool,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -575,7 +575,7 @@ class KeyTable:
     def enter(self, keys: np.ndarray, added: np.ndarray | None = None) -> bool:
         """Add ``keys``, and set ``added`` to 1 at the first row of each that
         was not there; whether there was room for all."""
-        n_tasks = thread_count() if len(keys) >= _PARALLEL_KEYS else 1
+        n_tasks = threads_for(len(keys), _PARALLEL_KEYS)
         if n_tasks == 1:
             return enter_keys(keys, self.slots, self.counts, 0, _REGIONS, added)
         bounds = np.linspace(0, _REGIONS, n_tasks + 1).astype(int).tolist()

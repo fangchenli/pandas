@@ -40,7 +40,7 @@ from pandas.lazy.sql_frontend.names import (
 )
 from pandas.lazy.threads import (
     elementwise_pool,
-    thread_count,
+    threads_for,
 )
 from pandas.lazy.types import column_names
 
@@ -264,7 +264,7 @@ def _has_missing(array: ArrayLike) -> bool:
         return bool(isna(array).any())
     # The smallest value tells, without a mask: NaN is the least of floats that
     # hold one, and NaT is the least whole number.
-    n_parts = thread_count() if len(plain) >= _MANY_ROWS else 1
+    n_parts = threads_for(len(plain), _MANY_ROWS)
     size = -(-len(plain) // n_parts)
     parts = [plain[at : at + size] for at in range(0, len(plain), size)]
     least = elementwise_pool().map(np.min, parts) if n_parts > 1 else [np.min(plain)]

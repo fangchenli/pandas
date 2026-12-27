@@ -24,6 +24,7 @@ from pandas.lazy.threads import (
     in_parts,
     shared_pool,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -167,8 +168,8 @@ def _dense_probe(
         return out_l[:n], out_r[:n]
 
     n_left = len(left_keys)
-    n_threads = thread_count()
-    if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+    n_threads = threads_for(n_left, PARALLEL_JOIN_MIN_ROWS)
+    if n_threads == 1:
         return probe(0, n_left)
 
     bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
@@ -420,8 +421,9 @@ def _sorted_unique_join(
     def search(lo: int) -> np.ndarray:
         return left_keys.searchsorted(right_keys[lo : lo + step])
 
-    if n_right >= _SORTED_PROBE_MIN_ROWS and thread_count() > 1:
-        step = max(-(-n_right // thread_count()), 1)
+    n_threads = threads_for(n_right, _SORTED_PROBE_MIN_ROWS)
+    if n_threads > 1:
+        step = -(-n_right // n_threads)
         pos = np.concatenate(list(join_pool().map(search, range(0, n_right, step))))
     else:
         pos = search(0)
@@ -527,8 +529,8 @@ def inner_join_indexers_i8(
 def _probe_spans(n_left: int) -> list[tuple[int, int]]:
     """The probe rows as one span per thread, or one span when the probe
     is too short to split."""
-    n_threads = thread_count()
-    if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+    n_threads = threads_for(n_left, PARALLEL_JOIN_MIN_ROWS)
+    if n_threads == 1:
         return [(0, n_left)]
     bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
     return [

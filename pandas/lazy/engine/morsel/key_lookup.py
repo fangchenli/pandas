@@ -26,8 +26,8 @@ from pandas.lazy.backends.numpy.join import (
 from pandas.lazy.engine.morsel.scheduler import (
     fork,
     on_worker,
-    worker_count,
 )
+from pandas.lazy.threads import threads_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -61,7 +61,7 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     from pandas._libs.lazy_join import dense_build_range_i8
 
     span = len(pos)
-    n_threads = worker_count()
+    n_threads = threads_for(span, _PARALLEL_BUILD_MIN_SLOTS)
     if span < _PARALLEL_BUILD_MIN_SLOTS or n_threads == 1:
         return not dense_build_range_i8(keys, kmin, 0, span, pos)
     bounds = np.linspace(0, span, n_threads + 1).astype(np.int64)
@@ -86,7 +86,7 @@ _PARALLEL_SPARSE_MIN_KEYS = 50_000
 
 
 def _sparse_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
-    n_tasks = worker_count()
+    n_tasks = threads_for(len(keys), _PARALLEL_SPARSE_MIN_KEYS)
     if len(keys) < _PARALLEL_SPARSE_MIN_KEYS or n_tasks == 1:
         return lm.sparse_build(keys, kmin, pos)
     bounds = np.linspace(0, len(pos), n_tasks + 1).astype(np.int64)
@@ -242,7 +242,7 @@ def hash_build(
     from pandas._libs import lazy_join as lj
 
     n = len(keys)
-    n_threads = worker_count()
+    n_threads = threads_for(n, _PARALLEL_HASH_BUILD_MIN_KEYS)
     if n < _PARALLEL_HASH_BUILD_MIN_KEYS or n_threads < 2:
         slots, _, counts, offsets, group_rows = lj.build_join_table_i8(keys)
         if len(counts) == n:
@@ -399,7 +399,7 @@ class Lookup:
             nj._DENSE_JOIN_MAX_SLOTS,
             max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
         )
-        threads = worker_count()
+        threads = threads_for(n, _PARALLEL_MEMBER_MIN_KEYS)
         if n >= _PARALLEL_MEMBER_MIN_KEYS and threads > 1:
             # a long table is cleared and marked by slot range across the
             # workers (q21 at SF-10: 7.3M order keys over a 60M span took

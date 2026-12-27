@@ -12,6 +12,7 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.convert import concat_parts
+from pandas.lazy.backends.numpy import slices
 from pandas.lazy.physical import fused
 from pandas.lazy.physical.scan import (
     parquet as scans,
@@ -105,7 +106,7 @@ def task_rows(request, monkeypatch):
     monkeypatch.setattr(parquet_filter, "_ROWS_PER_GAP", 100)
     # the kernels of large inputs on these small ones
     monkeypatch.setattr(fused, "_CONJUNCT_MIN_ROWS", 1)
-    monkeypatch.setattr(fused, "_KERNEL_NONZERO_MIN_ROWS", 1)
+    monkeypatch.setattr(slices, "_KERNEL_NONZERO_MIN_ROWS", 1)
 
 
 @pytest.mark.parametrize("backend", [None, "numpy_nullable", "pyarrow"])

@@ -19,7 +19,7 @@ from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
-    thread_count,
+    threads_for,
 )
 
 _PARALLEL_MIN_ROWS = 1 << 18
@@ -81,8 +81,8 @@ def first_rows(columns: list[np.ndarray]) -> np.ndarray:
         by_slices(n, partial(hash_column, column, hashes))
     first = np.zeros(n, dtype=np.uint8)
     n_tasks = 1
-    if n >= _PARALLEL_MIN_ROWS and not on_engine_thread():
-        n_tasks = thread_count()
+    if not on_engine_thread():
+        n_tasks = threads_for(n, _PARALLEL_MIN_ROWS)
     list(
         shared_pool("lazy-distinct").map(
             lambda part: mark_first_rows(columns, hashes, part, n_tasks, first),

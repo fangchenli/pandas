@@ -44,6 +44,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -108,7 +109,7 @@ class CodedColumn:
         out = np.empty(n, dtype=np.uint8)
         if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
             pool = _pool()
-            step = -(-n // pool._max_workers)
+            step = -(-n // threads_for(n, _PARALLEL_MIN_ROWS))
             list(
                 pool.map(
                     lambda lo: lookup_u8(codes, lo, min(lo + step, n), full, out),
@@ -145,7 +146,7 @@ def _encode(values: PyArrowArray) -> CodedColumn | None:
             return None
     if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
         pool = _pool()
-        step = -(-n // pool._max_workers)
+        step = -(-n // threads_for(n, _PARALLEL_MIN_ROWS))
         slices = [
             chunk.slice(lo, step)
             for chunk in chunks

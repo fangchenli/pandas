@@ -16,6 +16,7 @@ from pandas.lazy.threads import (
     elementwise_pool,
     on_engine_thread,
     thread_count,
+    threads_for,
 )
 
 
@@ -166,7 +167,7 @@ def sliced_reduce(name: str, arr: np.ndarray) -> np.generic | None:
         return None
     n = len(arr)
     pool = elementwise_pool()
-    step = -(-n // pool._max_workers)
+    step = -(-n // threads_for(n, _SLICED_REDUCE_MIN_ROWS))
     starts = range(0, n, step)
     if name == "mean":
 
@@ -268,7 +269,7 @@ def _parted_n_unique(arr: np.ndarray) -> int | None:
     thread reads every row and counts the values that hash to its part
     (UserID, 2M rows: 23 ms in pandas' serial table, 6.4 ms on 4 threads).
     None when not taken."""
-    nt = thread_count()
+    nt = threads_for(len(arr), _PARTED_N_UNIQUE_MIN_ROWS)
     if (
         len(arr) < _PARTED_N_UNIQUE_MIN_ROWS
         or arr.ndim != 1

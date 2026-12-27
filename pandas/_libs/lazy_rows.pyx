@@ -2438,3 +2438,61 @@ def object_addresses(cnp.ndarray values):
     for i in range(n):
         out[i] = <int64_t><Py_ssize_t>objects[i]
     return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def distinct_in_order(const int64_t[::1] rows, Py_ssize_t lo, Py_ssize_t hi):
+    """How many different ones there are of ``rows[lo:hi]``, which ascend."""
+    cdef:
+        Py_ssize_t i, found = 0
+    if lo < 0 or hi > rows.shape[0]:
+        raise ValueError("the part is outside of the rows")
+    with nogil:
+        for i in range(lo + 1, hi):
+            found += rows[i] != rows[i - 1]
+    return found + (hi > lo)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def left_join_rows(
+    const int64_t[::1] left,
+    const int64_t[::1] right,
+    Py_ssize_t first,
+    Py_ssize_t last,
+    int64_t lo,
+    int64_t hi,
+    int64_t[::1] out_left,
+    int64_t[::1] out_right,
+):
+    """The row pairs of a left join for its left rows ``lo`` to ``hi``: the pairs
+    ``first`` to ``last`` of the inner join, whose ``left`` rows ascend, and -1 as the
+    right row of a left row that has none. ``out_left`` may be empty."""
+    cdef:
+        Py_ssize_t i = first, at = 0, n = out_right.shape[0]
+        int64_t row
+        bint wants_left = out_left.shape[0] > 0
+    if (
+        first < 0
+        or last > left.shape[0]
+        or last > right.shape[0]
+        or (wants_left and out_left.shape[0] < n)
+    ):
+        raise ValueError("arrays do not fit")
+    with nogil:
+        for row in range(lo, hi):
+            if i < last and left[i] == row:
+                while i < last and left[i] == row and at < n:
+                    if wants_left:
+                        out_left[at] = row
+                    out_right[at] = right[i]
+                    at += 1
+                    i += 1
+            elif at < n:
+                if wants_left:
+                    out_left[at] = row
+                out_right[at] = -1
+                at += 1
+    if at != n or i != last:
+        raise ValueError("the pairs are not those of these rows")

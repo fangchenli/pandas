@@ -86,6 +86,28 @@ def test_queries_agree_at_any_thread_count(n):
         assert len(named) <= n, (prefix, named)
 
 
+def test_threads_for_the_rows(monkeypatch):
+    monkeypatch.setattr(threads, "usable_cores", lambda: 16)
+    with pd.option_context("compute.lazy.threads", 16):
+        found = [threads.threads_for(n, 100) for n in (0, 99, 100, 199, 200, 400, 9000)]
+        assert found == [1, 1, 4, 7, 8, 16, 16]
+        # no part has fewer rows than one of four has at the least number of rows
+        spans = threads.in_parts(150, lambda lo, hi: (lo, hi), 100)
+        assert spans == [(0, 25), (25, 50), (50, 75), (75, 100), (100, 125), (125, 150)]
+    with pd.option_context("compute.lazy.threads", 2):
+        assert threads.threads_for(9000, 100) == 2
+    # one for each core, not for each of its hardware threads
+    monkeypatch.setattr(threads, "usable_cores", lambda: 8)
+    with pd.option_context("compute.lazy.threads", 16):
+        assert threads.threads_for(9000, 100) == 8
+    with pd.option_context("compute.lazy.threads", 4):
+        assert threads.threads_for(9000, 100) == 4
+
+
+def test_usable_cores():
+    assert 1 <= threads.usable_cores() <= threads.usable_cpus()
+
+
 def test_arrow_use_threads():
     from concurrent.futures import ThreadPoolExecutor
 

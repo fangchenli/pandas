@@ -31,6 +31,7 @@ from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -479,7 +480,7 @@ def _ends_of_values(column: _Column) -> tuple[int, int]:
     """The smallest and the largest number, 0 if there is none. ValueError if one of
     them is not whole."""
     n = column.ends[-1]
-    n_threads = 1 if n < _SHARED_ROWS or on_engine_thread() else thread_count()
+    n_threads = 1 if on_engine_thread() else threads_for(n, _SHARED_ROWS)
 
     def part(i: int) -> list[tuple[int, int]]:
         lo, hi = n * i // n_threads, n * (i + 1) // n_threads

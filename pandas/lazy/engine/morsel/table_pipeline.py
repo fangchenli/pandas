@@ -39,6 +39,7 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
+from pandas.lazy.threads import threads_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -100,7 +101,7 @@ def _collect(
     total = sum(sizes)
     given = through if through is not None else source
     out = np.empty(total, dtype=np.intp if given is None else given.dtype)
-    n_tasks = worker_count() if total >= _PARALLEL_COLLECT_MIN_ROWS else 1
+    n_tasks = threads_for(total, _PARALLEL_COLLECT_MIN_ROWS)
 
     # plain int64 copies go through a kernel that gives up the GIL
     fast = (
@@ -155,12 +156,13 @@ def _collect(
 # between its kernel calls, and the threads take turns for the interpreter
 # lock to run it: with 131K-row morsels TPC-H q7 at SF-10 took 83 ms on 4
 # threads and 119 ms on 8; with 524K-row morsels 88 and 57 ms. A size set
-# through the option is kept. Without the lock (a free-threaded Python) the
+# through the option is kept, and a table gets a morsel for each thread if those are
+# not smaller than the default. Without the lock (a free-threaded Python) the
 # small ones are better at 16 threads as well.
 _MORSEL_GROWTH_THREADS = 4
 
 
-def _morsel_rows() -> int:
+def _morsel_rows(n_rows: int) -> int:
 
     size = get_morsel_size()
     threads = worker_count()
@@ -169,7 +171,7 @@ def _morsel_rows() -> int:
         and threads > _MORSEL_GROWTH_THREADS
         and getattr(sys, "_is_gil_enabled", lambda: True)()
     ):
-        size = size * threads // 2
+        size = min(size * threads // 2, max(size, -(-n_rows // threads)))
     return size
 
 
@@ -212,27 +214,32 @@ _SELECTIVE = 0.5
 
 
 # One morsel whose projection is evaluated later, with others:
-# (sequence number, rows, first row, selection, rows of each edge's side)
+# (first row, rows, selection, rows of each edge's side)
 _Pending: TypeAlias = (
-    "tuple[int, int, int, np.ndarray | None, list[tuple[Edge, np.ndarray]]]"
+    "tuple[int, int, np.ndarray | None, list[tuple[Edge, np.ndarray]]]"
 )
+
+
+# The kernel takes a morsel in steps of this many rows, whose buffers stay in a core's
+# cache.
+_STEP_ROWS = 8192
 
 
 class _State:
     """A worker's scratch buffers and its share of the sink."""
 
-    def __init__(self, cap: int, n_edges: int = 0) -> None:
+    def __init__(self, cap: int, n_edges: int = 0, compiled: bool = False) -> None:
         self.pieces: list[Any] = []
         self.computed: list[Any] = []
         self.pending: list[_Pending] = []
         self.pending_rows = 0
         self.cap = 0
-        self.n_edges = n_edges
-        # for a compiled morsel: the order its probes run in, and what the
-        # call reports back (see ``lm.MorselProgram.run``)
-        self.order = np.arange(n_edges, dtype=np.int32)
-        self.stats = np.empty(2 * n_edges + 1, dtype=np.int64)
-        self.grow(cap)
+        if compiled:
+            # the order the probes run in, and the buffers of the kernel
+            self.order = np.arange(n_edges, dtype=np.int32)
+            self.scratch = lm.MorselScratch(n_edges, _STEP_ROWS)
+        else:
+            self.grow(cap)
 
     def grow(self, cap: int) -> None:
         self.cap = cap
@@ -241,8 +248,6 @@ class _State:
         self.pos = np.empty(cap, dtype=np.intp)
         self.right = np.empty(cap, dtype=np.intp)
         self.keys = np.empty(cap, dtype=np.int64)
-        # a compiled morsel's build rows, a row per probe
-        self.refs = np.empty((self.n_edges, cap), dtype=np.intp)
 
     def other(self, buf: np.ndarray | None) -> np.ndarray:
         return self.b if buf is self.a else self.a
@@ -265,7 +270,7 @@ class TablePipeline(MorselPipeline):
         self.rows = rows  # a selection resolved up front, or None
         self.tests = tests
         self.n_rows = n_rows if rows is None else len(rows)
-        self.morsel_size = _morsel_rows()
+        self.morsel_size = _morsel_rows(self.n_rows)
         if any(test[0] == "expr" for test in tests):
             self.morsel_size = with_python_tests(self.morsel_size)
         self.edges: list[Edge] = []
@@ -319,14 +324,23 @@ class TablePipeline(MorselPipeline):
             step = n // _PILOT_RUNS
             for i in range(_PILOT_RUNS):
                 lo = i * step
-                self.run_morsel(st, i, lo, lo + _PILOT_RUN_ROWS)
+                self.run_morsel(st, lo, lo + _PILOT_RUN_ROWS)
         finally:
             self.project = project
-        kept = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in st.pieces)
+        kept = sum((p[1] - p[0]) if p[2] is None else len(p[2]) for p in st.pieces)
         return int(kept * (n / (_PILOT_RUNS * _PILOT_RUN_ROWS)))
 
     def new_state(self) -> _State:
-        return _State(self.morsel_size, len(self.edges))
+        return _State(
+            self.morsel_size, len(self.edges), self._compiled()[0] is not None
+        )
+
+    def _compiled(self) -> tuple[lm.MorselProgram | None, bool]:
+        """What ``_compile`` gives, asked for once the children are built."""
+        if self._program is None:
+            # (the workers may each compile it once: the programs are equal)
+            self._program = self._compile()
+        return self._program
 
     def _compile(self) -> tuple[lm.MorselProgram | None, bool]:
         """This pipeline's tests and probes as one kernel call per morsel:
@@ -434,49 +448,18 @@ class TablePipeline(MorselPipeline):
         """The morsel through ``prog``: ``(rows left, sel, buf, refs)`` as
         the steps of ``_run_steps`` leave them."""
         edges = self.edges
-        n_edges = len(edges)
-        if n_edges > 1:
-            st.order[:] = sorted(range(n_edges), key=lambda i: edges[i].rate())
-        if hi - lo > st.cap:
-            st.grow(hi - lo)
+        if len(edges) > 1:
+            st.order[:] = sorted(range(len(edges)), key=lambda i: edges[i].rate())
         rows = None if self.rows is None else self.rows[lo:hi]
-        while True:
-            n = prog.run(
-                rows,
-                lo,
-                hi,
-                st.order,
-                st.a,
-                st.b,
-                st.pos,
-                st.right,
-                st.keys,
-                st.refs,
-                st.stats,
-            )
-            if n >= 0:
-                break
-            st.grow(-n)  # a fan-out probe's output: run the morsel again
-        stats = st.stats
+        n, kept, built, seen = prog.run(rows, lo, hi, st.order, st.scratch)
         for i, edge in enumerate(edges):
-            seen = int(stats[2 * i])
-            if seen >= 0:
-                edge.seen += seen
-                edge.kept += int(stats[2 * i + 1])
+            edge.seen += seen[2 * i]
+            edge.kept += seen[2 * i + 1]
         if n == 0:
             return 0, None, None, []
-        where = int(stats[2 * n_edges])
-        # the surviving rows and the build rows leave the scratch buffers
-        # in one more call (a copy each would be a release of the GIL each)
-        scratch = None if where < 2 else (st.a if where == 2 else st.b)
-        kept, built = prog.results(n, scratch, st.refs)
+        # (arrays of the morsel's own: nothing is left in scratch)
         refs = list(zip(self._carrying, built, strict=True))
-        if where == 0:
-            return n, None, None, refs
-        if where == 1:
-            return n, rows, None, refs
-        # ``kept`` is the morsel's own array: nothing left in scratch
-        return n, kept, None, refs
+        return n, rows if kept is None else kept, None, refs
 
     def _run_steps(
         self, st: _State, lo: int, hi: int
@@ -589,12 +572,8 @@ class TablePipeline(MorselPipeline):
                 break
         return n, sel, buf, refs
 
-    def run_morsel(self, st: _State, seq: int, lo: int, hi: int) -> None:
-        program = self._program
-        if program is None:
-            # the workers may each compile it once: the programs are equal
-            program = self._program = self._compile()
-        prog, post_done = program
+    def run_morsel(self, st: _State, lo: int, hi: int) -> int:
+        prog, post_done = self._compiled()
         if prog is not None:
             n, sel, buf, refs = self._run_compiled(prog, st, lo, hi)
         else:
@@ -607,10 +586,10 @@ class TablePipeline(MorselPipeline):
                 buf = None  # a fresh array, not scratch
                 refs = [(e, r.take(keep)) for e, r in refs]
         if n == 0:
-            return
+            return 0
         if sel is None:
             kept = None
-            st.pieces.append((seq, lo, hi, None, refs, None))
+            st.pieces.append((lo, hi, None, refs, None))
         else:
             kept = sel[:n]
             # a child's build keys are gathered here, while the morsel's
@@ -620,18 +599,19 @@ class TablePipeline(MorselPipeline):
                 keys = [k.take(kept) for k in self.build_keys]
             if buf is not None:
                 kept = kept.copy()  # out of the worker's scratch buffer
-            st.pieces.append((seq, lo, hi, kept, refs, keys))
+            st.pieces.append((lo, hi, kept, refs, keys))
         if self.project is not None:
             # the projection runs once enough rows have come together: a
             # morsel a selective join left a few rows of would pay an
             # evaluation's fixed cost for them, and a string of short calls
             # that each give up the GIL
-            st.pending.append((seq, n, lo, kept, refs))
+            st.pending.append((lo, n, kept, refs))
             st.pending_rows += n
             if st.pending_rows >= min(_EVAL_MIN_ROWS, self.morsel_size):
                 self._evaluate(st.pending, st.computed)
                 st.pending = []
                 st.pending_rows = 0
+        return n
 
     def _local_columns(
         self,
@@ -691,8 +671,8 @@ class TablePipeline(MorselPipeline):
     def finalize(self, states: list[_State]) -> None:
         tasks: list[Callable[..., Any]] = []
         pieces = sorted((p for st in states for p in st.pieces), key=lambda p: p[0])
-        identity = self.rows is None and all(p[3] is None for p in pieces)
-        total = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in pieces)
+        identity = self.rows is None and all(p[2] is None for p in pieces)
+        total = sum((p[1] - p[0]) if p[2] is None else len(p[2]) for p in pieces)
         self.n_out = total
         wanted = self.wanted
         indices: dict[int, np.ndarray | None] = {}
@@ -704,7 +684,7 @@ class TablePipeline(MorselPipeline):
                 own = np.empty(0, dtype=np.intp)
             else:
                 own = _collect(
-                    [(p[1], p[2]) if p[3] is None else p[3] for p in pieces], tasks
+                    [(p[0], p[1]) if p[2] is None else p[2] for p in pieces], tasks
                 )
             indices[self.base] = own
         for edge in self.edges:
@@ -717,7 +697,7 @@ class TablePipeline(MorselPipeline):
             }
             if not below:
                 continue
-            parts = [r for p in pieces for e, r in p[4] if e is edge]
+            parts = [r for p in pieces for e, r in p[3] if e is edge]
             ref = None
             for b, idx in below.items():
                 if idx is not None:
@@ -734,7 +714,7 @@ class TablePipeline(MorselPipeline):
         if self.member_only and self.build_keys is not None and pieces and not whole:
             if len(self.build_keys) == 1:
                 key = self.build_keys[0]
-                member = [key[p[1] : p[2]] if p[5] is None else p[5][0] for p in pieces]
+                member = [key[p[0] : p[1]] if p[4] is None else p[4][0] for p in pieces]
         if member is not None and not all(
             m.dtype == np.int64 and m.flags.c_contiguous for m in member
         ):
@@ -742,7 +722,7 @@ class TablePipeline(MorselPipeline):
         if self.build_keys is not None and not whole and pieces and member is None:
             cols = [
                 _collect(
-                    [(p[1], p[2]) if p[5] is None else p[5][i] for p in pieces],
+                    [(p[0], p[1]) if p[4] is None else p[4][i] for p in pieces],
                     tasks,
                     source=k,
                 )
@@ -761,9 +741,9 @@ class TablePipeline(MorselPipeline):
     def _evaluate(
         self, pending: list[_Pending], out: list[tuple[int, ArrayDict]]
     ) -> None:
-        """Evaluate the projection over the morsels ``pending`` (``(seq,
-        rows, lo, sel, refs)``) at once; append each morsel's share of the
-        result to ``out`` as ``(seq, columns)``."""
+        """Evaluate the projection over the morsels ``pending`` (``(lo,
+        rows, sel, refs)``) at once; append each morsel's share of the
+        result to ``out`` as ``(lo, columns)``."""
         if not pending:
             return
         assert self.project is not None
@@ -794,7 +774,7 @@ class TablePipeline(MorselPipeline):
             out.append((pending[0][0], result))
             return
         start = 0
-        for seq, n, _, _, _ in pending:
+        for lo, n, _, _ in pending:
             if len(pending) == 1:
                 share = result
             else:
@@ -807,7 +787,7 @@ class TablePipeline(MorselPipeline):
                     if ranked:
                         # a group's rows stand where its first row stood
                         share[ROW_RANK] = first
-            out.append((seq, share))
+            out.append((lo, share))
             start += n
 
     def _ranks(self, pending: list[_Pending], total: int) -> np.ndarray:
@@ -828,7 +808,7 @@ class TablePipeline(MorselPipeline):
         """The rows of ``base`` behind the live rows of ``pending``'s
         morsels: an index array, or a slice for one untouched morsel."""
         parts = []
-        for _, n, lo, sel, refs in pending:
+        for lo, n, sel, refs in pending:
             if base == self.base:
                 if sel is not None:
                     parts.append(sel)

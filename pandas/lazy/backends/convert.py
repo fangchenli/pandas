@@ -42,6 +42,10 @@ from pandas.core.dtypes.generic import ABCSeries
 from pandas.core.dtypes.missing import isna
 
 from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    joined,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     index_col_name,
@@ -412,28 +416,15 @@ def _in_memory_of_others(
 
 def _numpy_joined(parts: list[np.ndarray]) -> np.ndarray:
     """``np.concatenate``, large parts of one type on several threads."""
-    from pandas.lazy.threads import (
-        elementwise_pool,
-        on_elementwise_thread,
-    )
-
     dtype = parts[0].dtype
     if (
         len(parts) < 2
         or dtype.hasobject
         or any(p.dtype != dtype or p.ndim != 1 for p in parts)
         or sum(p.nbytes for p in parts) < _PARALLEL_JOIN_MIN_BYTES
-        or on_elementwise_thread()
     ):
         return np.concatenate(parts)
-    ends = np.cumsum([len(p) for p in parts])
-    out = np.empty(int(ends[-1]), dtype=dtype)
-
-    def copy(part: np.ndarray, end: int) -> None:
-        out[end - len(part) : end] = part
-
-    list(elementwise_pool().map(copy, parts, ends.tolist()))
-    return out
+    return joined(parts)
 
 
 def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
@@ -914,7 +905,8 @@ def missing_values(arr: ArrayLike, nan: bool = False) -> np.ndarray | None:
         kind = arr.dtype.kind
         if kind not in "fmM":
             return None
-        found = np.isnan(arr) if kind == "f" else np.isnat(arr)
+        test = np.isnan if kind == "f" else np.isnat
+        found = by_slices(len(arr), bool, lambda lo, hi: test(arr[lo:hi]))
         return found if found.any() else None
     if nan and pa.types.is_floating(arr.type):
         found = selection_to_numpy(arr.is_null(nan_is_null=True))

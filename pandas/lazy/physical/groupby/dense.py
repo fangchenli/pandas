@@ -25,7 +25,7 @@ from pandas._libs.lazy_rows import add_at_keys
 from pandas.lazy.physical.groupby.keys import min_max
 from pandas.lazy.threads import (
     shared_pool,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -194,7 +194,7 @@ class DenseGroups:
                 (kind, self.places[out], None if kind == _COUNT_ROWS else values)
             )
         chosen = None if selection is None else selection.view(np.uint8)
-        n = thread_count() if len(keys) >= _SHARED_ROWS else 1
+        n = threads_for(len(keys), _SHARED_ROWS)
         cuts = [self.size * i // n for i in range(n + 1)]
 
         def add(lo: int, hi: int) -> None:

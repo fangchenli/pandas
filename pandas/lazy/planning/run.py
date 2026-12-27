@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.convert import arrays_to_dataframe
+from pandas.lazy.backends.kept_memory import kept_memory
 from pandas.lazy.engine import (
     execute_as_pipelines,
     write_as_pipelines,
@@ -102,7 +103,8 @@ def execute_physical_plan(
         memory_budget=budget,
     )
     try:
-        return _execute_in(plan, context, preserve_index, types or {})
+        with kept_memory(budget):
+            return _execute_in(plan, context, preserve_index, types or {})
     finally:
         if budget is not None and budget is not memory_budget:
             budget.close()
@@ -182,7 +184,8 @@ def write_physical_plan(
         frame(arrays)
 
     try:
-        write_as_pipelines(plan, context, counted)
+        with kept_memory(budget):
+            write_as_pipelines(plan, context, counted)
         if not written:
             # no rows: the columns still have their types
             frame(empty_schema_arrays(plan.output_schema))

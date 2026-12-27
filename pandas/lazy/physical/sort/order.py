@@ -33,6 +33,11 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.numpy.join import join_pool
 from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.numpy.slices import (
+    any_row,
+    by_slices,
+    where,
+)
 from pandas.lazy.backends.numpy.sort import (
     numpy_sort_indices,
     numpy_top_k,
@@ -160,12 +165,16 @@ def _number_key(key: ArrayLike, descending: bool) -> np.ndarray:
     if isinstance(key, np.ndarray):
         if key.dtype.kind == "f":
             # (NaN stays NaN)
-            return -key if descending else key
+            if not descending:
+                return key
+            return by_slices(len(key), key.dtype, lambda lo, hi: -key[lo:hi])
         if key.dtype.kind in "iu":
             return _upwards(key, descending)
         if key.dtype.kind in "mM":
             ticks = key.view(np.int64)
-            missing = ticks == np.iinfo(np.int64).min
+            missing = by_slices(
+                len(ticks), bool, lambda lo, hi: ticks[lo:hi] == np.iinfo(np.int64).min
+            )
             numbers = _upwards(ticks, descending, missing)
             if numbers is not None:
                 return numbers
@@ -183,22 +192,29 @@ def _upwards(
 ) -> Any:
     """Whole numbers as those that sort upwards in the wanted direction, the ``missing``
     ones last; None if no number is left for these."""
+    n = len(values)
     if descending:
         # (~x == -x - 1: the negative of the smallest number is not there)
-        values = ~values
+        upwards = by_slices(n, values.dtype, lambda lo, hi: ~values[lo:hi])
+    else:
+        upwards = values
     if missing is None or not missing.any():
-        return values
-    last = np.iinfo(values.dtype).max
-    if (values[~missing] == last).any():
+        return upwards
+    last, gaps = np.iinfo(values.dtype).max, missing
+    if any_row(n, lambda lo, hi: (upwards[lo:hi] == last) & ~gaps[lo:hi]):
         return None
-    return np.where(missing, last, values)
+    return where(gaps, last, upwards)
 
 
 def _codes_upwards(codes: np.ndarray, n_codes: int, descending: bool) -> np.ndarray:
     """``_upwards`` for codes below ``n_codes``, -1 for a missing value."""
-    if descending:
-        return np.where(codes < 0, 1, -codes)
-    return np.where(codes < 0, n_codes, codes)
+
+
+    def values(lo: int, hi: int) -> np.ndarray:
+        part = codes[lo:hi]
+        return np.where(part < 0, 1 if descending else n_codes, -part if descending else part)
+
+    return by_slices(len(codes), np.int64, values)
 
 
 def dictionary_codes(arr: PyArrowArray) -> tuple[np.ndarray, int]:

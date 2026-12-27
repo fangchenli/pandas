@@ -302,8 +302,9 @@ Out-of-core execution is opt-in via `collect(spill_config=SpillConfig(...))`:
 ## Parallelism
 
 All thread-pool parallelism relies on NumPy and Arrow kernels releasing the
-GIL; pools are sized `min(8, cpu_count)` and gated by row thresholds so
-small data never pays pool overhead.
+GIL; pools are sized by `compute.lazy.threads` (default `min(8, cpu_count)`)
+and gated by row thresholds so small data never pays pool overhead.
+"Many Cores" below says how work is shared between more than a few threads.
 
 - **Parallel expression evaluation** — projections with ≥8 expressions
   (configurable) evaluate in a `ThreadPoolExecutor`, one `ArrayEvaluator` per
@@ -334,6 +335,46 @@ small data never pays pool overhead.
 Measured effect at 10M rows × 5 columns: single-key sort 1.37x *faster*
 than eager pandas (previously ~2x slower); multi-key sort 1.73x faster than
 eager.
+
+### Many Cores
+
+More threads made some queries slower until December 2026. What keeps that
+from happening:
+
+- **Parts by rows, not by threads** (`threads.threads_for`). A step over few rows
+  is cut into fewer parts than there are threads.
+- **Workers join as there is work** (`engine/morsel/scheduler.py`). A pipeline of
+  three morsels wakes three threads, not sixteen.
+- **One thread for each core** for steps over whole columns
+  (`threads.usable_cores`): they wait for memory, and a core's second hardware
+  thread only adds to the wait. Morsels fit in the cache and use every thread.
+- **Long morsels in parts.** A date filter may keep all rows of a few morsels and
+  none of the others, which left the work to a few threads. A long morsel runs its
+  first rows, and if many are kept the rest goes back in smaller parts. This
+  depends on rows and never on time, so a sum of floats is the same on every run.
+- **Memory of freed columns is used again** (`_libs/lazy_memory.pyx`,
+  `backends/kept_memory.py`). While a query runs, NumPy's large blocks are kept
+  when freed. Fresh ones come from the system page by page, and the threads of a
+  process wait for each other there. Everything goes back when the last query ends.
+- **Steps that ran on one thread** are cut into slices
+  (`backends/numpy/slices.py`): row numbers, gathers, checks for missing values,
+  the order in which groups first appear.
+
+Milliseconds in total, all queries, tables in memory (16 vCPU Threadripper
+7960X, 8 cores):
+
+| | 4 threads before | 16 before | 4 threads now | 16 now |
+|---|---:|---:|---:|---:|
+| TPC-DS scale 10 | 35,739 | 31,294 | 19,800 | 17,763 |
+| TPC-DS scale 1 | 4,589 | 5,460 | 4,700 | 4,841 |
+| TPC-H scale 10 | | | 1,993 | 1,471 |
+
+No TPC-H query is slower on 16 threads than on 4. Of TPC-DS at scale 10, q14 was
+(321 to 378 ms), and seven others by 10 to 26 ms.
+
+Arrow's own allocator (mimalloc) also gives memory back quickly. Starting Python
+with `MIMALLOC_PURGE_DELAY=-1` took TPC-DS q67 at scale 10 from 1,775 to 1,556 ms
+and q4 from 1,139 to 1,009. pandas cannot set it: it is read when Arrow is loaded.
 
 ## Lazy File Scanning (`scan.py`)
 

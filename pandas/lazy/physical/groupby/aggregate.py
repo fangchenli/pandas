@@ -809,6 +809,16 @@ class PhysicalHashAggregate(PhysicalUnary):
         quantiles = self._quantiles()
         together = _quantiles_together(input_arrays, agg_specs, quantiles)
 
+        def on_all_threads(spec: AggSpec) -> np.ndarray | None:
+            output_name, col_name, agg_func = spec
+            arr = input_arrays[col_name]
+            if output_name in arguments or not isinstance(arr, np.ndarray):
+                return None
+            if agg_func == "count" and arr.dtype.kind in "iub":
+                return np.array([len(arr)])
+            total = sliced_reduce(agg_func, arr)
+            return None if total is None else np.array([total])
+
         def one(spec: AggSpec) -> ArrayLike:
             output_name, col_name, agg_func = spec
             if output_name in together:
@@ -836,10 +846,10 @@ class PhysicalHashAggregate(PhysicalUnary):
                 coded = _first_appearance_key_codes(arr, False)
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])
-            if isinstance(arr, np.ndarray) and not given:
-                sliced = sliced_reduce(agg_func, arr)
+            if not given:
+                sliced = on_all_threads(spec)
                 if sliced is not None:
-                    return np.array([sliced])
+                    return sliced
             # as the same aggregate in ``select``, repeated over one row
             call = Call(agg_func, (FieldRef(col_name),), given, is_aggregate=True)
             evaluator = ArrayEvaluator({col_name: arr}, schema=self.input.output_schema)
@@ -869,12 +879,15 @@ class PhysicalHashAggregate(PhysicalUnary):
         ):
             # the columns side by side (a frame's n_unique of 8 columns:
             # Arrow's count_distinct and pandas' unique each on one core)
-            values = list(groupby_pool().map(one, agg_specs))
-        else:
-            values = [one(spec) for spec in agg_specs]
-        for spec, value in zip(agg_specs, values, strict=True):
-            result[spec[0]] = value
-        return result
+            if len(agg_specs) < thread_count():
+                # fewer columns than threads: each cut into slices, if it can be
+                result = {s[0]: v for s in agg_specs if (v := on_all_threads(s))}
+            rest = [spec for spec in agg_specs if spec[0] not in result]
+            run = map if len(rest) == 1 else groupby_pool().map
+            values = list(run(one, rest))
+            result.update(zip((spec[0] for spec in rest), values, strict=True))
+            return {spec[0]: result[spec[0]] for spec in agg_specs}
+        return {spec[0]: one(spec) for spec in agg_specs}
 
     def _one_arrow_row(self, output_name: str, value: object) -> pa.Array:
         """A whole-column aggregate of an Arrow column as one row, in the

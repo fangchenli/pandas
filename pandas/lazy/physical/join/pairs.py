@@ -14,6 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import threads
 from pandas.lazy.backends.join_keys import (
     as_i8,
     int_values,
@@ -27,6 +28,7 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     key_member_mask,
 )
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.numpy.sort import stable_argsort
 from pandas.lazy.physical.gather import (
     chunks_of,
@@ -34,6 +36,10 @@ from pandas.lazy.physical.gather import (
     parallel_index,
     stable_row_order,
     take_column,
+)
+from pandas.lazy.threads import (
+    in_parts,
+    on_threads,
 )
 
 if TYPE_CHECKING:
@@ -91,7 +97,6 @@ def _dense_membership_keep(
     # on the join pool, then the kept positions by row slices as well (q4:
     # 6M lineitem keys against 57K orders, 17 ms when min/max, the bitmap
     # gather and flatnonzero each ran on one core).
-    from pandas.lazy.physical.fused import nonzero_rows
 
     max_span = max(4 * (n + len(right)), 1 << 16)
     member = key_member_mask(left, right, max_span)
@@ -205,28 +210,43 @@ def inner_pairs(
 
 
 def with_unmatched(
-    left_rows: np.ndarray,
-    right_rows: np.ndarray,
-    n_left: int,
-    matches: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """The row pairs of a left join from those of the inner join, left rows
-    in order: each of the ``n_left`` left rows without a match at its place,
-    with right row -1. ``matches`` counts each left row's; None when none
-    has more than one."""
-    if matches is None:
-        if len(left_rows) == n_left:
-            return left_rows, right_rows
-        out = np.full(n_left, -1, dtype=np.int64)
-        out[left_rows] = right_rows
-        return np.arange(n_left, dtype=np.int64), out
-    has = matches > 0
-    if bool(has.all()):
-        return left_rows, right_rows
-    per_row = np.maximum(matches, 1)
-    out = np.full(int(per_row.sum()), -1, dtype=np.int64)
-    out[np.repeat(has, per_row)] = right_rows
-    return np.repeat(np.arange(n_left, dtype=np.int64), per_row), out
+    left_rows: np.ndarray, right_rows: np.ndarray, n_left: int
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """The row pairs of a left join from those of the inner join, left rows in order:
+    each of the ``n_left`` left rows without a match at its place, with right row -1.
+    None for the left rows when they are all rows, each once."""
+    from pandas._libs.lazy_rows import (
+        distinct_in_order,
+        left_join_rows,
+    )
+
+    left_rows, right_rows = (
+        np.ascontiguousarray(rows, dtype=np.int64) for rows in (left_rows, right_rows)
+    )
+
+    def count(lo: int, hi: int) -> tuple[int, int, int, int, int]:
+        first, last = np.searchsorted(left_rows, (lo, hi)).tolist()
+        alone = hi - lo - distinct_in_order(left_rows, first, last)
+        return lo, hi, first, last, last - first + alone
+
+    parts = in_parts(n_left, count, threads.SLICED_MIN_ROWS)
+    ends = np.cumsum([part[-1] for part in parts]).tolist()
+    n = ends[-1]
+    once = n == n_left
+    if n == len(left_rows):  # each left row has a match
+        return None if once else left_rows, right_rows
+    of_left = np.empty(0 if once else n, dtype=np.int64)
+    of_right = np.empty(n, dtype=np.int64)
+
+    def fill(at: tuple[tuple[int, int, int, int, int], int]) -> None:
+        (lo, hi, first, last, rows), end = at
+        here = slice(end - rows, end)
+        left_join_rows(
+            left_rows, right_rows, first, last, lo, hi, of_left[here], of_right[here]
+        )
+
+    on_threads(fill, zip(parts, ends, strict=True))
+    return None if once else of_left, of_right
 
 
 def _order_by(keys: list[np.ndarray]) -> np.ndarray:

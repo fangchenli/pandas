@@ -269,6 +269,7 @@ class Optimizer:
             JoinReorder,
             SemiJoinsLater,
         )
+        from pandas.lazy.optimize.joins_of_unions import JoinsOfUnions
         from pandas.lazy.optimize.key_sets import KeySets
         from pandas.lazy.optimize.limit_pushdown import (
             LimitPushdown,
@@ -313,6 +314,8 @@ class Optimizer:
             # (join tree still intact). Bails to the original order on ambiguity.
             passes.append(JoinReorder())
         passes += [
+            # a join that drops most rows of a union, before the union
+            JoinsOfUnions(),
             # joins that only repeat the keys of a semi join's right side
             KeySets(),
             # Phase 3: Prune and limit

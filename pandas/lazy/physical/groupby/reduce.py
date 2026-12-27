@@ -17,8 +17,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.codes import index_codes
+from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.join import strictly_increasing
+from pandas.lazy.backends.numpy.slices import (
+    nonzero_rows,
+    where,
+)
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -33,10 +38,12 @@ from pandas.lazy.physical.groupby.keys import (
     groupby_pool,
     known_group_sizes,
     min_max,
+    min_max_within,
 )
 from pandas.lazy.threads import (
     on_engine_thread,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -132,7 +139,7 @@ def _dense_count_order_chunks(
     from pandas._libs import lazy_groupby as lg
 
     n = len(keys)
-    nt = thread_count()
+    nt = threads_for(n, _DENSE_COUNT_KERNEL_MAX_ROWS)
     pool = groupby_pool()
     step = -(-n // nt)
     starts = list(range(0, n, step))
@@ -201,10 +208,11 @@ def _direct_address_grouped_arrays(
     if keys is None or len(keys) == 0:
         return None
     n = len(keys)
-    kmin, kmax = min_max(keys)
-    span = kmax - kmin + 1
-    if span <= 0 or span > gates.DIRECT_ADDRESS_MAX_SPAN or span > 2 * n:
+    ends = min_max_within(keys, min(gates.DIRECT_ADDRESS_MAX_SPAN, 2 * n))
+    if ends is None:
         return None
+    kmin = ends[0]
+    span = ends[1] - kmin + 1
 
     if (
         any(func != "count" for _, _, func in agg_specs)
@@ -459,7 +467,7 @@ def grouped_quantiles(
             False,
         )
 
-    nt = thread_count()
+    nt = threads_for(len(values), _ORDER_STATS_PARALLEL_ROWS)
     if (
         len(values) < _ORDER_STATS_PARALLEL_ROWS
         or nt == 1
@@ -512,7 +520,7 @@ def _grouped_nunique(
     if n_groups * k >= 2**62:
         return None
     keep = valid & (vcodes >= 0)
-    nt = thread_count()
+    nt = threads_for(len(gid), _PARALLEL_NUNIQUE_MIN_ROWS)
     if (
         len(gid) >= _PARALLEL_NUNIQUE_MIN_ROWS
         and nt > 1
@@ -650,7 +658,7 @@ def _grouped_nunique_wide(
     counting; of two million floats, 330 -> 40 ms). The threads split the
     pairs by hash, so a group holding most rows does not load one thread.
     None when not taken."""
-    nt = thread_count()
+    nt = threads_for(len(v), _PARALLEL_NUNIQUE_MIN_ROWS)
     if (
         v.dtype.kind not in "iuf"
         or v.dtype.itemsize != 8
@@ -758,13 +766,11 @@ def _bincount_totals(
     for col, v in values.items():
         nan = None
         if v.dtype.kind == "f":
-            nan = np.isnan(v)
-            if not nan.any():
-                nan = None
+            nan = missing_values(v)
         int_sum = v.dtype.kind == "b"
         if v.dtype.kind in "iu" and col in summed:
             # Python ints: np.abs(int64.min) overflows
-            vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
+            vmax = max(map(abs, min_max(v))) if len(v) else 0
             # int64 totals are exact while they cannot overflow
             int_sum = vmax * n < 2**63
             if col in exact and not int_sum and vmax * n >= 2**53:
@@ -777,7 +783,7 @@ def _bincount_totals(
                 jobs.append((g, None))
             count_job[col] = sizes_job
         else:
-            g, w = np.where(nan, trash, g_all), v
+            g, w = where(nan, trash, g_all), v
             count_job[col] = len(jobs)
             jobs.append((g, None))
         if col in summed:
@@ -900,7 +906,7 @@ def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
     """np.bincount over row chunks in the groupby pool for large inputs
     (~2x at 6M rows)."""
     n = len(g)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if (
         n < gates.PARALLEL_GROUPBY_MIN_ROWS
         or on_engine_thread()
@@ -949,7 +955,7 @@ def _apply_selection(
 ) -> LateColumns | ArrayDict:
     """Gather the rows a deferred filter selected."""
 
-    return take_all_columns(arrays, np.flatnonzero(selection))
+    return take_all_columns(arrays, nonzero_rows(selection))
 
 
 def _reorder_selected(
@@ -1018,7 +1024,7 @@ def _first_positions(idx: np.ndarray, nbins: int) -> np.ndarray:
     write of a repeated index wins. Large inputs scatter per row chunk in the
     groupby pool, each chunk into its own array, then keep the earliest."""
     n = len(idx)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if (
         n < gates.PARALLEL_GROUPBY_MIN_ROWS
         or on_engine_thread()
@@ -1088,10 +1094,12 @@ def _int_counts_many(
         return out
 
     n = max(len(g) for g, _ in jobs)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
         return [run(g, w, 0, len(g)) for g, w in jobs]
     if _groups_dense(n_groups, n, nt):
+        if n_groups >= _GROUP_RANGES_MIN_GROUPS:
+            return _added_by_group_ranges(jobs, n_groups, nt)
         return list(
             groupby_pool().map(lambda job: run(job[0], job[1], 0, len(job[0])), jobs)
         )
@@ -1107,6 +1115,45 @@ def _int_counts_many(
     return [_summed(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
+# Totals of this many groups leave the processor's cache: each thread reads all rows and
+# adds up those of its own groups
+_GROUP_RANGES_MIN_GROUPS = 1 << 17
+
+
+def _added_by_group_ranges(
+    jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int, nt: int
+) -> list[np.ndarray]:
+    """``_bincount_many`` with the groups cut into ``nt`` ranges, each of which one
+    thread fills from all rows, in their order."""
+    from pandas._libs.lazy_groupby import (
+        grouped_float_sum,
+        grouped_int_sum,
+        grouped_row_count,
+    )
+
+    outs = [
+        np.zeros(n_groups, np.int64 if w is None or w.dtype.kind != "f" else np.float64)
+        for _, w in jobs
+    ]
+    cuts = np.linspace(0, n_groups, nt + 1).astype(np.int64).tolist()
+
+    def add(task: tuple[int, int]) -> None:
+        j, i = task
+        (g, w), first, n = jobs[j], cuts[i], len(jobs[j][0])
+        out = outs[j][first : cuts[i + 1]]
+        if w is None:
+            grouped_row_count(g, 0, n, out, first, True)
+        elif w.dtype.kind == "f":
+            grouped_float_sum(g, w, 0, n, out, np.zeros(len(out)), first, True)
+        else:
+            whole = w.view(np.uint8) if w.dtype == np.bool_ else w
+            grouped_int_sum(g, whole, 0, n, out, first, True)
+
+    tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
+    list(groupby_pool().map(add, tasks))
+    return outs
+
+
 def _bincount_many(
     jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int
 ) -> list[np.ndarray]:
@@ -1120,11 +1167,15 @@ def _bincount_many(
     n = max(len(g) for g, _ in jobs)
     if n < gates.PARALLEL_GROUPBY_MIN_ROWS or on_engine_thread():
         return [_count_or_sum(g, w, n_groups) for g, w in jobs]
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if _groups_dense(n_groups, n, nt):
         # as many groups as a chunk has rows: per-chunk counts would each be
         # group-sized, and adding them up costs more than the counting; the
         # jobs run side by side instead, each over all its rows
+        if n_groups >= _GROUP_RANGES_MIN_GROUPS and all(
+            _counts_in_int64(g, w) if w is None else _in_floats(g, w) for g, w in jobs
+        ):
+            return _added_by_group_ranges(jobs, n_groups, nt)
         return list(
             groupby_pool().map(
                 lambda job: _count_or_sum(job[0], job[1], n_groups),

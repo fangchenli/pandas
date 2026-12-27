@@ -151,6 +151,8 @@ def factorize_part_i8(
     part: int,
     n_parts: int,
     codes: np.ndarray,
+    starts: np.ndarray | None = ...,
+    n_rows: int = ...,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 def remap_rows_i8(
     keys: np.ndarray,
@@ -264,6 +266,17 @@ def dense_count_order(
 ) -> int: ...
 def dense_first_rows(keys: np.ndarray, kmin: int, span: int) -> np.ndarray: ...
 def nondecreasing(a: np.ndarray) -> bool: ...
+def first_row_of_codes(
+    keys: np.ndarray, lo: int, hi: int, kmin: int, table: np.ndarray
+) -> bool: ...
+def codes_in_table(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    kmin: int,
+    table: np.ndarray,
+    out: np.ndarray,
+) -> None: ...
 def first_appearance_offset_codes(
     keys: np.ndarray, kmin: int, space: int
 ) -> tuple[np.ndarray, int, np.ndarray]: ...
@@ -272,7 +285,13 @@ def top_k_positions(
 ) -> np.ndarray: ...
 def first_rows_in_order(codes: np.ndarray, out: np.ndarray) -> int: ...
 def grouped_int_sum(
-    codes: np.ndarray, values: np.ndarray, lo: int, hi: int, out: np.ndarray
+    codes: np.ndarray,
+    values: np.ndarray,
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+    first: int = ...,
+    others: bool = ...,
 ) -> None: ...
 def grouped_float_sum(
     codes: np.ndarray,
@@ -281,8 +300,17 @@ def grouped_float_sum(
     hi: int,
     out: np.ndarray,
     lost: np.ndarray,
+    first: int = ...,
+    others: bool = ...,
 ) -> None: ...
-def grouped_row_count(codes: np.ndarray, lo: int, hi: int, out: np.ndarray) -> None: ...
+def grouped_row_count(
+    codes: np.ndarray,
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+    first: int = ...,
+    others: bool = ...,
+) -> None: ...
 def hash_string_col_rows(
     offsets: np.ndarray,
     data: np.ndarray,

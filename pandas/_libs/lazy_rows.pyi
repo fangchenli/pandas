@@ -126,3 +126,14 @@ def first_of_groups(
     codes: np.ndarray, order: np.ndarray, k: int, n_groups: int, out: np.ndarray
 ) -> None: ...
 def object_addresses(values: np.ndarray) -> np.ndarray: ...
+def distinct_in_order(rows: np.ndarray, lo: int, hi: int) -> int: ...
+def left_join_rows(
+    left: np.ndarray,
+    right: np.ndarray,
+    first: int,
+    last: int,
+    lo: int,
+    hi: int,
+    out_left: np.ndarray,
+    out_right: np.ndarray,
+) -> None: ...

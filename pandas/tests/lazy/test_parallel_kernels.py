@@ -1037,13 +1037,14 @@ class TestKeysInOneWord:
 
 @pytest.mark.parametrize("dtype", ["int64", "float32", "float64", "M8[us]", "m8[ns]"])
 def test_where_on_threads(rng, monkeypatch, dtype):
-    from pandas.lazy.backends.array_eval import _where
+    from pandas.lazy.backends.numpy.slices import where
 
+    monkeypatch.setattr("pandas.lazy.threads.SLICED_MIN_ROWS", 1000)
     n = 300_000
     value, other = rng.integers(0, 99, (2, n)).astype(dtype)
     condition = rng.random(n) < 0.3
     for one in (value, value[:1].reshape(())):
-        got = _where(condition, one, other)
+        got = where(condition, one, other)
         tm.assert_numpy_array_equal(got, np.where(condition, one, other))
 
 

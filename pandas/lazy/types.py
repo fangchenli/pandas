@@ -588,17 +588,19 @@ class Schema:
         fields = {}
         columns = df.columns
         if columns.is_unique:
-            # column arrays straight from the block manager: building a
-            # Series per column cost ~1 ms per 16-column frame, on every
-            # df.lazy() (a tenth of a 10 ms query)
+            # straight from the block manager: building a Series per column cost
+            # ~1 ms per 16-column frame, on every df.lazy()
             # one LazyDtype per distinct (dtype, nulls): a wide frame repeats
             # a few dtypes (ClickBench's 105 columns: 105 -> 8 conversions)
             # (keyed by the dtype object: hashing an extension dtype is slow,
             # and the objects are alive for the whole loop)
-            for col, arr in zip(
-                column_names(columns), df._iter_column_arrays(), strict=True
-            ):
-                fields[col] = _lazy_dtype_of(arr.dtype, _cheap_has_nulls(arr))
+            # (by block: those of NumPy hold several columns)
+            types: list[Any] = [None] * len(columns)
+            for block in df._mgr.blocks:
+                lazy = _lazy_dtype_of(block.dtype, _cheap_has_nulls(block.values))
+                for place in block.mgr_locs.as_array.tolist():
+                    types[place] = lazy
+            fields = dict(zip(column_names(columns), types, strict=True))
             return cls(fields, index_fields=_index_fields_from_index(df.index))
         for col in columns:
             ser = df[col]

@@ -17,6 +17,10 @@ from pandas.lazy.backends.numpy.grouped_rank import (
     group_codes,
     order_keys,
 )
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    where,
+)
 from pandas.lazy.backends.types import is_arrow
 
 if TYPE_CHECKING:
@@ -55,9 +59,10 @@ def first_of_groups(
     if n_groups * k * FIRST_MIN_TIMES > n:
         return out
     if descending:
-        order = ~order
+        upwards = order
+        order = by_slices(n, np.uint64, lambda lo, hi: ~upwards[lo:hi])
     if valid is not None:
-        order = np.where(valid, order, np.uint64(0 if missing_first else 2**64 - 1))
+        order = where(valid, order, np.uint64(0 if missing_first else 2**64 - 1))
     find(
         np.ascontiguousarray(codes),
         np.ascontiguousarray(order),

@@ -33,6 +33,10 @@ from pandas.lazy.backends.numpy.grouped_window import (
     _with_missing,
     register_partition_aggregate,
 )
+from pandas.lazy.backends.numpy.slices import (
+    joined,
+    taken,
+)
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text,
@@ -97,6 +101,7 @@ from pandas.lazy.physical.late import (
 )
 from pandas.lazy.threads import (
     arrow_use_threads,
+    in_parts,
     on_engine_thread,
     thread_count,
 )
@@ -589,14 +594,13 @@ def _coded_group_ids(
     """The group of every row (-1 where dropped), the number of groups and
     each group's first row when already known, ids in order of first
     appearance over the selected rows. None when the keys cannot be coded,
-    or no group is left. Not ``ordered`` (no selection): ids in any order
+    or no group is left. Not ``ordered``: ids may be in any order
     when their groups' first rows are known (``known_first_rows``). With
     ``counted`` there may be no ids, only the groups' first rows and sizes."""
-    ordered = ordered or selection is not None
     in_place = None
     if selection is not None:
         in_place = _selected_text_key_codes(
-            [input_arrays[k] for k in group_cols], selection
+            [input_arrays[k] for k in group_cols], selection, ordered
         )
         if in_place is None and not _mostly_selected(selection):
             # a sparse mask handed on for text keys that turned out short
@@ -606,6 +610,7 @@ def _coded_group_ids(
     if in_place is not None:
         # the kept rows are already numbered
         return _GroupIds(*in_place) if in_place[1] else None
+    ordered = ordered or selection is not None
     if selection is None and len(group_cols) == 1:
         late = late_text_key_codes(_raw_column(input_arrays, group_cols[0]))
         if late is not None:
@@ -616,8 +621,9 @@ def _coded_group_ids(
     if combined is None:
         code_list, n_list = [], []
         for k in group_cols:
+            alone = len(group_cols) == 1
             res = _first_appearance_key_codes(
-                input_arrays[k], len(group_cols) == 1 and ordered
+                input_arrays[k], alone and ordered, alone, alone and counted
             )
             if res is None:
                 return None
@@ -627,7 +633,7 @@ def _coded_group_ids(
         if combined is None:
             return None
     gid, n_groups = combined
-    if not ordered:
+    if not ordered and len(group_cols) == 1:
         known = known_first_rows(gid)
         if known is None or len(known) != n_groups:
             # (a coding that does not number by first appearance itself:
@@ -739,26 +745,30 @@ def _coded_grouped_arrays(
     n = cols.rows()
     if n == 0:
         return None
-    only_counted = selection is None and top is None and _counts_rows(cols, agg_specs)
+    only_counted = _counts_rows(cols, agg_specs)
     coded = _coded_group_ids(
         input_arrays,
         group_cols,
         n,
         selection,
         ordered=top is None,
-        counted=only_counted,
+        counted=only_counted and selection is None,
     )
     if coded is None:
         return None
     gid, n_groups, known_reps, kept = coded
-    if only_counted and not len(gid):
-        firsts, sizes = known_first_rows(gid), known_group_sizes(gid)
-        assert firsts is not None and sizes is not None
-        return {name: sizes.copy() for name, _, _ in agg_specs}, firsts
+    sizes = known_group_sizes(gid) if only_counted else None
+    if sizes is not None and len(sizes) == n_groups:
+        firsts = known_first_rows(gid)
+        assert firsts is not None
+        if kept is not None:
+            firsts = kept[firsts]
+        counts: ArrayDict = {name: sizes.copy() for name, _, _ in agg_specs}
+        return (counts, firsts) if top is None else _only_top(counts, firsts, top, keys)
     if kept is not None and len(kept) != n:
         # ids of the kept rows only: their values gathered to match
-        taken = _kept_values(cols, kept)
-        if taken is None:
+        of_kept = _kept_values(cols, kept)
+        if of_kept is None:
             # (values that cannot be gathered here: ids for every row)
             full = np.full(n, -1, dtype=np.int64)
             full[kept] = gid
@@ -767,7 +777,7 @@ def _coded_grouped_arrays(
                 known_reps = kept[known_reps]
             kept = None
         else:
-            cols = taken
+            cols = of_kept
     if known_complete(gid):
         valid = np.ones(len(gid), dtype=bool)
         all_valid = True
@@ -1032,6 +1042,8 @@ def _top_groups_first(
     by_specs = [s for s in agg_specs if s[0] == top.by]
     if (top.by is not None and len(by_specs) != 1) or len(by_specs) == len(agg_specs):
         return None
+    if not _all_in_numpy(cols):
+        return None
     by_values: ArrayDict = {}
     if by_specs:
         first = _coded_results(
@@ -1044,22 +1056,44 @@ def _top_groups_first(
     k = len(chosen)
     if k * 2 > n_groups:
         return None
-    # the rows of the kept groups (a dropped row's id -1 reads the extra
-    # slot), numbered 0 .. k-1 in the order kept
+
+    def with_by(rest: ArrayDict) -> tuple[ArrayDict, np.ndarray]:
+        found = {**take_all_columns(by_values, chosen, late=False), **rest}
+        return {name: found[name] for name, _, _ in agg_specs}, rows_of[chosen]
+
+    rest = [s for s in agg_specs if s[0] != top.by]
     marked = np.zeros(n_groups + 1, dtype=bool)
     marked[chosen] = True
-    rows = np.flatnonzero(marked[gid])
-    taken = _kept_values(cols, rows)
-    if taken is None:
-        return None
+    if {f for _, _, f in rest} <= _ADDED_UP:
+        sample = gid[:: max(len(gid) // _KEPT_SAMPLE, 1)]
+        if np.count_nonzero(marked[sample]) > _FEW_KEPT * len(sample):
+            # (added up faster than most rows are gathered)
+            results = _coded_results(
+                cols, rest, gid, valid, all_valid, n_groups, reps, one_row_groups
+            )
+            if results is None:
+                return None
+            of_all = _coded_outputs(cols, rest, results)
+            return with_by(dict(take_all_columns(of_all, chosen, late=False)))
+    # the rows of the kept groups (a dropped row's id -1 reads the extra
+    # slot), numbered 0 .. k-1 in the order kept
+    rows = joined(
+        in_parts(
+            len(gid),
+            lambda lo, hi: np.flatnonzero(marked[gid[lo:hi]]) + lo,
+            gates.PARALLEL_GROUPBY_MIN_ROWS,
+        )
+    )
+    of_rows = _kept_values(cols, rows)
+    assert of_rows is not None
     renumber = np.empty(n_groups, dtype=np.int64)
     renumber[chosen] = np.arange(k, dtype=np.int64)
-    sub_gid = renumber[gid[rows]]
+    sub_gid = taken(renumber, taken(gid, rows))
     # (each kept group's first row among ``rows``: rows ascend)
     sub_reps = np.searchsorted(rows, reps[chosen])
     results = _coded_results(
-        taken,
-        agg_specs,
+        of_rows,
+        rest,
         sub_gid,
         np.ones(len(rows), dtype=bool),
         True,
@@ -1069,22 +1103,33 @@ def _top_groups_first(
     )
     if results is None:
         return None
-    return _coded_outputs(taken, agg_specs, results), rows_of[chosen]
+    return with_by(_coded_outputs(of_rows, rest, results))
 
 
-def _kept_values(cols: _ValueColumns, kept: np.ndarray) -> _ValueColumns | None:
-    """``cols`` at the rows ``kept``, when all are NumPy arrays; else None."""
-    if (
+# Aggregates that take one quick pass over the rows, and the share of the rows that the
+# kept groups have at most for these to be gathered first (as found in a sample)
+_ADDED_UP = frozenset({"count", "size", "sum", "mean"})
+_FEW_KEPT = 0.25
+_KEPT_SAMPLE = 4096
+
+
+def _all_in_numpy(cols: _ValueColumns) -> bool:
+    return not (
         cols.in_arrow
         or cols.text_extremes
         or cols.categories
         or cols.category_codes
         or cols.arrow_specs
-    ):
+    )
+
+
+def _kept_values(cols: _ValueColumns, kept: np.ndarray) -> _ValueColumns | None:
+    """``cols`` at the rows ``kept``, when all are NumPy arrays; else None."""
+    if not _all_in_numpy(cols):
         return None
 
     def take(group: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        return {c: np.take(v, kept) for c, v in group.items()}
+        return {c: taken(v, kept) for c, v in group.items()}
 
     return replace(
         cols,
@@ -1144,7 +1189,10 @@ def _coded_results(
     counts, sums, wide_sums, float_sums = totals
 
     nuniques: dict[str, np.ndarray] = {}
+    counted_distinct = {c for _, c, f in agg_specs if f in _CODED_DISTINCT_AGGS}
     for col, v in cols.distinct.items():
+        if col not in counted_distinct:
+            continue
         counted = _grouped_nunique_wide(gid, valid, v, n_groups)
         if counted is None:
             vcodes, n_values = _dense_value_codes(v)

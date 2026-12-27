@@ -1555,6 +1555,16 @@ def codes_mask(
         raise IndexError("a code outside the table")
 
 
+cdef inline bint none_kept(const cnp.uint8_t* mask) noexcept nogil:
+    """Whether the 64 bytes from here on are all zero."""
+    cdef cnp.uint64_t[8] words
+    memcpy(words, mask, 64)
+    return not (
+        words[0] | words[1] | words[2] | words[3]
+        | words[4] | words[5] | words[6] | words[7]
+    )
+
+
 def mask_rows(
     const cnp.uint8_t[::1] mask,
     Py_ssize_t start,
@@ -1569,7 +1579,8 @@ def mask_rows(
     (``np.flatnonzero`` by slices wrote each slice's rows twice: once to
     its own array, then into the whole)."""
     cdef:
-        Py_ssize_t i, k = 0, last = stop - 1, room = out.shape[0] - at
+        Py_ssize_t i, j, k = 0, last = stop - 1, room = out.shape[0] - at
+        cnp.uint64_t eight, ones = 0x0101010101010101ULL
         bint full = False
     if start < 0 or stop > mask.shape[0] or at < 0:
         raise ValueError("rows do not fit the mask")
@@ -1577,14 +1588,34 @@ def mask_rows(
         # (a branch per kept row costs a miss where dropped rows are mixed
         # in: every row is written, and kept by moving on, up to the last
         # kept row)
+        while last - 63 >= start and none_kept(&mask[last - 63]):
+            last -= 64
         while last >= start and mask[last] == 0:
             last -= 1
-        for i in range(start, last + 1):
-            if k >= room:
-                full = True
-                break
-            out[at + k] = i
-            k += mask[i] != 0
+        i = start
+        while i <= last and not full:
+            if i + 63 <= last and none_kept(&mask[i]):
+                i += 64
+                continue
+            if i + 7 <= last:
+                # eight rows at once where none is kept, or all are
+                memcpy(&eight, &mask[i], 8)
+                if eight == 0:
+                    i += 8
+                    continue
+                if eight == ones and k + 8 <= room:
+                    for j in range(8):
+                        out[at + k + j] = i + j
+                    k += 8
+                    i += 8
+                    continue
+            for i in range(i, min(i + 8, last + 1)):
+                if k >= room:
+                    full = True
+                    break
+                out[at + k] = i
+                k += mask[i] != 0
+            i += 1
     if full:
         raise ValueError("out has no room for the rows")
     return k

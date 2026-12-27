@@ -12,7 +12,7 @@ from pandas.lazy.cost import RADIX_MIN_ROWS
 from pandas.lazy.threads import (
     LazyPool,
     in_slices,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -168,7 +168,7 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
     keys = keys - low
 
     if len(keys) >= RADIX_PARALLEL_MIN_ROWS:
-        n_threads = thread_count()
+        n_threads = threads_for(len(keys), RADIX_PARALLEL_MIN_ROWS)
         if n_threads > 1:
             return _radix_sort_parallel(keys, n_threads, bits)
 

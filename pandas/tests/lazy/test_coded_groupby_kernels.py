@@ -372,8 +372,8 @@ def test_sparse_selection_only_for_plain_columns_and_text_keys(monkeypatch):
     seen = []
     real = G_keys._selected_text_key_codes
 
-    def spy(keys, selection):
-        found = real(keys, selection)
+    def spy(keys, selection, ordered):
+        found = real(keys, selection, ordered)
         seen.append(found is not None)
         return found
 
@@ -405,8 +405,8 @@ def test_sparse_filter_short_text_or_few_rows_gathers(monkeypatch, words, cut):
     seen = []
     real = G_keys._selected_text_key_codes
 
-    def spy(keys, selection):
-        found = real(keys, selection)
+    def spy(keys, selection, ordered):
+        found = real(keys, selection, ordered)
         seen.append(found is not None)
         return found
 

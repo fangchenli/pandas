@@ -13,13 +13,20 @@ import pyarrow as pa
 
 from pandas._libs import lazy_morsel as lm
 
+from pandas.lazy.backends.numpy.slices import (
+    mixed_radix,
+    row_numbers,
+)
 from pandas.lazy.engine.morsel.scheduler import worker_count
 from pandas.lazy.engine.morsel.table_pipeline import (
     ROW_RANK,
     Keys,
     TablePipeline,
 )
-from pandas.lazy.threads import elementwise_pool
+from pandas.lazy.threads import (
+    elementwise_pool,
+    threads_for,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -163,7 +170,7 @@ def _fuse(columns: list[np.ndarray], parallel: bool = True) -> np.ndarray | None
                 out += c[a:b]
                 out -= lo
 
-    n_threads = worker_count()
+    n_threads = threads_for(n, _RANK_SORT_PARALLEL_MIN_ROWS)
     if not parallel or n < _RANK_SORT_PARALLEL_MIN_ROWS or n_threads < 2:
         fill(0, n)
     else:
@@ -199,7 +206,7 @@ def _rank_order(
 
     rest = list(rest)
     n = len(rank)
-    n_threads = worker_count()
+    n_threads = threads_for(n, _RANK_SORT_PARALLEL_MIN_ROWS)
     if n < max(2, _RANK_SORT_PARALLEL_MIN_ROWS) or (n_threads < 2 and not rest):
         if n < 2:
             return np.arange(n, dtype=np.int64)
@@ -327,16 +334,12 @@ def restore_order(
         for b in bases:
             idx = top.indices[b]
             if idx is None:
-                idx = np.arange(n, dtype=np.int64)
+                idx = row_numbers(n)
             columns.append(np.ascontiguousarray(idx, dtype=np.int64))
         if radices is None:
             rank = None
         else:
-            rank = np.zeros(n, dtype=np.int64)
-            for idx, radix in zip(columns, radices, strict=True):
-                if radix != 1:
-                    rank *= radix
-                rank += idx
+            rank, _ = mixed_radix(list(zip(columns, radices, strict=True)), n)
     if n < 2:
         return
     if rank is None:

@@ -29,6 +29,7 @@ from typing import (
 )
 import weakref
 
+from pandas._libs import lazy_memory
 from pandas.errors import PerformanceWarning
 
 if TYPE_CHECKING:
@@ -85,8 +86,65 @@ def parse_size(value: int | float | str) -> int:
 
 
 def available_memory() -> int | None:
-    """Bytes of memory free for new allocations (Linux ``MemAvailable``,
-    else psutil), or None when unknown."""
+    """Bytes of memory free for new allocations, of the machine or of the container
+    this runs in; None when unknown."""
+    free = _machine_memory()
+    for group, most in _memory_limits():
+        left = most - _number_in(group, "memory.current", "memory.usage_in_bytes")
+        if free is None or left < free:
+            # (cached files give way)
+            free = max(min(left + _cached_files(group), free or most), 1)
+    return free
+
+
+_CONTROL_GROUPS = Path("/sys/fs/cgroup")
+
+
+@functools.cache
+def _memory_limits() -> list[tuple[Path, int]]:
+    """Linux's control groups that this process is in and that have a memory limit,
+    with that."""
+    try:
+        own = Path("/proc/self/cgroup").read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return []
+    found = []
+    for line in own.splitlines():
+        _, names, path = line.split(":", 2)
+        if names and "memory" not in names.split(","):
+            continue
+        root = _CONTROL_GROUPS / "memory" if names else _CONTROL_GROUPS
+        group = root / path.strip("/")
+        for at in (group, *group.parents):
+            most = _number_in(at, "memory.max", "memory.limit_in_bytes")
+            if 0 < most < 1 << 60:
+                found.append((at, most))
+            if at == root:
+                break
+    return found
+
+
+def _number_in(group: Path, *names: str) -> int:
+    """The number in the first of these files that the group has; 0 for none ("max")."""
+    for name in names:
+        try:
+            return int((group / name).read_bytes())
+        except (OSError, ValueError):
+            continue
+    return 0
+
+
+def _cached_files(group: Path) -> int:
+    try:
+        stat = (group / "memory.stat").read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return 0
+    sizes = dict(line.split() for line in stat.splitlines())
+    return int(sizes.get("total_inactive_file", sizes.get("inactive_file", 0)))
+
+
+def _machine_memory() -> int | None:
+    """Linux's ``MemAvailable``, else from psutil."""
     try:
         with open("/proc/meminfo", encoding="ascii") as fh:
             for line in fh:
@@ -125,6 +183,9 @@ class MemoryBudget:
             raise ValueError("a memory budget must be positive")
         self.limit = int(limit)
         self.explicit = explicit
+        # what the process held before the query, its tables above all: the default
+        # budget is a share of the memory that was free beside it
+        self._held_before = 0 if explicit else _resident_bytes()
         self._used = 0
         self._peak = 0
         self._lock = threading.Lock()
@@ -186,9 +247,9 @@ class MemoryBudget:
 
     def trim(self) -> None:
         """Give freed heap memory back to the system (``trim_heap``) when
-        the process holds much: always under a budget the user set, else
+        the query holds much: always under a budget the user set, else
         past half the budget (a small query does not pay for it)."""
-        if self.explicit or _resident_bytes() > self.limit // 2:
+        if self.explicit or (_resident_bytes() - self._held_before > self.limit // 2):
             trim_heap()
 
     def choice(self, node: object, what: str, make: Callable[[], T]) -> T:
@@ -275,6 +336,7 @@ def trim_heap() -> None:
     freed arrays leave in its per-thread arenas: on TPC-H SF-10 q21 under
     a 2 GB budget, about 1 GB at the start of the last pipeline, of which
     nothing was in use."""
+    lazy_memory.give_back_idle()
     trim = _malloc_trim()
     if trim is not None:
         trim(0)

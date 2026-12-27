@@ -17,14 +17,26 @@ covered shapes returns None and runs in eager pandas.
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import threads
 from pandas.lazy.backends.arrow.chunks import take_numbers
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    mixed_radix,
+)
 from pandas.lazy.backends.types import is_arrow
+from pandas.lazy.threads import (
+    in_parts,
+    on_engine_thread,
+    on_threads,
+    threads_for,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -199,10 +211,14 @@ def _key_codes(key: np.ndarray | PyArrowArray) -> tuple[np.ndarray, int] | None:
             if whole is not None:
                 # whole numbers (an int column that had a missing value)
                 return whole
-            nan = np.isnan(key)
+            nan = by_slices(n, bool, lambda lo, hi: np.isnan(key[lo:hi]))
             has_nan = bool(nan.any())
-            filled = np.where(nan, 0.0, key) if has_nan else key
-            bits = (filled + 0.0).view(np.int64)  # one key for -0.0 and 0.0
+
+            # (one key for -0.0 and 0.0)
+            def filled(lo: int, hi: int) -> np.ndarray:
+                return np.where(nan[lo:hi], 0.0, key[lo:hi]) + 0.0
+
+            bits = by_slices(n, np.float64, filled).view(np.int64)
             found = code_key(bits, False)
             if found is None:
                 return None
@@ -226,16 +242,8 @@ def _composite_codes(
         space *= max(k, 1)
     if space > max(4 * n, 1 << 16):
         return None
-    comp = np.zeros(n, dtype=np.int64)
-    missing = None
-    for codes, k in zip(code_list, n_list, strict=True):
-        comp *= max(k, 1)
-        comp += codes
-        neg = codes < 0
-        if neg.any():
-            missing = neg if missing is None else missing | neg
-    if missing is not None:
-        comp[missing] = -1
+    sizes = [max(k, 1) for k in n_list]
+    comp, _ = mixed_radix(list(zip(code_list, sizes, strict=True)), n)
     return _dense_if_sparse(comp, max(space, 1))
 
 
@@ -449,10 +457,52 @@ def _cumulative(
     kernel_values = _as_kernel_values(values)
     result = np.empty(len(values), dtype=kernel_values.dtype)
     kind = {"cum_sum": 0, "cum_min": 1, "cum_max": 2}[function]
-    window_running(labels.view(np.int64), kernel_values, result, n_groups, kind)
+    codes = labels.view(np.int64)
+
+    def run(lo: int, hi: int) -> None:
+        window_running(
+            codes[lo:hi], kernel_values[lo:hi], result[lo:hi], n_groups, kind
+        )
+
+    _by_whole_groups(labels, n_groups, run)
     if values.dtype == np.bool_ and function != "cum_sum":
         result = result.astype(np.bool_)
     return _with_missing(result, missing, has_missing)
+
+
+def _by_whole_groups[T](
+    labels: np.ndarray, n_groups: int, run: Callable[[int, int], T]
+) -> list[T]:
+    """``run(lo, hi)`` for parts of the rows that share no group, on several threads:
+    one part unless each group's rows follow one another, as after a sort."""
+    n = len(labels)
+    n_parts = 1 if on_engine_thread() else threads_for(n, threads.SLICED_MIN_ROWS)
+    head = labels[:_RUNS_SAMPLE]
+    if (
+        n_parts < 2
+        or n_groups * n_parts > n
+        or np.count_nonzero(head[1:] != head[:-1]) * _LEAST_ROWS_OF_RUN > len(head)
+    ):
+        return [run(0, n)]
+
+    def changes(lo: int, hi: int) -> np.ndarray:
+        lo = max(lo, 1)
+        return np.flatnonzero(labels[lo:hi] != labels[lo - 1 : hi - 1]) + lo
+
+    starts = np.concatenate([[0], *in_parts(n, changes, threads.SLICED_MIN_ROWS)])
+    of_runs = labels[starts]
+    if np.bincount(of_runs + 1, minlength=2)[1:].max() > 1:
+        return [run(0, n)]
+    wanted = np.linspace(0, n, n_parts + 1)[1:-1]
+    cuts = starts[np.searchsorted(starts, wanted, side="right") - 1]
+    ends = np.unique([0, *cuts.tolist(), n]).tolist()
+    return on_threads(lambda span: run(*span), itertools.pairwise(ends))
+
+
+# Rows looked at to tell whether those of a group follow one another, and how many a
+# group must have there on average
+_RUNS_SAMPLE = 4096
+_LEAST_ROWS_OF_RUN = 4
 
 
 def _shift(
@@ -667,15 +717,21 @@ def _fill(
     kind = values.dtype.kind
     if kind not in "fmM":
         return values  # nothing is missing
-    missing = np.isnat(values) if kind in "mM" else np.isnan(values)
-    source = _rows_to_fill_from(function, missing, labels, n_groups, options)
-    if source is None:
-        return None
-    rows = np.flatnonzero(missing)
-    rows = rows[source[rows] >= 0]
-    out = values.copy()
-    out[rows] = values[source[rows]]
-    return out
+    out = np.empty_like(values)
+
+    def fill(lo: int, hi: int) -> bool:
+        own = values[lo:hi]
+        missing = np.isnat(own) if kind in "mM" else np.isnan(own)
+        source = _rows_to_fill_from(function, missing, labels[lo:hi], n_groups, options)
+        if source is None:
+            return False
+        rows = np.flatnonzero(missing)
+        rows = rows[source[rows] >= 0]
+        out[lo:hi] = own
+        out[lo:hi][rows] = own[source[rows]]
+        return True
+
+    return out if all(_by_whole_groups(labels, n_groups, fill)) else None
 
 
 def _arrow_fill(

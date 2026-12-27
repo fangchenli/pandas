@@ -10,7 +10,6 @@ order cannot be observed, so every comparison here sorts first.
 
 import itertools
 import os
-import threading
 
 import numpy as np
 import pytest
@@ -19,7 +18,10 @@ from pandas._libs import lazy_morsel as lm
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    cost,
+)
 from pandas.lazy.engine.morsel import (
     jointree,
     key_lookup,
@@ -28,6 +30,7 @@ from pandas.lazy.engine.morsel import (
     scheduler,
     table_pipeline,
 )
+from pandas.lazy.threads import pool_name
 
 
 @pytest.fixture
@@ -62,12 +65,13 @@ class _Sum(scheduler.MorselPipeline):
     def new_state(self):
         return [0]
 
-    def run_morsel(self, state, seq, lo, hi):
-        if seq == self.fail_at:
+    def run_morsel(self, state, lo, hi):
+        if lo == self.fail_at:
             raise ValueError("boom")
-        self.threads.add(threading.current_thread().name)
-        self.seqs.append((seq, lo, hi))
+        self.threads.add(pool_name())
+        self.seqs.append((lo, hi))
         state[0] += int(self.values[lo:hi].sum())
+        return hi - lo
 
     def finalize(self, states):
         assert self.total is None
@@ -82,9 +86,21 @@ class TestScheduler:
         scheduler.run_pipelines(p, n_threads)
         assert p.total == values.sum()
         assert p.prepared == 1
-        assert sorted(p.seqs) == [
-            (i, 10 * i, min(10 * i + 10, 1003)) for i in range(101)
-        ]
+        assert sorted(p.seqs) == [(lo, min(lo + 10, 1003)) for lo in range(0, 1003, 10)]
+
+    def test_long_morsels_in_parts(self, monkeypatch):
+        monkeypatch.setattr(cost, "MORSEL_SIZE", 10)
+        values = np.arange(1003)
+        p = _Sum(values, size=100)
+        scheduler.run_pipelines(p, 3)
+        assert p.total == values.sum()
+        assert {hi - lo for lo, hi in p.seqs} <= {3, 10, 22, 23}
+        ends = [0] + [hi for _, hi in sorted(p.seqs)]
+        assert [lo for lo, _ in sorted(p.seqs)] == ends[:-1]
+        # one thread has nobody to give them to
+        p = _Sum(values, size=100)
+        scheduler.run_pipelines(p, 1)
+        assert len(p.seqs) == 11
 
     def test_dependencies_finish_first(self):
         leaves = [_Sum(np.arange(50 + i)) for i in range(4)]
@@ -102,7 +118,7 @@ class TestScheduler:
 
     @pytest.mark.parametrize("n_threads", [1, 4])
     def test_error_propagates(self, n_threads):
-        root = _Sum(np.arange(10), deps=[_Sum(np.arange(100), fail_at=3)])
+        root = _Sum(np.arange(10), deps=[_Sum(np.arange(100), fail_at=15)])
         with pytest.raises(ValueError, match="boom"):
             scheduler.run_pipelines(root, n_threads)
         assert root.total is None
@@ -120,7 +136,7 @@ class TestScheduler:
                 super().finalize(states)
 
                 def task(i):
-                    threads.add(threading.current_thread().name)
+                    threads.add(pool_name())
                     return i * i
 
                 self.squares = scheduler.fork([lambda i=i: task(i) for i in range(40)])
@@ -171,11 +187,23 @@ class TestScheduler:
         assert Flushing.flushed_at_finalize >= 1
         assert Flushing.flushed_at_finalize == Flushing.flushed
 
+    def test_workers_join_as_there_is_work(self):
+        one = _Sum(np.arange(5), size=10)
+        with pd.option_context("compute.lazy.threads", 4):
+            run = scheduler._Run(4)
+            run.activate(scheduler._Node(one, None))
+            assert (run.idle, run.spare, run.workers) == (0, 3, [])
+            many = scheduler._Run(4)
+            node = scheduler._Node(_Sum(np.arange(30), size=10), None)
+            many.work = lambda: None  # (the workers find nothing to do)
+            many.activate(node)
+            assert (many.idle, many.spare, len(many.workers)) == (0, 1, 2)
+
     def test_workers_are_named_and_nested_runs_stay_inline(self):
         inner_threads = []
 
         class Outer(_Sum):
-            def run_morsel(self, state, seq, lo, hi):
+            def run_morsel(self, state, lo, hi):
                 assert scheduler.on_worker()
                 inner = _Sum(np.arange(20), size=3)
                 scheduler.run_pipelines(inner)
@@ -348,43 +376,47 @@ class TestMorselProgram:
     """``lm.MorselProgram`` itself (the join-chain tests compare each of
     its morsels with the step-by-step run)."""
 
-    @staticmethod
-    def _buffers(cap, n_probes):
-        return (
-            np.empty(cap, dtype=np.intp),
-            np.empty(cap, dtype=np.intp),
-            np.empty(cap, dtype=np.intp),
-            np.empty(cap, dtype=np.intp),
-            np.empty(cap, dtype=np.int64),
-            np.empty((n_probes, cap), dtype=np.intp),
-            np.empty(2 * n_probes + 1, dtype=np.int64),
-        )
-
-    def test_tests_only(self, rng):
+    @pytest.mark.parametrize("rows", [1, 7, 199, 200, 8192])
+    def test_tests_only(self, rng, rows):
         vals = rng.integers(0, 100, 500)
         other = rng.standard_normal(500)
         prog = lm.MorselProgram()
         prog.add_range_i8(vals, 20, 60)
         prog.add_range_f8(other, 0.0, np.inf, True, False)
-        bufs = self._buffers(200, 0)
         order = np.empty(0, dtype=np.int32)
-        n = prog.run(None, 100, 300, order, *bufs)
+        n, kept, built, seen = prog.run(
+            None, 100, 300, order, lm.MorselScratch(0, rows)
+        )
         want = np.flatnonzero((vals >= 20) & (vals <= 60) & (other > 0))
         want = want[(want >= 100) & (want < 300)]
-        where = int(bufs[-1][0])
-        assert where in (2, 3)
-        tm.assert_numpy_array_equal(bufs[where - 2][:n], want)
+        assert (n, built, seen) == (len(want), [], [])
+        tm.assert_numpy_array_equal(kept, want)
 
-    def test_nothing_to_do_reports_the_whole_range(self):
+    @pytest.mark.parametrize("rows", [2, 64])
+    def test_nothing_to_do_reports_the_whole_range(self, rows):
         prog = lm.MorselProgram()
-        bufs = self._buffers(16, 0)
-        n = prog.run(None, 3, 10, np.empty(0, dtype=np.int32), *bufs)
-        assert (n, int(bufs[-1][0])) == (7, 0)
+        scratch = lm.MorselScratch(0, rows)
+        order = np.empty(0, dtype=np.int32)
+        assert prog.run(None, 3, 10, order, scratch) == (7, None, [], [])
         rows = np.array([1, 4, 9], dtype=np.intp)
-        n = prog.run(rows, 0, 3, np.empty(0, dtype=np.int32), *bufs)
-        assert (n, int(bufs[-1][0])) == (3, 1)
+        assert prog.run(rows, 0, 3, order, scratch) == (3, None, [], [])
 
-    def test_fan_out_asks_for_longer_buffers(self):
+    @pytest.mark.parametrize("rows", [1, 2, 3, 64])
+    @pytest.mark.parametrize("given", [False, True])
+    def test_rows_are_listed_from_the_first_step_that_drops_one(self, rows, given):
+        vals = np.array([1, 1, 1, 1, 0, 1, 1, 0], dtype=np.int64)
+        prog = lm.MorselProgram()
+        prog.add_range_i8(vals, 1, 1)
+        order = np.empty(0, dtype=np.int32)
+        chosen = np.array([0, 2, 3, 4, 5, 7], dtype=np.intp) if given else None
+        n, kept, _, _ = prog.run(
+            chosen, 0, 6 if given else 8, order, lm.MorselScratch(0, rows)
+        )
+        want = [0, 2, 3, 5] if given else [0, 1, 2, 3, 5, 6]
+        assert (n, kept.tolist()) == (len(want), want)
+
+    @pytest.mark.parametrize("rows", [1, 3, 4, 64])
+    def test_fan_out_lengthens_the_buffers(self, rows):
         build = np.array([5, 5, 5, 7], dtype=np.int64)
         lookup = key_lookup.Lookup(build)
         assert lookup.kind == "multi"
@@ -401,35 +433,31 @@ class TestMorselProgram:
             lookup.group_rows,
         )
         order = np.zeros(1, dtype=np.int32)
-        bufs = self._buffers(4, 1)
-        assert prog.run(None, 0, 4, order, *bufs) == -7
-        bufs = self._buffers(7, 1)
-        assert prog.run(None, 0, 4, order, *bufs) == 7
-        where = int(bufs[-1][2])
-        tm.assert_numpy_array_equal(
-            bufs[where - 2][:7], np.array([0, 0, 0, 1, 2, 2, 2], dtype=np.intp)
-        )
-        tm.assert_numpy_array_equal(
-            bufs[5][0, :7], np.array([0, 1, 2, 3, 0, 1, 2], dtype=np.intp)
-        )
-        assert bufs[-1][:2].tolist() == [4, 7]
+        scratch = lm.MorselScratch(1, rows)
+        for _ in range(2):  # (the buffers serve the next morsel too)
+            n, kept, built, seen = prog.run(None, 0, 4, order, scratch)
+            assert (n, seen) == (7, [4, 7])
+            assert kept.tolist() == [0, 0, 0, 1, 2, 2, 2]
+            assert [rows.tolist() for rows in built] == [[0, 1, 2, 3, 0, 1, 2]]
 
-    def test_refuses_short_buffers_and_bad_orders(self):
+    def test_refuses_buffers_for_fewer_probes_and_bad_orders(self):
         keys = np.arange(8, dtype=np.int64)
         prog = lm.MorselProgram()
         prog.add_probe_empty(keys, None, None, False)
         one = np.zeros(1, dtype=np.int32)
-        with pytest.raises(ValueError, match="too short"):
-            prog.run(None, 0, 8, one, *self._buffers(4, 1))
-        with pytest.raises(ValueError, match="too short"):
-            prog.run(None, 0, 8, one, *self._buffers(8, 0))
+        scratch = lm.MorselScratch(1)
+        with pytest.raises(ValueError, match="fewer probes"):
+            prog.run(None, 0, 8, one, lm.MorselScratch(0))
         with pytest.raises(ValueError, match="every probe once"):
-            prog.run(None, 0, 8, np.empty(0, dtype=np.int32), *self._buffers(8, 1))
+            prog.run(None, 0, 8, np.empty(0, dtype=np.int32), scratch)
         with pytest.raises(ValueError, match="every probe once"):
-            prog.run(None, 0, 8, np.ones(1, dtype=np.int32), *self._buffers(8, 1))
+            prog.run(None, 0, 8, np.ones(1, dtype=np.int32), scratch)
         with pytest.raises(ValueError, match="morsel's rows"):
-            prog.run(np.arange(3, dtype=np.intp), 0, 8, one, *self._buffers(8, 1))
-        assert prog.run(None, 0, 8, one, *self._buffers(8, 1)) == 0
+            prog.run(np.arange(3, dtype=np.intp), 0, 8, one, scratch)
+        with pytest.raises(ValueError, match="no such buffers"):
+            lm.MorselScratch(-1)
+        n, kept, built, seen = prog.run(None, 0, 8, one, scratch)
+        assert (n, kept.tolist(), built, seen) == (0, [], [], [8, 0])
 
     def test_post_needs_a_probe_that_keeps_its_build_rows(self):
         keys = np.arange(8, dtype=np.int64)
@@ -1778,11 +1806,14 @@ class TestMorselRows:
         from pandas.lazy.engine.morsel import table_pipeline
 
         with pd.option_context("compute.lazy.threads", 4):
-            assert table_pipeline._morsel_rows() == cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows(10**9) == cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 8):
-            assert table_pipeline._morsel_rows() == 4 * cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows(10**9) == 4 * cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 16):
-            assert table_pipeline._morsel_rows() == 8 * cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows(10**9) == 8 * cost.MORSEL_SIZE
+            # a table that has fewer gets one for each thread
+            assert table_pipeline._morsel_rows(3_200_000) == 200_000
+            assert table_pipeline._morsel_rows(1000) == cost.MORSEL_SIZE
 
     def test_a_set_size_is_kept(self):
         from pandas.lazy.engine.morsel import table_pipeline
@@ -1790,4 +1821,4 @@ class TestMorselRows:
         with pd.option_context(
             "compute.lazy.threads", 16, "compute.lazy.morsel_size", 50_000
         ):
-            assert table_pipeline._morsel_rows() == 50_000
+            assert table_pipeline._morsel_rows(10**6) == 50_000

@@ -37,6 +37,7 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     key_member_mask,
 )
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_arrow,
@@ -106,11 +107,7 @@ from pandas.lazy.physical.string_keys import (
     decode_group_keys,
     gathered_string_codes,
 )
-from pandas.lazy.threads import (
-    elementwise_pool,
-    on_elementwise_thread,
-    thread_count,
-)
+from pandas.lazy.threads import thread_count
 from pandas.lazy.type_inference import is_value_dependent
 from pandas.lazy.types import Schema
 
@@ -246,12 +243,6 @@ _CONJUNCT_SPARSE_BELOW = 1 / 64
 _CONJUNCT_ROWS_BELOW = 0.2
 
 
-# (NumPy's branches on each row: 1.0 ms for a mixed mask of 512K rows that
-# the kernel writes in 0.3)
-_KERNEL_NONZERO_MIN_ROWS = 10_000
-_PARALLEL_NONZERO_MIN_ROWS = 2_000_000
-
-
 # Below this many input rows a filter under a join chain gathers its rows
 # itself: the columns are small enough that a second gather costs nothing.
 _CHAIN_SELECTION_MIN_ROWS = 100_000
@@ -269,47 +260,6 @@ def _is_dense(mask: np.ndarray) -> bool:
         mask.dtype == bool
         and np.count_nonzero(mask) >= DEFER_SELECTION_MIN_FRACTION * len(mask)
     )
-
-
-def nonzero_rows(mask: np.ndarray) -> np.ndarray:
-    """``np.flatnonzero`` of a boolean mask, by row slices on the
-    elementwise pool for large masks (3.5 ms serial at 6M rows)."""
-
-    n = len(mask)
-    if (
-        n < _KERNEL_NONZERO_MIN_ROWS
-        or mask.dtype != np.bool_
-        or mask.ndim != 1
-        or not mask.flags.c_contiguous
-    ):
-        return np.flatnonzero(mask)
-
-    from pandas._libs.lazy_fused_agg import mask_rows
-
-    if n < _PARALLEL_NONZERO_MIN_ROWS or on_elementwise_thread():
-        rows = np.empty(int(np.count_nonzero(mask)), dtype=np.intp)
-        mask_rows(mask.view(np.uint8), 0, n, rows, 0)
-        return rows
-
-    pool = elementwise_pool()
-    step = -(-n // pool._max_workers)
-    starts = range(0, n, step)
-    counts = list(
-        pool.map(lambda lo: int(np.count_nonzero(mask[lo : lo + step])), starts)
-    )
-    ats = np.concatenate(([0], np.cumsum(counts)))
-    out = np.empty(int(ats[-1]), dtype=np.intp)
-    bytes_ = mask.view(np.uint8)
-    # each slice writes its rows straight into its share of the output
-    list(
-        pool.map(
-            lambda j: mask_rows(
-                bytes_, starts[j], min(starts[j] + step, n), out, int(ats[j])
-            ),
-            range(len(starts)),
-        )
-    )
-    return out
 
 
 def blanked_text_parts(ir: IRNode) -> tuple[IRNode, str] | None:

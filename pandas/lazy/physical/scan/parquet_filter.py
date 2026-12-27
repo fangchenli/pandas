@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
@@ -219,7 +220,6 @@ class FilterFirst:
     ) -> tuple[pa.Table, np.ndarray] | None:
         """The columns at the kept rows, as the file stores them, and those
         rows' positions; None when no row is kept (see ``categorical``)."""
-        from pandas.lazy.physical.fused import nonzero_rows
 
         read = file.read_row_groups(
             groups,

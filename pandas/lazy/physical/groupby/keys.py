@@ -15,6 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import threads
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
@@ -24,6 +25,7 @@ from pandas.lazy.backends.arrow.chunks import (
 )
 from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.convert import (
+    missing_values,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.distinct import distinct_count
@@ -31,6 +33,19 @@ from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
 )
 from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.numpy.slices import (
+    any_missing,
+    any_row,
+    as_int64,
+    by_slices,
+    joined,
+    mixed_radix,
+    nonzero_rows,
+    put,
+    row_numbers,
+    taken,
+    where,
+)
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -49,6 +64,7 @@ from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -246,7 +262,7 @@ def _combined_key_hash(
         else gates.PARALLEL_GROUPBY_MIN_ROWS
     )
     if parallel and n >= min_rows:
-        nt = min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count())
+        nt = min(gates.PARALLEL_GROUPBY_BUCKETS, threads_for(n, min_rows))
         step = (n + nt - 1) // nt
         spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
         list(groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
@@ -288,7 +304,7 @@ def _scattered(
     ``count(lo, hi, shift, counts)`` counts the rows ``lo..hi-1`` of each bucket;
     ``scatter(lo, hi, shift, starts)`` puts them at the slots from ``starts`` on."""
     shift = 64 - (n_buckets.bit_length() - 1)
-    n_chunks = thread_count() if n >= gates.PARALLEL_GROUPBY_MIN_ROWS else 1
+    n_chunks = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     step = max(-(-n // n_chunks), 1)
     spans = [(lo, min(n, lo + step)) for lo in range(0, n, step)]
     counts = np.zeros((len(spans), n_buckets), dtype=np.int64)
@@ -373,7 +389,7 @@ def _in_order(parts: list[np.ndarray], n: int) -> tuple[np.ndarray, np.ndarray]:
     pool = groupby_pool()
     marks = np.zeros(n, dtype=np.uint8)
     list(pool.map(lambda rows: mark_rows(rows, marks), parts))
-    cuts = np.linspace(0, n, thread_count() + 1).astype(np.int64).tolist()
+    cuts = _cuts(n, n)
     spans = list(itertools.pairwise(cuts))
     counts = pool.map(lambda span: np.count_nonzero(marks[slice(*span)]), spans)
     before = np.cumsum([0, *counts]).tolist()
@@ -397,8 +413,16 @@ def _n_buckets(n: int) -> int:
     # one bucket a thread for fewer rows: sixteen small buckets cost more in
     # hand-offs and table set-up than they gain in balance (q31's 200K kept
     # rows: 2.2 -> 1.2 ms)
-    n_threads = max(1, min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count()))
+    threads = max(threads_for(n, gates.PARALLEL_FACTORIZE_MIN_ROWS), 1)
+    n_threads = min(gates.PARALLEL_GROUPBY_BUCKETS, threads)
     return 1 << (n_threads.bit_length() - 1)
+
+
+def _cuts(n: int, n_rows: int) -> list[int]:
+    """Where ``n`` items are cut into one part for each thread, for a group-by over
+    ``n_rows`` rows."""
+    threads = max(threads_for(n_rows, gates.PARALLEL_FACTORIZE_MIN_ROWS), 1)
+    return np.linspace(0, n, threads + 1).astype(np.int64).tolist()
 
 
 # Rows with the key of the row before are not hashed again, where a sample has at
@@ -425,7 +449,7 @@ def _key_runs(ints: list[np.ndarray], strings: list[Any], n: int) -> np.ndarray 
         new += len(starts((lo, hi)))
     if not n or new > _RUNS_PAY * seen:
         return None
-    cuts = np.linspace(0, n, thread_count() + 1).astype(np.int64).tolist()
+    cuts = _cuts(n, n)
     return np.concatenate(list(groupby_pool().map(starts, itertools.pairwise(cuts))))
 
 
@@ -456,7 +480,7 @@ def _codes_at_runs(codes: np.ndarray, starts: np.ndarray, n: int) -> np.ndarray:
     from pandas._libs.lazy_groupby import codes_of_runs
 
     out = np.empty(n, dtype=np.int64)
-    cuts = np.linspace(0, len(starts), thread_count() + 1).astype(np.int64).tolist()
+    cuts = _cuts(len(starts), n)
 
     def fill(runs: tuple[int, int]) -> None:
         codes_of_runs(codes, starts, *runs, out)
@@ -560,10 +584,10 @@ def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     codes for a small-range int column, the parallel factorize for a wide
     one, else ``pd.factorize``."""
     if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
-        vmin, vmax = min_max(v)
-        if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
-            return v.astype(np.int64) - vmin, vmax - vmin + 1
-        wide = np.ascontiguousarray(v, dtype=np.int64)
+        ends = min_max_within(v, max(4 * len(v), 1 << 16))
+        if ends is not None:
+            return as_int64(v, less=ends[0]), ends[1] - ends[0] + 1
+        wide = as_int64(v)
         if _parallel_factorize_fits(wide):
             return _parallel_factorize(wide, ordered=False)
     import pandas as pd
@@ -590,6 +614,23 @@ def min_max(keys: np.ndarray) -> tuple[int, int]:
     return min(p[0] for p in parts), max(p[1] for p in parts)
 
 
+_RANGE_SAMPLE = 1024
+
+
+def min_max_within(keys: np.ndarray, most: int) -> tuple[int, int] | None:
+    """``min_max`` if there are at most ``most`` numbers from the one to the other;
+    a sample often shows that there are more."""
+    if len(keys) > 4 * _RANGE_SAMPLE:
+        sample = keys[:: len(keys) // _RANGE_SAMPLE]
+        if int(sample.max()) - int(sample.min()) >= most:
+            return None
+    least, largest = min_max(keys)
+    return (least, largest) if largest - least < most else None
+
+
+_SORTED_SAMPLE = 1024
+
+
 def _is_sorted(arr: np.ndarray) -> bool:
     """Whether a NumPy array is non-decreasing (one cheap pass). Ints stop
     at the first step down (Cython), without a row-sized temporary."""
@@ -600,6 +641,8 @@ def _is_sorted(arr: np.ndarray) -> bool:
     if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
         from pandas._libs.lazy_groupby import nondecreasing
 
+        if len(arr) > _SORTED_SAMPLE and not nondecreasing(arr[:_SORTED_SAMPLE]):
+            return False  # (no other thread is woken for it)
         # (each part reads the last row of the one before too)
         parts = in_parts(
             len(arr),
@@ -657,8 +700,31 @@ def _run_codes(arr: np.ndarray) -> tuple[np.ndarray, int]:
     n = len(arr)
     codes = np.empty(n, dtype=np.int64)
     codes[0] = 0
-    np.not_equal(arr[1:], arr[:-1], out=codes[1:], casting="unsafe")
-    np.cumsum(codes, out=codes)
+    ends: dict[int, int] = {}
+
+    def count(lo: int, hi: int) -> None:
+        first = max(lo, 1)
+        part = codes[lo:hi]
+        np.not_equal(
+            arr[first:hi],
+            arr[first - 1 : hi - 1],
+            out=codes[first:hi],
+            casting="unsafe",
+        )
+        np.cumsum(part, out=part)
+        ends[lo] = int(part[-1])
+
+    # each part from 0 on, then those before it are added
+    in_parts(n, count, threads.SLICED_MIN_ROWS)
+    begins = sorted(ends)
+    totals = np.cumsum([0, *(ends[lo] for lo in begins)]).tolist()
+    before = dict(zip(begins, totals[:-1], strict=True))
+
+    def add(lo: int, hi: int) -> None:
+        codes[lo:hi] += before[lo]
+
+    if len(ends) > 1:
+        in_parts(n, add, threads.SLICED_MIN_ROWS)
     return codes, int(codes[-1]) + 1
 
 
@@ -677,7 +743,9 @@ def _small_space_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int] | 
     No ``n``-sized scatter, argsort, ``arange`` or bincount is built. Returns
     (codes, n_present) or None."""
     n = len(raw)
-    for m in (4096, 1 << 18):
+    # (several threads need no longer prefix: ``_ordered_on_threads``)
+    long = () if threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS) > 2 else (1 << 18,)
+    for m in (4096, *long):
         prefix = raw[: min(m, n)]
         values, first = np.unique(prefix, return_index=True)
         k = len(values)
@@ -685,8 +753,8 @@ def _small_space_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int] | 
             return None
         remap = np.full(space, -1, dtype=np.int64)
         remap[values[np.argsort(first, kind="stable")]] = np.arange(k, dtype=np.int64)
-        codes = remap[raw]
-        if m >= n or not (codes < 0).any():
+        codes = taken(remap, raw)
+        if m >= n or not any_missing(codes):
             return codes, k
     return None  # values keep appearing late: the scatter path is cheaper
 
@@ -694,6 +762,59 @@ def _small_space_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int] | 
 _DENSE_CODE_DTYPES = frozenset(
     np.dtype(t) for t in (np.int64, np.uint32, np.uint16, np.uint8)
 )
+
+
+def _ordered_on_threads(
+    keys: np.ndarray, kmin: int, space: int
+) -> tuple[np.ndarray, int] | None:
+    """Codes in order of first appearance for whole numbers from ``kmin`` on (smaller
+    ones are missing keys), and how many: the first row of each number, then each row's
+    code. None if one pass over the rows by one thread is as good."""
+    from pandas._libs.lazy_groupby import (
+        codes_in_table,
+        first_row_of_codes,
+    )
+
+    n = len(keys)
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
+    if (
+        nt < 3
+        or on_engine_thread()
+        or n < gates.PARALLEL_GROUPBY_MIN_ROWS
+        or space * nt * _ROWS_PER_PLACE > n
+        or keys.dtype.kind not in "iu"
+        or keys.dtype == np.uint64
+        or not keys.flags.c_contiguous
+    ):
+        return None
+    none = np.iinfo(np.uint32).max
+
+    def first_rows(lo: int, hi: int) -> tuple[np.ndarray, bool]:
+        table = np.full(space, none, dtype=np.uint32)
+        return table, first_row_of_codes(keys, lo, hi, kmin, table)
+
+    tables, missing = zip(
+        *in_parts(n, first_rows, gates.PARALLEL_GROUPBY_MIN_ROWS), strict=True
+    )
+    first = np.minimum.reduce(tables)
+    present = np.flatnonzero(first != none)
+    order = np.argsort(first[present], kind="stable")
+    codes_of = np.full(space, -1, dtype=np.int64)
+    codes_of[present[order]] = np.arange(len(present))
+    codes = np.empty(n, dtype=np.int64)
+    in_parts(
+        n,
+        lambda lo, hi: codes_in_table(keys, lo, hi, kmin, codes_of, codes),
+        gates.PARALLEL_GROUPBY_MIN_ROWS,
+    )
+    if not any(missing):
+        # (the group-by then skips its first-row scan)
+        _remember_groups(codes, first[present[order]].astype(np.int64), None)
+    return codes, len(present)
+
+
+# The fewest rows for each place in the threads' tables of ``_ordered_on_threads``
+_ROWS_PER_PLACE = 2
 
 
 def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int]:
@@ -704,14 +825,17 @@ def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, in
         valid = None  # unsigned codes have no -1 (missing) entries
         all_valid = True
     else:
-        valid = raw >= 0
-        all_valid = bool(valid.all())
+        all_valid = not any_missing(raw)
+        valid = None if all_valid else raw >= 0
     if all_valid and _is_sorted(raw):
         return _run_codes(raw)
     if all_valid and space <= _SMALL_SPACE:
         res = _small_space_remap(raw, space)
         if res is not None:
             return res
+    found = _ordered_on_threads(raw, 0, space)
+    if found is not None:
+        return found
     if raw.dtype in _DENSE_CODE_DTYPES and raw.flags.c_contiguous:
         # one pass, no sort: the kernel numbers codes as it first sees them
         from pandas._libs.lazy_groupby import first_appearance_codes
@@ -727,7 +851,7 @@ def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, in
     remap = np.full(space, -1, dtype=np.int64)
     remap[present[order]] = np.arange(len(present), dtype=np.int64)
     if all_valid:
-        return remap[raw], len(present)
+        return taken(remap, raw), len(present)
     assert valid is not None
     return np.where(valid, remap[np.where(valid, raw, 0)], -1), len(present)
 
@@ -779,7 +903,7 @@ def single_byte_string_codes(arr: PyArrowArray) -> np.ndarray | None:
         parts.append(part)
     if not parts:
         return None  # a column of no chunks
-    return parts[0] if len(parts) == 1 else np.concatenate(parts)
+    return joined(parts)
 
 
 _PRESENT_BYTES: dict[Any, Any] = {}
@@ -808,7 +932,7 @@ def _chunk_byte_codes(ch: pa.Array, bufs: list[Any]) -> np.ndarray | None:
     off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
     offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
     offs = offsets[ch.offset : ch.offset + len(ch) + 1]
-    if not (np.diff(offs) == 1).all():
+    if any_row(len(ch), lambda lo, hi: np.diff(offs[lo : hi + 1]) != 1):
         return None  # not every value is exactly one byte
     start, stop = int(offs[0]), int(offs[-1])
     return np.frombuffer(bufs[2], dtype=np.uint8)[start:stop]
@@ -826,7 +950,10 @@ def _parallel_factorize_fits(keys: np.ndarray) -> bool:
 
 
 def _parallel_factorize(
-    keys: np.ndarray, ordered: bool = True, counted: bool = False
+    keys: np.ndarray,
+    ordered: bool = True,
+    counted: bool = False,
+    runs: tuple[np.ndarray, int] | None = None,
 ) -> tuple[np.ndarray, int]:
     """First-appearance codes of contiguous int64 ``keys`` and the number
     of distinct keys, with each thread hashing the keys of its own part
@@ -838,7 +965,9 @@ def _parallel_factorize(
     of first appearances before its own. Without ``ordered`` the codes are
     dense but in no particular order (the parts one after another), which
     skips ranking the parts' first rows. With ``counted`` the caller reads only
-    the groups' first rows and sizes, and there may be no codes (an empty array)."""
+    the groups' first rows and sizes, and there may be no codes (an empty array).
+    ``runs``: each key stands for a run of rows (where the runs start, and the number
+    of rows), which the groups' sizes count."""
     from pandas._libs.lazy_groupby import (
         factorize_part_i8,
         merge_ranks_of_run,
@@ -846,29 +975,36 @@ def _parallel_factorize(
     )
 
     n = len(keys)
-    starts = _key_runs([keys], [], n)
+    starts = _key_runs([keys], [], n) if runs is None else None
     if starts is not None:
-        of_runs, n_groups = _parallel_factorize(parallel_index(keys, starts), ordered)
-        reps = known_first_rows(of_runs)
-        assert reps is not None
-        codes = _codes_at_runs(of_runs, starts, n)
-        _remember_groups(codes, starts[reps], None)
+        of_runs, n_groups = _parallel_factorize(
+            parallel_index(keys, starts), ordered, counted, runs=(starts, n)
+        )
+        known = _known_groups(of_runs)
+        assert known is not None
+        no_codes = np.empty(0, dtype=np.int64)
+        codes = no_codes if counted else _codes_at_runs(of_runs, starts, n)
+        _remember_groups(codes, taken(starts, known[0]), known[1])
         return codes, n_groups
-    least = _least_of_many_small(keys)
+    least = _least_of_many_small(keys) if runs is None else None
     if least is not None:
         codes, reps, sizes = _factorize_small(keys, least, ordered, not counted)
         _remember_groups(codes, reps, sizes)
         return codes, len(reps)
-    nt = thread_count()
+    nt = max(threads_for(n, gates.PARALLEL_FACTORIZE_MIN_ROWS), 1)
     codes = np.empty(n, dtype=np.int64)
     pool = groupby_pool()
-    found = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
+    found = list(
+        pool.map(
+            lambda p: factorize_part_i8(keys, p, nt, codes, *(runs or ())), range(nt)
+        )
+    )
     firsts = [f for f, _ in found]
     # a part's ranks over all parts: from the parts' first rows (each in
     # increasing order) instead of a cumulative sum over every row
     bounds = np.zeros(nt + 1, dtype=np.int64)
     np.cumsum([len(f) for f in firsts], out=bounds[1:])
-    merged = np.concatenate(firsts).astype(np.int64, copy=False)
+    merged = as_int64(joined(firsts))
     if ordered:
         ranks = np.empty(len(merged), dtype=np.int64)
         # each thread ranks its own part's first rows against the other parts'
@@ -876,22 +1012,26 @@ def _parallel_factorize(
             pool.map(lambda p: merge_ranks_of_run(merged, bounds, ranks, p), range(nt))
         )
     else:
-        ranks = np.arange(len(merged), dtype=np.int64)
-    # each thread turns its share of the rows' ranks into codes
-    cuts = np.linspace(0, n, nt + 1).astype(np.int64)
-    list(
-        pool.map(
-            lambda p: remap_rows_i8(
-                keys, int(cuts[p]), int(cuts[p + 1]), codes, ranks, bounds
-            ),
-            range(nt),
+        ranks = row_numbers(len(merged))
+    if counted:
+        codes = np.empty(0, dtype=np.int64)
+    else:
+        # each thread turns its share of the rows' ranks into codes
+        cuts = np.linspace(0, n, nt + 1).astype(np.int64)
+        list(
+            pool.map(
+                lambda p: remap_rows_i8(
+                    keys, int(cuts[p]), int(cuts[p + 1]), codes, ranks, bounds
+                ),
+                range(nt),
+            )
         )
-    )
     # each group's first row and size are known here: kept for the group-by
-    reps = np.empty(len(merged), dtype=np.int64)
-    reps[ranks] = merged
-    sizes = np.empty(len(merged), dtype=np.int64)
-    sizes[ranks] = np.concatenate([s for _, s in found])
+    reps, sizes = merged, joined([s for _, s in found])
+    if ordered:
+        reps, sizes = np.empty_like(reps), np.empty_like(sizes)
+        put(reps, ranks, merged)
+        put(sizes, ranks, joined([s for _, s in found]))
     _remember_groups(codes, reps, sizes)
     return codes, len(merged)
 
@@ -915,8 +1055,8 @@ def _least_of_many_small(keys: np.ndarray) -> int | None:
     sample = keys[:: max(n // _ALONE_SAMPLE, 1)]
     if len(np.unique(sample)) < _MOST_ALONE * len(sample):
         return None
-    least, largest = min_max(keys)
-    return least if largest - least < 1 << 32 else None
+    ends = min_max_within(keys, 1 << 32)
+    return None if ends is None else ends[0]
 
 
 def _factorize_small(
@@ -1042,13 +1182,11 @@ def _hashed_string_key_codes(
     ordered: bool,
     min_bytes: int = _HASHED_STRING_KEY_MIN_BYTES,
 ) -> tuple[np.ndarray, int] | None:
-    """Codes of a null-free text key of at least ``min_bytes`` a row from
-    the parallel hash factorize; None when the key is small, short, has
-    nulls or threads are not free."""
+    """Codes of a text key of at least ``min_bytes`` a row from the parallel hash
+    factorize; None when the key is small or short, or threads are not free."""
     n = len(arr)
     if (
         n < gates.PARALLEL_FACTORIZE_MIN_ROWS
-        or arr.null_count
         or thread_count() <= 1
         or on_engine_thread()
         or arr.nbytes < min_bytes * n
@@ -1056,10 +1194,19 @@ def _hashed_string_key_codes(
         return None
     if isinstance(arr, pa.ChunkedArray):
         arr = unsliced(arr)
+    missing = missing_values(arr)
+    if missing is not None:
+        # (each is coded as the text that its row has, then as missing)
+        _, *parts = arr.buffers()
+        arr = pa.Array.from_buffers(arr.type, n, [None, *parts], 0, arr.offset)
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
-    return _key_codes([], [("key", buffers)], n, ordered)
+    codes, k = _key_codes([], [("key", buffers)], n, ordered and missing is None)
+    if missing is None:
+        return codes, k
+    codes = where(missing, -1, codes)
+    return _first_appearance_remap(codes, k) if ordered else (codes, k)
 
 
 def hashed_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
@@ -1068,7 +1215,7 @@ def hashed_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
     hash: no codes, no partition of the rows (SearchPhrase, 2M rows: the
     codes cost three passes and a scatter). None when not taken."""
     n = len(arr)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_FACTORIZE_MIN_ROWS)
     if (
         n < gates.PARALLEL_FACTORIZE_MIN_ROWS
         or arr.null_count
@@ -1189,7 +1336,7 @@ def few_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
     if isinstance(arr, pa.ChunkedArray):
         arr = unsliced(arr)
     pool = groupby_pool()
-    step = -(-n // pool._max_workers)
+    step = -(-n // threads_for(n, _SLICED_ENCODE_MIN_ROWS))
     parts = list(pool.map(lambda lo: pc.unique(arr.slice(lo, step)), range(0, n, step)))
     return len(pc.unique(pa.concat_arrays(parts))) - (1 if arr.null_count else 0)
 
@@ -1212,7 +1359,7 @@ def _sliced_dictionary_codes(
     if isinstance(arr, pa.ChunkedArray):
         arr = unsliced(arr)
     pool = groupby_pool()
-    step = -(-n // pool._max_workers)
+    step = -(-n // threads_for(n, _SLICED_ENCODE_MIN_ROWS))
 
     def encode(lo: int) -> pa.DictionaryArray:
         return pc.dictionary_encode(arr.slice(lo, step))
@@ -1221,19 +1368,18 @@ def _sliced_dictionary_codes(
     merged = pc.dictionary_encode(pa.concat_arrays([p.dictionary for p in parts]))
     to_global = selection_to_numpy(merged.indices).astype(np.int64)
     codes = np.empty(n, dtype=np.int64)
-    at = start = 0
-    for part in parts:
-        k = len(part.dictionary)
-        lookup = np.empty(k + 1, dtype=np.int64)
-        lookup[:k] = to_global[at : at + k]
-        lookup[k] = -1  # a null index, filled as -1 below
-        indices = part.indices
+    begins = np.cumsum([0, *(len(p.dictionary) for p in parts)]).tolist()
+
+    def place(i: int) -> None:
+        # (one more for a null index, filled as -1)
+        lookup = np.append(to_global[begins[i] : begins[i + 1]], -1)
+        indices = parts[i].indices
         if indices.null_count:
             indices = indices.fill_null(-1)
         rows = selection_to_numpy(indices)
-        np.take(lookup, rows, out=codes[start : start + len(rows)])
-        at += k
-        start += len(rows)
+        np.take(lookup, rows, out=codes[i * step : i * step + len(rows)], mode="wrap")
+
+    list(pool.map(place, range(len(parts))))
     return codes, len(merged.dictionary)
 
 
@@ -1249,12 +1395,14 @@ def _as_whole_numbers(key: np.ndarray) -> np.ndarray | None:
     if key.dtype.kind == "b":
         return key.view(np.uint8)
     if key.dtype.kind == "f" and key.dtype.itemsize == 8:
-        if np.isnan(key.sum()) and np.isnan(key).any():
+        if any_row(len(key), lambda lo, hi: np.isnan(key[lo:hi])):
             return None
-        return (key + 0.0).view(np.int64)  # with -0.0 as 0.0
+        # (with -0.0 as 0.0)
+        numbers = by_slices(len(key), key.dtype, lambda lo, hi: key[lo:hi] + 0.0)
+        return numbers.view(np.int64)
     if key.dtype.kind in "mM":
         numbers = np.ascontiguousarray(key).view(np.int64)
-        return None if numbers.min() == np.iinfo(np.int64).min else numbers
+        return None if min_max(numbers)[0] == np.iinfo(np.int64).min else numbers
     return None
 
 
@@ -1289,7 +1437,7 @@ def _hashed_key_tuple_codes(
             if not wide:
                 least, most = min_max(whole)
                 wide = most - least + 1 > max(4 * n, 1 << 16)
-            int_like.append((name, np.ascontiguousarray(whole, dtype=np.int64)))
+            int_like.append((name, np.ascontiguousarray(as_int64(whole))))
             continue
         if not is_arrow(key):
             return None
@@ -1325,14 +1473,14 @@ def _mostly_selected(selection: np.ndarray) -> bool:
 
 
 def _selected_text_key_codes(
-    keys: list[ArrayLike], selection: np.ndarray
+    keys: list[ArrayLike], selection: np.ndarray, ordered: bool = True
 ) -> tuple[np.ndarray, int, np.ndarray, np.ndarray] | None:
     """Group ids of the rows a deferred filter kept, for keys holding long
     text: the kept strings are hashed where they lie (with the int keys
     at those rows) and factorized, never gathered into new columns (q37:
     600K URLs, a 54 MB copy). Returns (the kept rows' group ids, in order
-    of first appearance; the number of groups; each group's first kept
-    row, a position among them; the kept rows), or None when the keys do
+    of first appearance if ``ordered``; the number of groups; each group's first
+    kept row, a position among them; the kept rows), or None when the keys do
     not fit."""
     n = len(selection)
     if (
@@ -1371,7 +1519,7 @@ def _selected_text_key_codes(
         # few rows kept: gathering them costs less than the row-sized
         # arrays this path writes
         return None
-    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
+    rows = nonzero_rows(selection).astype(np.int64, copy=False)
     strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
     for i, text in enumerate(texts):
         found = _hash_str_buffers(text)
@@ -1384,13 +1532,11 @@ def _selected_text_key_codes(
             buffers = (*found, own)
         strings.append((f"s{i}", buffers))
     int_like = [
-        (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
-        for i, key in enumerate(ints)
+        (f"i{i}", as_int64(parallel_index(key, rows))) for i, key in enumerate(ints)
     ]
-    codes, reps, _ = _factorize_from_classified(int_like, strings, m, rows=rows)
-    codes, n_groups = _first_appearance_remap(codes, len(reps))
-    first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
-    return codes, n_groups, first, rows
+    codes, reps, sizes = _factorize_from_classified(int_like, strings, m, rows, ordered)
+    _remember_groups(codes, reps, sizes)
+    return codes, len(reps), reps, rows
 
 
 def _dictionary_key_codes(
@@ -1430,7 +1576,7 @@ def numbers_of_key(arr: ArrayLike) -> np.ndarray | None:
 
 
 def _first_appearance_key_codes(
-    arr: ArrayLike, ordered: bool = True
+    arr: ArrayLike, ordered: bool = True, alone: bool = False, counted: bool = False
 ) -> tuple[np.ndarray, int] | None:
     """(int64 codes with -1 for a null key, code space), computed in the key's
     storage; None when the key is not supported.
@@ -1438,7 +1584,9 @@ def _first_appearance_key_codes(
     With ``ordered`` the codes are in first-appearance order and the space is
     the number of distinct keys. Without it they are any dense codes in
     ``0..space-1`` (cheaper: one of several keys only needs that, since
-    ``_combine_key_codes`` orders the combined key)."""
+    ``_combine_key_codes`` orders the combined key). For a key that is ``alone`` they
+    leave no gaps where that takes another pass anyway, and with ``counted`` they may
+    be left out (``_parallel_factorize``)."""
     if isinstance(arr, np.ndarray):
         if arr.dtype.kind not in "iubfOUSMm":
             return None
@@ -1448,10 +1596,15 @@ def _first_appearance_key_codes(
             if arr.dtype.kind != "M" or not np.isnat(arr[0]):
                 return _run_codes(arr)
         if arr.dtype.kind in "iu" and len(arr) and arr.dtype != np.dtype("uint64"):
-            kmin, kmax = min_max(arr)
-            space = kmax - kmin + 1
-            if space <= max(4 * len(arr), 1 << 16):
+            ends = min_max_within(arr, max(4 * len(arr), 1 << 16))
+            if ends is not None:
+                kmin = ends[0]
+                space = ends[1] - kmin + 1
+                ordered = ordered or alone
                 # bounded int key: direct-addressed, no hashing
+                found = _ordered_on_threads(arr, kmin, space) if ordered else None
+                if found is not None:
+                    return found
                 if (
                     ordered
                     and space > _SMALL_SPACE
@@ -1469,16 +1622,16 @@ def _first_appearance_key_codes(
                     # (the group-by then skips its first-row scan)
                     _remember_groups(codes, firsts, None)
                     return codes, n_groups
-                raw = arr.astype(np.int64) - kmin
+                raw = as_int64(arr, less=kmin)
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
         if arr.dtype.kind in "mM":
             stepped = _stepped_tick_codes(arr, ordered)
             if stepped is not None:
                 return stepped
         if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
-            wide = np.ascontiguousarray(arr, dtype=np.int64)
+            wide = as_int64(arr)
             if _parallel_factorize_fits(wide):
-                return _parallel_factorize(wide, ordered)
+                return _parallel_factorize(wide, ordered, counted)
         codes, uniques = factorized(arr)  # NaN/None/NaT -> -1
         return codes, len(uniques)
     if not is_arrow(arr):
@@ -1488,38 +1641,46 @@ def _first_appearance_key_codes(
         return _dictionary_key_codes(arr, ordered)
     numbers = numbers_of_key(arr)
     if numbers is not None:
-        return _first_appearance_key_codes(numbers, ordered)
+        return _first_appearance_key_codes(numbers, ordered, alone)
     if pa.types.is_float32(t) or pa.types.is_float64(t):
         # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
         if pc.any(pc.is_nan(arr)).as_py():
             return None
         numbers = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-        return _first_appearance_key_codes(numbers.to_numpy(), ordered)
+        return _first_appearance_key_codes(numbers.to_numpy(), ordered, alone)
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if is_text_type(t):
-        flags = single_byte_string_codes(arr)
-        if flags is not None:
-            return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
-        hashed = _hashed_string_key_codes(arr, ordered)
-        if hashed is not None:
-            return hashed
-        sliced = _sliced_dictionary_codes(arr)
-        if sliced is not None:
-            return sliced
-        # short text of many values: still the parallel hash (Arrow's
-        # dictionary encode of 2M numbers as text, one thread: 267 ms,
-        # against 38)
-        hashed = _hashed_string_key_codes(arr, ordered, min_bytes=0)
-        if hashed is not None:
-            return hashed
+        found = text_codes(arr, ordered)
+        if found is not None:
+            return found
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
     chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
     if not chunks:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
-    codes = np.concatenate([index_codes(c.indices) for c in chunks])
+    codes = joined([index_codes(c.indices) for c in chunks])
     return codes, len(chunks[-1].dictionary)
+
+
+def text_codes(
+    arr: PyArrowArray, ordered: bool = False
+) -> tuple[np.ndarray, int] | None:
+    """``_first_appearance_key_codes`` of text; None if Arrow's encoding on one thread
+    is as good."""
+    flags = single_byte_string_codes(arr)
+    if flags is not None:
+        return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
+    hashed = _hashed_string_key_codes(arr, ordered)
+    if hashed is not None:
+        return hashed
+    sliced = _sliced_dictionary_codes(arr)
+    if sliced is not None:
+        return sliced
+    # short text of many values: still the parallel hash (Arrow's
+    # dictionary encode of 2M numbers as text, one thread: 267 ms,
+    # against 38)
+    return _hashed_string_key_codes(arr, ordered, min_bytes=0)
 
 
 def _combine_key_codes(
@@ -1546,46 +1707,34 @@ def _combine_key_codes(
             small += codes
         return _first_appearance_remap(small, space)
 
-    comp: Any = None
-    null = None
+    terms: list[tuple[np.ndarray, int]] = []
     space = 1
     for codes, k in zip(code_list, n_list, strict=True):
         k = max(k, 1)
-        # one reduction to skip the null bookkeeping for null-free keys
-        if n and codes.min() < 0:
-            neg = codes < 0
-            null = neg if null is None else null | neg
-            codes = np.where(neg, 0, codes)
-        if comp is None:
-            comp = codes.astype(np.int64, copy=True)
-            space = k
-            continue
         if space * k > 2**62:
             # compress the keys combined so far to their observed tuples
             # (as pandas' get_group_index does) so many keys fit int64
-            sub, uniques = pd.factorize(comp, sort=False)
-            comp, space = sub.astype(np.int64, copy=False), max(len(uniques), 1)
+            sub, uniques = pd.factorize(mixed_radix(terms, n)[0], sort=False)
+            space = max(len(uniques), 1)
+            terms = [(sub, space)]
             if space * k > 2**62:
                 return None
-        comp *= k
-        comp += codes
+        terms.append((codes, k))
         space *= k
-    if null is None:
-        null = np.zeros(n, dtype=bool)
-    elif null.any():
-        comp[null] = -1
+    comp, any_null = mixed_radix(terms, n)
     if space <= max(4 * n, 1 << 16):
         # direct-addressed: rank composite values by first row, O(n)
         return _first_appearance_remap(comp, space)
     # large key space: hash the composite of the rows with no null key
-    if not null.any():
+    if not any_null:
         if _parallel_factorize_fits(comp):
             return _parallel_factorize(comp, counted=counted)
         gid, uniques = pd.factorize(comp, sort=False)
         return gid.astype(np.int64, copy=False), len(uniques)
     gid = np.full(n, -1, dtype=np.int64)
-    sub, uniques = pd.factorize(comp[~null], sort=False)
-    gid[~null] = sub
+    valid = comp >= 0
+    sub, uniques = pd.factorize(comp[valid], sort=False)
+    gid[valid] = sub
     return gid, len(uniques)
 
 

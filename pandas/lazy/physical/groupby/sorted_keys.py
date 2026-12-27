@@ -14,6 +14,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby import gates
 from pandas.lazy.physical.groupby.keys import (
@@ -27,9 +28,7 @@ from pandas.lazy.physical.groupby.reduce import (
     _sum_in_eager_dtype,
 )
 from pandas.lazy.physical.late import LateColumns
-from pandas.lazy.threads import (
-    thread_count,
-)
+from pandas.lazy.threads import threads_for
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
@@ -231,7 +230,6 @@ def _sorted_key_aggs_selected(
     masked = _masked_run_sums(arrays, group_cols[0], agg_specs, selection)
     if masked is not None:
         return masked
-    from pandas.lazy.physical.fused import nonzero_rows
 
     rows = nonzero_rows(selection)
     if len(rows) == 0:
@@ -282,7 +280,9 @@ def _masked_run_sums(
     except KeyError:
         return None
     mask = selection.view(np.uint8)
-    cuts = _sorted_key_cuts(key, None, n, thread_count())
+    cuts = _sorted_key_cuts(
+        key, None, n, threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
+    )
     n_pieces = len(cuts) - 1
 
     def piece(j: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -475,7 +475,7 @@ def _sorted_key_aggs(
         return None
     n_source = len(key)
     n = n_source if rows is None else len(rows)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if n == 0 or n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
     if rows is None:
@@ -592,7 +592,7 @@ def _sorted_key_having(
     ):
         return None
     n = len(key) if rows is None else len(rows)
-    nt = thread_count()
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if n == 0 or n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
     from pandas._libs.lazy_groupby import runs_nunique_keep_i8

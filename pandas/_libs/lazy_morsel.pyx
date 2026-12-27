@@ -1672,6 +1672,67 @@ cdef inline int64_t _operand(
     return op.vals[r]
 
 
+# The buffers of a step besides those for build rows: the rows left (twice), places,
+# build rows and keys
+cdef enum:
+    _BUFFERS = 5
+
+
+cdef class MorselScratch:
+    """A worker's buffers for ``MorselProgram.run``: those of a step of ``rows`` rows,
+    which stay in the processor's cache, and what the steps of a morsel keep."""
+
+    cdef Py_ssize_t rows
+    cdef Py_ssize_t cap
+    cdef Py_ssize_t room
+    cdef int n_probes
+    cdef Py_ssize_t* buffers  # a run of ``cap`` for each buffer, then for each probe
+    cdef Py_ssize_t* kept[_MAX_OPS + 1]  # the rows, then those of each probe
+
+    def __cinit__(self, int n_probes, Py_ssize_t rows=8192):
+        if not 0 <= n_probes <= _MAX_OPS or rows < 1:
+            raise ValueError("no such buffers")
+        self.n_probes = n_probes
+        self.rows = rows
+        self.cap = self.room = 0
+        self.buffers = NULL
+        memset(self.kept, 0, sizeof(self.kept))
+        if not self.lengthen(rows) or not self.make_room(rows, 0):
+            raise MemoryError
+
+    def __dealloc__(self):
+        cdef int p
+        free(self.buffers)
+        for p in range(_MAX_OPS + 1):
+            free(self.kept[p])
+
+    cdef bint lengthen(self, Py_ssize_t cap) noexcept nogil:
+        """Buffers of ``cap`` rows for a step; whether there was memory for them."""
+        free(self.buffers)
+        self.cap = cap
+        self.buffers = <Py_ssize_t*>malloc(
+            (_BUFFERS + self.n_probes) * cap * sizeof(Py_ssize_t)
+        )
+        return self.buffers != NULL
+
+    cdef bint make_room(self, Py_ssize_t rows, Py_ssize_t used) noexcept nogil:
+        """Room to keep ``rows`` rows, and twice as many as before; the ``used`` ones
+        stay. Whether there was memory for it."""
+        cdef Py_ssize_t room = max(rows, 2 * self.room)
+        cdef Py_ssize_t* larger
+        cdef int p
+        for p in range(self.n_probes + 1):
+            larger = <Py_ssize_t*>malloc(room * sizeof(Py_ssize_t))
+            if larger == NULL:
+                return False
+            if used:
+                memcpy(larger, self.kept[p], used * sizeof(Py_ssize_t))
+            free(self.kept[p])
+            self.kept[p] = larger
+        self.room = room
+        return True
+
+
 cdef class MorselProgram:
     """The filters and probes of a join-tree pipeline, run on a morsel in
     one call that gives up the GIL once.
@@ -1875,48 +1936,29 @@ cdef class MorselProgram:
 
     @cython.boundscheck(False)
     @cython.wraparound(False)
-    def run(
+    cdef Py_ssize_t _step(
         self,
-        const Py_ssize_t[::1] rows,
+        const Py_ssize_t* sel,
         Py_ssize_t lo,
-        Py_ssize_t hi,
-        const int32_t[::1] order,
-        Py_ssize_t[::1] buf_a,
-        Py_ssize_t[::1] buf_b,
-        Py_ssize_t[::1] buf_pos,
-        Py_ssize_t[::1] buf_right,
-        int64_t[::1] buf_keys,
-        Py_ssize_t[:, ::1] refs,
-        int64_t[::1] stats,
-    ):
-        """Run the morsel ``lo:hi`` (``rows``: its rows when the table
-        came with a selection, else None).
-
-        ``order`` lists the probes in the order to run them. The five
-        buffers and each row of ``refs`` (one per probe) hold at least
-        ``hi - lo`` entries; a fan-out probe that needs more makes the call
-        return minus the length it needs, having changed nothing the
-        caller keeps.
-
-        Returns the number of rows left. ``stats[2 * p]`` and ``stats[2 *
-        p + 1]`` are the rows probe ``p`` saw and kept (-1: it did not
-        run); ``stats[2 * n_probes]`` says where the surviving rows are: 0
-        every row of the range, 1 ``rows``, 2 ``buf_a``, 3 ``buf_b``. The
-        build rows of a carrying probe ``p`` are ``refs[p, :n]``.
-        """
-        cdef Py_ssize_t n = hi - lo
-        cdef Py_ssize_t cap = buf_a.shape[0]
-        cdef Py_ssize_t stride = refs.shape[1] if refs.shape[0] else 0
-        cdef Py_ssize_t i, m, row, needed = 0
-        cdef int t, e, p, q, where
-        cdef int n_order = <int>order.shape[0]
-        cdef const Py_ssize_t* sel = NULL
-        cdef Py_ssize_t* a = &buf_a[0] if cap else NULL
-        cdef Py_ssize_t* b = &buf_b[0] if buf_b.shape[0] else NULL
-        cdef Py_ssize_t* pos = &buf_pos[0] if buf_pos.shape[0] else NULL
-        cdef Py_ssize_t* right = &buf_right[0] if buf_right.shape[0] else NULL
-        cdef int64_t* keys = &buf_keys[0] if buf_keys.shape[0] else NULL
-        cdef Py_ssize_t* ref0 = &refs[0, 0] if stride else NULL
+        Py_ssize_t n,
+        const int32_t* order,
+        MorselScratch into,
+        int64_t* stats,
+        const Py_ssize_t** live,
+    ) noexcept nogil:
+        """Run ``n`` rows: those of ``sel``, or from ``lo`` on. Gives the number of
+        rows left, which are in ``live[0]`` (as ``sel`` if all of them are), with the
+        build rows of each carrying probe in ``into``. Minus the length that a
+        fan-out probe needs if the buffers are too short."""
+        cdef Py_ssize_t cap = into.cap, stride = into.cap
+        cdef Py_ssize_t i, m, row
+        cdef int t, e, p, q
+        cdef Py_ssize_t* a = into.buffers
+        cdef Py_ssize_t* b = a + cap
+        cdef Py_ssize_t* pos = b + cap
+        cdef Py_ssize_t* right = pos + cap
+        cdef int64_t* keys = <int64_t*>(right + cap)
+        cdef Py_ssize_t* ref0 = right + 2 * cap
         cdef Py_ssize_t* out
         cdef Py_ssize_t* out_right
         cdef Py_ssize_t* ref
@@ -1928,44 +1970,14 @@ cdef class MorselProgram:
         cdef bint ran[_MAX_OPS]
         cdef int64_t lv, rv
         cdef bint keep_row
-        cdef PyThreadState* save
 
-        if (
-            n < 0
-            or n > cap
-            or buf_b.shape[0] < cap
-            or buf_pos.shape[0] < cap
-            or buf_right.shape[0] < cap
-            or buf_keys.shape[0] < cap
-            or (self.n_probes and (refs.shape[0] < self.n_probes or stride < cap))
-            or stats.shape[0] < 2 * self.n_probes + 1
-        ):
-            raise ValueError("the morsel's buffers are too short")
-        if rows is not None:
-            if rows.shape[0] != n:
-                raise ValueError("rows must hold the morsel's rows")
-            sel = &rows[0] if n else NULL
         for p in range(self.n_probes):
             ran[p] = False
-            stats[2 * p] = -1
-            stats[2 * p + 1] = -1
-        for e in range(n_order):
-            p = order[e]
-            if p < 0 or p >= self.n_probes or ran[p]:
-                raise ValueError("order must list every probe once")
-            ran[p] = True
-        if n_order != self.n_probes:
-            raise ValueError("order must list every probe once")
-        for p in range(self.n_probes):
-            ran[p] = False
-        where = 1 if rows is not None else 0
-
-        save = _release(n)
         for t in range(self.n_tests):
             if n == 0:
                 break
             test = &self.tests[t]
-            out = b if where == 2 else a
+            out = b if sel == a else a
             if test.kind == _T_RANGE_I8:
                 n = _range_i8(
                     <const int64_t*>test.vals, sel, lo, n, test.lo, test.hi, out
@@ -1982,14 +1994,13 @@ cdef class MorselProgram:
             else:
                 n = 0
             sel = out
-            where = 3 if out == b else 2
 
-        for e in range(n_order):
+        for e in range(self.n_probes):
             if n == 0:
                 break
             p = order[e]
             probe = &self.probes[p]
-            out = b if where == 2 else a
+            out = b if sel == a else a
             out_right = ref0 + p * stride if probe.carry else right
             if probe.packed and probe.stored != NULL:
                 (<StoredKeys>probe.stored)._load(sel, lo, n, keys)
@@ -2047,13 +2058,12 @@ cdef class MorselProgram:
                     pos, out_right,
                 )
                 if m < 0:
-                    needed = -m
-                    break
+                    return m
             else:
                 m = 0
             ran[p] = True
-            stats[2 * p] = n
-            stats[2 * p + 1] = m
+            stats[2 * p] += n
+            stats[2 * p + 1] += m
             if not (probe.unique and m == n):
                 if probe.packed or probe.stored != NULL:
                     # the probe saw the morsel's keys in order: back to rows
@@ -2064,7 +2074,6 @@ cdef class MorselProgram:
                         for i in range(m):
                             out[i] = sel[pos[i]]
                 sel = out
-                where = 3 if out == b else 2
                 # the earlier probes' build rows follow the surviving rows
                 for q in range(self.n_probes):
                     if q == p or not ran[q] or not self.probes[q].carry:
@@ -2080,8 +2089,8 @@ cdef class MorselProgram:
                         memcpy(ref, right, m * sizeof(Py_ssize_t))
             n = m
 
-        if needed == 0 and n > 0 and self.post >= 0:
-            out = b if where == 2 else a
+        if n > 0 and self.post >= 0:
+            out = b if sel == a else a
             m = 0
             for i in range(n):
                 row = sel[i] if sel != NULL else lo + i
@@ -2107,58 +2116,128 @@ cdef class MorselProgram:
                     m += 1
             if m < n:
                 sel = out
-                where = 3 if out == b else 2
                 n = m
-        _restore(save)
-        if needed:
-            return -needed
-        stats[2 * self.n_probes] = where
+        live[0] = sel
         return n
 
     @cython.boundscheck(False)
     @cython.wraparound(False)
-    def results(
+    def run(
         self,
-        Py_ssize_t n,
-        const Py_ssize_t[::1] sel,
-        Py_ssize_t[:, ::1] refs,
+        const Py_ssize_t[::1] rows,
+        Py_ssize_t lo,
+        Py_ssize_t hi,
+        const int32_t[::1] order,
+        MorselScratch scratch,
     ):
-        """The first ``n`` entries of ``sel`` (when given) and of each
-        carrying probe's row of ``refs``, copied out of the worker's
-        buffers: ``(rows or None, [build rows per carrying probe])``. The
-        arrays are made here and filled under one release of the GIL."""
+        """Run the morsel ``lo:hi`` (``rows``: its rows when the table came with a
+        selection, else None), its probes in the ``order`` given, a few thousand rows
+        at a time.
+
+        Returns ``(n, kept, built, seen)``: the number of rows left, these rows (None:
+        all of the morsel's), the build rows of each carrying probe, and for each
+        probe how many rows it saw and kept, one after the other."""
+        cdef Py_ssize_t n = hi - lo, done = 0, total = 0, m, k, i
+        cdef int e, p
+        cdef bint listed = False, failed = False
+        cdef bint ran[_MAX_OPS]
+        cdef int64_t stats[2 * _MAX_OPS]
+        cdef const Py_ssize_t* given = NULL
+        cdef const Py_ssize_t* sel
+        cdef const Py_ssize_t* live = NULL
+        cdef Py_ssize_t* to
+        cdef PyThreadState* save
+
+        if n < 0:
+            raise ValueError("a morsel ends after it begins")
+        if scratch.n_probes < self.n_probes:
+            raise ValueError("the buffers are for fewer probes")
+        if rows is not None:
+            if rows.shape[0] != n:
+                raise ValueError("rows must hold the morsel's rows")
+            given = &rows[0] if n else NULL
+        for p in range(self.n_probes):
+            ran[p] = False
+            stats[2 * p] = 0
+            stats[2 * p + 1] = 0
+        for e in range(order.shape[0]):
+            p = order[e]
+            if p < 0 or p >= self.n_probes or ran[p]:
+                raise ValueError("order must list every probe once")
+            ran[p] = True
+        if order.shape[0] != self.n_probes:
+            raise ValueError("order must list every probe once")
+
+        save = _release(n)
+        while done < n:
+            m = min(scratch.rows, n - done)
+            sel = given + done if given != NULL else NULL
+            k = self._step(
+                sel, lo + done, m, &order[0] if self.n_probes else NULL, scratch,
+                stats, &live,
+            )
+            if k < 0:
+                if not scratch.lengthen(-k):
+                    failed = True
+                    break
+                continue  # (the step is run again)
+            if total + k > scratch.room and not scratch.make_room(total + k, total):
+                failed = True
+                break
+            to = scratch.kept[0]
+            if live != sel and not listed:
+                # the first step that did not keep all of its rows
+                listed = True
+                for i in range(done):
+                    to[i] = given[i] if given != NULL else lo + i
+            if listed:
+                if live != NULL:
+                    memcpy(to + total, live, k * sizeof(Py_ssize_t))
+                else:
+                    for i in range(k):
+                        to[total + i] = lo + done + i
+            for p in range(self.n_probes):
+                if self.probes[p].carry:
+                    memcpy(
+                        scratch.kept[p + 1] + total,
+                        scratch.buffers + (_BUFFERS + p) * scratch.cap,
+                        k * sizeof(Py_ssize_t),
+                    )
+            total += k
+            done += m
+        _restore(save)
+        if failed:
+            raise MemoryError
+        kept, built = self._copies(total, listed, scratch)
+        seen = [stats[p] for p in range(2 * self.n_probes)]
+        return total, kept, built, seen
+
+    cdef tuple _copies(self, Py_ssize_t n, bint listed, MorselScratch scratch):
+        """The ``n`` rows kept (None if not ``listed``) and those of the carrying
+        probes in arrays of their own, filled under one release of the GIL."""
         cdef int p, k = 0
-        cdef Py_ssize_t stride = refs.shape[1] if refs.shape[0] else 0
         cdef Py_ssize_t* targets[_MAX_OPS + 1]
         cdef const Py_ssize_t* sources[_MAX_OPS + 1]
         cdef cnp.ndarray arr
         cdef cnp.npy_intp dims[1]
         cdef PyThreadState* save
-        if n < 0 or (sel is not None and sel.shape[0] < n):
-            raise ValueError("fewer rows than asked for")
-        if self.n_probes and (refs.shape[0] < self.n_probes or stride < n):
-            raise ValueError("fewer rows than asked for")
         dims[0] = n
         rows = None
-        if sel is not None:
-            arr = cnp.PyArray_EMPTY(1, dims, cnp.NPY_INTP, 0)
-            rows = arr
-            if n:
-                targets[k] = <Py_ssize_t*>cnp.PyArray_DATA(arr)
-                sources[k] = &sel[0]
-                k += 1
-        out = []
-        for p in range(self.n_probes):
-            if not self.probes[p].carry:
+        built = []
+        for p in range(self.n_probes + 1):
+            if not (self.probes[p - 1].carry if p else listed):
                 continue
             arr = cnp.PyArray_EMPTY(1, dims, cnp.NPY_INTP, 0)
-            out.append(arr)
-            if n:
-                targets[k] = <Py_ssize_t*>cnp.PyArray_DATA(arr)
-                sources[k] = &refs[p, 0]
-                k += 1
+            if p:
+                built.append(arr)
+            else:
+                rows = arr
+            targets[k] = <Py_ssize_t*>cnp.PyArray_DATA(arr)
+            sources[k] = scratch.kept[p]
+            k += 1
         save = _release(n * k)
-        for p in range(k):
-            memcpy(targets[p], sources[p], n * sizeof(Py_ssize_t))
+        if n:
+            for p in range(k):
+                memcpy(targets[p], sources[p], n * sizeof(Py_ssize_t))
         _restore(save)
-        return rows, out
+        return rows, built

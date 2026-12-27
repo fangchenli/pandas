@@ -368,10 +368,10 @@ def _in_native_byte_order(df: DataFrame) -> DataFrame:
     frame failed in the default evaluator. Every evaluator now reads the
     column in native order. Returns ``df`` itself when nothing changes.
     """
-    # (the column arrays' dtypes: ``df.dtypes`` builds a Series, 20 us)
+    # (by block: a wide frame has few, and ``df.dtypes`` builds a Series, 20 us)
     if all(
-        not isinstance(arr.dtype, np.dtype) or arr.dtype.isnative
-        for arr in df._iter_column_arrays()
+        not isinstance(block.dtype, np.dtype) or block.dtype.isnative
+        for block in df._mgr.blocks
     ):
         return df
     swapped = {

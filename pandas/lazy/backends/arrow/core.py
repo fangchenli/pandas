@@ -39,7 +39,7 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
-    thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -80,7 +80,9 @@ def arrow_fill_null(arr: PyArrowArray, fill_value: Any) -> PyArrowArray:
                 type=arr.type,
             )
         return _fill_dictionary_nulls(arr, fill_value)
-    return pc.fill_null(arr, fill_value)
+    if not arr.null_count and not is_arrow(fill_value):
+        return arr
+    return parallel_elementwise(pc.fill_null, arr, fill_value)
 
 
 def _fill_dictionary_nulls(arr: pa.DictionaryArray, value: Any) -> pa.Array:
@@ -118,7 +120,9 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     across threads when the array operands are large. Scalars and
     non-Arrow operands are passed to every slice unchanged."""
     arrays = [op for op in operands if is_arrow(op)]
-    n_threads = thread_count()
+    n_threads = (
+        threads_for(len(arrays[0]), _PARALLEL_ELEMENTWISE_MIN_ROWS) if arrays else 1
+    )
     if (
         not arrays
         or n_threads < 2

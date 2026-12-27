@@ -205,6 +205,9 @@ class StoredKeys:
         self, lo: int, hi: int, low: int, table: np.ndarray, out: np.ndarray
     ) -> None: ...
 
+class MorselScratch:
+    def __init__(self, n_probes: int, rows: int = ...) -> None: ...
+
 class MorselProgram:
     @property
     def probe_count(self) -> int: ...
@@ -289,17 +292,5 @@ class MorselProgram:
         lo: int,
         hi: int,
         order: np.ndarray,
-        buf_a: np.ndarray,
-        buf_b: np.ndarray,
-        buf_pos: np.ndarray,
-        buf_right: np.ndarray,
-        buf_keys: np.ndarray,
-        refs: np.ndarray,
-        stats: np.ndarray,
-    ) -> int: ...
-    def results(
-        self,
-        n: int,
-        sel: np.ndarray | None,
-        refs: np.ndarray,
-    ) -> tuple[np.ndarray | None, list[np.ndarray]]: ...
+        scratch: MorselScratch,
+    ) -> tuple[int, np.ndarray | None, list[np.ndarray], list[int]]: ...

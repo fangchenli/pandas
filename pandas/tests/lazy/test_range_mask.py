@@ -275,11 +275,12 @@ def test_numpy_take_kernel_keeps_negative_and_bounds_semantics():
 
 
 def test_parallel_flatnonzero_matches_numpy(monkeypatch):
-    from pandas.lazy.physical import fused
+    from pandas.lazy.backends.numpy import slices
 
-    monkeypatch.setattr(fused, "_PARALLEL_NONZERO_MIN_ROWS", 1000)
+    monkeypatch.setattr(slices, "_PARALLEL_NONZERO_MIN_ROWS", 1000)
+    monkeypatch.setattr(slices, "_PARALLEL_NONZERO_MIN_KEPT", 1)
     mask = np.random.default_rng(6).random(10_007) < 0.3
-    tm.assert_numpy_array_equal(fused.nonzero_rows(mask), np.flatnonzero(mask))
+    tm.assert_numpy_array_equal(slices.nonzero_rows(mask), np.flatnonzero(mask))
 
 
 class TestRangeRows:

@@ -33,6 +33,12 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.numpy.distinct import (
     sorted_distinct,
 )
+from pandas.lazy.backends.numpy.objects import codes_of_objects
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    taken,
+    where,
+)
 from pandas.lazy.threads import (
     in_parts,
     in_slices,
@@ -169,7 +175,7 @@ def numpy_coalesce(*args: Any) -> Any:
             continue
         if not missing.any():
             break
-        filled = np.where(missing, arg, result)
+        filled = where(missing, arg, result)
         if filled.dtype != result.dtype:
             raise KernelUnavailable(
                 f"coalesce would change {result.dtype} to {filled.dtype}"
@@ -184,15 +190,17 @@ def numpy_is_null(arr: np.ndarray) -> np.ndarray:
     """Check for null/NaN values."""
     # NaN, NaT, and object None / NaN / NaT / pd.NA, as eager ``isna``
     if arr.dtype.kind in ("f", "c"):  # float or complex
-        out = np.empty(len(arr), dtype=bool)
-        in_slices(len(arr), lambda lo, hi: np.isnan(arr[lo:hi], out=out[lo:hi]))
-        return out
+        return by_slices(len(arr), bool, lambda lo, hi: np.isnan(arr[lo:hi]))
     elif arr.dtype.kind in ("m", "M"):
-        return np.isnat(arr)
+        return by_slices(len(arr), bool, lambda lo, hi: np.isnat(arr[lo:hi]))
     elif arr.dtype.kind == "O":  # object
         import pandas as pd
 
-        return pd.isna(arr)
+        repeated = codes_of_objects(arr)
+        if repeated is None:
+            return pd.isna(arr)
+        codes, objects = repeated
+        return taken(pd.isna(objects), codes)
     else:
         # Integer and other types don't have NaN
         return np.zeros(len(arr), dtype=bool)
@@ -201,6 +209,11 @@ def numpy_is_null(arr: np.ndarray) -> np.ndarray:
 @register_kernel("is_not_null", "numpy")
 def numpy_is_not_null(arr: np.ndarray) -> np.ndarray:
     """Check for non-null values."""
+    n = len(arr)
+    if arr.dtype.kind == "f":
+        return by_slices(n, bool, lambda lo, hi: arr[lo:hi] == arr[lo:hi])
+    if arr.dtype.kind in "mM":
+        return by_slices(n, bool, lambda lo, hi: ~np.isnat(arr[lo:hi]))
     return ~numpy_is_null(arr)
 
 
