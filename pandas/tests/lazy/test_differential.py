@@ -179,6 +179,7 @@ def _low_gates(mp):
     mp.setattr(njoin, "_SLICED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._EARLY_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._TEXTS_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.optimize.early_groups._DISTINCT_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_GROUP", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_TEXT", 0)
     mp.setattr("pandas.lazy.optimize.computed_early._MIN_ROWS", 0)
@@ -323,7 +324,9 @@ def _low_optimizer_gates(mp):
         join_reorder,
         semijoin,
     )
+    from pandas.lazy.planning import totals_in_one
 
+    mp.setattr(totals_in_one, "_MIN_ROWS", 0)
     mp.setattr(semijoin, "_MIN_ROWS", 0)
     mp.setattr(semijoin, "_MAX_KEPT", 1.0)
     mp.setattr(eager_agg, "_MIN_RIGHT_ROWS", 0)

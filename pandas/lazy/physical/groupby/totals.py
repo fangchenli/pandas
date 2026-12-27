@@ -74,6 +74,16 @@ class MorselTotals:
     def _of(self, rows: ArrayDict, specs: list[AggSpec]) -> ArrayDict:
         return self._node._execute_global_aggregation(rows, specs)
 
+    def is_exact(self, rows: ArrayDict) -> bool:
+        """Whether the totals do not depend on which rows are added up first."""
+        plan = self._plan
+        assert plan is not None and plan.partial is not None
+        return not any(
+            function not in ("count", "min", "max")
+            and (column in plan.floats or not _is_whole(rows[column]))
+            for _, column, function in plan.partial
+        )
+
     def reduced(
         self, rows: ArrayDict, n: int, order: np.ndarray | None
     ) -> tuple[ArrayDict, None]:
@@ -115,6 +125,12 @@ def _of_floats(rows: ArrayDict, specs: list[AggSpec]) -> ArrayDict:
         in_numpy = isinstance(values, np.ndarray)
         found[name] = np.array([value]) if in_numpy else pa.array([value])
     return found
+
+
+def _is_whole(values: ArrayLike) -> bool:
+    if isinstance(values, np.ndarray):
+        return values.dtype.kind in "iub"
+    return pa.types.is_integer(values.type)
 
 
 def _is_float64(values: ArrayLike) -> bool:

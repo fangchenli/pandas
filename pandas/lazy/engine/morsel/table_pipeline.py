@@ -773,6 +773,11 @@ class TablePipeline(MorselPipeline):
         if partial is None and len(pending) == 1:
             out.append((pending[0][0], result))
             return
+        if partial is not None and not partial[0].keys and partial[0].is_exact(result):
+            # (a float sum is made of the same parts in each run: one per morsel)
+            result, _ = partial[0].reduced(result, total, None)
+            out.append((pending[0][0], result))
+            return
         start = 0
         for lo, n, _, _ in pending:
             if len(pending) == 1:

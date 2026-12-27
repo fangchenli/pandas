@@ -107,6 +107,8 @@ _EARLY_MIN_ROWS = 100_000
 # The same where the reason are keys that are texts of a joined table: fewer are looked
 # up in less time than the second group-by takes
 _TEXTS_MIN_ROWS = 300_000
+# The same for a distinct, which compares the texts themselves
+_DISTINCT_MIN_ROWS = 20_000
 # Aggregates with a condition, of which there have to be several
 _MIN_CONDITIONS = 2
 # Rows for each of the first groups, or more
@@ -169,18 +171,61 @@ def _distinct_early(plan: Distinct) -> LogicalPlan | None:
     if not _joins_texts(below, keys):
         return None
     rows = rows_of_joins(below)
-    if rows is None or rows < _TEXTS_MIN_ROWS:
+    if rows is None or rows < _DISTINCT_MIN_ROWS:
         return None
     place = _best_place(below, keys, [], for_texts=True)
     if place is None:
         return None
     names = sorted(_read_of(place, keys, []))
-    joined: LogicalPlan = Distinct(Project(place.node, tuple(map(col, names))))
-    joined_again = _joined_again(place, joined)
+    joined_again = _joined_again(place, _distinct_rows(place.node, names))
     if joined_again is None:
         return None
     exprs = tuple(_named(node, name) for name, node in keys.items())
     return Distinct(Project(joined_again, exprs))
+
+
+def _distinct_rows(plan: LogicalPlan, names: list[str]) -> LogicalPlan:
+    """The distinct rows of the columns ``names`` of ``plan``. If a smaller table that
+    is joined there gives one that is no number, such as the date of a day, the rows are
+    told apart by the number that the table is joined by, and it is joined again."""
+
+    def rows(source: LogicalPlan, columns: Iterable[str]) -> LogicalPlan:
+        return Project(source, tuple(map(col, columns)))
+
+    by_values = Distinct(rows(plan, names))
+    if not isinstance(plan, Join) or plan.how != "inner" or len(plan.key_pairs()) != 1:
+        return by_values
+    sides = [plan.left, plan.right]
+    small = int(_largest_table(plan.left) >= _largest_table(plan.right))
+    ours, theirs = (sides[i].resolve_schema() for i in (1 - small, small))
+    keys = plan.key_pairs()[0]
+    our_key, their_key = keys[1 - small], keys[small]
+    found = [n for n in theirs.names if n in names and n != their_key]
+    if (
+        all(_is_plain(theirs[name]) for name in found)
+        or not _is_plain(ours[our_key])
+        or set(ours.names)
+        & set(theirs.names) - {our_key if our_key == their_key else ""}
+    ):
+        return by_values
+    # (not where few values belong to many keys, as a category does to its items)
+    values = _combinations(sides[small], set(found))
+    if values is None or values * 2 < (rows_of_joins(sides[small]) or math.inf):
+        return by_values
+
+    def joined(large: LogicalPlan, columns: list[str]) -> LogicalPlan:
+        inputs = [large, large]
+        inputs[small] = rows(sides[small], columns)
+        return replace(plan, left=inputs[0], right=inputs[1])
+
+    first = [n for n in names if n not in found and n != our_key]
+    distinct = Distinct(rows(joined(sides[1 - small], [their_key]), [our_key, *first]))
+    return rows(joined(distinct, [their_key, *found]), names)
+
+
+def _is_plain(dtype: LazyDtype) -> bool:
+    """Whether values are compared as numbers, those of NumPy or its times."""
+    return dtype.numpy_dtype is not None and np.dtype(dtype.numpy_dtype).kind in "iufmM"
 
 
 def _joins_texts(plan: LogicalPlan, keys: dict[str, IRNode]) -> bool:
@@ -439,7 +484,8 @@ def _places(
             return
         on = join.on or join.left_on, join.on or join.right_on
         origin = build_join_column_mapping(join)
-        for is_left in (True, False):
+        left_first = _largest_table(join.left) >= _largest_table(join.right)
+        for is_left in (left_first, not left_first):
             source = origin.left_columns if is_left else origin.right_columns
             if all(place.names[name] in source for name in values):
                 break

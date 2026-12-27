@@ -94,6 +94,7 @@ from pandas.lazy.planning.kept_rows import (
 )
 from pandas.lazy.planning.one_read import filters_after_one_read
 from pandas.lazy.planning.repeated_subplans import share_repeats
+from pandas.lazy.planning.totals_in_one import totals_in_one
 from pandas.lazy.walk import (
     each_node,
     reader_counts,
@@ -223,6 +224,7 @@ class PhysicalPlanner:
             The physical execution plan.
         """
         if not self.preserve_index:  # (a copy may have its keys as the index)
+            logical_plan = totals_in_one(logical_plan)
             logical_plan = share_repeats(
                 logical_plan, with_semi_joins=self.memory_budget is None
             )

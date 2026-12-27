@@ -33,6 +33,7 @@ DAYS = ["Sun", "Mon", "Tue"]
 def few_rows(monkeypatch):
     monkeypatch.setattr(early_groups, "_EARLY_MIN_ROWS", 0)
     monkeypatch.setattr(early_groups, "_TEXTS_MIN_ROWS", 0)
+    monkeypatch.setattr(early_groups, "_DISTINCT_MIN_ROWS", 0)
 
 
 @pytest.fixture(params=["numpy", "pyarrow"])
@@ -295,6 +296,34 @@ def test_distinct_texts_of_a_joined_table(orders, customers):
     assert len(_nodes(query, Distinct)) == 2
     expected = query.collect(optimize=False, use_physical_planner=False)
     assert len(expected) == 5
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("values", ["several", "one each", "few"])
+def test_distinct_days_of_a_joined_table(orders, customers, flip, values):
+    # (TPC-DS q38) told apart by the number of the day, not by the date
+    days = pd.DataFrame({"day": range(20), "of": pd.date_range("2024", periods=20)})
+    days["of"] = days["of"].dt.date
+    if values == "several":
+        days = pd.concat([days, days.iloc[3:9]], ignore_index=True)
+    elif values == "few":
+        days["of"] = days["of"].iloc[0]
+    orders["on"] = np.arange(len(orders)) // 40 % 25
+    sold, few = orders.lazy(), days.lazy().filter(col("day") > 2)
+    if flip:
+        sold = few.join(sold, left_on="day", right_on="on")
+    else:
+        sold = sold.join(few, left_on="on", right_on="day")
+    query = (
+        sold.join(customers.lazy(), left_on="number", right_on="c_number")
+        .select("of", "name")
+        .distinct()
+    )
+    dates = ["of" in node.resolve_schema().names for node in _nodes(query, Distinct)]
+    assert sorted(dates) == [values == "few", True]
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    assert len(expected)
     tm.assert_frame_equal(query.collect(), expected)
 
 
