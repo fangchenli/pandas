@@ -209,10 +209,11 @@ def _upwards(
 def _codes_upwards(codes: np.ndarray, n_codes: int, descending: bool) -> np.ndarray:
     """``_upwards`` for codes below ``n_codes``, -1 for a missing value."""
 
-
     def values(lo: int, hi: int) -> np.ndarray:
         part = codes[lo:hi]
-        return np.where(part < 0, 1 if descending else n_codes, -part if descending else part)
+        return np.where(
+            part < 0, 1 if descending else n_codes, -part if descending else part
+        )
 
     return by_slices(len(codes), np.int64, values)
 

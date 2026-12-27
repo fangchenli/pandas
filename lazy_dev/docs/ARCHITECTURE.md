@@ -369,8 +369,14 @@ Milliseconds in total, all queries, tables in memory (16 vCPU Threadripper
 | TPC-DS scale 1 | 4,589 | 5,460 | 4,700 | 4,841 |
 | TPC-H scale 10 | | | 1,993 | 1,471 |
 
-No TPC-H query is slower on 16 threads than on 4. Of TPC-DS at scale 10, q14 was
-(321 to 378 ms), and seven others by 10 to 26 ms.
+In that run no TPC-H query was slower on 16 threads than on 4. Of TPC-DS at scale 10,
+q14 was (321 to 378 ms), and seven others by 10 to 26 ms. On a busy EPYC host a few more
+were (`lazy_dev/benchmarks/THREE_ENGINES.md`). TPC-DS at scale 1 is still 3 to 5% slower
+on 16 threads. Using more than 4 threads only from more rows on (500,000, 1 million, or
+4 times the present least rows) did not help.
+
+Hashing long texts is the exception to one thread a core: it computes more than it
+waits, and gains from the second hardware thread (`groupby/keys.py::_combined_key_hash`).
 
 Arrow's own allocator (mimalloc) also gives memory back quickly. Starting Python
 with `MIMALLOC_PURGE_DELAY=-1` took TPC-DS q67 at scale 10 from 1,775 to 1,556 ms

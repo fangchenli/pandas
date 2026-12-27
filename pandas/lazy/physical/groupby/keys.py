@@ -65,6 +65,7 @@ from pandas.lazy.threads import (
     shared_pool,
     thread_count,
     threads_for,
+    usable_cores,
 )
 
 if TYPE_CHECKING:
@@ -262,10 +263,13 @@ def _combined_key_hash(
         else gates.PARALLEL_GROUPBY_MIN_ROWS
     )
     if parallel and n >= min_rows:
-        nt = min(gates.PARALLEL_GROUPBY_BUCKETS, threads_for(n, min_rows))
-        step = (n + nt - 1) // nt
-        spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
-        list(groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
+        nt, pool = threads_for(n, min_rows), groupby_pool()
+        if strings and nt == usable_cores():
+            # hashing text keeps a core busy, so its second thread is of use
+            nt = thread_count()
+            pool = shared_pool("lazy-groupby-text", workers=nt)
+        cuts = np.linspace(0, n, nt + 1).astype(np.int64).tolist()
+        list(pool.map(lambda span: hash_range(*span), itertools.pairwise(cuts)))
     else:
         hash_range(0, n)
     return acc, acc2
