@@ -20,7 +20,10 @@ histogram (or min/max interpolation), ``is_null`` by the null fraction.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 import datetime
 import math
 from typing import (
@@ -176,6 +179,64 @@ def as_number(value: object) -> float | None:
     except (ValueError, OverflowError):  # (NaT)
         pass
     return None
+
+
+def computed_statistics(ir: IRNode, stats: StatsLookup) -> ColumnStats | None:
+    """The statistics of ``ir``, whose columns have ``stats``: for a column, one moved
+    by a constant, one with a constant for some of its rows, and ``is_null``."""
+    if isinstance(ir, FieldRef):
+        return stats(ir.name)
+    if not isinstance(ir, Call):
+        return None
+    if ir.function == "is_null":
+        return ColumnStats(ndv=2)
+    if ir.function in ("add", "subtract"):
+        found = _field_and_literal(ir)
+        if found is None or (ir.function == "subtract" and not found[2]):
+            return None
+        name, constant, _ = found
+        return _moved(stats(name), as_number(constant), ir.function == "subtract")
+    if ir.function == "fill_null":
+        return _with_constants([*ir.args], stats)
+    if ir.function == "case_when":
+        values = [value for _, value in ir.kwargs["cases"]]
+        return _with_constants([*values, ir.kwargs["otherwise"]], stats)
+    return None
+
+
+def _moved(of: ColumnStats | None, by: float | None, down: bool) -> ColumnStats | None:
+    if of is None or by is None:
+        return None
+    by = -by if down else by
+    return replace(
+        of,
+        min_val=None if of.min_val is None else of.min_val + by,
+        max_val=None if of.max_val is None else of.max_val + by,
+        histogram=None if of.histogram is None else of.histogram + by,
+    )
+
+
+def _with_constants(values: list[IRNode], stats: StatsLookup) -> ColumnStats | None:
+    """Those of rows that hold one column or else a constant."""
+    names = {value.name for value in values if isinstance(value, FieldRef)}
+    constants = [value.value for value in values if isinstance(value, Literal)]
+    of = stats(names.pop()) if len(names) == 1 else None
+    if of is None or len(constants) + 1 < len(values):
+        return None
+    numbers = [as_number(value) for value in constants if value is not None]
+    low = high = None
+    if None not in (of.min_val, of.max_val, *numbers):
+        low = min([of.min_val, *numbers])  # type: ignore[type-var]
+        high = max([of.max_val, *numbers])  # type: ignore[type-var]
+    return replace(
+        of,
+        ndv=of.ndv and of.ndv + len(numbers),
+        min_val=low,
+        max_val=high,
+        null_count=None,
+        histogram=None,
+        in_ranges=False,
+    )
 
 
 def _share_below(ir: Call, stats: StatsLookup) -> tuple[str, str, float] | None:

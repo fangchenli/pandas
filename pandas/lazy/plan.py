@@ -189,6 +189,8 @@ class LogicalPlan:
 
     # what was found out with a schema, and holds as long as that is the schema
     _cached_hidden: tuple[Schema, bool] | None = None
+    # (in a tuple, as None is an answer)
+    _cached_rows: tuple[int | None] | None = None
 
     def __init__(self) -> None:
         self._cached_schema: Schema | None = None
@@ -239,6 +241,8 @@ class LogicalPlan:
             changed = child.refresh_schema_cache(seen) or changed
         if changed:
             self._cached_schema = None
+        # (a frame may have other rows and values, whatever its types)
+        self._cached_rows = None
         seen[id(self)] = changed
         return changed
 
@@ -285,7 +289,9 @@ class LogicalPlan:
         Actual row counts may differ significantly, especially
         after filters with unknown selectivity.
         """
-        return self._estimate_row_count_impl()
+        if self._cached_rows is None:
+            self._cached_rows = (self._estimate_row_count_impl(),)
+        return self._cached_rows[0]
 
     def _estimate_row_count_impl(self) -> int | None:
         """Override in subclasses to provide row count estimates."""
@@ -422,6 +428,7 @@ class DataFrameSource(LogicalPlan):
         known = seen.get(id(self))
         if known is not None:
             return known
+        self._cached_rows = None
         current = Schema.from_dataframe(self.df)
         changed = self._read_from is None or self._read_from != current
         if changed:
@@ -1216,10 +1223,8 @@ class Project(LogicalPlan):
         return self.input.estimate_row_count()
 
     def column_statistics(self, name: str) -> ColumnStats | None:
-        # A column reaches the output unchanged only if it is projected by a
-        # plain column reference, or cast to float; computed columns have an
-        # unknown distribution. Delegate pass-throughs to the input.
-
+        # those of a column as it is or cast to float, and of a few ways to compute
+        # one; else the distribution is not known
         for expr in self.exprs:
             try:
                 out_name = extract_output_name(expr)
@@ -1227,13 +1232,12 @@ class Project(LogicalPlan):
                 continue
             if out_name != name:
                 continue
+            from pandas.lazy.optimize.cardinality import computed_statistics
+
             node = expr._ir.arg if isinstance(expr._ir, Alias) else expr._ir
             if isinstance(node, Cast) and is_number_cast(node, self.input):
                 node = node.arg  # (the values are the same)
-            pair = renamed_column(node)
-            if pair is not None:
-                return self.input.column_statistics(pair[1])
-            return None  # computed column: distribution unknown
+            return computed_statistics(node, self.input.column_statistics)
         return None
 
     def __repr__(self) -> str:
@@ -1346,22 +1350,37 @@ class Aggregate(LogicalPlan):
         if input_count is None:
             return None
 
-        # The result has one row per distinct group key. With a single
-        # column group-by we can use that column's NDV directly instead of
-        # the sqrt heuristic.
-        if len(self.group_by) == 1:
-            pair = renamed_column(self.group_by[0])
-            if pair is not None:
-                st = self.input.column_statistics(pair[1])
-                if st is not None and st.ndv:
-                    return max(1, min(input_count, st.ndv))
+        # one row for each combination of keys: as many as there are, if the keys
+        # have nothing to do with each other and the rows fall anywhere
+        places = 1.0
+        for key in self.group_by:
+            pair = renamed_column(key)
+            st = pair and self.input.column_statistics(pair[1])
+            if not st or not st.ndv:
+                # not known: about the square root of the rows
+                return max(1, min(input_count, int(math.sqrt(input_count) * 10)))
+            places *= st.ndv
+        if len(self.group_by) > 1:
+            places *= -math.expm1(-input_count / places)
+        return max(1, min(input_count, int(places)))
 
-        # Fallback heuristic: cardinality reduces by ~sqrt(n).
-        return max(1, min(input_count, int(math.sqrt(input_count) * 10)))
-
-    def column_statistics(self, name: str) -> None:
-        # Output columns are group keys and aggregates whose distributions
-        # differ from the input; do not propagate stats.
+    def column_statistics(self, name: str) -> ColumnStats | None:
+        """The values of a key, each about as often; None for an aggregate."""
+        for key in self.group_by:
+            pair = renamed_column(key)
+            if pair is not None and pair[0] == name:
+                stats = self.input.column_statistics(pair[1])
+                rows = self.estimate_row_count()
+                if stats is None or rows is None:
+                    return None
+                return replace(
+                    stats,
+                    row_count=rows,
+                    ndv=stats.ndv and min(stats.ndv, rows),
+                    null_count=None if stats.null_count else stats.null_count,
+                    histogram=None,
+                    in_ranges=False,
+                )
         return None
 
     def __repr__(self) -> str:

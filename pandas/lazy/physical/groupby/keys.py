@@ -15,8 +15,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas._libs.lazy_rows import object_addresses
-
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
@@ -29,6 +27,7 @@ from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
 )
+from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -1500,14 +1499,8 @@ def _first_appearance_key_codes(
             wide = np.ascontiguousarray(arr, dtype=np.int64)
             if _parallel_factorize_fits(wide):
                 return _parallel_factorize(wide, ordered)
-        if arr.dtype == object:
-            repeated = _codes_of_repeated_objects(arr)
-            if repeated is not None:
-                return repeated
-        import pandas as pd
-
-        codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
-        return codes.astype(np.int64, copy=False), len(uniques)
+        codes, uniques = factorized(arr)  # NaN/None/NaT -> -1
+        return codes, len(uniques)
     if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
         return None
     t = arr.type
@@ -1547,31 +1540,6 @@ def _first_appearance_key_codes(
     # chunk dictionaries extend one memo table: indices are global codes
     codes = np.concatenate([dictionary_codes(c.indices) for c in chunks])
     return codes, len(chunks[-1].dictionary)
-
-
-def _codes_of_repeated_objects(arr: np.ndarray) -> tuple[np.ndarray, int] | None:
-    """The codes of an object column whose rows share few objects, as the rows of a
-    join do: the objects are told apart by their address, and only one of each is
-    hashed and compared. None for other columns."""
-    n = len(arr)
-    if n < gates.REPEATED_OBJECTS_MIN_ROWS:
-        return None
-    addresses = object_addresses(arr)
-    sample = addresses[:: max(n // _ALONE_SAMPLE, 1)]
-    if len(np.unique(sample)) * 2 > len(sample):
-        return None
-    coded = _first_appearance_key_codes(addresses)
-    assert coded is not None
-    numbers, n_objects = coded
-    firsts = _first_rows_of_ordered_codes(
-        numbers, np.ones(n, dtype=bool), True, n_objects
-    )
-    import pandas as pd
-
-    codes, uniques = pd.factorize(arr[firsts], sort=False)
-    if len(uniques) == n_objects:
-        return numbers, n_objects
-    return codes.astype(np.int64, copy=False)[numbers], len(uniques)
 
 
 def _combine_key_codes(

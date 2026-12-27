@@ -38,6 +38,7 @@ from pandas.lazy.backends.numpy.distinct import (
     first_rows,
 )
 from pandas.lazy.backends.numpy.join import join_pool
+from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.backends.spill import ExternalSorter
 from pandas.lazy.backends.types import (
     ArrayDict,
@@ -105,8 +106,6 @@ def _keys_for_radix_lexsort(
     is a kind the coder does not cover (datetime, etc.).
     """
 
-    import pandas as pd
-
     keys: list[np.ndarray] = []
     for np_arr in sort_key_arrays:
         if not isinstance(np_arr, np.ndarray):
@@ -116,7 +115,7 @@ def _keys_for_radix_lexsort(
             keys.append(np_arr)
         elif kind in ("O", "U", "S"):
             try:
-                codes, _ = pd.factorize(np_arr, sort=True)
+                codes, _ = factorized(np_arr, sort=True)
             except (TypeError, ValueError):
                 return None  # unsortable/mixed object column
             fcodes = codes.astype(np.float64)
@@ -174,10 +173,7 @@ def _lexsort_key(np_arr: np.ndarray, desc: bool) -> np.ndarray:
         if ticks is not None:
             return ticks
 
-    import pandas as pd
-
-    codes, _ = pd.factorize(np_arr, sort=True)  # int64 codes, -1 for missing
-    codes = codes.astype(np.int64, copy=False)
+    codes, _ = factorized(np_arr, sort=True)  # int64 codes, -1 for missing
     if desc:
         # non-null codes 0..k-1 -> 0..-(k-1); null (-1) -> 1, which is greater
         # than every non-null value, so nulls sort last.
@@ -615,8 +611,8 @@ class PhysicalSort(PhysicalPlan):
             out = concat_batches(list(self.execute_batches(context)), self.schema)
         else:
             out = self._execute(context)
-        if _checks_ties(self) and _keys_tie(out, self.by, self.schema):
-            raise TiesSeen
+        if _checks_ties(self):
+            _check_tied(out, _tied_rows(out, self.by, self.schema))
         return out
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
@@ -850,6 +846,13 @@ class PhysicalSort(PhysicalPlan):
 
 _LATE_ROWS = "__late_rows__"
 
+# Rows that tie at the cut of a top-k: so many times more rows are looked at until all
+# are seen, and at most so many
+_MORE_TIES = 8
+_MOST_TIES = 1 << 16
+# Rows that tie are compared for these first
+_FEW_TIES = 16
+
 
 def _topk_with_late(
     node: PhysicalTopK, input_arrays: LateColumns, context: ExecutionContext
@@ -923,15 +926,25 @@ class PhysicalTopK(PhysicalPlan):
         return False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        if not (self.check_ties or self.tie_sources):
+        if not (self.check_ties or self.tie_sources) or self.k < 1:
             return self._execute(context)
         # one row more: a tie at the cut decides which rows are kept
-        wider = dataclasses.replace(
-            self, k=self.k + 1, check_ties=False, tie_sources=()
-        )
-        out = wider._execute(context)
-        if _checks_ties(self) and _keys_tie(out, self.by, self.schema):
-            raise TiesSeen
+        k = self.k + 1
+        while True:
+            wider = dataclasses.replace(self, k=k, check_ties=False, tie_sources=())
+            out = wider._execute(context)
+            if not _checks_ties(self):
+                break
+            tied = _tied_rows(out, self.by, self.schema)
+            # the rows from the last one kept on that do not tie with the next
+            ends = np.flatnonzero(~tied[self.k - 1 :])
+            if len(tied) + 1 < k or len(ends):
+                _check_tied(out, tied[: self.k - 1 + ends[0]] if len(ends) else tied)
+                break
+            # all that tie with it have to be seen, whether they are the same row
+            k *= _MORE_TIES
+            if k > _MOST_TIES or isinstance(self.input, StreamedBatches):
+                raise TiesSeen
         out = dict(out.items())
         if out and len(next(iter(out.values()))) > self.k:
             out = {name: arr[: self.k] for name, arr in out.items()}
@@ -1640,14 +1653,51 @@ def _checks_ties(node: PhysicalSort | PhysicalTopK) -> bool:
     return node.check_ties or any(a.order_dropped.seen for a in node.tie_sources)
 
 
-def _keys_tie(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> bool:
-    """Whether two neighbouring rows of sorted ``arrays`` have equal sort
+def _check_tied(arrays: ArrayDict, tied: np.ndarray) -> None:
+    """Raise ``TiesSeen`` if two rows that tie differ in any column: then someone sees
+    which comes first. ``tied`` is for each row whether it ties with the next."""
+    rows = np.flatnonzero(tied)
+    # (a few first: most often the first two differ)
+    for some in (rows[:_FEW_TIES], rows[_FEW_TIES:]):
+        if len(some) and not _same_rows(arrays, some, some + 1):
+            raise TiesSeen
+
+
+def _same_rows(arrays: ArrayDict, rows: np.ndarray, others: np.ndarray) -> bool:
+    """Whether each of ``rows`` is the same as that of ``others``, to the sign of a
+    zero (missing values are the same; Python objects are not compared)."""
+    a, b = _take_rows(arrays, rows), _take_rows(arrays, others)
+    return all(_same_values(a[name], b[name]) for name in a)
+
+
+def _same_values(a: ArrayLike, b: ArrayLike) -> bool:
+    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        if a.dtype.kind == "f":
+            missing = np.isnan(a)
+            same = (a == b) & (np.signbit(a) == np.signbit(b))
+            return bool((same | (missing & np.isnan(b))).all())
+        if a.dtype.kind in "mM":
+            a, b = a.view(np.int64), b.view(np.int64)
+        return a.dtype.kind in "iubUS" and bool((a == b).all())
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return False
+    a, b = one_chunk(a), one_chunk(b)
+    if pa.types.is_floating(a.type):
+        # (NaN is not missing here)
+        return a.is_null().equals(b.is_null()) and _same_values(
+            a.to_numpy(zero_copy_only=False), b.to_numpy(zero_copy_only=False)
+        )
+    return a.equals(b)
+
+
+def _tied_rows(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> np.ndarray:
+    """For each row of sorted ``arrays`` but the last whether the next has equal sort
     keys (missing values equal to each other)."""
     import pandas as pd
 
     n = len(next(iter(dict.values(arrays)))) if arrays else 0
     if n < 2:
-        return False
+        return np.zeros(0, dtype=bool)
     evaluator = None
     same = np.ones(n - 1, dtype=bool)
     for expr in by:
@@ -1673,5 +1723,5 @@ def _keys_tie(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> bool:
             )
         same &= equal | (missing[1:] & missing[:-1])
         if not same.any():
-            return False
-    return bool(same.any())
+            break
+    return same

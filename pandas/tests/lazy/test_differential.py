@@ -163,7 +163,7 @@ def _low_gates(mp):
     mp.setattr(gb, "_TEXT_DISTINCT_MIN_ROWS", 0)
     mp.setattr(gb_gates, "BALANCED_BUCKETS_MIN_ROWS", 0)
     mp.setattr(gb_gates, "SMALL_KEYS_MIN_ROWS", 0)
-    mp.setattr(gb_gates, "REPEATED_OBJECTS_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.backends.numpy.objects.REPEATED_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_MIN_ROWS", 0)

@@ -249,6 +249,23 @@ class TestTies:
         _check(query, star)
         assert streamed and streamed[0] > 1
 
+    @pytest.mark.parametrize("k", [2, None])
+    def test_tied_rows_that_are_the_same(self, star, reruns, k):
+        # no one sees which of them comes first
+        def query(fact, da, db, dc):
+            joined = _chain(fact, da, db, dc)
+            joined = joined.select(
+                (col("one") * 0 + 7).alias("seven"), lit(1.5).alias("x")
+            )
+            joined = joined.sort("seven")
+            return joined if k is None else joined.head(k)
+
+        frames, _ = star
+        frames = {name: frame.head(3_000) for name, frame in frames.items()}
+        got = query(**{name: frame.lazy() for name, frame in frames.items()}).collect()
+        assert (got["seven"] == 7).all()
+        assert not reruns
+
     @pytest.mark.parametrize(
         "keys, tie",
         [
@@ -263,11 +280,11 @@ class TestTies:
         ],
     )
     def test_keys_tie(self, keys, tie):
-        from pandas.lazy.physical.sort_limit import _keys_tie
+        from pandas.lazy.physical.sort_limit import _tied_rows
 
         arrays = {f"k{i}": k for i, k in enumerate(keys)}
         by = tuple(col(name) for name in arrays)
-        assert _keys_tie(arrays, by, None) is tie
+        assert _tied_rows(arrays, by, None).any() == tie
 
 
 class TestGroupBy:

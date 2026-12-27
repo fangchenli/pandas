@@ -388,3 +388,48 @@ class TestTopKCandidates:
                     bad = arr.copy()
                     bad[at] = bad[at - 1]
                     assert not gb_reduce._strictly_increasing(bad)
+
+
+class TestTiedRows:
+    @pytest.mark.parametrize(
+        "values, same",
+        [
+            (np.array([1.0, np.nan, np.nan, 2.0]), True),
+            (np.array([1.0, 0.0, -0.0, 2.0]), False),
+            (np.array([1, 5, 5, 2]), True),
+            (np.array([1, 5, 6, 2]), False),
+            (np.array(["2020", "NaT", "NaT", "2021"], dtype="M8[us]"), True),
+            # (objects are not compared)
+            (np.array(["a", "b", "b", "c"], dtype=object), False),
+            (["a", None, None, "c"], True),
+            (["a", "b", "c", "c"], False),
+            ([1.0, float("nan"), float("nan"), 2.0], True),
+            ([1.0, float("nan"), None, 2.0], False),
+        ],
+    )
+    def test_tied_rows_that_differ(self, values, same):
+        pa = pytest.importorskip("pyarrow")
+        from pandas.lazy.physical.base import TiesSeen
+        from pandas.lazy.physical.sort_limit import _check_tied
+
+        if isinstance(values, list):
+            values = pa.array(values)
+        columns = {"k": np.array([1, 2, 2, 3]), "v": values}
+        tied = np.array([False, True, False])
+        if same:
+            _check_tied(columns, tied)
+        else:
+            with pytest.raises(TiesSeen):
+                _check_tied(columns, tied)
+
+    @pytest.mark.parametrize("ties", [3, 40, 5_000])
+    def test_top_k_looks_at_all_rows_that_tie(self, ties):
+        # the rows that tie at the cut are the same but for the last one
+        n = 20_000
+        frame = pd.DataFrame({"k": np.arange(n) % 50, "v": np.arange(n)})
+        frame.loc[frame["v"] < ties, ["k", "v"]] = -1
+        frame.loc[ties, ["k", "v"]] = [-1, 7]
+        other = pd.DataFrame({"k": np.arange(-1, 50), "w": 1.0})
+        got = frame.lazy().join(other.lazy(), on="k").sort("k").head(2).collect()
+        expected = frame.merge(other, on="k").sort_values("k", kind="stable").head(2)
+        tm.assert_frame_equal(got, expected.reset_index(drop=True))

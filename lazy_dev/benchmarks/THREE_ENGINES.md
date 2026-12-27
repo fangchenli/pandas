@@ -77,8 +77,9 @@ of 99 on all engines, and all answers agree with DuckDB's but these two:
   2,135 / 340, q67 1,475 / 518, q59 890 / 90, q78 1,004 / 281, q87 644 / 90,
   q38 573 / 78, q11 693 / 214, q4 795 / 324, q80 453 / 35, q74 540 / 154.
   These ten are 9.2 of the 18.8 s.
-- **q59 and q51 grow faster than the data:** 50 to 890 ms and 175 to 2,135 ms
-  for ten times the rows.
+- **q59 and q51 grew faster than the data** in this run: 50 to 890 ms and 175 to
+  2,135 ms for ten times the rows. Since then, on 4 threads: q59 1,905 to 370 ms
+  (DuckDB 280) and q51 3,630 to 2,400 ms (DuckDB 1,050).
 - **16 threads are slower than 4 on TPC-DS at scale 1** (4,317 against 3,647
   ms); Polars and DuckDB get faster.
 - **Parquet:** twice Polars' time on ClickBench (q34 and q35, group-bys by

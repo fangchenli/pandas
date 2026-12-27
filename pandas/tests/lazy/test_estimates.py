@@ -10,6 +10,7 @@ import pandas as pd
 from pandas.lazy import (
     col,
     scan,
+    when,
 )
 from pandas.lazy.optimize.cardinality import (
     as_number,
@@ -136,3 +137,59 @@ def test_constants():
     assert as_number(2) == 2.0
     for other in (pd.NaT, None, "a", True):
         assert as_number(other) is None
+
+
+def test_computed_columns():
+    frame = pd.DataFrame(
+        {"n": np.arange(ROWS) % 1000, "m": np.where(np.arange(ROWS) % 4, 5.0, np.nan)}
+    )
+    query = frame.lazy().select(
+        (col("n") + 10).alias("up"),
+        (5 + col("n")).alias("also_up"),
+        (col("n") - 10).alias("down"),
+        (10 - col("n")).alias("turned"),
+        col("m").fill_null(-3).alias("filled"),
+        when(col("m") > 1).then(col("n")).otherwise(None).alias("some"),
+        when(col("m") > 1).then(col("n")).otherwise(col("m")).alias("two"),
+        col("m").is_null().alias("missing"),
+    )
+    of = query._plan.column_statistics
+    for name, low, high in [
+        ("up", 10, 1009),
+        ("also_up", 5, 1004),
+        ("down", -10, 989),
+        ("filled", -3, 5),
+        ("some", 0, 999),
+    ]:
+        assert (of(name).min_val, of(name).max_val) == (low, high)
+    assert of("up").ndv == pytest.approx(1000, rel=0.1)
+    assert of("some").null_count is None  # not known
+    assert of("missing").ndv == 2
+    assert of("turned") is None
+    assert of("two") is None
+
+
+def test_groups():
+    frame = pd.DataFrame({"a": np.arange(ROWS) % 1000, "b": np.arange(ROWS) % 7})
+    frame["c"] = np.arange(ROWS) % 900
+    one = frame.lazy().group_by("a").agg(col("b").sum().alias("s"))._plan
+    assert one.estimate_row_count() == pytest.approx(1000, rel=0.1)
+    assert one.column_statistics("a").ndv == pytest.approx(1000, rel=0.1)
+    assert one.column_statistics("a").null_count == 0
+    assert one.column_statistics("s") is None
+    two = frame.lazy().group_by("a", "b").agg(col("c").sum().alias("s"))._plan
+    assert two.estimate_row_count() == pytest.approx(7000, rel=0.1)
+    # more combinations than rows: most rows are a group, not all
+    wide = frame.lazy().group_by("a", "c").agg(col("b").sum().alias("s"))._plan
+    assert 150_000 < wide.estimate_row_count() < ROWS
+
+
+def test_rows_of_a_frame_that_grows():
+    frame = pd.DataFrame({"a": [1, 2]})
+    table = frame.lazy().filter(col("a") > 0)
+    for rows in (2, 3):
+        frame.loc[rows - 1] = 3
+        # (an estimate is kept until the next query of the same table is planned)
+        query = table.select("a")
+        assert len(query.collect()) == rows
+        assert query._plan.estimate_row_count() == rows

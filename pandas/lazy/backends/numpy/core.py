@@ -37,6 +37,7 @@ from pandas.lazy.backends.numpy.distinct import (
     distinct_count,
     sorted_distinct,
 )
+from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
@@ -53,7 +54,7 @@ _SLICED_MIN_ROWS = 500_000
 _SLICE_ROWS = 1 << 16
 
 
-def _by_slices(n: int, run: Callable[[int, int], object]) -> None:
+def in_slices(n: int, run: Callable[[int, int], object]) -> None:
     """``run(lo, hi)`` for each slice of ``n`` rows, or once for a short column."""
     if n < _SLICED_MIN_ROWS or on_engine_thread() or on_elementwise_thread():
         run(0, n)
@@ -287,7 +288,7 @@ def numpy_is_null(arr: np.ndarray) -> np.ndarray:
     # NaN, NaT, and object None / NaN / NaT / pd.NA, as eager ``isna``
     if arr.dtype.kind in ("f", "c"):  # float or complex
         out = np.empty(len(arr), dtype=bool)
-        _by_slices(len(arr), lambda lo, hi: np.isnan(arr[lo:hi], out=out[lo:hi]))
+        in_slices(len(arr), lambda lo, hi: np.isnan(arr[lo:hi], out=out[lo:hi]))
         return out
     elif arr.dtype.kind in ("m", "M"):
         return np.isnat(arr)
@@ -347,7 +348,7 @@ def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
         else:
             filled[mask] = fill_value
 
-    _by_slices(len(arr), fill)
+    in_slices(len(arr), fill)
     return result
 
 
@@ -1109,10 +1110,7 @@ def _sortable_values(arr: np.ndarray) -> np.ndarray:
     if arr.dtype.kind in "mM":
         return arr.view(np.int64)
     if arr.dtype.kind == "O":
-        import pandas as pd
-
-        codes, _ = pd.factorize(arr, sort=True)
-        return codes
+        return factorized(arr, sort=True)[0]
     return arr
 
 
@@ -1157,6 +1155,72 @@ def numpy_array_sort_indices(
     )
 
 
+def _keys_in_one_word(
+    keys: list[np.ndarray], descending: tuple[bool, ...]
+) -> np.ndarray | None:
+    """Keys of whole numbers as one number in the wanted order, missing ones last: one
+    sort in place of one for each. None if a key has other values, or if the number
+    and that of a row do not fit 64 bits."""
+    n = len(keys[0])
+    if len(keys) < 2 or n < max(RADIX_MIN_ROWS, 1):
+        return None
+    ranges = []
+    bits = n.bit_length()
+    for key in keys:
+        found = _whole_range(key)
+        if found is None:
+            return None
+        ranges.append(found)
+        # (one number more, for the missing)
+        bits += (found[1] - found[0] + 1).bit_length()
+    if bits > 64:
+        return None
+    word = np.empty(n, dtype=np.uint64)
+
+    def fill(lo: int, hi: int) -> None:
+        out = np.zeros(hi - lo, dtype=np.int64)
+        for key, (low, high), desc in zip(keys, ranges, descending, strict=True):
+            values = key[lo:hi]
+            if values.dtype.kind == "f":
+                missing = low - 1 if desc else high + 1
+                values = np.where(np.isnan(values), missing, values)
+            values = values.astype(np.int64, copy=False)
+            out <<= (high - low + 1).bit_length()
+            out += (high - values) if desc else (values - low)
+        word[lo:hi] = out.view(np.uint64)
+
+    in_slices(n, fill)
+    return word
+
+
+def _whole_range(key: np.ndarray) -> tuple[int, int] | None:
+    """The smallest and largest of a column of whole numbers below 2 ** 53, also held as
+    floats with gaps; None for others."""
+    if key.dtype not in (np.int64, np.int32, np.float64):
+        return None
+    floats = key.dtype.kind == "f"
+    found: list[tuple[float, float]] = []
+
+    def part(lo: int, hi: int) -> None:
+        values = key[lo:hi]
+        if not floats:
+            found.append((values.min(), values.max()))
+            return
+        low, high = np.fmin.reduce(values), np.fmax.reduce(values)
+        whole = (np.rint(values) == values) | np.isnan(values)
+        # (below it for a column of other numbers)
+        found.append((low, high) if whole.all() else (-np.inf, np.inf))
+
+    if floats and np.rint(key[0]) != key[0] and not np.isnan(key[0]):
+        return None
+    in_slices(len(key), part)
+    low = np.fmin.reduce([low for low, _ in found])
+    high = np.fmax.reduce([high for _, high in found])
+    if not (-(2**53) < low <= high < 2**53):  # (also if all are missing)
+        return None
+    return int(low), int(high)
+
+
 def radix_lexsort(keys: list[np.ndarray], descending: tuple[bool, ...]) -> np.ndarray:
     """Stable multi-key argsort by composing per-key radix sorts.
 
@@ -1179,6 +1243,9 @@ def radix_lexsort(keys: list[np.ndarray], descending: tuple[bool, ...]) -> np.nd
     which this matches while sourcing each per-key sort from the parallel
     radix kernel instead of NumPy's timsort.
     """
+    word = _keys_in_one_word(keys, descending)
+    if word is not None:
+        return stable_argsort(word)
     perm: np.ndarray | None = None
     for i in range(len(keys) - 1, -1, -1):
         key_in_order = keys[i] if perm is None else keys[i][perm]

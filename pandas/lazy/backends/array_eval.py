@@ -700,6 +700,23 @@ def _arrow_case_when(
     return result
 
 
+def _where(condition: np.ndarray, value: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """``np.where``, numbers on several threads."""
+    if other.dtype.kind not in "iufmM" or condition.shape != other.shape:
+        return np.where(condition, value, other)
+    from pandas.lazy.backends.numpy.core import in_slices
+
+    out = np.empty(other.shape, dtype=np.result_type(value, other))
+
+    def fill(lo: int, hi: int) -> None:
+        some = value[lo:hi] if value.ndim else value
+        np.copyto(out[lo:hi], other[lo:hi])
+        np.copyto(out[lo:hi], some, where=condition[lo:hi])
+
+    in_slices(len(out), fill)
+    return out
+
+
 def _numpy_case_when(
     otherwise: Any, cases: list[tuple[ArrayLike, object]], known: list[Any], n: int
 ) -> ArrayLike:
@@ -737,7 +754,7 @@ def _numpy_case_when(
             except TypeError:
                 common = result.dtype
             value = np.full(len(result), value, dtype=common)
-        result = np.where(condition, value, result)
+        result = _where(condition, value, result)
     if missing is None:
         return result
     result = np.asarray(result)
@@ -745,7 +762,7 @@ def _numpy_case_when(
         return pa.array(result, mask=missing)
     if result.dtype.kind in "fmM":
         gap = np.nan if result.dtype.kind == "f" else "NaT"
-        return np.where(missing, np.array(gap, dtype=result.dtype), result)
+        return _where(missing, np.array(gap, dtype=result.dtype), result)
     result = result.astype(object)
     result[missing] = None
     return result

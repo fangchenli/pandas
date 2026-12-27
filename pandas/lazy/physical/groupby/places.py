@@ -45,9 +45,10 @@ if TYPE_CHECKING:
     )
     from pandas.lazy.threads import LazyPool
 
-# At most so many places, and rows for each of them: on the one thread there is, on
-# several together (which other ways to group use as well) and on each of these
-_MOST_PLACES = 1 << 18
+# At most so many numbers for each thread to add to, and rows for each place: on the one
+# thread there is, on several together (which other ways to group use as well) and on
+# each of these
+_MOST_NUMBERS = 1 << 23
 _ROWS_PER_PLACE = 4
 _SHARED_ROWS_PER_PLACE = 8
 _ROWS_PER_SHARED_PLACE = 2
@@ -155,7 +156,10 @@ def aggregates_by_place(
     n = len(arrays[group_cols[0]])
     shared = n >= _SHARED_ROWS and not on_engine_thread()
     per_place = _SHARED_ROWS_PER_PLACE if shared else _ROWS_PER_PLACE
-    keys = _placed_keys(arrays, group_cols, int(n / per_place))
+    # (its rows, the first one, and what the steps find)
+    each = 2 + sum(1 + (step is _SUM_FLOAT) for step, _ in steps.values())
+    most = min(int(n / per_place), _MOST_NUMBERS // each)
+    keys = _placed_keys(arrays, group_cols, most)
     if keys is None:
         return None
     size = math.prod(key.width for key in keys)
@@ -396,7 +400,6 @@ def _placed_keys(
 ) -> list[_Key] | None:
     """The keys with the places of their values; None for a key that is no whole
     number or date, or more than ``most`` places."""
-    most = min(most, _MOST_PLACES)
     keys = []
     for name in group_cols:
         column = _key_column(arrays[name])

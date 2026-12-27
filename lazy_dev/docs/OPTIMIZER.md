@@ -203,7 +203,10 @@ sampled: if all values are equally frequent, `n` rows of the sample show
 `d * (1 - exp(-n / d))` of `d` values, which is solved for `d`. A Parquet file answers
 from its footers, which do not count distinct values: whole numbers are taken to
 have as many as their range is wide, if that is no more than the rows. Joins and
-concats pass the statistics of their inputs on. They only choose between plans that
+concats pass the statistics of their inputs on, a group-by those of its keys. A column
+moved by a constant (`week - 52`), or with a constant for some rows, has those of the
+column (`computed_statistics`). A group-by leaves as many rows as its keys have
+combinations, each taken to hold as many rows as the others. They only choose between plans that
 give the same rows: SQL joins the tables of TPC-DS q72 in another order with them
 (over 13 GB before, 0.9 GB now, from files at scale 1).
 
@@ -220,7 +223,8 @@ The 99 TPC-DS queries take 0.9 s to translate from SQL (0.24 of it in `sqlglot`)
 1.4 and 1.0 s before). What was left out is work done again: types of columns and
 calls ([TYPE_SYSTEM.md](TYPE_SYSTEM.md)), where the columns of a join come from
 (`build_join_column_mapping` keeps it with the join, so it must not be changed),
-whether missing values may hide (`may_hide_missing`, kept per node), and column labels
+whether missing values may hide (`may_hide_missing`, kept per node), how many rows a
+node has (`estimate_row_count`, also kept per node), and column labels
 (`types.column_names`: labels of `str` type are converted from Arrow each time).
 `ProjectionPruning` and `JoinReorder` are the slowest passes, 0.12 s each.
 

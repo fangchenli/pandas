@@ -146,37 +146,9 @@ def test_pool_shut_down_by_its_own_thread():
         pool.submit(int)
 
 
-def test_input_threads_fan_out_while_no_other_input_runs():
-    # a thread that runs an input of a join takes all cores when the others wait
+def test_input_threads_fan_out():
+    # a thread that runs an input of a join is no worker of the pools it waits for
     pool = threads.shared_pool(threads.INPUTS_PREFIX, workers=8)
-    both = threading.Barrier(2, timeout=30)
-
-    def alone():
-        with threads.runs_pipeline():
-            return threads.on_engine_thread()
-
-    def beside_another():
-        with threads.runs_pipeline():
-            both.wait()
-            found = [threads.on_engine_thread()]
-            both.wait()
-            with threads.runs_pipeline(False):
-                both.wait()
-                both.wait()
-            found.append(threads.on_engine_thread())
-            return found
-
-    def the_other():
-        with threads.runs_pipeline():
-            both.wait()
-            both.wait()
-            both.wait()
-            found = threads.on_engine_thread()
-            both.wait()
-        return found
-
-    assert pool.submit(alone).result() is False
-    first, second = pool.submit(beside_another), pool.submit(the_other)
-    assert first.result()[0] is True
-    assert second.result() is False
-    assert not threads._running
+    assert pool.submit(threads.on_engine_thread).result() is False
+    other = threads.shared_pool("lazy-other", workers=2)
+    assert other.submit(threads.on_engine_thread).result() is True

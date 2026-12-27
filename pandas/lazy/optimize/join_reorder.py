@@ -168,7 +168,7 @@ class _Estimates:
 
     def __init__(self, block: _Block) -> None:
         self.block = block
-        self.rows = [_rows(table) for table in block.tables]
+        self.rows = [rows_of_joins(table) or _rows(table) for table in block.tables]
         self._growths: dict[tuple[int, tuple[tuple[int, str], ...]], float] = {}
         self._known: dict[tuple[int, str], ColumnStats | None] = {}
         # for each table its keys, with the class of each

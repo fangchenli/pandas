@@ -23,6 +23,7 @@ from pandas.lazy.backends.convert import (
     selection_to_arrow,
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.core import in_slices
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.late import (
@@ -298,8 +299,6 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     missing = rows < 0
     if not missing.any():
         return take_all_columns(columns, rows)
-    safe = np.where(missing, 0, rows)
-    arrow_rows = None
     out: ArrayDict = {}
     for name, arr in columns.items():
         if not len(arr):
@@ -307,20 +306,27 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
             out[name] = _all_missing(arr, len(rows))
             continue
         if is_arrow(arr):
-            if isinstance(arr, pa.ChunkedArray) and arr.num_chunks > 1:
-                taken = take_numbers(arr, np.where(missing, -1, rows))
-                if taken is not None:
-                    out[name] = taken
-                    continue
-            if arrow_rows is None:
-                arrow_rows = pa.array(rows, mask=missing)
-            out[name] = arr.take(arrow_rows)
+            pieces = (
+                arr if isinstance(arr, pa.ChunkedArray) else pa.chunked_array([arr])
+            )
+            taken = take_numbers(pieces, rows)
+            if taken is None:
+                taken = arr.take(pa.array(rows, mask=missing))
+            out[name] = taken
             continue
-        if arr.dtype.kind in "iu":
-            arr = arr.astype(np.float64)
-        vals = parallel_index(arr, safe)
-        vals[missing] = np.nan if arr.dtype.kind == "f" else np.array("NaT", arr.dtype)
-        out[name] = vals
+        out[name] = _numbers_or_missing(arr, rows, missing)
+    return out
+
+
+def _numbers_or_missing(
+    arr: np.ndarray, rows: np.ndarray, missing: np.ndarray
+) -> np.ndarray:
+    # (some row for the missing ones, for now)
+    out = parallel_index(arr, rows)
+    if arr.dtype.kind in "iu":
+        out = out.astype(np.float64)
+    none = np.array("NaT", arr.dtype) if arr.dtype.kind in "mM" else np.nan
+    in_slices(len(out), lambda lo, hi: np.putmask(out[lo:hi], missing[lo:hi], none))
     return out
 
 
@@ -333,9 +339,9 @@ def _all_missing(arr: ArrayLike, n: int) -> ArrayLike:
         return pa.nulls(n, arr.type)
     if arr.dtype.kind in "mM":
         return np.full(n, np.array("NaT", arr.dtype))
-    return np.full(n, np.nan, arr.dtype if arr.dtype.kind == "f" else np.float64)
+    return np.full(n, np.nan, arr.dtype if arr.dtype.kind in "fO" else np.float64)
 
 
 def takes_missing(arr: ArrayLike) -> bool:
     """Whether ``take_or_missing`` can gather the column."""
-    return is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMm")
+    return is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMmO")

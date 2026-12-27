@@ -43,6 +43,7 @@ from pandas.lazy.backends.numpy.join import (
     KeyMembers,
     by_slices,
 )
+from pandas.lazy.backends.numpy.objects import shared_codes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -176,12 +177,15 @@ def is_float_key(arr: ArrayLike | None) -> TypeGuard[ArrayLike]:
 def comparable(
     a: ArrayLike, b: ArrayLike, ordered: bool = False
 ) -> tuple[ArrayLike, ArrayLike]:
-    """A pair of key columns, times and floats as integers that are equal where the
-    keys are (and with ``ordered`` in their order, missing ones last); as they are if
-    that cannot be. A missing float gets a number that no value of the pair has."""
+    """A pair of key columns, times, floats and repeated objects as integers that are
+    equal where the keys are (and with ``ordered`` in their order, missing ones last);
+    as they are if that cannot be. A missing float gets a number that no value of the
+    pair has."""
     times = time_kind(a), time_kind(b)
     if times[0] is not None and times[1] is not None:
         return _ticks_of_pair(a, b, times[0], times[1])
+    if _are_objects(a) and _are_objects(b):
+        return shared_codes(a, b) or (a, b)
     floats = is_float_key(a), is_float_key(b)
     if not any(floats) or not all(
         is_float or is_int_key(arr)
@@ -194,6 +198,10 @@ def comparable(
     if all(floats) and not ordered:
         return _bits(a), _bits(b)
     return a, b
+
+
+def _are_objects(arr: ArrayLike) -> TypeGuard[np.ndarray]:
+    return isinstance(arr, np.ndarray) and arr.dtype == object
 
 
 def _whole_pair(

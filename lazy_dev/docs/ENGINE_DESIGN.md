@@ -538,7 +538,10 @@ pandas, nothing sorted before the comparison).
   identify a row (an aggregate's group keys, every column after a
   whole-row distinct, followed through renames) and a sort hides the
   order only when its keys cover them. `order="relaxed"` also lets a sort
-  that ends the query place tied rows freely. The logical join reordering
+  that ends the query place tied rows freely. A sort whose keys may tie is
+  tried without the order first, and the query runs again only if two rows
+  tie and differ in some column (`sort_limit._check_tied`). A top-k looks at
+  all rows that tie at its cut for that. The logical join reordering
   uses the same rule and additionally refuses aggregates and expressions
   that read row order (`first`, `shift`).
 - **A join whose order is seen can still run in the join engine**

@@ -23,6 +23,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.chunks import take_numbers
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
@@ -268,6 +270,8 @@ def grouped_window(
             return None
         return aggregate(function, values, keys, options or {})
     if isinstance(values, (pa.Array, pa.ChunkedArray)):
+        if function in _FILLS:
+            return _arrow_fill(function, values, keys, options or {})
         if function not in _CUMULATIVE and function not in _SHIFTS:
             return None
         return _arrow_window(function, values, keys, n)
@@ -657,10 +661,60 @@ def _fill(
     n_groups: int,
     options: Mapping[str, object],
 ) -> np.ndarray | None:
-    """ffill / bfill within each group, at most ``limit`` rows from the
-    value: eager's own kernel (``group_fillna_indexer``, one pass in row
-    order, no sort) on the group-by's codes. The column's own dtype; a row
+    """ffill / bfill within each group. The column's own dtype; a row
     whose key is missing is left as it is (the caller makes it missing)."""
+    kind = values.dtype.kind
+    if kind not in "fmM":
+        return values  # nothing is missing
+    missing = np.isnat(values) if kind in "mM" else np.isnan(values)
+    source = _rows_to_fill_from(function, missing, labels, n_groups, options)
+    if source is None:
+        return None
+    rows = np.flatnonzero(missing)
+    rows = rows[source[rows] >= 0]
+    out = values.copy()
+    out[rows] = values[source[rows]]
+    return out
+
+
+def _arrow_fill(
+    function: str,
+    values: PyArrowArray,
+    keys: list[np.ndarray | PyArrowArray],
+    options: Mapping[str, object],
+) -> PyArrowArray | None:
+    """``_fill`` of an Arrow (or masked) column, missing where a key is."""
+    if pa.types.is_dictionary(values.type) or (
+        pa.types.is_floating(values.type) and pc.any(pc.is_nan(values)).as_py()
+    ):
+        return None  # (eager keeps NaN apart from a missing value)
+    coded = partition_codes(keys)
+    if coded is None:
+        return None
+    labels, n_groups = coded
+    if not values.null_count and not (labels < 0).any():
+        return values
+    missing = values.is_null().to_numpy(zero_copy_only=False)
+    source = _rows_to_fill_from(function, missing, labels, n_groups, options)
+    if source is None:
+        return None
+    rows = np.where(missing, source, np.arange(len(values)))
+    rows[labels < 0] = -1
+    pieces = pa.chunked_array([values]) if isinstance(values, pa.Array) else values
+    taken = take_numbers(pieces, rows.astype(np.int64, copy=False))
+    return values.take(pa.array(rows, mask=rows < 0)) if taken is None else taken
+
+
+def _rows_to_fill_from(
+    function: str,
+    missing: np.ndarray,
+    labels: np.ndarray,
+    n_groups: int,
+    options: Mapping[str, object],
+) -> np.ndarray | None:
+    """For a missing row that of the value that fills it, at most ``limit`` rows away,
+    -1 if there is none: eager's own kernel (``group_fillna_indexer``, one pass in row
+    order, no sort). None for a ``limit`` that it does not take."""
     from pandas._libs.groupby import group_fillna_indexer
 
     limit = options.get("limit")
@@ -668,11 +722,7 @@ def _fill(
         not isinstance(limit, int) or isinstance(limit, bool) or limit < 0
     ):
         return None
-    kind = values.dtype.kind
-    if kind not in "fmM":
-        return values  # nothing is missing
-    missing = np.isnat(values) if kind in "mM" else np.isnan(values)
-    source = np.empty(len(values), dtype=np.intp)
+    source = np.empty(len(missing), dtype=np.intp)
     group_fillna_indexer(
         source,
         labels.astype(np.intp, copy=False),
@@ -681,5 +731,4 @@ def _fill(
         function == "ffill",
         n_groups,
     )
-    out = values.take(np.where(source < 0, np.arange(len(values)), source))
-    return out
+    return source

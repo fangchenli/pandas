@@ -116,7 +116,6 @@ from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns
 from pandas.lazy.threads import (
     INPUTS_PREFIX,
-    runs_pipeline,
     shared_pool,
 )
 
@@ -1338,10 +1337,9 @@ class PipelineExecutor:
             for f, fut in reversed(futures):
                 if fut.cancel():
                     side(f)
-            with runs_pipeline(False):
-                for _, fut in futures:
-                    if not fut.cancelled():
-                        fut.result()
+            for _, fut in futures:
+                if not fut.cancelled():
+                    fut.result()
             if errors:
                 raise errors[0]
 
@@ -1355,8 +1353,7 @@ class PipelineExecutor:
                 self._run_pipeline(p, context)
 
     def _run_pipeline(self, pipeline: Pipeline, context: ExecutionContext) -> None:
-        with runs_pipeline():
-            self._run_one(pipeline, context)
+        self._run_one(pipeline, context)
         budget = context.memory_budget
         if budget is not None:
             # what the pipeline freed goes back to the system, for the

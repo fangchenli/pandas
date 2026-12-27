@@ -17,7 +17,11 @@ from pandas._libs.lazy_rows import object_addresses
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
-from pandas.lazy.backends.numpy import join as nj
+from pandas.lazy.backends.numpy import (
+    core as ncore,
+    join as nj,
+    objects,
+)
 from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.ir import (
     Call,
@@ -275,7 +279,7 @@ class TestSmallKeys:
 
 def test_repeated_objects_as_factorize(rng, monkeypatch):
     # objects are told apart by address; equal ones and missing ones still count as one
-    monkeypatch.setattr(gb_gates, "REPEATED_OBJECTS_MIN_ROWS", 0)
+    monkeypatch.setattr(objects, "REPEATED_MIN_ROWS", 0)
     day = datetime.date(2020, 1, 1)
     same = [day, day.replace(year=2020), "".join(["a", "b"]), "ab", 1, 1.0, True]
     values = [*same, None, np.nan, float("nan"), pd.NaT, (1, 2), 5]
@@ -290,9 +294,9 @@ def test_repeated_objects_as_factorize(rng, monkeypatch):
         # every second row, which is not contiguous
         got = gb_keys._first_appearance_key_codes(column[::2])
         tm.assert_numpy_array_equal(got[0], pd.factorize(column[::2])[0].astype("i8"))
-    assert gb_keys._codes_of_repeated_objects(column) is not None
+    assert objects.codes_of_objects(column) is not None
     alone = np.array([str(i) for i in range(100)], dtype=object)
-    assert gb_keys._codes_of_repeated_objects(alone) is None
+    assert objects.codes_of_objects(alone) is None
     with pytest.raises(ValueError, match="not a column of objects"):
         object_addresses(np.arange(3))
 
@@ -984,3 +988,99 @@ def test_clock_fields_off_the_ticks(unit, field, monkeypatch):
             got = ndt.clock_field(times, field)
         tm.assert_numpy_array_equal(got, expected)
     assert ndt.clock_field(np.arange(3).view("M8[D]"), field) is None
+
+
+class TestKeysInOneWord:
+    @pytest.fixture(autouse=True)
+    def low_gate(self, monkeypatch):
+        monkeypatch.setattr(ncore, "RADIX_MIN_ROWS", 1)
+
+    @pytest.mark.parametrize(
+        "descending", [(False, False), (True, False), (True, True)]
+    )
+    @pytest.mark.parametrize("low, high", [(0, 3), (-40, 5), (-(2**40), 2**39)])
+    @pytest.mark.parametrize("gaps", [False, True])
+    def test_order(self, rng, descending, low, high, gaps):
+        n = 700
+        keys = [
+            rng.integers(low, high, n),
+            rng.integers(-2, 3, n).astype(np.int32),
+        ]
+        if gaps:
+            keys = [key.astype(np.float64) for key in keys]
+            for key in keys:
+                key[rng.random(n) < 0.1] = np.nan
+        assert ncore._keys_in_one_word(keys, descending) is not None
+        got = ncore.radix_lexsort(keys, descending)
+        frame = pd.DataFrame(dict(enumerate(keys)))
+        by = [-frame[i] if desc else frame[i] for i, desc in enumerate(descending)]
+        expected = pd.concat(by, axis=1).sort_values([0, 1], kind="stable").index
+        tm.assert_numpy_array_equal(np.asarray(got, np.int64), expected.to_numpy())
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            np.array([0.5, 1, 2]),
+            np.array([1, 2, 0.5]),
+            np.array([1.0, np.inf, 2]),
+            np.full(3, np.nan),
+            np.array([0, 2**53, 1]),
+            np.array([0, 2**52, 1]),
+            np.array([np.iinfo(np.int64).min, 0, 1]),
+        ],
+    )
+    def test_other_values(self, key):
+        # (the last but one: 2 ** 52 and the other key do not fit)
+        other = np.array([0, 2**12, 5])
+        assert ncore._keys_in_one_word([key, other], (False, False)) is None
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float32", "float64", "M8[us]", "m8[ns]"])
+def test_where_on_threads(rng, monkeypatch, dtype):
+    from pandas.lazy.backends.array_eval import _where
+
+    n = 300_000
+    value, other = rng.integers(0, 99, (2, n)).astype(dtype)
+    condition = rng.random(n) < 0.3
+    for one in (value, value[:1].reshape(())):
+        got = _where(condition, one, other)
+        tm.assert_numpy_array_equal(got, np.where(condition, one, other))
+
+
+@pytest.mark.parametrize("function", ["ffill", "bfill"])
+@pytest.mark.parametrize("limit", [None, 1])
+@pytest.mark.parametrize(
+    "dtype", ["Int64", "Float64", "boolean", "str", "int8[pyarrow]", "string[pyarrow]"]
+)
+def test_fills_of_masked_and_arrow_columns(rng, function, limit, dtype):
+    n = 500
+    values = pd.Series(rng.integers(0, 2, n))
+    values = values.astype(str if "str" in dtype else int).astype(dtype)
+    group = pd.Series(rng.integers(0, 9, n), dtype="Int64").mask(rng.random(n) < 0.05)
+    frame = pd.DataFrame({"g": group, "v": values.mask(rng.random(n) < 0.5)})
+    fill = getattr(col("v"), function)(limit=limit).over("g").alias("v")
+    got = frame.lazy().select(fill).collect()
+    expected = getattr(frame.groupby("g")[["v"]], function)(limit=limit)
+    tm.assert_frame_equal(got, expected)
+
+
+def test_many_places(rng):
+    """More groups by place than fit a cache, on several threads."""
+    from pandas.lazy.physical.groupby import coded
+
+    n = 1 << 22
+    frame = pd.DataFrame({"g": rng.integers(0, 1_000, n), "v": rng.random(n)})
+    frame["h"] = rng.integers(0, 400, n)
+    found = []
+    real = coded.aggregates_by_place
+
+    def counted(*args, **kwargs):
+        found.append(real(*args, **kwargs))
+        return found[-1]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(coded, "aggregates_by_place", counted)
+        got = frame.lazy().group_by("g", "h").agg(col("v").sum().alias("v")).collect()
+    assert found and found[0] is not None
+    expected = frame.groupby(["g", "h"], sort=False, as_index=False)["v"].sum()
+    tm.assert_frame_equal(got, expected)
