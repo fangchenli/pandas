@@ -589,6 +589,9 @@ class SemiJoinReduction(PlanVisitor):
 _CHAIN_RATIO = 20
 # ... and have at most this share of the keys of that table.
 _MOST_KEYS = 0.5
+# ... or this one for a group-by that is joined: with a 20th of the keys two semi joins
+# took longer than TPC-H q21's group-bys, whose keys come in runs.
+_MOST_KEYS_OF_GROUPS = 0.01
 
 
 class SemiJoinSides(PlanVisitor):
@@ -613,22 +616,35 @@ class SemiJoinSides(PlanVisitor):
         if len(pairs) != 1 or _is_table(left):
             return plan
         ((name, right_name),) = pairs
-        rows = rows_of_joins(left)
+        most_keys = _MOST_KEYS
+        table = left
+        if plan.how == "inner":
+            most_keys = _MOST_KEYS_OF_GROUPS
+            while isinstance(table, Join) and _groups_below(table.right) is not None:
+                # (how many of the groups a filter leaves is a guess)
+                table = table.left
+        rows = rows_of_joins(table)
         if rows is None or not is_plain_int_key(left, name):
             return plan
         keys = Project(left, (Expr(FieldRef(name)),))
-        right = _of_keys(plan.right, right_name, keys, rows * _CHAIN_RATIO)
+        right = _of_keys(plan.right, right_name, keys, rows, most_keys)
         return plan if right is None else replace(plan, right=right)
+
+
+def _groups_below(plan: LogicalPlan) -> Aggregate | Distinct | None:
+    """The group-by whose groups are the rows of ``plan``."""
+    while isinstance(plan, (Filter, Project)):
+        plan = plan.input
+    return plan if isinstance(plan, (Aggregate, Distinct)) else None
 
 
 def _is_grouped(plan: LogicalPlan) -> bool:
     """Whether the rows of ``plan`` are groups of a table's rows, or of its joins, and
     no semi join has reduced that table yet."""
-    while isinstance(plan, (Filter, Project)):
-        plan = plan.input
-    if not isinstance(plan, (Aggregate, Distinct)):
+    groups = _groups_below(plan)
+    if groups is None:
         return False
-    plan = plan.input
+    plan = groups.input
     while not _is_table(plan):
         if isinstance(plan, (Filter, Project)):
             plan = plan.input
@@ -642,21 +658,24 @@ def _is_grouped(plan: LogicalPlan) -> bool:
 
 
 def _of_keys(
-    plan: LogicalPlan, name: str, keys: Project, min_rows: float
+    plan: LogicalPlan, name: str, keys: Project, key_rows: float, most_keys: float
 ) -> LogicalPlan | None:
-    """``plan`` without rows whose ``name`` is not in ``keys``, which are dropped from
-    its tables of more than ``min_rows``. None if there is no such table."""
+    """``plan`` without rows whose ``name`` is not in ``keys``, about ``key_rows``,
+    which are dropped from its large tables. None if there is no such table, or if the
+    keys may be more than ``most_keys`` of those that it has."""
 
     def below(source: LogicalPlan, column: str) -> LogicalPlan | None:
-        return _of_keys(source, column, keys, min_rows)
+        return _of_keys(source, column, keys, key_rows, most_keys)
 
     if _is_table(plan):
         rows = plan.estimate_row_count() or 0
-        if rows < max(min_rows, _MIN_ROWS) or not _can_filter(plan, name):
+        if rows < max(_CHAIN_RATIO * key_rows, _MIN_ROWS) or not _can_filter(
+            plan, name
+        ):
             return None
         stats = plan.column_statistics(name)
-        if stats and stats.ndv and min_rows > _CHAIN_RATIO * _MOST_KEYS * stats.ndv:
-            return None  # (it has hardly another key)
+        if stats and stats.ndv and key_rows > most_keys * stats.ndv:
+            return None
         return _semi_below_filters(plan, name, keys, set(plan.resolve_schema().names))
     if not _is_row_wise(plan):
         return None

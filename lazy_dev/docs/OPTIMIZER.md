@@ -30,7 +30,7 @@ name, or the one given).
 | 5b | `ShiftedSumRewrite` (`optimize/shifted_sums.py`) | Two or more `sum(x + c)` of one `int64` expression `x` with integer constants `c` → one `sum(x)`, one `count(x)` and `sum(x) + c * count(x)` in the projection above. Not for narrower integers (they add in their own width) or floats (not exact) |
 | 5b2 | `LeftJoinsLater` (`optimize/left_joins.py`) | An inner, semi or anti join by columns of the left table goes below the left join, if it adds no rows and the order of the rows stays or is not seen. TPC-DS q80 joins all sales with their returns and then keeps those of one month: 406 → 237 ms from files, q40 85 → 51, q93 121 → 66 |
 | 5c | `JoinReorder` (`optimize/join_reorder.py`) | Inner joins next to one another, also with filters and selections between them, in the order that costs least, where no result shows the order of the rows (see "Join Order"). Off with `compute.lazy.join_reorder` |
-| 5d | `SemiJoinsLater` (same file) | A semi or anti join below an inner join that keeps fewer rows → above it. The rows and their order are the same (TPC-H q16: 18 → 14 ms). Several of them go up one by one |
+| 5d | `SemiJoinsLater` (same file) | A semi or anti join below an inner join that keeps fewer rows → above it. The rows and their order are the same (TPC-H q16: 18 → 14 ms). Several of them go up one by one, also through filters and selections between them (TPC-DS q16 at scale 10: 285 → 75 ms, with pass 8b) |
 | 5d.1 | `JoinsOfUnions` (`optimize/joins_of_unions.py`) | A selective inner or semi join above a union → the same join in each input, where the rows it drops are left out of what comes after, and only the kept ones are put together (TPC-DS q5 at scale 10: 230 → 170 ms). From 100,000 rows; the table joined must be small next to the union |
 | 5e | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1). In Arrow and masked columns a missing `x` is not unequal to the others and a missing `k` joins, so there both must have no missing value. An inner join there of which only keys are read takes both sides as sets, and the left side of a semi or anti join below is a set too, so a `DISTINCT` in them goes (TPC-DS q14: three of them) |
 | 5f | `ComputedEarly` (`optimize/computed_early.py`) | A column computed from texts of a joined table (`fill_null`, `is_null`, `upper`, `substr`) is computed in that table, if the join has 4 rows or more for each of its rows, 20,000 at least. SQL makes two such columns of each key that may be missing; the group-by can then work with the numbers of the texts in the table (TPC-DS q67 at scale 10: 3.5 → 2.9 s). Nothing that can fail, not for the right side of a left join, and not below a node that is read twice |
@@ -40,7 +40,7 @@ name, or the one given).
 | 8.1 | `FirstRows` (`optimize/first_rows.py`) | `ROW_NUMBER()` or `RANK() OVER (PARTITION BY p ORDER BY o) <= k`: rows that have `k` smaller `o` in their `p` are dropped before the sort by a filter `may_be_first`, which finds them with a small heap for each group and may keep more, as the filter above the sort stays (TPC-DS q67: 660 → 430 ms) |
 | 8.2 | `AntiJoinRewrite` (`optimize/antijoin.py`) | A left join and a filter for rows whose right column is missing, with no right column read above → an anti join. The tested column must have no missing value, or be a key whose partner on the left has none |
 | 8a | `SemiJoinReduction` (`optimize/semijoin.py`) | A group-by or distinct joined on its key to a small filtered table reads only the rows of that table's keys: a semi join is put above its input, a frame or a Parquet file. The keys are followed through inner, semi, anti and left joins, filters and distincts. Not for a file whose row groups hold ranges of the key (`ColumnStats.in_ranges`): grouping it is about as cheap as looking the keys up. TPC-H at scale 10 from Parquet: q20 2.1 to 1.2 s, q17 2.0 to 1.5 s. Only through filters and projections that compute each row alone: `s / s.sum()` over the group-by needs all groups |
-| 8b | `SemiJoinSides` (same file) | The right side of a semi or anti join above a chain of joins that is estimated to keep less than a 20th of the rows of a table there is computed for the keys of those rows alone (TPC-DS q95: 110 → 50 ms). A table of whose keys those rows may have more than half is left as it is |
+| 8b | `SemiJoinSides` (same file) | The right side of a semi or anti join above a chain of joins that is estimated to keep less than a 20th of the rows of a table there is computed for the keys of those rows alone (TPC-DS q95: 110 → 50 ms). A table of whose keys those rows may have more than half is left as it is. The same for a group-by that is inner joined to such a chain, if the rows have at most 1% of its keys: with 5% (TPC-H q21) the semi joins take longer than the group-bys |
 | 8c | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key), or a key that a filter below compares with one value → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 8d | `OneRowJoinsLater` (`optimize/one_row_joins.py`) | A group-by above a cross join with a table of one row (an aggregate without keys, SQL's scalar subquery) that takes only the `min` or `max` of that row's columns → the group-by without it, cross joined with the row: the value is the same in every row of a group. The join below then runs into the group-by (TPC-DS q23) |
 | 8e | `EarlyGroups` (`optimize/early_groups.py`) | A group-by of several aggregates with a condition (`sum(CASE WHEN day = 'Sunday' THEN price END)`, also `count`, `min`, `max`) → a first group-by without the conditions, by the keys and the columns that the conditions read, and one over its few groups, which picks by condition. The first goes where the rows of the joins and of the groups are estimated to cost least: above the inner joins, below some of them (by the join's key in place of the columns that it brings), or in each input of a union. A second sum tells of NaN in the first ones (`inf - inf`), which a sum of sums would leave out. Only from 100,000 rows times conditions, with 20 rows or more for each first group, and not for an expression of over 500 nodes. TPC-DS q59 490 → 93 ms, q2 244 → 75, q43 82 → 61. Also without conditions, and for a distinct, where a joined table gives keys that are texts: see "Texts of a Joined Table" |
@@ -176,7 +176,7 @@ TPC-H over Parquet at scale 10: q21 3.1 to 2.0 s (peak 4.4 to 3.3 GB), q17 1.4 t
 
 Aggregates of one file under different filters (`planning/one_read.py`): TPC-DS q9 takes
 15 averages and counts of the same three columns, each of another range. Where each
-column would be read three times or more on average, row groups that a filter rules out
+column would be read 1.5 times or more on average, row groups that a filter rules out
 not counted, the filters stay above the scans, which then are alike and share a read.
 Only below aggregates, and if the columns fit the budget. TPC-DS at scale 1 on 4 cores:
 q9 521 to 183 ms, q28 356 to 108, q44 144 to 109.
@@ -184,6 +184,25 @@ q9 521 to 183 ms, q28 356 to 108, q44 144 to 109.
 The small files that the joins of a query take whole are read side by side before its
 pipelines run (`engine/small_reads.py`): most of such a read is work that no other thread
 helps with. All 99 TPC-DS queries at scale 1 take 3 to 4% less, some 15%.
+
+### Repeated Parts of a Query
+
+Before the physical plan is made, `planning/` looks for parts that are the same whatever
+their columns are called. `numbering.py` gives equal rows and equal columns the same
+number, so that two copies of a subquery are found by their numbers.
+
+- `repeated_subplans.py`: a group-by, a distinct, or a semi or anti join that a query has
+  several times runs once, and different aggregates of the same groups are computed
+  together. Not inner joins: their rows would be held for all readers (TPC-DS q23 and
+  q70 became slower). No semi joins under a memory budget.
+- `totals_in_one.py`: totals of the same joins that differ in the conditions on one table
+  (TPC-DS q88 counts eight half hours) are taken in one pass, which reads the rows that
+  meet any of the conditions, with a column for each that tells which do. Only if the
+  joins leave few rows: each total asks for its condition in all of them. Conditions on
+  the large table itself are not put together (q9 took four times as long).
+
+TPC-DS at scale 10 in memory, 4 threads, ms: q88 510 to 135, q65 920 to 595, q9 570 to
+440, q44 158 to 105, q90 68 to 50. The search takes 2% of the time to plan.
 
 ### Texts of a Joined Table
 
@@ -198,6 +217,11 @@ before them in their block. That takes 1.5 to 3 ms once for each table. The join
 group-by have to be with whole tables: how many rows a filtered one drops is a guess
 (TPC-H q18 took 55 ms instead of 35).
 
+A distinct of such texts (TPC-DS q38, q87) is done by the customer's number first, from
+20,000 rows. Dates and texts of the other small tables are left out there too: the rows
+are told apart by the key of the day, and the date is joined again to those that are
+left.
+
 TPC-DS at scale 10 in memory, 4 threads, ms:
 
 | | before | after | DuckDB |
@@ -205,8 +229,8 @@ TPC-DS at scale 10 in memory, 4 threads, ms:
 | q11 | 1,980 | 1,170 | 1,110 |
 | q4 | 2,850 | 1,880 | 1,690 |
 | q74 | 1,190 | 805 | 460 |
-| q38 | 1,030 | 795 | 560 |
-| q87 | 1,000 | 990 | 600 |
+| q38 | 1,030 | 595 | 560 |
+| q87 | 1,000 | 700 | 600 |
 
 ### Join Order
 
@@ -225,6 +249,11 @@ less than 0.9 of it, and always if no table has 50,000 rows. The numbers were fo
 timing all orders of the joins of TPC-H and TPC-DS: the orders taken are within 3% of the
 best ones.
 
+A table that keeps at most a quarter of the rows of another one, such as the dates of
+returns, is joined to that one first where the two are then joined by several keys:
+looking up most rows by three keys costs more (TPC-DS q17 at scale 10: 490 to 290 ms, q25,
+q29, q78). Not for files, which are read by the keys of the other side anyway.
+
 What the estimates must get right, each found by a query that became slow:
 
 - Rows that a key matches: only the part of a table of dates that lies in the years of
@@ -235,6 +264,7 @@ What the estimates must get right, each found by a query that became slow:
   its share is multiplied several times.
 - A join that keeps more than 0.8 of the rows is taken to keep them all: the counts of
   distinct values come from samples.
+- An anti join keeps at least a fifth: that all keys match cannot be told from a sample.
 
 ### Estimates
 

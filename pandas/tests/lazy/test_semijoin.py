@@ -918,8 +918,12 @@ def test_right_side_of_the_keys_of_a_chain(request, how, right):
     tm.assert_frame_equal(query.collect(), expected)
 
 
-def test_group_by_joined_to_a_chain_that_keeps_few_rows(monkeypatch):
-    # (TPC-DS q16) only the groups of the few orders are computed
+@pytest.mark.parametrize("days_kept, towns, reduced", [(9, [3], 1), (400, [3, 4], 0)])
+def test_group_by_joined_to_a_chain_that_keeps_few_rows(
+    monkeypatch, days_kept, towns, reduced
+):
+    # (TPC-DS q16) only the groups of the few orders are computed, but not if they
+    # are some percent of all (TPC-H q21)
     rng = np.random.default_rng(1)
     n = 200_000
     sales = pd.DataFrame(
@@ -934,8 +938,10 @@ def test_group_by_joined_to_a_chain_that_keeps_few_rows(monkeypatch):
     shops = pd.DataFrame({"s": range(50), "town": np.arange(50) % 25})
     few = (
         sales.lazy()
-        .join(days.lazy().filter(col("d") < 9), left_on="day", right_on="d")
-        .join(shops.lazy().filter(col("town") == 3), left_on="shop", right_on="s")
+        .join(days.lazy().filter(col("d") < days_kept), left_on="day", right_on="d")
+        .join(
+            shops.lazy().filter(col("town").isin(towns)), left_on="shop", right_on="s"
+        )
     )
     places = (
         sales.lazy()
@@ -951,7 +957,7 @@ def test_group_by_joined_to_a_chain_that_keeps_few_rows(monkeypatch):
         for join in _nodes(query._get_optimized_plan())
         if isinstance(join, Join) and join.how == "semi"
     ]
-    assert len(kept) == 1
+    assert len(kept) == reduced
     result = query.collect()
     assert len(result)
     tm.assert_frame_equal(result, _without(monkeypatch, SemiJoinSides, query))
