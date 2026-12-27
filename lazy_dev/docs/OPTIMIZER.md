@@ -168,6 +168,13 @@ a share of the memory budget; batches are not kept.
 TPC-H over Parquet at scale 10: q21 3.1 to 2.0 s (peak 4.4 to 3.3 GB), q17 1.4 to
 0.9 s (2.7 to 1.7 GB), q18 1.2 to 0.9 s.
 
+Aggregates of one file under different filters (`planning/one_read.py`): TPC-DS q9 takes
+15 averages and counts of the same three columns, each of another range. Where each
+column would be read three times or more on average, row groups that a filter rules out
+not counted, the filters stay above the scans, which then are alike and share a read.
+Only below aggregates, and if the columns fit the budget. TPC-DS at scale 1 on 4 cores:
+q9 521 to 183 ms, q28 356 to 108, q44 144 to 109.
+
 ### Join Order
 
 `row_order.joins_in_any_order` finds the joins whose order of rows no result shows: those

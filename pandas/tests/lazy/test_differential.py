@@ -180,6 +180,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_GROUP", 0)
     mp.setattr("pandas.lazy.optimize.totals_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._ROWS_PER_PIECE", 1)
+    mp.setattr("pandas.lazy.engine.key_filters._MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.sort.order.RADIX_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.backends.numpy.sort.RADIX_PARALLEL_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.backends.arrow.string._CHAIN_MIN_ROWS", 0)
@@ -239,7 +240,7 @@ def _low_gates(mp):
     from pandas.lazy.physical.sort import order
 
     for mod, names in (
-        (gb_reduce, ("_PARALLEL_NUNIQUE_MIN_ROWS",)),
+        (gb_reduce, ("_PARALLEL_NUNIQUE_MIN_ROWS", "_BY_PLACE_MIN_ROWS")),
         (gb_gates, ("PARALLEL_FACTORIZE_MIN_ROWS",)),
         (gb_keys, ("_SLICED_ENCODE_MIN_ROWS",)),
         (key_lookup, ("_PARALLEL_MEMBER_MIN_KEYS", "_PARALLEL_BUILD_MIN_SLOTS")),

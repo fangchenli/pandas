@@ -49,6 +49,7 @@ def path(tmp_path_factory):
             "late": pa.array(
                 [None if i > 3_000 and i % 3 == 0 else i % 9 for i in range(N)]
             ),
+            "t2": np.arange(N),
             "x": x,
             "y": pa.array(_with_missing(x.tolist(), 5), pa.float64()),
             "t": pa.array(days.tolist(), pa.timestamp("us")),
@@ -71,6 +72,14 @@ FILTERS = {
     "two_texts": (col("mode") == "AIR") & (col("part") != "p2"),
     "one_group": col("part") == "p3",
     "texts_compared": col("mode") > col("part"),
+    "pairs_of_texts": ((col("mode") == "AIR") & (col("part") == "p2"))
+    | ((col("mode") == "é") & (col("part") != "p5")),
+    "pairs_missing": (col("mode").is_null()) | (col("part") == "p1"),
+    "pairs_and_more": ((col("mode") == "AIR") | (col("part") == "p2"))
+    & (col("part") != "p3")
+    & (col("i") > 0),
+    "few_dropped": ~col("wide").isin([f"http://x/{i}" for i in (0, 7, 8, 3_999)]),
+    "one_run": (col("t2") >= 700) & (col("t2") < 2_900),
     "all_missing": col("none") == "a",
     "all_missing_kept": col("none").is_null(),
     "text_or_number": (col("mode") == "AIR") | (col("i") > 15),
@@ -93,6 +102,7 @@ FILTERS = {
 @pytest.fixture(params=[1, 1 << 19], ids=["a_group_a_task", "one_task"])
 def task_rows(request, monkeypatch):
     monkeypatch.setattr(scans, "_TASK_ROWS", request.param)
+    monkeypatch.setattr(parquet_filter, "_ROWS_PER_GAP", 100)
     # the kernels of large inputs on these small ones
     monkeypatch.setattr(fused, "_CONJUNCT_MIN_ROWS", 1)
     monkeypatch.setattr(fused, "_KERNEL_NONZERO_MIN_ROWS", 1)
@@ -135,6 +145,62 @@ def test_values_tested_once(path, monkeypatch):
     assert len(got) == (pd.read_parquet(path)["mode"] == "AIR").sum()
     # six values and a missing one, for eight row groups
     assert len(tested) == len(set(tested)) == 7
+
+
+@pytest.mark.parametrize("most", [1, 1 << 12])
+def test_pairs_tested_once(path, monkeypatch, most):
+    monkeypatch.setattr(parquet_filter, "_MOST_COMBINATIONS", most)
+    tested = []
+    test_table = scans.PhysicalParquetScan._test_table
+
+    def spy(self, table, predicate, among):
+        tested.append(table.num_rows)
+        return test_table(self, table, predicate, among)
+
+    monkeypatch.setattr(scans.PhysicalParquetScan, "_test_table", spy)
+    kept = (col("mode") == "AIR") | (col("part") == "p2")
+    result = scan(path).filter(kept).collect()
+    expected = pd.read_parquet(path).lazy().filter(kept).collect()
+    tm.assert_frame_equal(result, expected)
+    if most == 1:
+        assert sum(tested) == N
+    else:
+        # (seven modes, a missing one too, with each part and a missing one; some twice
+        # where two threads meet them at once)
+        assert 7 * 9 <= sum(tested) <= 7 * 2 * 8
+
+
+@pytest.mark.parametrize("missing", [[], [0], [499], [3, 4, 9], [*range(100, 400)]])
+def test_rows_taken(monkeypatch, missing):
+    monkeypatch.setattr(parquet_filter, "_ROWS_PER_GAP", 100)
+    table = pa.table({"i": range(500), "t": [f"t{i}" for i in range(500)]})
+    rows = pa.array([i for i in range(500) if i not in missing])
+    assert parquet_filter._taken(table, rows).equals(table.take(rows))
+
+
+def test_least_values(tmp_path):
+    # (told without reading: a sample of a column of many texts takes long)
+    n = 5_000
+    few = [f"some text {i % 7}" for i in range(n)]
+    many = [f"some other text {i:>60}" for i in range(n)]
+    frame = pd.DataFrame({"few": few, "many": many, "i": range(n), "j": 1})
+    frame.to_parquet(tmp_path / "x.parquet", compression=None)
+    node = scans.PhysicalParquetScan(
+        str(tmp_path / "x.parquet"), scan(tmp_path / "x.parquet")._schema
+    )
+    for name in frame:
+        share = node.least_values([name])
+        assert (share > 0.01) == (name in ("many", "i"))
+        assert share <= 1.5
+    assert node.least_values(["other"]) == 0
+
+
+@pytest.mark.filterwarnings("ignore:The .future.infer_string.")
+def test_types_kept_with_the_options(path):
+    before = scan(path)._schema
+    with pd.option_context("future.infer_string", False):
+        assert scan(path)._schema != before
+    assert scan(path)._schema == before
 
 
 def test_other_columns_not_read_where_nothing_is_kept(path, monkeypatch):

@@ -147,7 +147,8 @@ def aggregates_by_place(
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """The aggregates ``specs`` of each group and its first row, in the order of
     these; on all threads, or on this one if it is the engine's own. None where the
-    keys may have many values, or a key or an aggregate has no kernel here."""
+    keys may have many values, or a key or an aggregate has no kernel here. (One key
+    with many values: ``reduce._direct_address_grouped_arrays``.)"""
     if not all(_may_have_places(dict.get(arrays, name)) for name in group_cols):
         return None
     planned = _steps(arrays, specs)

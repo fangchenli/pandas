@@ -79,6 +79,7 @@ P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the no
 |---|---|---|
 | AG11 | DataFusion: metadata of a cross join | ours, datafusion #27081 (merged) |
 | AG9 | Arrow: `string_view` group keys | ours, arrow #50224 (merged) |
+| - | Arrow: a row group with a missing value in the compared column is read whatever the filter | in pyarrow 27.0.0 (26.0.1 has it); `row_groups.py` does the test until 27 is the least version |
 | E | pandas: sorted joins hold the GIL | ours, pandas #66578 (merged); the parallel join is not submitted |
 | AG13 | datafusion-python: an empty table panics | ours, in 54.1.0 |
 | AG16 | NumPy: `nansum` of durations | numpy #33212 (merged), in 2.6 |

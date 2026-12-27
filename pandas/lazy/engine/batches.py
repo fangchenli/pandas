@@ -101,6 +101,12 @@ def streamed_aggregate(
         budget.choice(scan, "scan_size", lambda: scan.decoded_size())
     ):
         return node
+    if (
+        isinstance(scan, PhysicalParquetScan)
+        and scan.shared is not None
+        and scan.shared.has_many_users(ctx)
+    ):
+        return None
     if isinstance(scan, PhysicalCSVScan):
         # (its parts come from the parser, to join them is an extra step)
         return node if isinstance(node, PhysicalHashAggregate) else None

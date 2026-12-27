@@ -68,11 +68,13 @@ from pandas.lazy.physical.scan.arrays import (
     scanned_arrays,
     through_operators,
 )
+from pandas.lazy.physical.scan.key_filter import takes_key_filters
 from pandas.lazy.physical.scan.parquet_filter import (
     FilterFirst,
     joined,
 )
 from pandas.lazy.physical.scan.parquet_info import ParquetInfo
+from pandas.lazy.physical.scan.row_groups import comparisons
 from pandas.lazy.physical.scan.tasks import (
     Task,
     placed_tasks,
@@ -97,6 +99,8 @@ if TYPE_CHECKING:
         ExecutionContext,
         PhysicalPlan,
     )
+    from pandas.lazy.physical.scan.key_filter import KeyFilter
+    from pandas.lazy.physical.scan.row_groups import RowGroupTest
     from pandas.lazy.physical.scan.shared_reads import SharedRead
 
 
@@ -111,6 +115,9 @@ _WHOLE_BATCH_ROWS = 1 << 20
 # tests its predicate itself: smaller ones cost more to hand out and join
 # than they gain (TPC-H orders at SF-10: 122 groups of 123K rows).
 _TASK_ROWS = 1 << 19
+
+# The same for one that keeps few rows by the keys of other tables
+_KEYS_TASK_ROWS = 1 << 18
 
 
 def searches_text(ir: IRNode) -> bool:
@@ -193,6 +200,10 @@ class PhysicalParquetScan(ParquetInfo):
     )
     # The read that other scans of the query use too (set by the planner)
     shared: SharedRead | None = field(default=None, compare=False, repr=False)
+
+    # Keys of the tables this one is joined to: other rows may be left out (set by
+    # engine/key_filters.py)
+    key_filters: tuple[KeyFilter, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def supports_streaming(self) -> bool:
@@ -644,16 +655,6 @@ class PhysicalParquetScan(ParquetInfo):
         if partitioning is not None and partitioning.schema.names:
             return None
         columns = list(self.columns) if self.columns else list(dataset.schema.names)
-        # (a categorical's categories are the values of every row group)
-        filter_expr = (
-            None
-            if any(
-                pa.types.is_dictionary(dataset.schema.field(c).type)
-                for c in columns
-                if c in dataset.schema.names
-            )
-            else self.pruning_filter()
-        )
         needed = list(columns)
         if self.predicate is not None:
             for name in sorted(get_referenced_columns(self.predicate)):
@@ -664,9 +665,19 @@ class PhysicalParquetScan(ParquetInfo):
             return None
         if any(has_view_types(f.physical_schema) for f in fragments):
             return None  # (read cast, see ``_open``)
-        tasks = tasks_of(fragments, filter_expr, rows)
+        keys = self._usable_keys(fragments)
+        if any(
+            pa.types.is_dictionary(dataset.schema.field(c).type)
+            for c in columns
+            if c in dataset.schema.names
+        ):
+            # (a categorical's categories are the values of every row group)
+            tasks = tasks_of(fragments, None, rows)
+        else:
+            tests: list[RowGroupTest] = [*comparisons(self.predicate), *keys]
+            tasks = tasks_of(fragments, self.pruning_filter(), rows, tests)
         filters: dict[str, FilterFirst] = {}
-        if self.predicate is not None:
+        if self.predicate is not None or keys:
             for fragment in fragments:
                 filters[fragment.path] = FilterFirst.of(
                     fragment.metadata,
@@ -674,6 +685,7 @@ class PhysicalParquetScan(ParquetInfo):
                     columns,
                     self.predicate,
                     frozenset(self.coded),
+                    keys,
                 )
 
         def read(
@@ -695,6 +707,17 @@ class PhysicalParquetScan(ParquetInfo):
                 *(filters[task[0].path].coded if filters else ()),
                 *self.coded,
             ],
+        )
+
+    def _usable_keys(
+        self, fragments: list[ds.ParquetFileFragment]
+    ) -> tuple[KeyFilter, ...]:
+        """The key filters whose columns all files have as integers."""
+        schemas = [fragment.physical_schema for fragment in fragments]
+        return tuple(
+            key
+            for key in self.key_filters
+            if all(takes_key_filters(s.field(key.column).type) for s in schemas)
         )
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
@@ -737,10 +760,11 @@ class PhysicalParquetScan(ParquetInfo):
         first = self._read_filtered_first(dataset)
         if first is not None:
             return first
-        if self.predicate is not None:
+        if self.predicate is not None or self.key_filters:
             # the row groups are read and tested on all cores, the
             # predicate's columns first
-            groups = self._row_group_batches(dataset, _TASK_ROWS)
+            rows = _KEYS_TASK_ROWS if self.key_filters else _TASK_ROWS
+            groups = self._row_group_batches(dataset, rows)
             if groups is not None:
                 parts = list(self._converted_row_groups(groups, context))
                 if not parts:
@@ -888,6 +912,7 @@ class PhysicalParquetScan(ParquetInfo):
         if (
             self.predicate is None
             or not self.top_k_above
+            or self.key_filters
             or not get_option("compute.lazy.late_gather")
         ):
             return None

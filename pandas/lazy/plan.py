@@ -48,6 +48,12 @@ from pyarrow import csv
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from pandas._config import (
+    get_option,
+    is_nan_na,
+    using_string_dtype,
+)
+
 from pandas.errors import MergeError
 
 from pandas.lazy.backends.convert import (
@@ -751,6 +757,12 @@ class ParquetSource(LogicalPlan):
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
 
+    def file_schema(self) -> Schema:
+        """The types of all columns of the file, read or not."""
+        self.resolve_schema()
+        assert self._parquet_schema is not None
+        return self._parquet_schema
+
     def _may_hide_missing(self) -> bool:
         columns = _whole_numbers_and_bools(self.resolve_schema())
         return not columns.isdisjoint(self._unknown)
@@ -761,9 +773,7 @@ class ParquetSource(LogicalPlan):
         have one type, whatever they hold.)"""
         from pandas.lazy.optimize.utils import get_referenced_columns
 
-        self.resolve_schema()
-        schema = self._parquet_schema
-        assert schema is not None
+        schema = self.file_schema()
         read = set(schema.names if self.columns is None else self.columns)
         if self.predicate is not None:
             read |= get_referenced_columns(self.predicate)
@@ -792,9 +802,7 @@ class ParquetSource(LogicalPlan):
 
     def with_arrow_dates(self, names: Iterable[str]) -> ParquetSource:
         """This source with the dates of some of its columns left in Arrow."""
-        self.resolve_schema()
-        assert self._parquet_schema is not None
-        schema = _with_arrow_dates(self._parquet_schema, names)
+        schema = _with_arrow_dates(self.file_schema(), names)
         return replace(self, _parquet_schema=schema)
 
     def _files(self) -> list[str]:
@@ -830,12 +838,20 @@ class ParquetSource(LogicalPlan):
             null_columns, self._unknown = kept(
                 "nulls", files, lambda: _parquet_null_columns(files)
             )
-        schema = _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
-        # An unnamed index that pandas stored (``__index_level_0__``) is no
-        # column of the scan: the engine numbers the rows itself, and leaves
-        # out columns of such names (a projection that listed it failed over
-        # a join).
-        return Schema({n: t for n, t in schema.fields.items() if not is_index_col(n)})
+
+        def fields() -> dict[str, LazyDtype]:
+            schema = _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
+            # An unnamed index that pandas stored (``__index_level_0__``) is no
+            # column of the scan: the engine numbers the rows itself, and leaves
+            # out columns of such names (a projection that listed it failed over
+            # a join).
+            return {n: t for n, t in schema.fields.items() if not is_index_col(n)}
+
+        # (3 ms for the 105 columns of ClickBench, as long as the rest of planning)
+        options = (using_string_dtype(), get_option("mode.string_storage"), is_nan_na())
+        return Schema(
+            dict(kept(f"types {self.dtype_backend} {options}", files, fields))
+        )
 
     def _estimate_row_count_impl(self) -> int | None:
         """Estimate row count from Parquet metadata."""

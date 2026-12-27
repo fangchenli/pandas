@@ -92,6 +92,7 @@ from pandas.lazy.planning.kept_rows import (
     mark_deferred_selections,
     mark_rows_dropped_above,
 )
+from pandas.lazy.planning.one_read import filters_after_one_read
 from pandas.lazy.walk import (
     each_node,
     reader_counts,
@@ -220,6 +221,9 @@ class PhysicalPlanner:
         PhysicalPlan
             The physical execution plan.
         """
+        logical_plan = filters_after_one_read(
+            logical_plan, self._parquet_scan, self.memory_budget
+        )
         # Common-subplan detection: LazyFrame reuse makes the logical plan a
         # DAG (preserved through optimization by PlanVisitor's visit memo);
         # shared non-source subtrees can be planned once and wrapped in an
@@ -358,7 +362,13 @@ class PhysicalPlanner:
 
     def _plan_parquet_scan(self, node: ParquetSource) -> PhysicalParquetScan:
         """Plan a ParquetSource."""
-        scan = PhysicalParquetScan(
+        scan = self._parquet_scan(node)
+        self._parquet_scans.append(scan)
+        return scan
+
+    @staticmethod
+    def _parquet_scan(node: ParquetSource) -> PhysicalParquetScan:
+        return PhysicalParquetScan(
             path=node.path,
             schema=node.resolve_schema(),
             columns=node.columns,
@@ -367,8 +377,6 @@ class PhysicalPlanner:
             dtype_backend=node.dtype_backend,
             pieces=node.pieces,
         )
-        self._parquet_scans.append(scan)
-        return scan
 
     def _plan_csv_scan(self, node: CSVSource) -> PhysicalPlan:
         """Plan a CSVSource.

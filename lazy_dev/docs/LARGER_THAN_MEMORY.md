@@ -402,6 +402,54 @@ column scanned from Parquet came back as all missing (the plan took the empty
 schema's categories for the column's), and a NaN in a `Float64` column
 compared as a value.
 
+### Rows kept by the keys of a join
+
+Most joins keep few rows of a large file. Reading a fact table of TPC-DS whole took 60 ms
+where Arrow decodes it in 34: the rest went into writing rows to memory that the join
+then dropped (December 27, 2026).
+
+- **Read last.** The inputs of a join that are Parquet scans of 200K rows or more, read
+  whole, run after the others (`engine/key_filters.py`), the smaller ones first. Each
+  gets the keys that the inputs next to it have (`physical/scan/key_filter.py`), without
+  those of rows that have no match behind them: the items of a brand, the days of a
+  month. Inner joins and semi joins, and the right table of a left or anti join.
+- **A table of bytes** between the least and the greatest key says which are there. The
+  threads that read the file look the keys up as they decode them, before the filter of
+  the scan and the other columns. Missing keys match, as in every join.
+- **When.** The share of the rows kept is guessed as the number of keys over the range
+  of the column in the statistics. A key counts if that is at most 0.7, and all together
+  must be at most 0.25: above that, reading the columns whole is as fast.
+- **Row groups** without a key between their least and greatest value are not read. So
+  are those that a comparison in the filter rules out, where the column has missing
+  values too (`physical/scan/row_groups.py`): Arrow before 27 reads all of these.
+
+Not done: Arrow cannot skip rows within a row group, so all rows of a column are decoded
+if one is kept. Scans that give batches to a join, a shared read, or rows with their
+labels are read as before.
+
+The same day, for all scans: numbers with missing values, texts and booleans go to the
+engine's arrays without a DataFrame in between. A filter that keeps nearly all rows
+does not copy the texts. Conditions on several text columns of few values are tested
+once for each combination. The types of a file's columns are kept between queries. The
+size of a key's dictionary in the file tells that a group-by has many groups, without a
+sample.
+
+All queries from files, in ms (4 cores, least of several runs, old and new in turn,
+equal results):
+
+| | before | after |
+|---|---|---|
+| TPC-DS, scale 1 (99 queries) | 16,629 | 12,753 |
+| ClickBench, 2M rows (43 queries) | 3,401 | 3,078 |
+| TPC-H, scale 1 (22 queries) | 2,793 | 2,500 |
+| TPC-DS q9, q28 (one read) | 1,047, 561 | 186, 107 |
+| TPC-DS q21, q39, q48 (keys) | 137, 154, 260 | 35, 56, 136 |
+
+The same suites on tables in memory did not change. TPC-H q9 and q21 are about 8%
+slower. In q9 the filtered lineitem has fewer rows than orders, so the chain of joins
+starts from orders. Starting from the table with the most joins instead saves 25 ms there,
+but makes TPC-H q3, q10 and q18 in memory 3 to 4 times as slow.
+
 ### Join lookups at SF-50
 
 q9 at SF-50 peaked at 12.5 GB at the default budget (9.8 GB here): the

@@ -15,11 +15,13 @@ from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     concat_parts,
     eager_source_columns,
+    record_conversion,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
     is_arrow,
+    is_text_type,
 )
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -52,7 +54,8 @@ def masked_arrow_type(dt: LazyDtype) -> pa.DataType | None:
 
 def plain_dtype(kind: pa.DataType, dt: LazyDtype | None) -> np.dtype | None:
     """The dtype of a number or naive timestamp column of the Arrow type ``kind``
-    that eager reads as NumPy of the same layout; None for another column."""
+    that eager reads as NumPy: that of the values in the file, or ``float64`` for
+    whole numbers of which some are missing. None for another column."""
     if dt is None or dt.numpy_dtype is None or dt.arrow_type is not None:
         return None
     if dt.na_semantics == "na" or not (
@@ -62,29 +65,56 @@ def plain_dtype(kind: pa.DataType, dt: LazyDtype | None) -> np.dtype | None:
     ):
         return None
     dtype = np.dtype(dt.numpy_dtype)
-    if np.dtype(kind.to_pandas_dtype()).newbyteorder("=") != dtype and not (
-        pa.types.is_timestamp(kind) and dtype == np.dtype(f"M8[{kind.unit}]")
+    if pa.types.is_timestamp(kind):
+        return dtype if dtype == np.dtype(f"M8[{kind.unit}]") else None
+    if np.dtype(kind.to_pandas_dtype()) == dtype or (
+        pa.types.is_integer(kind) and dtype == np.float64
     ):
-        return None
-    return dtype
+        return dtype
+    return None
 
 
-def _plain_values(
-    column: pa.Array | pa.ChunkedArray, dt: LazyDtype | None
-) -> np.ndarray | None:
-    """The values of a scanned number or naive timestamp column that eager
-    reads as NumPy of the same layout, where they lie if they are in one piece;
-    None for another column, one with missing values, or memory that must not be
-    written to (kernels take writable arrays)."""
-    dtype = plain_dtype(column.type, dt)
-    if dtype is None or column.null_count:
+def _in_place(column: pa.ChunkedArray, dtype: np.dtype) -> np.ndarray | None:
+    """The values of a number or timestamp column where they lie; None if they are
+    in pieces, of another type than ``dtype`` or some are missing, and for memory that
+    must not be written to (kernels take writable arrays)."""
+    if column.num_chunks != 1 or column.null_count:
         return None
-    column = one_chunk(column)
-    values = column.buffers()[1]
-    if values is None or not values.is_mutable:
+    chunk = column.chunk(0)
+    values = chunk.buffers()[1]
+    if _value_dtype(chunk.type) != dtype or values is None or not values.is_mutable:
         return None
-    n = len(column)
-    return np.frombuffer(values, dtype, n, column.offset * dtype.itemsize)
+    return np.frombuffer(values, dtype, len(chunk), chunk.offset * dtype.itemsize)
+
+
+def _value_dtype(kind: pa.DataType) -> np.dtype:
+    """The dtype of the values of a number or timestamp column as Arrow holds them."""
+    if pa.types.is_timestamp(kind):
+        return np.dtype(f"M8[{kind.unit}]")
+    return np.dtype(kind.to_pandas_dtype())
+
+
+def _read_directly(column: pa.ChunkedArray, dt: LazyDtype | None) -> ArrayLike | None:
+    """A scanned column of numbers, timestamps, booleans or texts as eager pandas
+    would read it, without the way through a DataFrame; None for another column."""
+    kind = column.type
+    dtype = plain_dtype(kind, dt)
+    if dtype is not None:
+        values = _in_place(column, dtype)
+        if values is None:
+            values = np.empty(len(column), dtype)
+            if not put_values(column, values, 0):
+                return None
+            record_conversion("source", "arrow->numpy", len(column))
+        return values
+    if dt is None:
+        return None
+    if dt.arrow_type == pa.date32():
+        # (optimize/arrow_dates.py)
+        return column.cast(pa.date32())
+    if dt.arrow_type == pa.large_string() and is_text_type(kind):
+        return column.cast(pa.large_string())
+    return None
 
 
 def scanned_arrays(
@@ -119,16 +149,18 @@ def scanned_arrays(
     }
     if dtype_backend is None and schema is not None:
         for name in batch.schema.names:
-            dt = schema.fields.get(name)
-            plain: ArrayLike | None = _plain_values(batch.column(name), dt)
-            if dt is not None and dt.arrow_type == pa.date32():
-                # (optimize/arrow_dates.py)
-                plain = batch.column(name).cast(pa.date32())
-            if plain is not None:
-                direct[name] = plain
+            if name not in direct and name in schema:
+                column = batch.column(name)
+                if isinstance(column, pa.Array):
+                    column = pa.chunked_array([column])
+                found = _read_directly(column, schema[name])
+                if found is not None:
+                    direct[name] = found
     if direct:
         rest = [n for n in batch.schema.names if n not in direct]
-        converted = eager_source_columns(batch.select(rest), dtype_backend)
+        converted = (
+            eager_source_columns(batch.select(rest), dtype_backend) if rest else {}
+        )
         arrays = {
             n: direct[n] if n in direct else converted[n] for n in batch.schema.names
         }
@@ -227,20 +259,29 @@ def put_values(column: pa.ChunkedArray, out: np.ndarray, start: int) -> bool:
     value as NaN or NaT. False if a missing one has no such value."""
     if column.null_count and out.dtype.kind in "iu":
         return False
+    held = _value_dtype(column.type)
     for chunk in column.chunks:
-        n, values = len(chunk), chunk.buffers()[1]
+        n, (valid, values) = len(chunk), chunk.buffers()
         place = out[start : start + n]
         if values is not None:
-            offset = chunk.offset * out.dtype.itemsize
-            place[:] = np.frombuffer(values, out.dtype, n, offset)
+            place[:] = np.frombuffer(values, held, n, chunk.offset * held.itemsize)
         if chunk.null_count:
-            missing = chunk.is_null().to_numpy(zero_copy_only=False)
-            if out.dtype.kind == "f":
-                place[missing] = np.nan
-            else:
-                place.view(np.int64)[missing] = iNaT
+            _fill_missing(chunk, valid, place)
         start += n
     return True
+
+
+def _fill_missing(chunk: pa.Array, valid: pa.Buffer | None, place: np.ndarray) -> None:
+    """Write NaN or NaT to ``place`` where a value of ``chunk`` is missing."""
+    from pandas._libs.lazy_pieces import fill_missing
+
+    if place.dtype.kind == "M":
+        place = place.view(np.int64)
+    missing = iNaT if place.dtype == np.int64 else np.nan
+    if valid is None or place.dtype == np.float16:
+        place[chunk.is_null().to_numpy(zero_copy_only=False)] = missing
+    else:
+        fill_missing(np.frombuffer(valid, np.uint8), chunk.offset, place, missing)
 
 
 # The share of the machine's memory the columns of a scan may take to be

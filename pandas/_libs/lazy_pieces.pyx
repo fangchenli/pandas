@@ -49,6 +49,42 @@ cdef inline bint _is_set(const uint8_t* bits, Py_ssize_t i) noexcept nogil:
     return (bits[i >> 3] >> (i & 7)) & 1
 
 
+ctypedef fused value_t:
+    float
+    double
+    int64_t
+    uint8_t
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def fill_missing(
+    const uint8_t[::1] valid, Py_ssize_t offset, value_t[::1] out, value_t fill
+) -> None:
+    """Write ``fill`` to ``out`` where the bit of ``valid`` is not set; the bit of the
+    first value is number ``offset``."""
+    cdef:
+        Py_ssize_t i = 0, n = len(out)
+        const uint8_t* bits
+
+    if n == 0:
+        return
+    if (offset + n + 7) // 8 > len(valid):
+        raise ValueError("validity is shorter than the values")
+    bits = &valid[0]
+    with nogil:
+        while i < n:
+            if not (offset + i) & 7:
+                # (few are missing)
+                while i + 8 <= n and bits[(offset + i) >> 3] == 0xFF:
+                    i += 8
+                if i == n:
+                    break
+            if not _is_set(bits, offset + i):
+                out[i] = fill
+            i += 1
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def copy_integers(

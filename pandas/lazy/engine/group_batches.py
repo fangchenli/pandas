@@ -50,7 +50,8 @@ def few_groups(
     against 4.7). With many groups the batches barely shrink, and the in-memory
     group-by over the whole input is faster (ClickBench q33: 1.2 s against 2.6).
 
-    The groups in the file's first row group tell. Where these are some more, so do
+    The groups in the file's first row group tell, or the size of its dictionaries that
+    there are more. Where these are some more, so do
     the range of the key and whether other row groups have the same. A group-by
     without keys always has few."""
     if isinstance(node, PhysicalDistinct):
@@ -61,6 +62,13 @@ def few_groups(
         keys = [extract_output_name(e) for e in node.group_by]
     if not keys:
         return True
+    many = scan.file_rows() >= _SOME_GROUPS_MIN_ROWS
+    if many and len(keys) == 1 and isinstance(node, PhysicalHashAggregate):
+        ends = scan.key_range(keys[0])
+        if ends is not None and ends[1] - ends[0] < _SOME_VALUES:
+            return True
+    if scan.least_values(keys) > (_SOME_GROUPS if many else _FEW_GROUPS):
+        return False
     sample = scan.group_sample(keys, _GROUP_SAMPLE_ROWS)
     if sample is None:
         # (such as for keys computed on the way)
@@ -68,12 +76,8 @@ def few_groups(
     groups, rows = sample
     if groups.num_rows <= _FEW_GROUPS * rows:
         return True
-    if scan.file_rows() < _SOME_GROUPS_MIN_ROWS:
+    if not many:
         return False
-    if len(keys) == 1 and isinstance(node, PhysicalHashAggregate):
-        ends = scan.key_range(keys[0])
-        if ends is not None and ends[1] - ends[0] < _SOME_VALUES:
-            return True
     if groups.num_rows > _SOME_GROUPS * rows:
         return False
     for place in (1.0, 0.5):

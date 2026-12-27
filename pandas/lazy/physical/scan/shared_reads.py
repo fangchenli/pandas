@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 # A scan is not read with others of more than this many times its bytes
 _MOST_READ = 2
+# To read a file whole and keep it takes about twice as long as to read it in batches
+_MANY_USERS = 3
 
 
 @dataclass(eq=False)
@@ -46,6 +48,10 @@ class SharedRead:
         return self.scan.reads_whole() and (
             budget is None or not budget.too_big_to_read_whole(self.scan.decoded_size())
         )
+
+    def has_many_users(self, context: ExecutionContext) -> bool:
+        """Whether one read for all is faster than one in batches for each."""
+        return self.users >= _MANY_USERS and self.fits(context)
 
     def arrays(self, context: ExecutionContext) -> ArrayDict:
         """The columns of ``scan``, for one of the users."""

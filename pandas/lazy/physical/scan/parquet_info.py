@@ -48,6 +48,11 @@ from pandas.lazy.physical.scan.arrays import (
 from pandas.lazy.physical.scan.arrow_filter import ArrowFilter
 from pandas.lazy.physical.scan.parquet_filter import (
     coded_columns,
+    dictionary_page,
+)
+from pandas.lazy.physical.scan.row_groups import (
+    comparisons,
+    groups_left,
 )
 from pandas.lazy.threads import (
     shared_pool,
@@ -66,6 +71,10 @@ if TYPE_CHECKING:
 
 
 _SAMPLED_ROWS = 1 << 12
+
+# The bytes a value takes in a dictionary, for a text about the most
+_VALUE_WIDTHS = {"INT32": 4, "INT64": 8, "FLOAT": 4, "DOUBLE": 8}
+_TEXT_WIDTH = 64
 
 
 def _decoded_size(
@@ -233,6 +242,13 @@ class ParquetInfo(PhysicalPlan):
     def key_range(self, column: str) -> tuple[int, int] | None:
         """An integer column's smallest and largest value, from the row
         groups' statistics; None when one has none."""
+        found = self.number_range(column)
+        if found is None or not isinstance(found[0], int):
+            return None
+        return found
+
+    def number_range(self, column: str) -> tuple[Any, Any] | None:
+        """As ``key_range``, for floats too."""
         low, high = [], []
         for metadata, groups in self._row_groups():
             if not groups:
@@ -258,7 +274,7 @@ class ParquetInfo(PhysicalPlan):
                     return None
                 low.append(stats.min)
                 high.append(stats.max)
-        if not low or not isinstance(low[0], int):
+        if not low or not isinstance(low[0], (int, float)):
             return None
         return min(low), max(high)
 
@@ -296,6 +312,22 @@ class ParquetInfo(PhysicalPlan):
             for name, arr in arrays.items()
             if is_arrow(arr) and is_text_type(arr.type)
         }
+
+    def least_values(self, columns: list[str]) -> float:
+        """How many different values one of the ``columns`` has in the first row group
+        at least, as a share of its rows, by the size of its dictionary; 0 if that is
+        not known."""
+        metadata, groups = next(self._row_groups(), (None, []))
+        if metadata is None or not groups:
+            return 0.0
+        group = metadata.row_group(groups[0])
+        most = 0.0
+        for i in range(group.num_columns):
+            chunk = group.column(i)
+            if chunk.path_in_schema in columns:
+                width = _VALUE_WIDTHS.get(chunk.physical_type, _TEXT_WIDTH)
+                most = max(most, dictionary_page(chunk) / width)
+        return most / max(group.num_rows, 1)
 
     def group_sample(
         self, keys: list[str], rows: int, place: float = 0.0
@@ -419,16 +451,16 @@ class ParquetInfo(PhysicalPlan):
         statistics: the file, the number in it and the rows of each."""
         dataset = self.dataset()
         test = self.pruning_filter()
-        return [
-            (fragment, info.id, info.num_rows)
-            for fragment in dataset.get_fragments()
-            for info in (
-                fragment
-                if test is None
-                else fragment.subset(filter=test, schema=dataset.schema)
-            ).row_groups
-            if info.num_rows
-        ]
+        tests = comparisons(self.predicate)
+        found = []
+        for fragment in dataset.get_fragments():
+            matching = fragment
+            if test is not None:
+                matching = fragment.subset(filter=test, schema=dataset.schema)
+            groups = {info.id: info.num_rows for info in matching.row_groups}
+            left = groups_left(fragment.metadata, set(groups), tests)
+            found += [(fragment, i, n) for i, n in groups.items() if n and i in left]
+        return found
 
     def pieces_that_can_match(self) -> ParquetPieces:
         """``pieces`` without the row groups in which, by their statistics, no

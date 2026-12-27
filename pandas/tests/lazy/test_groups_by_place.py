@@ -31,6 +31,7 @@ from pandas.lazy.physical import batching
 from pandas.lazy.physical.groupby import (
     coded,
     places,
+    reduce,
     stream,
 )
 
@@ -461,3 +462,17 @@ class TestBatches:
         assert few("near") == [True]  # (by its range)
         monkeypatch.setattr(group_batches, "_SOME_VALUES", 1_000)
         assert few("near") == [False]
+
+
+@pytest.mark.parametrize("rows_per_key, by_place", [(10, False), (100, True)])
+def test_sums_of_one_key(monkeypatch, rows_per_key, by_place):
+    # (few values of the key are faster by place, many by a bincount)
+    monkeypatch.setattr(reduce, "_BY_PLACE_MIN_ROWS", 0)
+    rng = np.random.default_rng(0)
+    n = 5_000
+    keys = rng.integers(0, n // rows_per_key, n)
+    arrays = {"k": keys, "v": rng.random(n)}
+    specs = [("s", "v", "sum"), ("n", "v", "count")]
+    out = reduce._direct_address_grouped_arrays(arrays, ["k"], specs)
+    assert (out is None) == by_place
+    assert reduce._direct_address_grouped_arrays(arrays, ["k"], specs[1:]) is not None

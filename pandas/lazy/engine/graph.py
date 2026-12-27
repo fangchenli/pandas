@@ -234,6 +234,10 @@ class NodeSink(Sink):
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         self._slots[slot] = morsel
 
+    def taken(self, slot: int) -> Morsel | None:
+        """What came for the input ``slot``, if that has run."""
+        return self._slots[slot]
+
     def morsels(self) -> list[Morsel]:
         """What came for each input."""
         return [m for m in self._slots if m is not None]

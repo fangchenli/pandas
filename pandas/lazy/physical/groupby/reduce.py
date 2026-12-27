@@ -165,6 +165,13 @@ def _dense_count_order_chunks(
     return total, np.concatenate(list(pool.map(keep, range(len(parts)))))
 
 
+# With so many rows for each value of the key sums are left to ``aggregates_by_place``,
+# where each thread has all places: up to twice as fast. With fewer rows for each it
+# takes two to three times as long (both timed on 100K to 6M rows).
+_BY_PLACE_MIN_ROWS = 1 << 20
+_BY_PLACE_ROWS_PER_KEY = 64
+
+
 def _direct_address_grouped_arrays(
     input_arrays: LateColumns | ArrayDict,
     group_cols: list[str],
@@ -197,6 +204,14 @@ def _direct_address_grouped_arrays(
     kmin, kmax = min_max(keys)
     span = kmax - kmin + 1
     if span <= 0 or span > gates.DIRECT_ADDRESS_MAX_SPAN or span > 2 * n:
+        return None
+
+    if (
+        any(func != "count" for _, _, func in agg_specs)
+        and n >= _BY_PLACE_MIN_ROWS
+        and n >= _BY_PLACE_ROWS_PER_KEY * span
+        and not on_engine_thread()
+    ):
         return None
 
     # Cardinality gate on a cheap strided sample: skip low-card (the coded

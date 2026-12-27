@@ -2,6 +2,9 @@ from typing import Any
 
 import numpy as np
 
+def fill_missing(
+    valid: np.ndarray, offset: int, out: np.ndarray, fill: float
+) -> None: ...
 def copy_integers(
     values: np.ndarray,
     valid: np.ndarray,

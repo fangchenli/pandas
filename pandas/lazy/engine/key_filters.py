@@ -1,0 +1,215 @@
+"""Parquet files that a join reads last, only at the rows whose keys the other tables
+have (``physical/scan/key_filter.py``)."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pandas.lazy.backends.join_keys import (
+    int_values,
+    is_number_key,
+    whole_keys,
+)
+from pandas.lazy.backends.types import n_rows
+from pandas.lazy.engine.batches import streams_into_join
+from pandas.lazy.engine.graph import NodeSink
+from pandas.lazy.ir import (
+    FieldRef,
+    unaliased,
+)
+from pandas.lazy.naming import extract_output_name
+from pandas.lazy.physical import (
+    PhysicalFilter,
+    PhysicalMaterialize,
+    PhysicalParquetScan,
+    PhysicalProject,
+)
+from pandas.lazy.physical.gather import take_column
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.composite import selected_rows
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
+from pandas.lazy.physical.join.memory import (
+    Probe,
+    probes_from,
+)
+from pandas.lazy.physical.scan.key_filter import (
+    KeyFilter,
+    takes_key_filters,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.engine.graph import (
+        Pipeline,
+        Sink,
+    )
+    from pandas.lazy.physical import ExecutionContext
+
+# A file of fewer rows is read at once with the other tables.
+_MIN_ROWS = 200_000
+# A key that more of the values have does not leave out enough rows to look it up, ...
+_MOST_SHARE = 0.7
+# ... nor do several together that keep more than this share of the rows.
+_MOST_KEPT = 0.25
+# Where so few are left, no more keys are looked up.
+_FEW = 0.002
+
+
+def read_last(
+    feeders: list[Pipeline], sink: Sink, context: ExecutionContext
+) -> list[Pipeline]:
+    """The inputs of a join to read after the others, as these may leave out rows of
+    them: large Parquet files, the smaller ones first."""
+    if not isinstance(sink, NodeSink) or context.source_index_read:
+        return []
+    found = []
+    for feeder in feeders:
+        scan = feeder.source_node
+        if (
+            isinstance(scan, PhysicalParquetScan)
+            and scan.shared is None
+            and scan.limit is None
+            and not streams_into_join(feeder, context)
+            and all(
+                isinstance(op, (PhysicalMaterialize, PhysicalProject, PhysicalFilter))
+                for op in feeder.operators
+            )
+            and (rows := scan.file_rows()) >= _MIN_ROWS
+            and _probes(sink, feeder.sink_slot)
+        ):
+            found.append((rows, feeder.pid, feeder))
+    return [feeder for _, _, feeder in sorted(found)]
+
+
+def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
+    """Let the scan of ``feeder`` leave out rows by the keys of the inputs that
+    ``sink`` has already."""
+    scan = feeder.source_node
+    assert isinstance(scan, PhysicalParquetScan)
+    probes = _probes(sink, feeder.sink_slot)
+    file_rows = scan.file_rows()
+    inputs = []
+    for slot, probe in probes.items():
+        rows = _rows_of(sink, slot)
+        if probe.parent == feeder.sink_slot and rows is not None and rows <= file_rows:
+            inputs.append((rows, slot, probe))
+    # (by column, with the share of the values that are keys)
+    kept: dict[str, tuple[float, KeyFilter]] = {}
+    for _, slot, probe in sorted(inputs, key=lambda found: found[0]):
+        if _share_kept(kept) < _FEW:
+            break
+        for name, key in zip(probe.parent_keys, probe.keys, strict=True):
+            column = _column_of_file(feeder, name)
+            ends = None if column is None else _range_of(scan, column)
+            if column is None or ends is None:
+                continue
+            keys = _keys(sink, probes, slot, key)
+            found = None if keys is None else KeyFilter.of(column, keys)
+            if found is None:
+                continue
+            share = found.share(*ends)
+            if share <= _MOST_SHARE and (column not in kept or share < kept[column][0]):
+                kept[column] = share, found
+    if kept and _share_kept(kept) <= _MOST_KEPT:
+        fewest_first = sorted(kept.values(), key=lambda pair: pair[0])
+        feeder.source_node = dataclasses.replace(
+            scan, key_filters=tuple(found for _, found in fewest_first)
+        )
+
+
+def _range_of(scan: PhysicalParquetScan, column: str) -> tuple[float, float] | None:
+    """The least and the greatest value of a column of numbers in the file; None for
+    other columns, or if it is not known."""
+    schema = scan.dataset().schema
+    if column in schema.names and takes_key_filters(schema.field(column).type):
+        return scan.number_range(column)
+    return None
+
+
+def _share_kept(kept: dict[str, tuple[float, KeyFilter]]) -> float:
+    """About the share of the rows that all these filters keep."""
+    return math.prod(share for share, _ in kept.values())
+
+
+def _rows_of(sink: NodeSink, slot: int) -> int | None:
+    """The rows of an input that ``sink`` has whole, else None."""
+    morsel = sink.taken(slot)
+    if morsel is None or morsel.stream is not None or morsel.batches is not None:
+        return None
+    rows = selected_rows(morsel.arrays)
+    return n_rows(morsel.arrays) if rows is None else len(rows)
+
+
+def _probes(sink: NodeSink, slot: int) -> dict[int, Probe]:
+    """The inputs of a join whose keys decide which rows of the input ``slot`` have a
+    match, and how they are reached from it."""
+    node = sink.node
+    if isinstance(node, PhysicalJoinChain):
+        return probes_from(node, slot) or {}
+    if not isinstance(node, PhysicalHashJoin):
+        return {}
+    if not (
+        node.how in ("inner", "semi") or (slot == 1 and node.how in ("left", "anti"))
+    ):
+        return {}
+    pairs = node.key_pairs()
+    if slot == 1:
+        pairs = [(right, left) for left, right in pairs]
+    return {1 - slot: Probe(slot, [a for a, _ in pairs], [b for _, b in pairs])}
+
+
+def _column_of_file(feeder: Pipeline, name: str) -> str | None:
+    """The column of the scan that ``feeder`` hands on under ``name``; None if it is
+    computed."""
+    for op in reversed(feeder.operators):
+        if isinstance(op, PhysicalProject):
+            expr = next((e for e in op.exprs if extract_output_name(e) == name), None)
+            ir = None if expr is None else unaliased(expr._ir)
+            if not isinstance(ir, FieldRef):
+                return None
+            name = ir.name
+    return name
+
+
+def _keys(
+    sink: NodeSink, probes: dict[int, Probe], slot: int, name: str
+) -> ArrayLike | None:
+    """The keys in the column ``name`` of the input ``slot``, without those of rows that
+    have no match in the inputs behind it; None if it has not run."""
+    morsel = sink.taken(slot)
+    if morsel is None or morsel.stream is not None or morsel.batches is not None:
+        return None
+    arrays = morsel.arrays
+    if name not in arrays:
+        return None
+    rows = selected_rows(arrays)
+    for behind, probe in probes.items():
+        if probe.parent != slot:
+            continue
+        for own, other in zip(probe.parent_keys, probe.keys, strict=True):
+            keys = _keys(sink, probes, behind, other)
+            if keys is not None and own in arrays:
+                rows = _rows_among(arrays[own], rows, keys)
+    return arrays[name] if rows is None else take_column(arrays[name], rows)
+
+
+def _rows_among(
+    column: ArrayLike, rows: np.ndarray | None, keys: ArrayLike
+) -> np.ndarray | None:
+    """The ``rows`` (all: None) of ``column`` whose value is among ``keys``; ``rows``
+    itself where that is not a quick test."""
+    found = KeyFilter.of("", keys)
+    whole = whole_keys(column) if found and is_number_key(column) else None
+    if found is None or whole is None:
+        return rows
+    members = found.members
+    kept = members.mask(int_values(whole, members.outside))
+    if members.missing and not isinstance(whole, np.ndarray):
+        kept |= np.asarray(whole.is_null())
+    if rows is None:
+        return np.flatnonzero(kept)
+    return rows[kept[rows]]

@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from pandas.lazy.physical.scan.row_groups import groups_left
 from pandas.lazy.threads import (
     READ_PREFIX,
     LazyPool,
@@ -25,9 +26,11 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Sequence,
     )
 
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.physical.scan.row_groups import RowGroupTest
 
 
 # Tasks read beyond one per thread, so that a thread that finishes before
@@ -45,17 +48,21 @@ Task = tuple["ds.ParquetFileFragment", list[int], list[int]]
 
 
 def tasks_of(
-    fragments: list[ds.ParquetFileFragment], test: pc.Expression | None, rows: int
+    fragments: list[ds.ParquetFileFragment],
+    test: pc.Expression | None,
+    rows: int,
+    tests: Sequence[RowGroupTest] = (),
 ) -> list[Task]:
     """The row groups that may have rows for which ``test`` holds, by their statistics
-    (None: all), in tasks of ``rows`` rows or a little more; each a task of its own if
-    they are too few for a task per core."""
+    (None: all), without those that ``tests`` rule out. In tasks of ``rows`` rows or a
+    little more; each a task of its own if they are too few for a task per core."""
     # (of each file, with their sizes and the number of their first row)
     found: list[tuple[ds.ParquetFileFragment, list[tuple[int, int, int]]]] = []
     start = 0
     for fragment in fragments:
         pieces = [fragment] if test is None else fragment.split_by_row_group(test)
         kept = {group.id for piece in pieces for group in piece.row_groups}
+        kept = groups_left(fragment.metadata, kept, tests)
         groups = []
         for group in fragment.row_groups:
             if group.id in kept:

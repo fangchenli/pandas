@@ -23,6 +23,10 @@ from pandas.lazy.engine.graph import (
     PipelineGraph,
     Sink,
 )
+from pandas.lazy.engine.key_filters import (
+    filter_by_keys,
+    read_last,
+)
 from pandas.lazy.engine.run import run_pipeline
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -192,6 +196,14 @@ class PipelineExecutor:
                 for f in feeders:
                     run_subtree(f, ctx)
                 return
+            last = read_last(feeders, sink, ctx)
+            run_side_by_side([f for f in feeders if f not in last], ctx)
+            for f in last:
+                assert isinstance(sink, NodeSink)
+                filter_by_keys(f, sink)
+                run_subtree(f, ctx.clone_for_subplan())
+
+        def run_side_by_side(feeders: list[Pipeline], ctx: ExecutionContext) -> None:
             errors: list[BaseException] = []
 
             def side(f: Pipeline) -> None:

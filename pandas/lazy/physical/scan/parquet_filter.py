@@ -6,14 +6,16 @@ only then reads the other columns, cut to the rows that are kept before
 they are converted. A row group that keeps no row never has them read.
 
 A narrow text column (TPC-H's ship modes: seven values) is read as Arrow
-dictionary codes. A condition on that column alone is tested once for each
-different value and looked up by code for the rows, and the kept rows are
-the only ones made into text.
+dictionary codes. A condition on such columns alone is tested once for each
+different value (or combination of them) and looked up by code for the rows,
+and the kept rows are the only ones made into text.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.scan.key_filter import KeyFilter
 
     # The rows of a table that a predicate keeps among those of a mask (all:
     # None), as a mask or as their positions
@@ -79,12 +82,13 @@ def coded_columns(
 def _dictionary_bytes(metadata: pq.FileMetaData, column: int) -> int:
     """The bytes of a column's dictionary pages in the file."""
     return sum(
-        _dictionary_page(metadata.row_group(i).column(column))
+        dictionary_page(metadata.row_group(i).column(column))
         for i in range(metadata.num_row_groups)
     )
 
 
-def _dictionary_page(chunk: pq.ColumnChunkMetaData) -> int:
+def dictionary_page(chunk: pq.ColumnChunkMetaData) -> int:
+    """The bytes of a column chunk's dictionary in the file."""
     if not chunk.has_dictionary_page:
         return 0
     return max(chunk.data_page_offset - chunk.dictionary_page_offset, 0)
@@ -92,9 +96,46 @@ def _dictionary_page(chunk: pq.ColumnChunkMetaData) -> int:
 
 def _coded_size(chunk: pq.ColumnChunkMetaData, many_values: bool) -> int:
     """The bytes of a column chunk, without its dictionary if ``many_values``."""
-    if many_values and _dictionary_page(chunk):
-        return chunk.total_compressed_size - _dictionary_page(chunk)
+    if many_values and dictionary_page(chunk):
+        return chunk.total_compressed_size - dictionary_page(chunk)
     return chunk.total_uncompressed_size
+
+
+# With so few gaps between the rows kept, and so many rows for each, the rows between
+# them are not copied. (Of 40 MB of text that takes 20 ms.)
+_FEW_GAPS = 256
+_ROWS_PER_GAP = 1000
+
+
+def _taken(table: pa.Table, rows: pa.Array) -> pa.Table:
+    """``table`` at the positions ``rows``, in increasing order."""
+    n = len(rows)
+    if n == 0:
+        return table.slice(0, 0)
+    first, last = rows[0].as_py(), rows[-1].as_py()
+    if last - first + 1 - n > min(_FEW_GAPS, n // _ROWS_PER_GAP):
+        return table.take(rows)
+    positions = rows.to_numpy()
+    ends = np.append(np.flatnonzero(np.diff(positions) != 1) + 1, n)
+    starts = np.append(0, ends[:-1])
+    return pa.concat_tables(
+        table.slice(positions[start].item(), end - start)
+        for start, end in zip(starts.tolist(), ends.tolist(), strict=True)
+    )
+
+
+# Conditions on several text columns are tested on each combination of their values
+# up to so many
+_MOST_COMBINATIONS = 1 << 12
+
+
+def _as_mask(kept: np.ndarray, n: int) -> np.ndarray:
+    """What a ``Tester`` gives for ``n`` rows, as a mask."""
+    if kept.dtype == bool:
+        return kept
+    mask = np.zeros(n, dtype=bool)
+    mask[kept] = True
+    return mask
 
 
 def joined(parts: list[IRNode]) -> Expr:
@@ -109,7 +150,7 @@ def joined(parts: list[IRNode]) -> Expr:
 class FilterFirst:
     """How the row groups of one file are read and cut.
 
-    ``by_value`` holds the conditions on one coded column each; ``by_row``
+    ``by_value`` holds the conditions on coded columns, with these; ``by_row``
     the others joined. ``answers`` keeps, for each condition of
     ``by_value``, what it gave for the values seen: the row groups' own
     dictionaries hold the same few in any order."""
@@ -117,15 +158,17 @@ class FilterFirst:
     schema: pa.Schema
     columns: list[str]
     coded: list[str]
-    by_value: list[tuple[str, Expr]]
+    by_value: list[tuple[tuple[str, ...], Expr]]
     by_row: Expr | None
     tested: list[str]
-    answers: list[dict[str | None, bool]]
+    answers: list[dict[tuple[str | None, ...], bool]]
     # Whether a categorical is read: the values of every row group are its
     # categories, so a row group is read whole even when no row is kept
     categorical: bool
     # The coded columns whose codes the caller takes
     keep: frozenset[str] = frozenset()
+    # Join keys tested before the conditions
+    keys: tuple[KeyFilter, ...] = ()
 
     @classmethod
     def of(
@@ -133,25 +176,26 @@ class FilterFirst:
         metadata: pq.FileMetaData,
         schema: pa.Schema,
         columns: list[str],
-        predicate: Expr,
+        predicate: Expr | None,
         keep: frozenset[str] = frozenset(),
+        keys: tuple[KeyFilter, ...] = (),
     ) -> FilterFirst:
-        """``columns`` of a file's rows that ``predicate`` keeps."""
-        tested = sorted(get_referenced_columns(predicate))
+        """``columns`` of a file's rows that ``predicate`` and ``keys`` keep."""
+        read = set() if predicate is None else get_referenced_columns(predicate)
+        tested = sorted(read)
         coded = list(
             coded_columns(
                 metadata, schema, [*columns, *(c for c in tested if c not in columns)]
             )
         )
         by_value, others = [], []
-        for part in split_conjuncts(predicate._ir):
+        for part in [] if predicate is None else split_conjuncts(predicate._ir):
             read = get_referenced_columns(Expr(part))
-            name = next(iter(read)) if len(read) == 1 else None
-            if name in coded and is_row_wise(part):
-                by_value.append((name, Expr(part)))
+            if read and read <= set(coded) and is_row_wise(part):
+                by_value.append((tuple(sorted(read)), Expr(part)))
             else:
                 others.append(part)
-        answers: list[dict[str | None, bool]] = [{} for _ in by_value]
+        answers: list[dict[tuple[str | None, ...], bool]] = [{} for _ in by_value]
         categorical = any(pa.types.is_dictionary(schema.field(c).type) for c in columns)
         return cls(
             schema,
@@ -163,6 +207,7 @@ class FilterFirst:
             answers,
             categorical,
             keep,
+            keys,
         )
 
     def read(
@@ -176,24 +221,37 @@ class FilterFirst:
         rows' positions; None when no row is kept (see ``categorical``)."""
         from pandas.lazy.physical.fused import nonzero_rows
 
-        first = file.read_row_groups(
-            groups, columns=self.tested, use_threads=use_threads
+        read = file.read_row_groups(
+            groups,
+            columns=list(dict.fromkeys(key.column for key in self.keys)) or self.tested,
+            use_threads=use_threads,
         )
-        if first.num_rows == 0:
+        n = read.num_rows
+        if n == 0:
             return None
-        rows = self._kept(first, test)
+        rows = None
+        for key in self.keys:
+            mask = key.mask(read.column(key.column))
+            rows = mask if rows is None else np.logical_and(rows, mask, out=rows)
+        if rows is None or (self.tested and (rows.any() or self.categorical)):
+            left = [c for c in self.tested if c not in read.column_names]
+            if left:
+                more = file.read_row_groups(groups, left, use_threads=use_threads)
+                for name, column in zip(left, more.select(left).columns, strict=True):
+                    read = read.append_column(name, column)
+            rows = self._kept(read, test, rows)
         if rows.dtype == bool:
             # (gathering by position is faster than by a mask, dense or not)
             rows = nonzero_rows(rows)
         if len(rows) == 0 and not self.categorical:
             return None
-        rest = [c for c in self.columns if c not in self.tested]
         found: dict[str, pa.ChunkedArray] = {}
         # (dropped before the others are read: it may be the larger part)
-        take = None if len(rows) == first.num_rows else pa.array(rows)
-        first = first.select([c for c in self.columns if c in self.tested])
-        found.update(self._cut(first, take))
-        del first
+        take = None if len(rows) == n else pa.array(rows)
+        read = read.select([c for c in self.columns if c in read.column_names])
+        found.update(self._cut(read, take))
+        del read
+        rest = [c for c in self.columns if c not in found]
         if rest:
             others = file.read_row_groups(groups, columns=rest, use_threads=use_threads)
             found.update(self._cut(others, take))
@@ -201,11 +259,13 @@ class FilterFirst:
         # (pandas' own note of the types it wrote)
         return table.replace_schema_metadata(self.schema.metadata), rows
 
-    def _kept(self, table: pa.Table, test: Tester) -> np.ndarray:
-        """The rows kept, as a mask or as their positions."""
-        mask = None
-        for i, (name, condition) in enumerate(self.by_value):
-            mask = self._test_by_value(table.column(name), i, condition, test, mask)
+    def _kept(
+        self, table: pa.Table, test: Tester, mask: np.ndarray | None
+    ) -> np.ndarray:
+        """The rows kept among those of ``mask`` (all: None), as a mask or as their
+        positions."""
+        for i, (names, _) in enumerate(self.by_value):
+            mask = self._test_by_value(table.select(names), i, test, mask)
         if self.by_row is not None:
             read = sorted(get_referenced_columns(self.by_row))
             return test(self.as_text(table.select(read)), self.by_row, mask)
@@ -213,47 +273,52 @@ class FilterFirst:
         return mask
 
     def _test_by_value(
-        self,
-        column: pa.ChunkedArray,
-        number: int,
-        condition: Expr,
-        test: Tester,
-        mask: np.ndarray | None,
+        self, table: pa.Table, number: int, test: Tester, mask: np.ndarray | None
     ) -> np.ndarray:
-        """``mask`` (all rows: None) narrowed to the rows of a coded column
-        that ``condition`` keeps, tested on each value (and on a missing
-        one) and looked up by the rows' codes."""
+        """``mask`` (all rows: None) narrowed to the rows of the coded columns
+        ``table`` that a condition keeps, tested on each combination of their values
+        (or of missing ones) and looked up by the rows' codes."""
         from pandas._libs.lazy_fused_agg import codes_mask
 
-        name = self.by_value[number][0]
-        kind = self.schema.field(name).type
+        names, condition = self.by_value[number]
+        batches = table.to_batches()
+        values = [
+            [[*column.dictionary.to_pylist(), None] for column in batch.columns]
+            for batch in batches
+        ]
+        if len(names) > 1 and any(
+            math.prod(map(len, columns)) > _MOST_COMBINATIONS for columns in values
+        ):
+            return _as_mask(test(self.as_text(table), condition, mask), table.num_rows)
         answers = self.answers[number]
         narrow = mask is not None
         if mask is None:
-            mask = np.empty(len(column), dtype=bool)
+            mask = np.empty(table.num_rows, dtype=bool)
         at = 0
-        for chunk in column.chunks:
-            values = [*chunk.dictionary.to_pylist(), None]
-            new = [v for v in values if v not in answers]
+        for batch, columns in zip(batches, values, strict=True):
+            tuples = list(itertools.product(*columns))
+            new = [found for found in tuples if found not in answers]
             if new:
-                keeps = test(
-                    pa.table(
-                        {name: pa.array(new, kind)}, metadata=self.schema.metadata
-                    ),
-                    condition,
-                    None,
-                )
-                if keeps.dtype != bool:
-                    rows, keeps = keeps, np.zeros(len(new), dtype=bool)
-                    keeps[rows] = True
+                arrays = {
+                    name: pa.array(column, self.schema.field(name).type)
+                    for name, column in zip(names, zip(*new, strict=True), strict=True)
+                }
+                seen = pa.table(arrays, metadata=self.schema.metadata)
+                keeps = _as_mask(test(seen, condition, None), len(new))
                 answers.update(zip(new, keeps.tolist(), strict=True))
-            table = np.fromiter((answers[v] for v in values), np.uint8, len(values))
-            codes = chunk.indices
-            if codes.null_count:
-                codes = codes.fill_null(len(values) - 1)
-            out = mask[at : at + len(chunk)].view(np.uint8)
-            codes_mask(codes.to_numpy(zero_copy_only=False), table, out, narrow)
-            at += len(chunk)
+            kept = np.fromiter((answers[v] for v in tuples), np.uint8, len(tuples))
+            codes = None
+            for column, found in zip(batch.columns, columns, strict=True):
+                # (as in ``product``: the last column's values go round fastest)
+                own = column.indices
+                if own.null_count:
+                    own = own.fill_null(len(found) - 1)
+                own = own.to_numpy(zero_copy_only=False)
+                codes = own if codes is None else codes * np.int32(len(found)) + own
+            assert codes is not None
+            out = mask[at : at + batch.num_rows].view(np.uint8)
+            codes_mask(codes, kept, out, narrow)
+            at += batch.num_rows
         return mask
 
     def _cut(
@@ -261,7 +326,7 @@ class FilterFirst:
     ) -> dict[str, pa.ChunkedArray]:
         """``table`` at the positions ``rows`` (all: None)."""
         if rows is not None and table.num_columns:
-            table = table.take(rows)
+            table = _taken(table, rows)
         table = self.as_text(table, self.keep)
         return {name: table.column(name) for name in table.column_names}
 
