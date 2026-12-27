@@ -20,7 +20,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 
 | Note | Problem | Already reported | Our fix |
 |---|---|---|---|
-| AG29 | Arrow: a take of a few rows joins all chunks first (20 ms where 0.7 is enough), and fails if the chunks have more than 2 GB of text together | arrow #25822 (open, "needs champion"); arrow #39565 (closed); an earlier try, arrow #41700 (closed), was given up | fork branch `perf-take-few-from-chunks` |
+| AG29 | Arrow: a take of a few rows joins all chunks first (20 ms where 0.7 is enough), and fails if the chunks have more than 2 GB of text together | arrow #25822 (open, "needs champion"); arrow #39565 (closed); an earlier try, arrow #41700 (closed), was given up | fork branch `perf-take-few-from-chunks`; on hold (user, 2026-12-26) until arrow #56281 (open) merges |
 | AG29 | Arrow: booleans go to NumPy bit by bit (10.6 ms where 1.3 is enough) | no | fork branch `perf-bool-to-numpy` |
 | SG1 | sqlglot: a percentile inside the order key of another is written to DuckDB as `QUANTILE_CONT(a, a ORDER BY a)` | no | `SG1-sqlglot-nested-percentile.md` |
 
@@ -68,7 +68,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
 | P1, P23, P29, P41, P42, P43, P46 | pandas: errors where another type or order works | errors |
 | P4, P6 to P10, P12, P13, P30, P35, P39, P44 | pandas: types that depend on the storage or the data | inconsistency |
-| P14, P31 to P33 | pandas: float32 sums; speed of `corr`, text to dates, `strftime` | precision, speed |
+| P14, P50, P31 to P33 | pandas: float32 sums; float sums and means of sorted groups are less exact (since pandas #65103 (merged)); speed of `corr`, text to dates, `strftime` | precision, speed |
 | FT1 | CPython without the GIL: `utcoffset` of a `ZoneInfo` and shared `re.Pattern` objects get slower with threads (0.4x and 0.5x with 4) | speed |
 
 P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the note.
