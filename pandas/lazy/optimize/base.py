@@ -252,6 +252,7 @@ class Optimizer:
         from pandas.lazy.optimize.common_subexpressions import (
             CommonSubexpressionElimination,
         )
+        from pandas.lazy.optimize.computed_early import ComputedEarly
         from pandas.lazy.optimize.constant_folding import ConstantFolding
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.dead_code import DeadCodeElimination
@@ -271,6 +272,10 @@ class Optimizer:
         )
         from pandas.lazy.optimize.joins_of_unions import JoinsOfUnions
         from pandas.lazy.optimize.key_sets import KeySets
+        from pandas.lazy.optimize.left_joins import (
+            InnerForLeft,
+            LeftJoinsLater,
+        )
         from pandas.lazy.optimize.limit_pushdown import (
             LimitPushdown,
             SortLimitToTopK,
@@ -301,6 +306,8 @@ class Optimizer:
             # a sort under a join's right side that no row order shows
             UnseenSortRemoval(),
             PredicatePushdown(),
+            # a left join whose rows without a match a filter drops
+            InnerForLeft(),
             # what they say of a join's keys, on its other side
             EqualKeys(),
             # and below the group-bys whose keys they are about
@@ -312,12 +319,15 @@ class Optimizer:
         if join_reorder_enabled:
             # After pushdown (relation sizes reflect filters) and before pruning
             # (join tree still intact). Bails to the original order on ambiguity.
-            passes.append(JoinReorder())
+            # (joins by keys of the left table alone, before its left join)
+            passes += [LeftJoinsLater(), JoinReorder()]
         passes += [
             # a join that drops most rows of a union, before the union
             JoinsOfUnions(),
             # joins that only repeat the keys of a semi join's right side
             KeySets(),
+            # keys made of a small table's texts, before its join
+            ComputedEarly(),
             # Phase 3: Prune and limit
             ProjectionPruning(),
             LimitPushdown(),

@@ -47,7 +47,10 @@ from pandas.lazy.plan import (
     Project,
     join_merged_keys,
 )
-from pandas.lazy.walk import reader_counts
+from pandas.lazy.walk import (
+    each_node,
+    reader_counts,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -169,7 +172,7 @@ class _Estimates:
 
     def __init__(self, block: _Block) -> None:
         self.block = block
-        self.rows = [rows_of_joins(table) or _rows(table) for table in block.tables]
+        self._rows: dict[int, float] = {}
         self._growths: dict[tuple[int, tuple[tuple[int, str], ...]], float] = {}
         self._known: dict[tuple[int, str], ColumnStats | None] = {}
         # for each table its keys, with the class of each
@@ -177,6 +180,13 @@ class _Estimates:
         for k, members in enumerate(block.classes):
             for table, name in sorted(members):
                 self._keys[table].append((name, k))
+
+    def rows(self, table: int) -> float:
+        """The estimated rows of ``table``."""
+        if table not in self._rows:
+            plan = self.block.tables[table]
+            self._rows[table] = rows_of_joins(plan) or _rows(plan)
+        return self._rows[table]
 
     def pairs(self, joined: Iterable[int], table: int) -> list[tuple[int, str, str]]:
         """The keys that tie ``table`` to those ``joined``: (table, column there,
@@ -208,7 +218,7 @@ class _Estimates:
 
     def _estimate(self, table: int, pairs: list[tuple[int, str, str]]) -> float:
         most, here, there = 1, 1, 1
-        rows = self.rows[table]
+        rows = self.rows(table)
         homes = set()
         for i, other, name in pairs:
             a, b = self._distinct(i, other), self._distinct(table, name)
@@ -247,7 +257,7 @@ class _Estimates:
         all values or all be among them (the days of one year): the geometric mean of
         both is taken."""
         everything = self._all_rows(table, name) * share
-        rows = self.rows[table]
+        rows = self.rows(table)
         return max(1, round(math.sqrt(min(rows, everything) * rows * share)))
 
     def _all_rows(self, table: int, name: str) -> int:
@@ -255,7 +265,7 @@ class _Estimates:
         stats = self._statistics(table, name)
         if stats is not None and stats.row_count:
             return stats.row_count
-        return _all_rows(self.block.tables[table])
+        return all_rows(self.block.tables[table])
 
     def _shares_in_common(self, i: int, a: str, j: int, b: str) -> tuple[float, float]:
         """The shares of the values of two columns that lie in the range of both: a
@@ -278,15 +288,15 @@ class _Estimates:
         """The order that starts with ``first`` and its cost; None if the tables are
         not all tied by keys."""
         order, joined = [first], {first}
-        left = set(range(len(self.rows))) - joined
-        rows, cost = float(self.rows[first]), 0.0
+        left = set(range(len(self.block.tables))) - joined
+        rows, cost = float(self.rows(first)), 0.0
         while left:
             best = None
             for table in left:
                 growth = self.growth(joined, table)
                 if growth is None:
                     continue
-                candidate = (growth, self.rows[table], table)
+                candidate = (growth, self.rows(table), table)
                 if best is None or candidate < best:
                     best = candidate
             if best is None:
@@ -302,7 +312,7 @@ class _Estimates:
     def of_tree(self, tree: _Tree) -> tuple[set[int], float, float]:
         """The tables, rows and cost of the joins as they were written."""
         if isinstance(tree, int):
-            return {tree}, float(self.rows[tree]), 0.0
+            return {tree}, float(self.rows(tree)), 0.0
         (tables, rows, cost), (others, size, more) = map(self.of_tree, tree)
         growths = [(self.growth(tables, table), table) for table in others]
         tied = [(growth, table) for growth, table in growths if growth is not None]
@@ -312,7 +322,7 @@ class _Estimates:
         for growth, table in sorted(tied):
             classes = {k for _, k in self._keys[table]}
             if not classes <= used:
-                rows *= growth / self.rows[table]
+                rows *= growth / self.rows(table)
             used |= classes
         rows = max(1.0, rows)
         return tables | others, rows, cost + more + _cost(rows, size)
@@ -327,7 +337,7 @@ def _rows(plan: LogicalPlan) -> int:
     return max(1, plan.estimate_row_count() or _DEFAULT_ROWS)
 
 
-def _all_rows(plan: LogicalPlan) -> int:
+def all_rows(plan: LogicalPlan) -> int:
     """The rows of ``plan`` before any filter, also one by a semi or anti join."""
     while True:
         if isinstance(plan, (Filter, Project)):
@@ -345,6 +355,8 @@ class JoinReorder(PlanVisitor):
     """Put blocks of inner joins in the order that is estimated to cost least."""
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        if sum(isinstance(node, Join) for node in each_node(plan)) < 2:
+            return plan
         self._visit_memo = {}
         self._in_any_order = joins_in_any_order(plan)
         # joins that are part of the block of another
@@ -452,16 +464,16 @@ def _keeps_fewer(inner: Join, semi: Join) -> bool:
     table = semi.left
     while isinstance(table, Join):
         table = table.left
-    if _all_rows(table) < _MIN_REORDER_ROWS:
+    if all_rows(table) < _MIN_REORDER_ROWS:
         return False
-    matched, found = (_growth(semi.left, join) for join in (inner, semi))
+    matched, found = (growth_of_join(semi.left, join) for join in (inner, semi))
     if matched is None or found is None:
         return False
     found = min(1.0, found)
     return matched < _CONFIDENCE * (found if semi.how == "semi" else 1.0 - found)
 
 
-def _growth(left: LogicalPlan, join: Join) -> float | None:
+def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
     """The rows that ``join`` would give for each row of ``left``, if known."""
     block = _Block()
     block.add(left)
@@ -480,8 +492,11 @@ def rows_of_joins(plan: LogicalPlan) -> float | None:
         return rows and rows * _rows(plan) / _rows(plan.input)
     if not isinstance(plan, Join):
         return _rows(plan)
-    rows, growth = rows_of_joins(plan.left), _growth(plan.left, plan)
-    if rows is None or growth is None or plan.how not in ("inner", "semi", "anti"):
+    if plan.how not in ("inner", "semi", "anti"):
+        return None
+    rows = rows_of_joins(plan.left)
+    growth = None if rows is None else growth_of_join(plan.left, plan)
+    if rows is None or growth is None:
         return None
     if plan.how != "inner":
         growth = min(1.0, growth)
@@ -498,17 +513,17 @@ def _renamed(plan: Join) -> set[str]:
 
 def _best_order(block: _Block, tree: _Tree) -> list[int] | None:
     """The order of the tables that costs clearly less than ``tree``, if any does."""
-    if max(_all_rows(table) for table in block.tables) < _MIN_REORDER_ROWS:
+    if max(all_rows(table) for table in block.tables) < _MIN_REORDER_ROWS:
         return None
     estimates = _Estimates(block)
     orders = [estimates.from_table(i) for i in range(len(block.tables))]
     found = [order for order in orders if order is not None]
     if not found:
         return None
-    largest = max(estimates.rows)
+    largest = max(map(estimates.rows, range(len(block.tables))))
 
     def weighed(first: int, cost: float) -> float:
-        return cost * (1 if estimates.rows[first] == largest else _LARGEST_NOT_FIRST)
+        return cost * (1 if estimates.rows(first) == largest else _LARGEST_NOT_FIRST)
 
     cost, order = min((weighed(order[0], cost), order) for order, cost in found)
     _, _, written = estimates.of_tree(tree)

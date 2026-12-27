@@ -200,10 +200,14 @@ class ParquetInfo(PhysicalPlan):
         self, fragment: ds.ParquetFileFragment, columns: tuple[str, ...] | None
     ) -> int:
         """About the bytes that ``columns`` of one file's rows decode to."""
-        read = None
         if self.pieces is not None:
             read = [info.id for info in fragment.row_groups]
-        return _decoded_size(fragment.metadata, columns, read)
+            return _decoded_size(fragment.metadata, columns, read)
+        return kept(
+            f"decoded size {columns}",
+            [fragment.path],
+            lambda: _decoded_size(fragment.metadata, columns),
+        )
 
     def reads_whole(self) -> bool:
         """Whether the scan is read in one piece: Arrow decodes the row

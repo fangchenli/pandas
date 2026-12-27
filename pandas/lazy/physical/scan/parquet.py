@@ -15,6 +15,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.acero as acero
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
@@ -76,6 +77,7 @@ from pandas.lazy.physical.scan.parquet_filter import (
 from pandas.lazy.physical.scan.parquet_info import ParquetInfo
 from pandas.lazy.physical.scan.row_groups import comparisons
 from pandas.lazy.physical.scan.tasks import (
+    READ_AHEAD,
     Task,
     placed_tasks,
     read_in_order,
@@ -84,6 +86,8 @@ from pandas.lazy.physical.scan.tasks import (
 )
 from pandas.lazy.threads import (
     arrow_use_threads,
+    in_parts,
+    thread_count,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +96,7 @@ if TYPE_CHECKING:
         Iterator,
         Sequence,
     )
+    from concurrent.futures import Future
 
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.ir import IRNode
@@ -102,6 +107,7 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.scan.key_filter import KeyFilter
     from pandas.lazy.physical.scan.row_groups import RowGroupTest
     from pandas.lazy.physical.scan.shared_reads import SharedRead
+    from pandas.lazy.threads import LazyPool
 
 
 # Rows of each batch Arrow's scanner decodes for a scan read whole without
@@ -133,10 +139,18 @@ def _arrow_mask(table: pa.Table, test: pc.Expression, predicate: Expr) -> np.nda
     """The rows of ``table`` that ``predicate`` keeps, tested as the Arrow
     filter ``test``, as a mask."""
     read = table.select(sorted(get_referenced_columns(predicate)))
-    numbered = read.append_column(_ROW_NUMBER, pa.array(np.arange(table.num_rows)))
-    mask = np.zeros(table.num_rows, dtype=bool)
-    mask[numbered.filter(test).column(_ROW_NUMBER).to_numpy()] = True
-    return mask
+
+    def tested(lo: int, hi: int) -> np.ndarray:
+        # (the test alone: ``Table.filter`` gathers the rows too)
+        rows = acero.TableSourceNodeOptions(read.slice(lo, hi - lo))
+        steps = [
+            acero.Declaration("table_source", rows),
+            acero.Declaration("project", acero.ProjectNodeOptions([test], ["kept"])),
+        ]
+        found = acero.Declaration.from_sequence(steps).to_table(use_threads=False)
+        return selection_to_numpy(found.column("kept"))
+
+    return np.concatenate(in_parts(table.num_rows, tested, _TASK_ROWS))
 
 
 def _narrowed(mask: np.ndarray, among: np.ndarray | None) -> np.ndarray:
@@ -147,9 +161,6 @@ _PLACED_MIN_ROWS = 1 << 20
 
 
 _Rows = TypeVar("_Rows", pa.Table, pa.RecordBatch)
-
-# The row-number column added to find the positions of matching rows
-_ROW_NUMBER = "__lazy_scan_row__"
 
 
 @dataclass
@@ -205,9 +216,18 @@ class PhysicalParquetScan(ParquetInfo):
     # engine/key_filters.py)
     key_filters: tuple[KeyFilter, ...] = field(default=(), compare=False, repr=False)
 
+    # The rows being read on another thread (engine/small_reads.py)
+    ahead: Future[ArrayDict] | None = field(default=None, compare=False, repr=False)
+
     @property
     def supports_streaming(self) -> bool:
         return True
+
+    def starts_at_once(self) -> bool:
+        """Whether the row groups are so few that the first batch asked for starts the
+        read of all of them."""
+        groups = sum(len(groups) for _, groups in self._row_groups())
+        return groups <= thread_count() + READ_AHEAD and self.limit is None
 
     def _limit_readers(self) -> Iterator[tuple[pq.ParquetFile, list[int] | None]]:
         """The files opened one after the other, each with the row groups to
@@ -334,9 +354,6 @@ class PhysicalParquetScan(ParquetInfo):
             yield from self._execute_small_limit_batches(context)
             return
 
-        scanner, fallback_predicate = self._dataset_scanner(
-            dataset, self.stream_rows or context.batch_size
-        )
         if self.batch_ops:
             yield from self._batches_through_ops(dataset, context)
             return
@@ -346,6 +363,9 @@ class PhysicalParquetScan(ParquetInfo):
                 yield from self._converted_row_groups(groups, context)
                 return
 
+        scanner, fallback_predicate = self._dataset_scanner(
+            dataset, self.stream_rows or context.batch_size
+        )
         rows_yielded = 0
         row_offset = 0  # Track row offset for index generation
 
@@ -663,7 +683,7 @@ class PhysicalParquetScan(ParquetInfo):
         fragments = list(dataset.get_fragments())
         if not all(set(needed) <= set(f.physical_schema.names) for f in fragments):
             return None
-        if any(has_view_types(f.physical_schema) for f in fragments):
+        if any(has_view_types(f.physical_schema, needed) for f in fragments):
             return None  # (read cast, see ``_open``)
         keys = self._usable_keys(fragments)
         if any(
@@ -744,6 +764,10 @@ class PhysicalParquetScan(ParquetInfo):
 
     def _read_or_share(self, context: ExecutionContext) -> ArrayDict:
         """The scan read in one piece, by this scan or another one of the query."""
+        ahead, self.ahead = self.ahead, None
+        if ahead is not None and not ahead.cancel():
+            context.number_rows()
+            return ahead.result()
         if (
             self.shared is None
             or context.source_index_read
@@ -753,6 +777,17 @@ class PhysicalParquetScan(ParquetInfo):
         arrays = self.shared.arrays(context)
         context.number_rows()
         return with_late({n: a for n, a in raw_items(arrays) if n in self.schema.names})
+
+    def read_ahead(self, pool: LazyPool, context: ExecutionContext) -> None:
+        """Start to read the rows on a thread of ``pool``, for ``execute``."""
+        own = context.clone_for_subplan()
+        self.ahead = pool.submit(lambda: index_if_read(self._read_whole(own), own))
+
+    def stop_ahead(self) -> None:
+        """Drop what ``read_ahead`` started, if nothing has taken it."""
+        if self.ahead is not None:
+            self.ahead.cancel()
+            self.ahead = None
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
         dataset = self.dataset()
@@ -936,19 +971,10 @@ class PhysicalParquetScan(ParquetInfo):
             else self.arrow_filter(self.predicate)
         )
         if filter_expr is not None:
-            numbered = table.append_column(
-                _ROW_NUMBER, pa.array(np.arange(table.num_rows, dtype=np.int64))
-            )
-            rows = (
-                numbered.filter(filter_expr)
-                .column(_ROW_NUMBER)
-                .to_numpy()
-                .astype(np.intp, copy=False)
-            )
+            kept = _arrow_mask(table, filter_expr, self.predicate)
         else:
-            rows = np.flatnonzero(
-                selection_to_numpy(self._matching_mask(table, self.predicate._ir))
-            )
+            kept = selection_to_numpy(self._matching_mask(table, self.predicate._ir))
+        rows = np.flatnonzero(kept)
         if len(rows) == 0:
             return empty_scanned(self.schema)
         tested_out = [n for n in names if n in tested]

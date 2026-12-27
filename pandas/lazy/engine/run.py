@@ -257,9 +257,12 @@ def _batches_of_scan(
     # (the batches are taken as they are: there is nothing to join)
     ops = [op for op in pipeline.operators if not isinstance(op, PhysicalMaterialize)]
     node = _scan_with_operators(scan, ops, ctx)
+    stream = node.execute_batches(ctx)
+    if not (isinstance(scan, PhysicalParquetScan) and scan.starts_at_once()):
+        stream = read_ahead(stream)
     return Morsel(
         {},
-        stream=read_ahead(node.execute_batches(ctx)),
+        stream=stream,
         coded=coded,
         again=scanned_again(pipeline, node, ctx),
     )

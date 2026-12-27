@@ -22,7 +22,10 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Iterable,
+        Iterator,
+    )
 
     import pyarrow.fs as pafs
 
@@ -119,12 +122,13 @@ def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
     return ds.dataset(source, format="parquet", schema=schema)
 
 
-def has_view_types(schema: pa.Schema) -> bool:
-    """Whether ``schema`` has a string or binary *view* column (as
-    tpchgen-cli 4 writes text)."""
+def has_view_types(schema: pa.Schema, names: Iterable[str] | None = None) -> bool:
+    """Whether one of the columns ``names`` (all: None) of ``schema`` is a string or
+    binary *view* (as tpchgen-cli 4 writes text)."""
+    fields = schema if names is None else map(schema.field, names)
     return any(
         pa.types.is_string_view(field.type) or pa.types.is_binary_view(field.type)
-        for field in schema
+        for field in fields
     )
 
 

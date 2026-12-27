@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import wait
 import itertools
-from typing import (
-    TYPE_CHECKING,
-    Any,
-)
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
+from pyarrow.fs import LocalFileSystem
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.parquet_files import LocalFile
 from pandas.lazy.physical.scan.row_groups import groups_left
 from pandas.lazy.threads import (
     READ_PREFIX,
-    LazyPool,
     arrow_use_threads,
+    shared_pool,
     thread_count,
 )
 
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         Iterator,
         Sequence,
     )
+    from concurrent.futures import Future
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.scan.row_groups import RowGroupTest
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 
 # Tasks read beyond one per thread, so that a thread that finishes before
 # the task the batches wait on starts another
-_READ_AHEAD = 2
+READ_AHEAD = 2
 
 
 # With more files than these, one is closed after each task
@@ -114,7 +115,8 @@ def read_in_order(
         try:
             file = files.pop()
         except IndexError:
-            file = pq.ParquetFile(
+            local = isinstance(fragment.filesystem, LocalFileSystem)
+            file = (LocalFile if local else pq.ParquetFile)(
                 fragment.path,
                 filesystem=fragment.filesystem,
                 metadata=metadata[fragment.path],
@@ -128,20 +130,29 @@ def read_in_order(
 
     width = max(thread_count(), 1)
     few = len(tasks) < width and arrow_use_threads()
+    if len(tasks) == 1:
+        arrays = read(tasks[0])
+        if arrays is not None:
+            yield arrays
+        return
     # (with cores to spare, the kernels may use them too)
-    prefix = "lazy-scan-read" if few else READ_PREFIX
-    with LazyPool(max_workers=width, thread_name_prefix=prefix) as pool:
-        pending: deque[Any] = deque()
-        it = iter(tasks)
-        for task in itertools.islice(it, width + _READ_AHEAD):
+    pool = shared_pool("lazy-scan-read" if few else READ_PREFIX, workers=width)
+    pending: deque[Future[ArrayDict | None]] = deque()
+    it = iter(tasks)
+    try:
+        for task in itertools.islice(it, width + READ_AHEAD):
             pending.append(pool.submit(read, task))
         while pending:
-            arrays = pending.popleft().result()
+            arrays = pending[0].result()
+            pending.popleft()
             nxt = next(it, None)
             if nxt is not None:
                 pending.append(pool.submit(read, nxt))
             if arrays is not None:
                 yield arrays
+    finally:
+        # (an error, or no more rows are wanted)
+        wait([future for future in pending if not future.cancel()])
 
 
 def row_numbers(task: Task) -> np.ndarray:

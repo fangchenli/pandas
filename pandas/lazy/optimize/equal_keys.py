@@ -150,7 +150,7 @@ def _conditions(
         else:
             whole = plan.children()[0]
         for part in split_conjuncts(predicate._ir):
-            if _compares_one_of(part, columns):
+            if compares_one_of(part, columns):
                 share = functools.partial(
                     estimate_selectivity, part, whole.column_statistics
                 )
@@ -175,7 +175,7 @@ def _conditions(
                 yield from _conditions(side, own)
 
 
-def _compares_one_of(part: IRNode, columns: dict[str, str]) -> bool:
+def compares_one_of(part: IRNode, columns: dict[str, str]) -> bool:
     """Whether ``part`` compares one of ``columns`` with constants, and is not true for
     a missing value (missing keys match each other)."""
     if not (isinstance(part, Call) and part.function in _FALSE_FOR_MISSING):

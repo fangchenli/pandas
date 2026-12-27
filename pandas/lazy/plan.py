@@ -26,6 +26,7 @@ import numpy as np
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Hashable,
         Iterable,
     )
 
@@ -343,20 +344,28 @@ _FRAME_STATS: dict[int, tuple[weakref.ref[Any], dict[Any, Any]]] = {}
 def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
     from pandas.lazy.optimize.cardinality import compute_column_stats
 
+    return kept_of_frame(df, name, (name,), lambda: compute_column_stats(df[name]))
+
+
+def kept_of_frame[T](
+    df: DataFrame, what: Hashable, columns: tuple[str, ...], make: Callable[[], T]
+) -> T:
+    """What ``make`` gives for ``columns`` of ``df``, or gave for an earlier query."""
     key = id(df)
     entry = _FRAME_STATS.get(key)
     if entry is None or entry[0]() is not df:
         entry = (weakref.ref(df), {})
         _FRAME_STATS[key] = entry
         weakref.finalize(df, _FRAME_STATS.pop, key, None)
-    dtype = df._get_column_array(column_names(df.columns).index(name)).dtype
-    fingerprint = (len(df), dtype)
-    cached = entry[1].get(name)
+    names = column_names(df.columns)
+    dtypes = [df._get_column_array(names.index(name)).dtype for name in columns]
+    fingerprint = (len(df), *dtypes)
+    cached = entry[1].get(what)
     if cached is not None and cached[0] == fingerprint:
         return cached[1]
-    stats = compute_column_stats(df[name])
-    entry[1][name] = (fingerprint, stats)
-    return stats
+    value = make()
+    entry[1][what] = (fingerprint, value)
+    return value
 
 
 def _in_native_byte_order(df: DataFrame) -> DataFrame:

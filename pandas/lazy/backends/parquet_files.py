@@ -83,6 +83,18 @@ def kept[T](what: str, paths: Sequence[str], make: Callable[[], T]) -> T:
     return value
 
 
+class LocalFile(pq.ParquetFile):
+    """A ``ParquetFile`` that keeps the list of the file's columns for the next time:
+    with a hundred of them it takes longer to make than to open the file."""
+
+    def __init__(self, path: str, **kwargs: Any) -> None:
+        self._path = path
+        super().__init__(path, **kwargs)
+
+    def _build_nested_paths(self) -> dict[str, list[int]]:
+        return kept("column places", [self._path], super()._build_nested_paths)
+
+
 def footer(path: str) -> pq.FileMetaData:
     """The metadata of the file ``path``."""
     return kept("footer", [path], lambda: pq.ParquetFile(path).metadata)

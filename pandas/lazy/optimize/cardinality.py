@@ -266,12 +266,56 @@ def _range_selectivity(ir: Call, stats: StatsLookup | None) -> float:
     return below if side == "less" else 1.0 - below
 
 
+def _wanted_values(test: IRNode) -> tuple[str, set[object]] | None:
+    """The column of a ``test`` that asks for some of its values, and these: ``x == 1``,
+    ``x.isin([1, 2])`` or several such tests of one column with "or"."""
+    if not isinstance(test, Call) or not test.args:
+        return None
+    if test.function == "or_":
+        parts = [part for arg in test.args if (part := _wanted_values(arg)) is not None]
+        names = {name for name, _ in parts}
+        if len(parts) < len(test.args) or len(names) > 1:
+            return None
+        return names.pop(), set().union(*(values for _, values in parts))
+    values: object = None
+    if test.function == "equal":
+        found = _field_and_literal(test)
+        if found is None:
+            return None
+        name, values = found[0], [found[1]]
+    elif test.function == "isin" and isinstance(test.args[0], FieldRef):
+        name, values = test.args[0].name, test.kwargs.get("values")
+    else:
+        return None
+    if not isinstance(values, (list, tuple)):
+        return None
+    try:
+        return name, set(values)
+    except TypeError:  # (a value that has no hash)
+        return None
+
+
+def _share_of_values(name: str, count: int, stats: StatsLookup | None) -> float:
+    """The share of rows that have one of ``count`` values in the column ``name``."""
+    known = None if stats is None else stats(name)
+    if known is not None and known.ndv:
+        return min(1.0, count / known.ndv)
+    return min(SEL_NEQ, count * SEL_EQ)
+
+
 def _all_selectivity(tests: list[IRNode], stats: StatsLookup | None) -> float:
     """The share of rows that pass all of ``tests``, taken to be independent but for
-    the bounds of one column: ``x >= a`` and ``x <= b`` keep what lies between."""
+    those of one column: ``x >= a`` and ``x <= b`` keep what lies between, and two
+    lists of its values keep what both have."""
     kept = 1.0
     bounds: dict[str, tuple[float, float]] = {}
+    wanted: dict[str, set[object]] = {}
     for test in tests:
+        asked = _wanted_values(test)
+        if asked is not None:
+            name, values = asked
+            wanted[name] = wanted[name] & values if name in wanted else values
+            continue
         found = None
         if stats is not None and isinstance(test, Call) and test.function in _RANGE_OPS:
             found = _share_below(test, stats)
@@ -291,6 +335,8 @@ def _all_selectivity(tests: list[IRNode], stats: StatsLookup | None) -> float:
         # (both ends are kept, so at least one value is)
         one = 1.0 / st.ndv if st is not None and st.ndv else 0.0
         kept *= min(1.0, max(high - low + (one if low > 0.0 else 0.0), one))
+    for name, values in wanted.items():
+        kept *= _share_of_values(name, max(len(values), 1), stats)
     return kept
 
 
@@ -313,6 +359,9 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     # Boolean combinators recurse into their sub-predicates.
     if fn == "and_":
         return _all_selectivity(list(split_conjuncts(ir)), stats)
+    asked = _wanted_values(ir)
+    if asked is not None:
+        return _share_of_values(asked[0], len(asked[1]), stats)
     if fn == "or_":
         sel = 0.0
         for arg in ir.args:
@@ -325,12 +374,6 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
         return max(0.0, 1.0 - estimate_selectivity(ir.args[0], stats))
 
     if fn == "equal":
-        if stats is not None:
-            fl = _field_and_literal(ir)
-            if fl is not None:
-                st = stats(fl[0])
-                if st is not None and st.ndv:
-                    return min(1.0, 1.0 / st.ndv)
         return SEL_EQ
     if fn == "not_equal":
         if stats is not None:
@@ -357,10 +400,6 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     if fn == "isin":
         values = (ir.kwargs or {}).get("values")
         k = len(values) if values is not None else 1
-        if stats is not None and ir.args and isinstance(ir.args[0], FieldRef):
-            st = stats(ir.args[0].name)
-            if st is not None and st.ndv:
-                return min(1.0, k / st.ndv)
         # k disjoint equalities, capped so a huge IN-list never exceeds !=.
         return min(SEL_NEQ, k * SEL_EQ)
 

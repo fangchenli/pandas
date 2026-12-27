@@ -11,15 +11,18 @@ import pandas._testing as tm
 from pandas.lazy import (
     col,
     concat,
+    scan,
     when,
 )
 from pandas.lazy.optimize import (
     Optimizer,
     early_groups,
 )
+from pandas.lazy.optimize.repeats import share_of_different
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
+    Distinct,
     Join,
 )
 
@@ -29,6 +32,7 @@ DAYS = ["Sun", "Mon", "Tue"]
 @pytest.fixture(autouse=True)
 def few_rows(monkeypatch):
     monkeypatch.setattr(early_groups, "_EARLY_MIN_ROWS", 0)
+    monkeypatch.setattr(early_groups, "_TEXTS_MIN_ROWS", 0)
 
 
 @pytest.fixture(params=["numpy", "pyarrow"])
@@ -238,3 +242,106 @@ def test_no_row_and_no_value(sales):
     )
     assert query.collect().shape == (0, 4)
     assert len(_nodes(query, Aggregate)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Keys that are texts of a joined table
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def customers(stored):
+    name = np.array(["Ann", "Bob", None, "Cy", ""], dtype=object)[np.arange(200) % 5]
+    return stored(pd.DataFrame({"c_number": range(200), "name": name}))
+
+
+@pytest.fixture
+def orders(stored):
+    # the rows of a customer come together
+    rng = np.random.default_rng(1)
+    number = np.repeat(rng.permutation(220), 25).astype(float)
+    number[100:130] = np.nan
+    price = rng.normal(10, 3, len(number)).round(2)
+    price[::11] = np.nan
+    return stored(pd.DataFrame({"number": number, "price": price, "n": 1}))
+
+
+def _named(orders, customers):
+    rows = orders.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
+    flag = col("name").is_null().alias("no")
+    return rows.select(
+        "number", "price", "n", col("name").fill_null("").alias("k"), flag
+    )
+
+
+def test_sums_by_texts_of_a_joined_table(orders, customers):
+    query = (
+        _named(orders, customers)
+        .group_by("k", "no")
+        .agg(
+            col("price").sum().alias("s"),
+            col("price").count().alias("c"),
+            col("price").min().alias("least"),
+            col("n").max().alias("most"),
+        )
+    )
+    assert len(_check(query)) == 5
+    (join,) = _nodes(query, Join)
+    assert isinstance(join.left, Aggregate)
+
+
+def test_distinct_texts_of_a_joined_table(orders, customers):
+    query = _named(orders, customers).select("k", "n", "no").distinct()
+    assert len(_nodes(query, Distinct)) == 2
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    assert len(expected) == 5
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+def test_customer_without_a_number(orders, customers):
+    # rows without a number match it, and a group-by would leave them out
+    customers.loc[7, "c_number"] = None
+    named = _named(orders, customers)
+    _check(named.group_by("k").agg(col("price").sum().alias("s")), n_groupbys=1)
+    query = named.select("k", "no").distinct()
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+def test_customers_with_several_rows(orders, customers):
+    twice = pd.concat([customers, customers.iloc[::3]], ignore_index=True)
+    named = _named(orders, twice)
+    _check(named.group_by("k").agg(col("price").sum().alias("s")))
+    query = named.select("k", "no").distinct()
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+def test_texts_with_few_rows_each(orders, customers, monkeypatch):
+    sums = [col("price").sum().alias("s")]
+    # each row has a customer of its own
+    alone = orders.iloc[np.random.default_rng(0).permutation(len(orders))[:150]]
+    _check(_named(alone, customers).group_by("k").agg(*sums), n_groupbys=1)
+    # a text of the large table itself is there anyway
+    large = orders.assign(kind=pd.array(["a", "b"] * (len(orders) // 2), dtype="str"))
+    rows = large.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
+    _check(rows.group_by("kind").agg(*sums), n_groupbys=1)
+    monkeypatch.setattr(early_groups, "_TEXTS_MIN_ROWS", 10**6)
+    _check(_named(orders, customers).group_by("k").agg(*sums), n_groupbys=1)
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_share_of_different_rows(orders, customers, from_file, tmp_path):
+    rows = orders.lazy()
+    if from_file:
+        orders.to_parquet(tmp_path / "orders.parquet")
+        rows = scan(tmp_path / "orders.parquet")
+    share = share_of_different(rows._plan, ["number", "n"])
+    assert 0.03 < share < 0.07
+    assert share_of_different(rows._plan, ["price"]) > 0.4
+    assert share_of_different(rows._plan, []) == 1.0
+    # through a join, by its keys
+    joined = rows.join(customers.lazy(), left_on="number", right_on="c_number")
+    joined = joined.filter(col("n") == 1).select(col("name").alias("x"), "n")
+    assert share_of_different(joined._plan, ["x", "n"]) == share
+    assert share_of_different(orders.head(0).lazy()._plan, ["n"]) == 1.0

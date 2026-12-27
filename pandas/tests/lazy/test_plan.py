@@ -205,8 +205,11 @@ class TestCardinalityEstimation:
         both = (col("a") > 0) & (col("b") < 5)
         assert estimate_selectivity(both._ir) == SEL_RANGE * SEL_RANGE
         # OR is inclusion-exclusion.
-        either = (col("a") == 1) | (col("a") == 2)
+        either = (col("a") == 1) | (col("b") == 2)
         assert estimate_selectivity(either._ir) == SEL_EQ + SEL_EQ - SEL_EQ * SEL_EQ
+        # (a row has one of two values of a column, never both)
+        either = (col("a") == 1) | (col("a") == 2)
+        assert estimate_selectivity(either._ir) == 2 * SEL_EQ
         # NOT complements.
         assert estimate_selectivity((~(col("a") > 0))._ir) == 1.0 - SEL_RANGE
 

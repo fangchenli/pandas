@@ -31,6 +31,7 @@ from pandas.lazy.plan import (
     Aggregate,
     Concat,
     DataFrameSource,
+    Filter,
     Join,
     LogicalPlan,
     Project,
@@ -117,11 +118,17 @@ def _counts_on_read_columns(
             None,
         )
     if stand_in is None:
+        # a column that a filter just below reads
+        stand_in = next(
+            (c for c in sorted(_tested_columns(source)) if _never_missing(schema, c)),
+            None,
+        )
+    if stand_in is None:
         return None
     replaced = [
         i
         for i, name in counted.items()
-        if name not in read and _never_missing(schema, name)
+        if name not in read | {stand_in} and _never_missing(schema, name)
     ]
     if not replaced:
         return None
@@ -132,6 +139,17 @@ def _counts_on_read_columns(
             Alias(Call("count", (FieldRef(stand_in),), is_aggregate=True), out)
         )
     return tuple(new_exprs)
+
+
+def _tested_columns(plan: LogicalPlan) -> set[str]:
+    """The columns that the filters read that ``plan`` ends in, before or after row-wise
+    projections."""
+    tested: set[str] = set()
+    while isinstance(plan, (Filter, Project)):
+        if isinstance(plan, Filter):
+            tested |= get_referenced_columns(plan.predicate)
+        plan = plan.input
+    return tested
 
 
 def selects_whole_frame(plan: Project) -> bool:

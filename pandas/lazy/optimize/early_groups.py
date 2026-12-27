@@ -19,6 +19,11 @@ the joins if they keep most rows::
           sales
         dates
 
+The same is done where a joined table gives keys that are texts: TPC-DS q11 adds up what
+each customer paid, by eight columns of the customer's. With one row for each customer
+and year these are looked up and compared once, not for each of ten million sales. So
+does a distinct (q38, q87).
+
 A join may repeat the rows of a group: each of them counts as often as before. The
 groups come in the same order, that of their first rows. Sums of floats are added in
 another order, as they are by several threads (TPC-DS q2, q43, q59, q66; Yan & Larson,
@@ -60,8 +65,12 @@ from pandas.lazy.naming import (
     renamed_column,
 )
 from pandas.lazy.optimize.base import PlanVisitor
-from pandas.lazy.optimize.join_reorder import rows_of_joins
+from pandas.lazy.optimize.join_reorder import (
+    all_rows,
+    rows_of_joins,
+)
 from pandas.lazy.optimize.key_sets import never_missing
+from pandas.lazy.optimize.repeats import share_of_different
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     get_referenced_columns,
@@ -71,11 +80,13 @@ from pandas.lazy.optimize.utils import (
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
+    Distinct,
     Filter,
     Join,
     Project,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -93,10 +104,15 @@ if TYPE_CHECKING:
 
 # Rows times conditions that make a second group-by worth it
 _EARLY_MIN_ROWS = 100_000
+# The same where the reason are keys that are texts of a joined table: fewer are looked
+# up in less time than the second group-by takes
+_TEXTS_MIN_ROWS = 300_000
 # Aggregates with a condition, of which there have to be several
 _MIN_CONDITIONS = 2
 # Rows for each of the first groups, or more
 _ROWS_PER_GROUP = 20
+# The same where the reason are keys that are texts of a joined table
+_ROWS_PER_TEXT = 4
 # What it costs to group a row and to have one more group, in rows that a join reads
 _ROW_COST = 2
 _GROUP_COST = 4
@@ -113,9 +129,13 @@ class EarlyGroups(PlanVisitor):
         plan = self.over_visited(plan)
         return _grouped_early(plan) or plan
 
+    def visit_distinct(self, plan: Distinct) -> LogicalPlan:
+        plan = self.over_visited(plan)
+        return _distinct_early(plan) or plan
+
 
 def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
-    if not plan.group_by or len(plan.agg_exprs) < _MIN_CONDITIONS:
+    if not plan.group_by:
         return None
     computed = _computed_below(plan.input)
     if computed is None:
@@ -126,14 +146,64 @@ def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
         return None
     keys, aggregates = found
     conditions = sum(a.has_condition for a in aggregates)
-    if conditions < _MIN_CONDITIONS:
+    for_texts = conditions < _MIN_CONDITIONS
+    if for_texts and not (aggregates and _joins_texts(below, keys)):
         return None
     rows = rows_of_joins(below)
-    if rows is None or rows * conditions < _EARLY_MIN_ROWS:
+    fewest = _TEXTS_MIN_ROWS if for_texts else _EARLY_MIN_ROWS
+    if rows is None or rows * max(conditions, 1) < fewest:
         return None
-    place = _best_place(below, keys, aggregates)
+    place = _best_place(below, keys, aggregates, for_texts)
     out = None if place is None else _in_two(plan, below, keys, aggregates, place)
     return None if out is None else _of_types(out, plan.resolve_schema())
+
+
+def _distinct_early(plan: Distinct) -> LogicalPlan | None:
+    """``plan`` with the rows of a joined table made distinct before the join."""
+    if plan.subset is not None:
+        return None
+    computed = _computed_below(plan.input)
+    below, keys = computed or (plan, None)
+    if keys is None or not all(map(is_row_wise, keys.values())):
+        return None
+    if not _joins_texts(below, keys):
+        return None
+    rows = rows_of_joins(below)
+    if rows is None or rows < _TEXTS_MIN_ROWS:
+        return None
+    place = _best_place(below, keys, [], for_texts=True)
+    if place is None:
+        return None
+    names = sorted(_read_of(place, keys, []))
+    joined: LogicalPlan = Distinct(Project(place.node, tuple(map(col, names))))
+    joined_again = _joined_again(place, joined)
+    if joined_again is None:
+        return None
+    exprs = tuple(_named(node, name) for name, node in keys.items())
+    return Distinct(Project(joined_again, exprs))
+
+
+def _joins_texts(plan: LogicalPlan, keys: dict[str, IRNode]) -> bool:
+    """Whether the smaller table of a join on top of ``plan`` gives one of the ``keys``
+    that is a text."""
+    schema = plan.resolve_schema()
+    texts = {n for n in _columns_of(keys.values()) if schema[n].category == "string"}
+    while texts and isinstance(plan, Join) and plan.how == "inner":
+        origin = build_join_column_mapping(plan)
+        larger, smaller = origin.left_columns, origin.right_columns
+        left_is_larger = _largest_table(plan.left) >= _largest_table(plan.right)
+        if not left_is_larger:
+            larger, smaller = smaller, larger
+        if texts & smaller.keys():
+            return True
+        texts = {larger[name] for name in texts}
+        plan = plan.left if left_is_larger else plan.right
+    return False
+
+
+def _largest_table(plan: LogicalPlan) -> int:
+    """The rows of the largest table that is read below ``plan``."""
+    return max(all_rows(node) for node in each_node(plan) if not node.children())
 
 
 def _of_types(plan: LogicalPlan, wanted: Schema) -> LogicalPlan | None:
@@ -303,23 +373,41 @@ class _Place:
 
 
 def _best_place(
-    below: LogicalPlan, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+    below: LogicalPlan,
+    keys: dict[str, IRNode],
+    aggregates: list[_Aggregated],
+    for_texts: bool = False,
 ) -> _Place | None:
     """The place that is estimated to cost least; None if there is none with few
-    groups, or none at which a group-by keeps the rows it has to."""
+    groups, or none at which a group-by keeps the rows it has to. ``for_texts``: the
+    joins with the tables that have the texts are to come after it."""
     best, least = None, math.inf
+    fewest = _ROWS_PER_TEXT if for_texts else _ROWS_PER_GROUP
     for place in _places(below, keys, aggregates):
+        if for_texts and _joins_texts(place.node, _still(place, keys)):
+            continue
         rows = rows_of_joins(place.node)
-        groups = _combinations(place.node, _read_of(place, keys, aggregates))
-        if rows is None or groups is None or groups * _ROWS_PER_GROUP > rows:
+        if rows is None:
+            continue
+        read = _read_of(place, keys, aggregates)
+        groups = _combinations(place.node, read)
+        if for_texts and (groups is None or groups * fewest > rows):
+            groups = rows * share_of_different(place.node, read)
+        if groups is None or groups * fewest > rows:
             continue
         kept, _ = _group_columns(place, keys, aggregates)
-        if not all(kept.values()):
+        if aggregates and not all(kept.values()):
             continue
         cost = _rows_joined(place.node) + rows * _ROW_COST + groups * _GROUP_COST
         if cost < least:
             best, least = place, cost
     return best
+
+
+def _still(place: _Place, keys: dict[str, IRNode]) -> dict[str, IRNode]:
+    """The columns of the ``keys`` that a place has."""
+    names = _columns_of(keys.values())
+    return {n: FieldRef(place.names[n]) for n in names if n in place.names}
 
 
 def _places(
@@ -533,12 +621,9 @@ def _in_two(
         joined: LogicalPlan = Concat(tuple(map(grouped, node.inputs)))
     else:
         joined = grouped(node)
-    for join, is_left in reversed(place.joins):
-        left, right = (joined, join.right) if is_left else (join.left, joined)
-        above = replace(join, left=left, right=right)
-        if not _same_names(join, above, is_left):
-            return None
-        joined = above
+    joined_again = _joined_again(place, joined)
+    if joined_again is None:
+        return None
 
     exprs = [
         _named(FieldRef(of_key[name]) if name in of_key else node, name)
@@ -549,7 +634,7 @@ def _in_two(
         n: Call(f, (FieldRef(n),), is_aggregate=True) for n, f in functions.items()
     }
     out: LogicalPlan = Aggregate(
-        Project(joined, tuple(exprs)),
+        Project(joined_again, tuple(exprs)),
         plan.group_by,
         tuple(_named(call, name) for name, call in calls.items()),
     )
@@ -565,6 +650,18 @@ def _in_two(
         named = (v.alias(a.name) for a, v in zip(aggregates, values, strict=True))
         out = Project(out, (*plan.group_by, *named))
     return out
+
+
+def _joined_again(place: _Place, plan: LogicalPlan) -> LogicalPlan | None:
+    """``plan`` in the place of its node below the joins; None if a column would have
+    another name after them."""
+    for join, is_left in reversed(place.joins):
+        left, right = (plan, join.right) if is_left else (join.left, plan)
+        above = replace(join, left=left, right=right)
+        if not _same_names(join, above, is_left):
+            return None
+        plan = above
+    return plan
 
 
 def _of_states(a: _Aggregated, state: Callable[[IRNode], IRNode]) -> IRNode:

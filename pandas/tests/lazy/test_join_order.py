@@ -361,6 +361,27 @@ def test_selectivity_of_a_list_of_values():
     assert share == pytest.approx(0.01, rel=0.05)
 
 
+def test_selectivity_of_several_tests_of_one_column():
+    # they are not independent: SQL that is rewritten asks twice for the same values
+    sales, *_ = frames()
+    stats = DataFrameSource(sales).column_statistics
+
+    def share(test):
+        return estimate_selectivity(test._ir, stats)
+
+    shop = col("shop")
+    one, two = share(shop == 1), share(shop.isin([1, 2]))
+    assert two == pytest.approx(2 * one)
+    either = (shop == 1) | (shop == 2)
+    assert share(either) == two
+    assert share(shop.isin([1, 2]) & either) == two
+    assert share(shop.isin([1, 2]) & (shop == 2)) == one
+    assert share((shop == 1) & (shop == 2)) == one  # (at least a value)
+    other = share(col("day") == 1)
+    assert share((shop == 1) & (col("day") == 1)) == pytest.approx(one * other)
+    assert share((shop == 1) | (col("day") == 1)) > max(one, other)
+
+
 @pytest.mark.parametrize("seed", range(12))
 @pytest.mark.parametrize("dtype_backend", [None, "pyarrow", "numpy_nullable"])
 def test_random_orders(seed, dtype_backend):

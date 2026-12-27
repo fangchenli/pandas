@@ -28,6 +28,7 @@ from pandas.lazy.engine.key_filters import (
     read_last,
 )
 from pandas.lazy.engine.run import run_pipeline
+from pandas.lazy.engine.small_reads import start_small_reads
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalDistinct,
@@ -155,11 +156,16 @@ class PipelineExecutor:
     def execute(self, graph: PipelineGraph, context: ExecutionContext) -> ArrayDict:
         note_batches(graph, context)
         warn_of_large_joins(graph, context)
-        if _concurrent_pipelines_enabled(graph, context):
-            self._execute_concurrent(graph, context)
-        else:
-            for pipeline in graph.pipelines:
-                run_pipeline(pipeline, context)
+        started = start_small_reads(graph, context)
+        try:
+            if _concurrent_pipelines_enabled(graph, context):
+                self._execute_concurrent(graph, context)
+            else:
+                for pipeline in graph.pipelines:
+                    run_pipeline(pipeline, context)
+        finally:
+            for scan in started:
+                scan.stop_ahead()
         assert graph.collect_sink is not None
         return graph.collect_sink.finalize(context)
 

@@ -15,6 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._libs.lazy_rows import smallest_and_largest
+
 from pandas.lazy import threads
 from pandas.lazy.backends import (
     dispatch_kernel,
@@ -1579,6 +1581,41 @@ def numbers_of_key(arr: ArrayLike) -> np.ndarray | None:
     return None
 
 
+def _whole_float_codes(arr: np.ndarray) -> tuple[np.ndarray, int] | None:
+    """Floats less the smallest one as codes (-1 for NaN), and how many there may be;
+    None if they are not all whole numbers, or in a wide range. (Whole numbers with
+    missing ones are floats in NumPy.)"""
+    n = len(arr)
+    sample = arr[:: max(n // _RANGE_SAMPLE, 1)]
+    if (sample != np.floor(sample)).sum() > np.isnan(sample).sum():
+        return None
+    try:
+        ends = in_parts(
+            n,
+            lambda lo, hi: smallest_and_largest(arr, None, lo, hi),
+            gates.PARALLEL_GROUPBY_MIN_ROWS,
+            groupby_pool,
+        )
+    except ValueError:
+        return None
+    known = [found for found in ends if found is not None]
+    if not known:
+        return None
+    least = min(low for low, _ in known)
+    space = max(high for _, high in known) - least + 1
+    if space > max(4 * n, 1 << 16):
+        return None
+    codes = np.empty(n, dtype=np.int64)
+
+    def fill(lo: int, hi: int) -> np.ndarray:
+        less = arr[lo:hi] - least
+        less[np.isnan(less)] = -1
+        codes[lo:hi] = less
+        return codes[lo:hi] != less
+
+    return None if any_row(n, fill) else (codes, space)
+
+
 def _first_appearance_key_codes(
     arr: ArrayLike, ordered: bool = True, alone: bool = False, counted: bool = False
 ) -> tuple[np.ndarray, int] | None:
@@ -1636,6 +1673,10 @@ def _first_appearance_key_codes(
             wide = as_int64(arr)
             if _parallel_factorize_fits(wide):
                 return _parallel_factorize(wide, ordered, counted)
+        if arr.dtype == np.float64:
+            whole = _whole_float_codes(arr)
+            if whole is not None:
+                return _first_appearance_remap(*whole) if ordered or alone else whole
         codes, uniques = factorized(arr)  # NaN/None/NaT -> -1
         return codes, len(uniques)
     if not is_arrow(arr):

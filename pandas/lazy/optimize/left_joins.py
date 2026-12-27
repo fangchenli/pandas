@@ -1,0 +1,220 @@
+"""
+Fewer rows for left joins.
+
+``InnerForLeft``: a filter above a left join that no missing value passes drops the rows
+without a match. The join is an inner one then, and the filter goes to its right side:
+TPC-DS q49 asks for the sales that were returned for more than 10,000.
+
+``LeftJoinsLater``: an inner, semi or anti join by a key of the left table is made
+before the left join. TPC-DS q80 joins all sales with their returns and then keeps those
+of one month: with the month first the left join has few rows on its left side, and
+their keys are all that is read of the right one.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import split_conjuncts
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    Cast,
+    FieldRef,
+)
+from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.equal_keys import compares_one_of
+from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
+from pandas.lazy.optimize.join_reorder import growth_of_join
+from pandas.lazy.optimize.key_sets import never_missing
+from pandas.lazy.optimize.project_lift import selected_names
+from pandas.lazy.optimize.projection_pruning import columns_read
+from pandas.lazy.optimize.row_order import joins_in_any_order
+from pandas.lazy.optimize.unseen_sort import unique_on
+from pandas.lazy.optimize.utils import build_join_column_mapping
+from pandas.lazy.plan import (
+    Filter,
+    Join,
+    Project,
+    join_merged_keys,
+    with_fields,
+)
+from pandas.lazy.walk import (
+    each_node,
+    reader_counts,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.plan import LogicalPlan
+
+_COMPARISONS = frozenset({"equal", "less", "less_equal", "greater", "greater_equal"})
+
+
+class InnerForLeft(PlanVisitor):
+    """A left join whose rows without a match are all dropped above as an inner one."""
+
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        self._plan = plan
+        self._read: dict[int, set[str]] | None = None
+        self._made: list[LogicalPlan] = []
+        return super().optimize(plan)
+
+    def visit_filter(self, plan: Filter) -> LogicalPlan:
+        below = plan.input
+        plan = self.over_visited(plan)
+        join = plan.input
+        if not isinstance(join, Join) or join.how != "left":
+            return plan
+        filled = build_join_column_mapping(join).right_columns
+        parts = split_conjuncts(plan.predicate._ir)
+        if not any(_fails_if_missing(part, filled) for part in parts):
+            return plan
+        inner = _as_inner(join, self._columns_read(below))
+        if inner is None:
+            return plan
+        pushed = PredicatePushdown()._push_filter(inner, plan.predicate)
+        # (held: the memo of ``visit`` goes by the id)
+        self._made.append(pushed)
+        return self.visit(pushed)
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        """The left join is on the left of a join by one of its right columns."""
+        below = plan.left
+        plan = self.over_visited(plan)
+        join = plan.left
+        if not isinstance(join, Join) or join.how != "left":
+            return plan
+        if plan.how not in ("inner", "semi"):
+            return plan
+        filled = build_join_column_mapping(join).right_columns
+        if not any(
+            name in filled and never_missing(plan.right, other)
+            for name, other in plan.key_pairs()
+        ):
+            return plan
+        inner = _as_inner(join, self._columns_read(below))
+        return plan if inner is None else with_fields(plan, left=inner)
+
+    def _columns_read(self, node: LogicalPlan) -> set[str]:
+        """The columns of a node that those above it read."""
+        if self._read is None:
+            self._read = columns_read(self._plan)
+        # (all of a node that this pass has made)
+        return self._read.get(id(node)) or set(node.resolve_schema().names)
+
+
+def _fails_if_missing(node: IRNode, columns: dict[str, str]) -> bool:
+    """Whether a condition is not true where all of ``columns`` are missing."""
+    if not isinstance(node, Call):
+        return False
+    if node.function == "and_":
+        return any(_fails_if_missing(arg, columns) for arg in node.args)
+    if node.function == "or_":
+        return all(_fails_if_missing(arg, columns) for arg in node.args)
+    if node.function == "is_not_null" or node.function in _COMPARISONS:
+        if any(isinstance(arg, FieldRef) and arg.name in columns for arg in node.args):
+            return True
+    return compares_one_of(node, columns)
+
+
+def _as_inner(join: Join, read: set[str]) -> LogicalPlan | None:
+    """A left join as an inner one that gives the columns ``read`` the same types (whole
+    numbers are floats after a left join); None if that takes more than a cast."""
+    inner = with_fields(join, how="inner")
+    wanted, given = join.resolve_schema(), inner.resolve_schema()
+    casts = set()
+    for name in read:
+        if given[name].as_nullable() != wanted[name].as_nullable():
+            if wanted[name].numpy_dtype != "float64":
+                return None
+            casts.add(name)
+    if not casts:
+        return inner
+    exprs = []
+    for name in given.names:
+        node: IRNode = FieldRef(name)
+        if name in casts:
+            node = Alias(Cast(node, "float64"), name)
+        exprs.append(Expr(node))
+    return Project(inner, tuple(exprs))
+
+
+class LeftJoinsLater(PlanVisitor):
+    """An inner, semi or anti join by columns of the left table before the left join."""
+
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        joins = [node for node in each_node(plan) if isinstance(node, Join)]
+        if len(joins) < 2 or not any(join.how == "left" for join in joins):
+            return plan
+        self._readers = reader_counts(plan)
+        self._in_any_order = joins_in_any_order(plan)
+        return super().optimize(plan)
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        visited = self.over_visited(plan)
+        if visited.how not in ("inner", "semi", "anti"):
+            return visited
+        if self._readers[id(plan.left)] > 1:
+            # (the left join is made once for all who read it)
+            return visited
+        any_order = visited.how != "inner" or id(plan) in self._in_any_order
+        if not any_order:
+            # the matches of a row in one table, then those in the other
+            keys = frozenset(name for _, name in visited.key_pairs())
+            any_order = unique_on(visited.right, keys)
+        return (_before_left_join(visited) if any_order else None) or visited
+
+
+def _before_left_join(plan: Join) -> LogicalPlan | None:
+    """``plan`` with its join below the left joins on its left side, if its keys are
+    columns of their left tables and it does not add rows."""
+    left = plan.left
+    selected = None
+    if isinstance(left, Project):
+        selected = selected_names(left)
+        if selected is None:
+            return None
+        left = left.input
+    if not isinstance(left, Join) or left.how != "left":
+        return None
+    origin = build_join_column_mapping(left)
+    if any(origin.left_columns.get(name) != name for name, _ in plan.key_pairs()):
+        return None
+    if not plan.key_pairs() or _adds_rows(plan):
+        return None
+    # the same names must be the same columns in both orders
+    first = with_fields(plan, left=left.left)
+    if _overlap(left) or _overlap(first):
+        return None
+    later = with_fields(left, left=_before_left_join(first) or first)
+    if _overlap(later):
+        return None
+    if selected is not None:
+        dropped = set(left.resolve_schema().names) - set(selected)
+        if dropped & set(plan.right.resolve_schema().names):
+            return None
+    wanted, given = plan.resolve_schema(), later.resolve_schema()
+    names = wanted.names
+    if any(wanted[name] != given[name] for name in names):
+        return None
+    if given.names == names:
+        return later
+    return Project(later, tuple(Expr(FieldRef(name)) for name in names))
+
+
+def _adds_rows(join: Join) -> bool:
+    """Whether ``join`` is expected to give more rows than its left side has."""
+    if join.how != "inner":
+        return False
+    growth = growth_of_join(join.left, join)
+    return growth is None or growth > 1
+
+
+def _overlap(join: Join) -> bool:
+    """Whether columns of both sides have the same name, but for merged keys."""
+    if join.how in ("semi", "anti"):
+        return False
+    left, right = join.left.resolve_schema().names, join.right.resolve_schema().names
+    return bool(set(left) & set(right) - set(join_merged_keys(join)))
