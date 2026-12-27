@@ -258,7 +258,7 @@ class TestGroupBy:
             lambda q: concat(
                 [
                     q.group_by("k").agg(col("v").first().alias("v")),
-                    q.group_by("k").agg(col("v").last().alias("v")),
+                    q.group_by("v").agg(col("k").last().alias("k")).select("k", "v"),
                 ]
             ),
             # rows are dropped by their place in the order

@@ -258,6 +258,7 @@ class TestReductionThroughJoinChain:
         from pandas.lazy.optimize import semijoin
 
         monkeypatch.setattr(semijoin, "_THROUGH_JOINS", False)
+        monkeypatch.setattr(semijoin, "_is_grouped", lambda plan: False)
         query = self._query(frames)
         for semi in _semi_joins(query):
             assert "o_region" in semi.left.resolve_schema().names
@@ -915,3 +916,42 @@ def test_right_side_of_the_keys_of_a_chain(request, how, right):
     expected = query.collect(optimize=False, use_physical_planner=False)
     assert len(expected)
     tm.assert_frame_equal(query.collect(), expected)
+
+
+def test_group_by_joined_to_a_chain_that_keeps_few_rows(monkeypatch):
+    # (TPC-DS q16) only the groups of the few orders are computed
+    rng = np.random.default_rng(1)
+    n = 200_000
+    sales = pd.DataFrame(
+        {
+            "order": rng.integers(0, 40_000, n),
+            "day": rng.integers(0, 2_000, n),
+            "shop": rng.integers(0, 50, n),
+            "place": rng.integers(0, 9, n),
+        }
+    )
+    days = pd.DataFrame({"d": range(2_000), "year": np.arange(2_000) // 365})
+    shops = pd.DataFrame({"s": range(50), "town": np.arange(50) % 25})
+    few = (
+        sales.lazy()
+        .join(days.lazy().filter(col("d") < 9), left_on="day", right_on="d")
+        .join(shops.lazy().filter(col("town") == 3), left_on="shop", right_on="s")
+    )
+    places = (
+        sales.lazy()
+        .select(col("order").alias("o"), col("place").alias("p"))
+        .group_by("o")
+        .agg(col("p").min().alias("low"), col("p").max().alias("high"))
+    )
+    query = few.join(places, left_on="order", right_on="o").filter(
+        col("low") != col("place")
+    )
+    kept = [
+        join
+        for join in _nodes(query._get_optimized_plan())
+        if isinstance(join, Join) and join.how == "semi"
+    ]
+    assert len(kept) == 1
+    result = query.collect()
+    assert len(result)
+    tm.assert_frame_equal(result, _without(monkeypatch, SemiJoinSides, query))

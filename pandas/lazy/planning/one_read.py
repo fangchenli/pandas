@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 # The filters pay with the read where each column is read this often on average (a
 # filtered read does not write the rows it drops)
-_MIN_READS = 3.0
+_MIN_READS = 1.5
 
 
 def filters_after_one_read(

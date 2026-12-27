@@ -596,13 +596,17 @@ class SemiJoinSides(PlanVisitor):
     rows, computed for the keys of those rows alone.
 
     TPC-DS q95 asks which of a few hundred sales belong to orders that several
-    warehouses sent, a group-by of all 720 thousand. (``_reduce_semi_right`` does this
-    where the keys come from one filtered table.)
+    warehouses sent, a group-by of all 720 thousand. The same for a group-by that is
+    joined to such a chain (q16, by the same question).
+
+    (``_reduce_semi_right`` does this where the keys come from one filtered table.)
     """
 
     def visit_join(self, plan: Join) -> LogicalPlan:
         plan = self.over_visited(plan)
-        if plan.how not in ("semi", "anti"):
+        if plan.how not in ("semi", "anti") and not (
+            plan.how == "inner" and _is_grouped(plan.right)
+        ):
             return plan
         pairs = plan.key_pairs()
         left = plan.left
@@ -615,6 +619,26 @@ class SemiJoinSides(PlanVisitor):
         keys = Project(left, (Expr(FieldRef(name)),))
         right = _of_keys(plan.right, right_name, keys, rows * _CHAIN_RATIO)
         return plan if right is None else replace(plan, right=right)
+
+
+def _is_grouped(plan: LogicalPlan) -> bool:
+    """Whether the rows of ``plan`` are groups of a table's rows, or of its joins, and
+    no semi join has reduced that table yet."""
+    while isinstance(plan, (Filter, Project)):
+        plan = plan.input
+    if not isinstance(plan, (Aggregate, Distinct)):
+        return False
+    plan = plan.input
+    while not _is_table(plan):
+        if isinstance(plan, (Filter, Project)):
+            plan = plan.input
+        elif not isinstance(plan, Join) or (
+            plan.how == "semi" and _is_table(plan.left)
+        ):
+            return False
+        else:
+            plan = plan.left
+    return True
 
 
 def _of_keys(

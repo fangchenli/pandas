@@ -79,6 +79,16 @@ _LARGEST_NOT_FIRST = 2.0
 # more than this share of the rows is taken to keep them all.
 _KEEPS_ALL = 0.8
 
+# A table that keeps less than this share of the rows of another one is joined to that
+# one first, if that saves looking up most of them by several keys.
+_DROPS_MOST = 0.25
+
+# An anti join keeps at least this share: that all keys match cannot be told from a
+# sample, and the best place for a join depends on it.
+_ANTI_KEEPS = 0.2
+
+_FILES = ParquetSource, CSVSource
+
 # The order that was written: a table, or the two sides of a join.
 _Tree: TypeAlias = "int | tuple[_Tree, _Tree]"
 
@@ -251,6 +261,16 @@ class _Estimates:
         guess = max(1, self._all_rows(table, name) // 10)
         return (stats.ndv if stats is not None else None) or guess
 
+    def share_of_firsts(self, table: int) -> float:
+        """The share of the rows of ``table`` that are the first with their keys."""
+        values = 1
+        for name, _ in self._keys[table]:
+            stats = self._statistics(table, name)
+            if stats is None or stats.ndv is None:
+                return 1.0
+            values *= max(1, stats.ndv)
+        return min(1.0, values / self.rows(table))
+
     def _rows_in_range(self, table: int, name: str, share: float) -> int:
         """The rows of ``table`` whose key is among the ``share`` of its values that
         the other side has too. If a filter leaves few rows, those may be spread over
@@ -309,6 +329,47 @@ class _Estimates:
             left.remove(table)
         return order, cost
 
+    def joined_first(self, order: list[int]) -> dict[int, list[int]]:
+        """The large tables of ``order`` that are joined by several keys, each with
+        those after it that are better joined to it alone, before: by one key of it, and
+        dropping most of its rows (the days of a quarter, of the returns that are joined
+        to sales by customer, item and ticket). Not files, of which only the rows with
+        the keys of the other side are read anyway (engine/key_filters.py)."""
+        found: dict[int, list[int]] = {}
+        taken: set[int] = set()
+        for n, table in enumerate(order[1:], 1):
+            if (
+                table in taken
+                or isinstance(_table_of(self.block.tables[table]), _FILES)
+                or len(self._keys[table]) < 2
+                or self.rows(table) < _MIN_REORDER_ROWS
+                or len(self.pairs(order[:n], table)) < 2
+            ):
+                continue
+            for other in order[n + 1 :]:
+                column = None if other in taken else self.only_key(table, other)
+                # (at most: each row of ``other`` has a key that ``table`` has)
+                if column is not None and self.rows(
+                    other
+                ) < _DROPS_MOST * self._distinct(table, column):
+                    found.setdefault(table, []).append(other)
+                    taken.add(other)
+        return found
+
+    def only_key(self, table: int, other: int) -> str | None:
+        """The column of ``table`` that ``other`` is joined by, if that is its only key
+        and the two can be joined to each other before they are to the rest."""
+        if len(self._keys[other]) != 1:
+            return None
+        pairs = self.pairs([table], other)
+        names = self.block.names
+        added = names[other] - names[table]
+        if not pairs or any(
+            added & names[i] for i in range(len(names)) if i not in (table, other)
+        ):
+            return None  # (a column of the rest would get a suffix)
+        return pairs[0][1]
+
     def of_tree(self, tree: _Tree) -> tuple[set[int], float, float]:
         """The tables, rows and cost of the joins as they were written."""
         if isinstance(tree, int):
@@ -337,16 +398,21 @@ def _rows(plan: LogicalPlan) -> int:
     return max(1, plan.estimate_row_count() or _DEFAULT_ROWS)
 
 
-def all_rows(plan: LogicalPlan) -> int:
-    """The rows of ``plan`` before any filter, also one by a semi or anti join."""
+def _table_of(plan: LogicalPlan) -> LogicalPlan:
+    """What is below the filters of ``plan``, also semi and anti joins."""
     while True:
         if isinstance(plan, (Filter, Project)):
             plan = plan.input
         elif isinstance(plan, Join) and plan.how in ("semi", "anti"):
             plan = plan.left
         else:
-            break
-    if isinstance(plan, (ParquetSource, CSVSource)) and plan.predicate is not None:
+            return plan
+
+
+def all_rows(plan: LogicalPlan) -> int:
+    """The rows of ``plan`` before any filter, also one by a semi or anti join."""
+    plan = _table_of(plan)
+    if isinstance(plan, _FILES) and plan.predicate is not None:
         plan = replace(plan, predicate=None)
     return _rows(plan)
 
@@ -371,9 +437,12 @@ class JoinReorder(PlanVisitor):
             tree = self._collect_join(plan, block)
             block.selected.update(plan.resolve_schema().names)
             if tree is not None and len(block.tables) > 2 and block.is_free():
-                order = _best_order(block, tree)
+                estimates = _Estimates(block)
+                order = _best_order(estimates, tree)
+                if order is None and estimates.joined_first(_written_order(tree)):
+                    order = _written_order(tree)
                 if order is not None:
-                    return _with_columns_of(plan, _joined(block, order))
+                    return _with_columns_of(plan, _joined(estimates, order))
         return self.over_visited(plan)
 
     def _collect(self, plan: LogicalPlan, block: _Block) -> _Tree | None:
@@ -434,6 +503,18 @@ class SemiJoinsLater(PlanVisitor):
         self._stay: dict[int, LogicalPlan] = {}
         return super().optimize(plan)
 
+    def visit_filter(self, plan: Filter) -> LogicalPlan:
+        return self._stays_if_shared(plan)
+
+    def visit_project(self, plan: Project) -> LogicalPlan:
+        return self._stays_if_shared(plan)
+
+    def _stays_if_shared(self, plan: Filter | Project) -> LogicalPlan:
+        visited = self.over_visited(plan)
+        if self._readers[id(plan)] > 1:
+            self._stay[id(visited)] = visited
+        return visited
+
     def visit_join(self, plan: Join) -> LogicalPlan:
         visited = self.over_visited(plan)
         if visited.how in ("semi", "anti"):
@@ -442,20 +523,38 @@ class SemiJoinsLater(PlanVisitor):
             return visited
         return self._below(visited) if visited.how == "inner" else visited
 
-    def _below(self, inner: Join) -> Join:
-        """``inner`` below the semi and anti joins on its left that keep more rows."""
-        semi = inner.left
+    def _below(self, inner: Join) -> LogicalPlan:
+        """``inner`` below the semi and anti joins on its left that keep more rows, and
+        below the filters and selections of columns between them."""
+        semi, tests = inner.left, []
+        while id(semi) not in self._stay:
+            if isinstance(semi, Filter) and is_row_wise(semi.predicate._ir):
+                tests.append(semi.predicate)
+            elif not isinstance(semi, Project) or selected_names(semi) is None:
+                break
+            semi = semi.input
         if (
             not isinstance(semi, Join)
             or semi.how not in ("semi", "anti")
             or id(semi) in self._stay
         ):
             return inner
-        keys = {name for name, _ in semi.key_pairs()}
-        renamed = keys & set(inner.right.resolve_schema().names)
+        # the columns that must keep their names: those read above the join, and those
+        # that were dropped before it
+        kept = {name for name, _ in semi.key_pairs()}
+        kept = kept.union(*map(get_referenced_columns, tests))
+        kept |= set(semi.resolve_schema().names) - set(
+            inner.left.resolve_schema().names
+        )
+        renamed = kept & set(inner.right.resolve_schema().names)
         if renamed - set(join_merged_keys(inner)) or not _keeps_fewer(inner, semi):
             return inner
-        return replace(semi, left=self._below(replace(inner, left=semi.left)))
+        plan: LogicalPlan = replace(
+            semi, left=self._below(replace(inner, left=semi.left))
+        )
+        for test in reversed(tests):
+            plan = Filter(plan, test)
+        return _with_columns_of(inner, plan)
 
 
 def _keeps_fewer(inner: Join, semi: Join) -> bool:
@@ -469,8 +568,7 @@ def _keeps_fewer(inner: Join, semi: Join) -> bool:
     matched, found = (growth_of_join(semi.left, join) for join in (inner, semi))
     if matched is None or found is None:
         return False
-    found = min(1.0, found)
-    return matched < _CONFIDENCE * (found if semi.how == "semi" else 1.0 - found)
+    return matched < _CONFIDENCE * found
 
 
 def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
@@ -481,7 +579,12 @@ def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
     for a, b in join.key_pairs():
         if not block.equate([0], a, [1], b):
             return None
-    return _Estimates(block).growth([0], 1)
+    estimates = _Estimates(block)
+    growth = estimates.growth([0], 1)
+    if growth is None or join.how not in ("semi", "anti"):
+        return growth
+    matched = min(1.0, growth * estimates.share_of_firsts(1))
+    return matched if join.how == "semi" else max(_ANTI_KEEPS, 1.0 - matched)
 
 
 def rows_of_joins(plan: LogicalPlan) -> float | None:
@@ -498,9 +601,6 @@ def rows_of_joins(plan: LogicalPlan) -> float | None:
     growth = None if rows is None else growth_of_join(plan.left, plan)
     if rows is None or growth is None:
         return None
-    if plan.how != "inner":
-        growth = min(1.0, growth)
-        growth = growth if plan.how == "semi" else 1.0 - growth
     return max(1.0, rows * growth)
 
 
@@ -511,11 +611,22 @@ def _renamed(plan: Join) -> set[str]:
     return {name + suffix for name in both for suffix in plan.suffix if suffix}
 
 
-def _best_order(block: _Block, tree: _Tree) -> list[int] | None:
+def _written_order(tree: _Tree) -> list[int]:
+    """The order of ``tree`` if each join has one table on its right, or none."""
+    order: list[int] = []
+    while not isinstance(tree, int):
+        tree, right = tree
+        if not isinstance(right, int):
+            return []
+        order.append(right)
+    return [tree, *reversed(order)]
+
+
+def _best_order(estimates: _Estimates, tree: _Tree) -> list[int] | None:
     """The order of the tables that costs clearly less than ``tree``, if any does."""
+    block = estimates.block
     if max(all_rows(table) for table in block.tables) < _MIN_REORDER_ROWS:
         return None
-    estimates = _Estimates(block)
     orders = [estimates.from_table(i) for i in range(len(block.tables))]
     found = [order for order in orders if order is not None]
     if not found:
@@ -541,24 +652,35 @@ def _with_columns_of(plan: LogicalPlan, joined: LogicalPlan) -> LogicalPlan:
     return Project(joined, tuple(Expr(FieldRef(name)) for name in names))
 
 
-def _joined(block: _Block, order: list[int]) -> LogicalPlan:
+def _inner_join(
+    left: LogicalPlan, right: LogicalPlan, pairs: list[tuple[int, str, str]]
+) -> Join:
+    left_keys = tuple(name for _, name, _ in pairs)
+    right_keys = tuple(name for _, _, name in pairs)
+    if left_keys == right_keys:
+        return Join(left, right, on=left_keys, how="inner")
+    return Join(left, right, left_on=left_keys, right_on=right_keys, how="inner")
+
+
+def _joined(estimates: _Estimates, order: list[int]) -> LogicalPlan:
     """The tables joined in ``order``, each condition where its columns are there."""
-    estimates = _Estimates(block)
+    block = estimates.block
     names = set(block.names[order[0]])
     filters = [(get_referenced_columns(test), test) for test in block.filters]
     plan = block.tables[order[0]]
-    for n, table in enumerate(order[1:], 1):
-        pairs = estimates.pairs(order[:n], table)
-        left_keys = tuple(name for _, name, _ in pairs)
-        right_keys = tuple(name for _, _, name in pairs)
-        right = block.tables[table]
-        if left_keys == right_keys:
-            plan = Join(plan, right, on=left_keys, how="inner")
-        else:
-            plan = Join(
-                plan, right, left_on=left_keys, right_on=right_keys, how="inner"
-            )
-        names |= block.names[table]
+    first = estimates.joined_first(order)
+    done = order[:1]
+    for table in order[1:]:
+        if table in done:
+            continue
+        right, others = block.tables[table], [table]
+        for other in first.get(table, ()):
+            keys = estimates.pairs(others, other)
+            right = _inner_join(right, block.tables[other], keys)
+            others.append(other)
+        plan = _inner_join(plan, right, estimates.pairs(done, table))
+        done += others
+        names |= set().union(*(block.names[i] for i in others))
         for read, test in filters:
             if read <= names:
                 plan = Filter(plan, test)

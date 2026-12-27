@@ -93,6 +93,7 @@ from pandas.lazy.planning.kept_rows import (
     mark_rows_dropped_above,
 )
 from pandas.lazy.planning.one_read import filters_after_one_read
+from pandas.lazy.planning.repeated_subplans import share_repeats
 from pandas.lazy.walk import (
     each_node,
     reader_counts,
@@ -221,6 +222,10 @@ class PhysicalPlanner:
         PhysicalPlan
             The physical execution plan.
         """
+        if not self.preserve_index:  # (a copy may have its keys as the index)
+            logical_plan = share_repeats(
+                logical_plan, with_semi_joins=self.memory_budget is None
+            )
         logical_plan = filters_after_one_read(
             logical_plan, self._parquet_scan, self.memory_budget
         )
