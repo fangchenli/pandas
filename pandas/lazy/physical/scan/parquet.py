@@ -15,7 +15,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.acero as acero
+from pyarrow import acero
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
