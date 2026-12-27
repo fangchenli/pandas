@@ -1,6 +1,6 @@
 """
 Distincts of rows that repeat, by one table of their keys
-(pandas/lazy/physical/distinct_one_table.py).
+(pandas/lazy/physical/distinct/one_table.py).
 """
 
 import numpy as np
@@ -15,13 +15,13 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.engine import pipeline
-from pandas.lazy.physical import (
-    batching,
-    distinct_one_table,
-    distinct_stream,
+from pandas.lazy.engine import group_batches
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.distinct import (
+    one_table as distinct_one_table,
+    stream as distinct_stream,
 )
-from pandas.lazy.physical.distinct_one_table import (
+from pandas.lazy.physical.distinct.one_table import (
     OneTable,
     fits_one_table,
 )
@@ -216,13 +216,13 @@ class TestDistinct:
 
 class TestFileThatFits:
     # the batches of a file that could be read whole, where that is faster
-    # (engine/pipeline.py ``_few_groups``, ``_many_rows``)
+    # (engine/group_batches.py)
     @pytest.fixture(autouse=True)
     def gates(self, reads, monkeypatch):
         monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: False)
-        monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", N // 2)
-        monkeypatch.setattr(pipeline, "_DISTINCT_MIN_ROWS", N // 2)
-        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.003)
+        monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", N // 2)
+        monkeypatch.setattr(group_batches, "_DISTINCT_MIN_ROWS", N // 2)
+        monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0.003)
 
     @pytest.mark.parametrize(
         "query, taken",
@@ -262,8 +262,8 @@ class TestFileThatFits:
         assert reads == [True] * taken
 
     def test_a_small_file(self, frame, path, reads, monkeypatch):
-        monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", N + 1)
-        monkeypatch.setattr(pipeline, "_DISTINCT_MIN_ROWS", N + 1)
+        monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", N + 1)
+        monkeypatch.setattr(group_batches, "_DISTINCT_MIN_ROWS", N + 1)
         _check(lambda q: q.distinct("t"), frame, path)
         assert not reads
 
@@ -276,7 +276,9 @@ class TestFileThatFits:
             runs.append(args[4])
             return batches(*args)
 
-        monkeypatch.setattr(distinct_stream, "distinct_batches", noted)
+        monkeypatch.setattr(
+            "pandas.lazy.physical.distinct.distinct.distinct_batches", noted
+        )
         _check(lambda q: q.select("a", "b").distinct().sort("a"), frame, path)
         assert runs == [True]
 

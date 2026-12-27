@@ -9,8 +9,8 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.physical.scans import PhysicalParquetScan
-from pandas.lazy.physical.shared_reads import _same
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
+from pandas.lazy.physical.scan.shared_reads import _same
 
 pytest.importorskip("pyarrow")
 

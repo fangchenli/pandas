@@ -9,7 +9,10 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -75,6 +78,7 @@ from pandas.lazy.physical.late import (
     raw_update,
     with_late,
 )
+from pandas.lazy.plan import join_key_pairs
 from pandas.lazy.threads import (
     LazyPool,
 )
@@ -143,6 +147,8 @@ class PhysicalHashJoin(PhysicalPlan):
     Where a side comes in batches (``execute_batches``): side.py.
     """
 
+    is_pipeline_breaker: ClassVar[bool] = True
+
     left: PhysicalPlan
     right: PhysicalPlan
     on: tuple[str, ...] | None
@@ -169,16 +175,8 @@ class PhysicalHashJoin(PhysicalPlan):
     # (physical/join/ranges.py)
     gives_batches: bool = False
 
-    def key_pairs(self) -> list[tuple[str, str]] | None:
-        """The key columns joined to each other, ``(left, right)``; None
-        for a join without equal lists of them."""
-        if self.on is not None:
-            return [(k, k) for k in self.on]
-        if self.left_on is None or self.right_on is None:
-            return None
-        if len(self.left_on) != len(self.right_on):
-            return None
-        return list(zip(self.left_on, self.right_on, strict=True))
+    def key_pairs(self) -> list[tuple[str, str]]:
+        return join_key_pairs(self.on, self.left_on, self.right_on)
 
     def as_left_join(self) -> PhysicalHashJoin:
         """This right join as a left one with its tables swapped: the same
@@ -292,11 +290,8 @@ class PhysicalHashJoin(PhysicalPlan):
         right_data: ArrayDict,
     ) -> ArrayDict:
         """The left rows that have a match on the right, or have none."""
-        if self.on is not None:
-            lkeys = rkeys = list(self.on)
-        else:
-            lkeys = list(self.left_on or ())
-            rkeys = list(self.right_on or ())
+        pairs = self.key_pairs()
+        lkeys, rkeys = [left for left, _ in pairs], [right for _, right in pairs]
 
         if len(lkeys) == 1:
             pair = values_of_pair(left_data[lkeys[0]], right_data[rkeys[0]])
@@ -319,10 +314,10 @@ class PhysicalHashJoin(PhysicalPlan):
 
         # The rows to keep are found from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
-        pairs = [
+        same = [
             in_one_storage(a, b) for a, b in zip(lk.values(), rk.values(), strict=True)
         ]
-        left_keys, right_keys = [a for a, _ in pairs], [b for _, b in pairs]
+        left_keys, right_keys = [a for a, _ in same], [b for _, b in same]
         key_storage = _storage([*left_keys, *right_keys])
         if key_storage == "arrow" and all(
             same_type(a, b) for a, b in zip(left_keys, right_keys, strict=True)
@@ -345,17 +340,8 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def _single_key_pair(self) -> tuple[str, str] | None:
         """(left name, right name) of an inner join on one key pair."""
-        if self.how != "inner":
-            return None
-        if self.on is not None:
-            return (self.on[0], self.on[0]) if len(self.on) == 1 else None
-        if (
-            self.left_on is not None
-            and self.right_on is not None
-            and len(self.left_on) == len(self.right_on) == 1
-        ):
-            return self.left_on[0], self.right_on[0]
-        return None
+        pairs = self.key_pairs()
+        return pairs[0] if self.how == "inner" and len(pairs) == 1 else None
 
     def _join_key_arrays_i64(
         self, left_get: Callable[..., Any], right_get: Callable[..., Any]
@@ -599,7 +585,7 @@ class PhysicalHashJoin(PhysicalPlan):
         right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
         if not self.pairs_rows(left_cols, right_cols):
             return None
-        pairs = self.key_pairs() or []
+        pairs = self.key_pairs()
         ordered = not self.order_free or self.ties_checked
         both = [comparable(left_cols[a], right_cols[b], ordered) for a, b in pairs]
         left_keys, right_keys = [a for a, _ in both], [b for _, b in both]
@@ -648,7 +634,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def pairs_rows(self, left: ArrayDict, right: ArrayDict) -> bool:
         """Whether ``row_pairs`` can make the join's rows of these tables."""
-        shared = [a for a, b in self.key_pairs() or [] if a == b]
+        shared = [a for a, b in self.key_pairs() if a == b]
         return (
             all(same_type(left[k], right[k]) for k in shared)
             and self._suffixed_columns(left, right, set(shared)) is not None
@@ -666,7 +652,7 @@ class PhysicalHashJoin(PhysicalPlan):
         """The rows of a left or outer join from its row pairs, -1 for a row
         without a match. A key named alike on both sides comes from the row
         there is."""
-        shared = {a for a, b in self.key_pairs() or [] if a == b}
+        shared = {a for a, b in self.key_pairs() if a == b}
         renamed = self._suffixed_columns(left, right, shared)
         assert renamed is not None
         left, right = renamed
@@ -738,7 +724,7 @@ class PhysicalHashJoin(PhysicalPlan):
         left_df = to_frame(left_arrays, keep_left_index)
         right_df = to_frame(right_arrays)
         retyped: ArrayDict = {}
-        for a, b in self.key_pairs() or []:
+        for a, b in self.key_pairs():
             # integers in Arrow and floats: pd.merge would cast the one to
             # the other's type, which not every value fits
             la, ra = left_arrays[a], right_arrays[b]
@@ -843,12 +829,3 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def children(self) -> list[PhysicalPlan]:
         return [self.left, self.right]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        """HashJoin requires build side fully materialized before probe."""
-        return True

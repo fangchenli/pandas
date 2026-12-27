@@ -320,7 +320,7 @@ top 10 by time. From Parquet the scan decoded every column of every row
 (about 470 ms) to keep 232 rows, then 10. Under a top-k, a filtered
 Parquet scan whose other columns are at least twice as wide as the
 predicate's now reads the predicate's columns first and hands the rest on
-as late columns (`pandas/lazy/physical/parquet_late.py`): the sort key is
+as late columns (`pandas/lazy/physical/scan/parquet_late.py`): the sort key is
 read for the 232 matching rows, and the 103 other columns for the 10 kept
 rows, from the one row group holding them, in one read. q24 from Parquet
 592 to 328 ms (old and new timed alternately, best of 12; Polars about

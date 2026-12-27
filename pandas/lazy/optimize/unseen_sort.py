@@ -12,7 +12,6 @@ group-by result before merging it (captured TPC-H q21 did).
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pandas.lazy.naming import (
@@ -27,6 +26,7 @@ from pandas.lazy.plan import (
     Join,
     Project,
     Sort,
+    with_fields,
 )
 
 if TYPE_CHECKING:
@@ -58,14 +58,6 @@ def unique_on(plan: LogicalPlan, keys: frozenset[str]) -> bool:
     return False
 
 
-def _right_keys(plan: Join) -> frozenset[str]:
-    if plan.on is not None:
-        return frozenset(plan.on)
-    if plan.right_on is not None:
-        return frozenset(plan.right_on)
-    return frozenset()
-
-
 def _without_sort(plan: LogicalPlan) -> LogicalPlan | None:
     """``plan`` with a Sort at its top (or under plain projections) taken
     out; None when there is none."""
@@ -86,11 +78,9 @@ class UnseenSortRemoval(PlanVisitor):
         right = self.visit(plan.right)
         unsorted = _without_sort(right)
         if unsorted is not None:
-            keys = _right_keys(plan)
+            keys = frozenset(right for _, right in plan.key_pairs())
             if plan.how in ("semi", "anti") or (
                 plan.how in ("inner", "left") and keys and unique_on(unsorted, keys)
             ):
                 right = unsorted
-        if left is plan.left and right is plan.right:
-            return plan
-        return replace(plan, left=left, right=right)
+        return with_fields(plan, left=left, right=right)

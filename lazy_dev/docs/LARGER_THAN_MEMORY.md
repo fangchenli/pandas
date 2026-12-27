@@ -13,7 +13,7 @@ Operators that keep state reserve bytes from it (`reserve` / `release`) and
 spill when it says no. It owns the query's spill folder, which is removed
 when the query ends, also on errors. Arrays are counted by their buffers.
 
-**Streaming a scan into a group-by** (`engine/pipeline.py`,
+**Streaming a scan into a group-by** (`engine/batches.py`,
 `physical/groupby/stream.py`). A pipeline that starts at a Parquet or CSV
 scan and ends at a group-by whose aggregates are plain `Call(FieldRef)` no
 longer joins the scan's batches into whole columns. The trailing
@@ -155,7 +155,7 @@ are still whole; a join whose built tables pass the budget is next.
 
 **`LazyFrame.sink_parquet(path, memory_budget=..., row_group_size=...)`**
 runs the plan with a `BatchSink` in place of the collect sink
-(`engine/pipeline.write_as_pipelines`, `planner.write_physical_plan`).
+(`engine/pipeline.write_as_pipelines`, `planning/run.write_physical_plan`).
 The last pipeline hands it batches where it can: a file scan through
 row-wise operators (Parquet read in row-group tasks), a join chain whose
 largest table streams, a sort that merges spilled runs. Anything else
@@ -166,7 +166,7 @@ Parquet on all threads"). No sort checks for ties in this mode: rows already
 written cannot be taken back, so join chains keep their order where a
 sort could see it. The row index is not written.
 
-**External sort** (`physical/sort_stream.py`). A sort read batch by batch
+**External sort** (`physical/sort/stream.py`). A sort read batch by batch
 (the last pipeline of a sink) holds batches to 15% of the budget, sorts
 them stably and writes them as an IPC file of blocks: a run. (Most sorts now
 split the rows by ranges instead: "Sorts by ranges of the key".) One run is the
@@ -372,7 +372,7 @@ Tried and dropped:
 ### The filter's columns first
 
 A filtered scan was read by Arrow's dataset scanner, which decodes every
-column and then filters them all. `physical/parquet_filter.py` reads each task
+column and then filters them all. `physical/scan/parquet_filter.py` reads each task
 of row groups in two steps: the columns the predicate tests, then, at the rows
 it keeps, the others. Row groups without such a row skip the second step.
 
@@ -709,7 +709,7 @@ nearly all one key.
 before. Each batch gets the last result, or the last few rows, of the one
 before it in front.
 
-**Distinct** (`physical/distinct_stream.py`). Few distinct rows are gathered
+**Distinct** (`physical/distinct/stream.py`). Few distinct rows are gathered
 batch by batch, as before. When over half of a sample of two million rows is
 new, or the distinct rows pass 15% of the budget, rows are split by a hash of
 the compared columns, and each part keeps its first rows.
@@ -813,7 +813,7 @@ rows of each of about 100 runs.
 | five columns by `l_partkey`, 500 MB | 13.2 s / 0.7 GB | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
 
 A sort is split into runs only when its keys are row-wise and no key is a
-categorical (`pipeline._sorts_in_runs`). Before, each run had running sums and
+categorical (`physical/sort/sort.sorts_in_parts`). Before, each run had running sums and
 shifts of its own, and a sort by one gave a wrong order.
 
 ### Sorts by ranges of the key
@@ -821,7 +821,7 @@ shifts of its own, and a sort by one gave a wrong order.
 Sorted runs write, read and sort every row twice over: once for its run, on one
 thread at a time, and again in the merge. Now the rows are put in parts by ranges
 of the first sort key as they are read, and each range is sorted once
-(`physical/sort_ranges.py`, December 24, 2026):
+(`physical/sort/ranges.py`, December 24, 2026):
 
 - **Ranges.** The batches held first (15% of the budget) give a sample of the
   key, whose quantiles make 256 ranges (`Cuts`). Numbers, times and booleans are
@@ -866,7 +866,7 @@ What is left: input in order already is still written to disk and read back.
 
 **Concats.** `PhysicalConcat.execute_batches` gives the batches of its inputs
 one input after the other. The executor notes before it runs which concats have
-a consumer that takes batches (`pipeline._note_batches`): a group-by, distinct,
+a consumer that takes batches (`engine/batches.note_batches`): a group-by, distinct,
 window or sort to a file, a file, a left join's left side, the table that
 streams through a join chain, another concat. The scans below then stream when
 they are together too big to read whole. Each batch has to be given the types
@@ -1023,7 +1023,7 @@ SF-10 `lineitem`, 500 MB, to a file, old and new in turn:
 | sum and mean by supplier and a text (700K) | 13.4 s / 1.0 GB | 3.6 s / 0.6 GB | 2.6 s / 2.8 GB |
 
 **With memory for the whole input** a group-by takes the batches of a scan too
-where that is faster (`_many_rows` in engine/pipeline.py): by two keys or
+where that is faster (`many_rows` in engine/group_batches.py): by two keys or
 more, over at least 16M rows that the table takes. Up to 64K rows, from the row
 groups that can match the predicate, go through the query's filters and computed
 columns, and tell how many rows will reach the group-by, whether the keys pack and
@@ -1158,7 +1158,7 @@ the time went into that. Now (December 25, 2026):
   `groupby/stream.py`), once the first batch shrinks to 1/16 of its rows or less.
   When a later one keeps over a quarter, the rest goes the usual way. Text keys do
   the same with their numbers.
-- **More files are read in batches** (`_few_groups` in `engine/pipeline.py`), from 8M
+- **More files are read in batches** (`few_groups` in `engine/group_batches.py`), from 8M
   rows: a whole-number key with at most 2**17 possible values, by the statistics of
   the file, and keys of which two other row groups show no new values.
 - **Computed keys too** (`_few_computed_groups`), such as a date's year or `k % 5`, from
@@ -1191,7 +1191,7 @@ Only a sort written to a file was done in parts; one with an operator above it
 held the whole table, however small the budget. Two changes (December 24, 2026):
 
 - A sort whose consumer takes batches gives them (`_note_batches` in
-  engine/pipeline.py sets `NodeSink.stream_out`): group-bys, distincts, joins,
+  engine/batches.py sets `NodeSink.stream_out`): group-bys, distincts, joins,
   windows, concats and files. Not a sort of a frame or of a scan small enough to
   read whole, by a key that is not row-wise, or one that checks for ties.
 - A group-by or distinct right above a sort does not need the sort
@@ -1225,7 +1225,7 @@ the smallest key in each group can be found without ranking the part.
 A distinct split by key put every row in its part, and compared the rows held
 once more each time the parts outgrew their share: nine times for two scans of
 60M rows with 8M distinct pairs. Now a table of the keys seen
-(`physical/seen_keys.py`) leaves out the rows that repeat as a batch is read,
+(`physical/distinct/seen_keys.py`) leaves out the rows that repeat as a batch is read,
 before they are put anywhere (December 24, 2026).
 
 - **One number per key, or two.** The key columns of a row are packed into 64 bits, each
@@ -1256,7 +1256,7 @@ SF-10 `lineitem`, 500 MB, to a file:
 | distinct parts (2M) | 1.5 s / 0.9 GB | 1.0 s / 0.6 GB | 0.9 s / 0.9 GB |
 
 **While what stays fits in memory** nothing is split by key at all
-(`physical/distinct_one_table.py`). A batch is looked up on a thread, its new keys
+(`physical/distinct/one_table.py`). A batch is looked up on a thread, its new keys
 are entered in the order of the batches, and the rows that were new are the
 result, in the order of the input. When memory runs out, or a row has no key, the
 rows found so far and the table go on to the split above. Where the first 4M rows
@@ -1265,7 +1265,7 @@ key), one table is used only if all are sure to fit. Distinct parts at 500 MB, t
 file: 0.9 s against 1.2.
 
 **With memory for the whole input** a distinct now takes the batches of a scan
-where that is faster (`_few_groups` and `_many_rows` in engine/pipeline.py): when a
+where that is faster (`few_groups` and `many_rows` in engine/group_batches.py): when a
 sample has few distinct values, or when 16M rows or more reach it. It still reads
 whole for one whole-number key, whose values serve as places, and where a text
 comes along that is no key and that the file does not store as a dictionary (up to
@@ -1328,7 +1328,7 @@ The line comments took 7.2 GB before and take 5.6 GB now, as Polars does.
 Where nearly every row stays, a distinct split by key wrote the whole table to
 disk by its key, and once more to have it in the order of the input, to find a few
 rows that go. Now it reads its input twice and writes nothing but the result
-(`physical/distinct_two_passes.py`, December 24, 2026).
+(`physical/distinct/two_passes.py`, December 24, 2026).
 
 - **The first pass** reads only the key columns, packed into one number or two as above,
   and sets three bits for each key in one word of a table of bits (6 to 16 bits a
@@ -1400,11 +1400,11 @@ reading the code, found wrong:
   join's or group-by's rows as not seen below a sort without ties. A key such
   as `cum_sum()` or `shift()` sees it, and has other values when a filter is
   moved below the sort. `expr_props.is_order_transparent` and `is_row_wise` are
-  now asked of sort keys too (`decisions.py`, `join_reorder.py`, `passes.py`,
-  `distributed/properties.py`), and `sort_limit.sorts_in_parts` says when a
+  now asked of sort keys too (`decisions.py`, `join_reorder.py`, the passes,
+  `distributed/properties.py`), and `physical/sort/sort.sorts_in_parts` says when a
   sort or a top-k may take its input in parts.
 - **Between a join's batches and a sort to a file**, a row limit or
-  `x - x.mean()` was applied to each batch (`pipeline._streamed_aggregate`).
+  `x - x.mean()` was applied to each batch (`engine/batches.streamed_aggregate`).
 - **Missing keys in semi and anti joins** matched or not, by the type of the
   key and how the join ran. They now match, as in the other joins.
 - **Rows without columns.** After a filter, a projection that reads no column

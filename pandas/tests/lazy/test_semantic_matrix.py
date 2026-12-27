@@ -95,12 +95,13 @@ def _tables(storage: str) -> dict[str, pd.DataFrame]:
 
 
 def _unfused(mp, stack):
-    from pandas.lazy.physical.planner import PhysicalPlanner
-
-    mp.setattr(
-        PhysicalPlanner, "_translate_fused_agg", staticmethod(lambda fused, agg: None)
+    from pandas.lazy.planning import (
+        fusion,
+        planner,
     )
-    mp.setattr(PhysicalPlanner, "_try_fuse", lambda self, plan: plan)
+
+    mp.setattr(fusion, "translate", lambda fused, agg: None)
+    mp.setattr(planner, "fuse_operators", lambda plan: plan)
 
 
 def _no_morsel_joins(mp, stack):

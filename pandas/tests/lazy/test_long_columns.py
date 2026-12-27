@@ -16,7 +16,7 @@ pc = pytest.importorskip("pyarrow.compute")
 
 from pandas.lazy import col
 from pandas.lazy.backends.arrow import text_sort
-import pandas.lazy.backends.numpy.core as ncore
+import pandas.lazy.backends.numpy.sort as nsort
 from pandas.lazy.capture import Capture
 from pandas.lazy.capture.base import unwrap
 
@@ -26,7 +26,7 @@ N = 3_000
 @pytest.fixture(autouse=True)
 def low_gates(monkeypatch):
     monkeypatch.setattr(text_sort, "TEXT_SORT_MIN_ROWS", 1)
-    monkeypatch.setattr(ncore, "RANK_MIN_ROWS", 1)
+    monkeypatch.setattr(nsort, "RANK_MIN_ROWS", 1)
 
 
 @pytest.fixture

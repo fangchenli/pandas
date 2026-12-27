@@ -481,7 +481,7 @@ class TestJoinChainComposition:
 
     def test_chain_under_projection_gathers_only_read_columns(self, rng):
         from pandas.lazy.physical.join.chain import PhysicalJoinChain
-        from pandas.lazy.physical.planner import PhysicalPlanner
+        from pandas.lazy.planning.planner import PhysicalPlanner
 
         a = pd.DataFrame(
             {"k1": rng.integers(0, 300, 4000), "v": rng.standard_normal(4000)}
@@ -1160,12 +1160,12 @@ def test_shared_build_join_is_the_serial_build_join(seed, monkeypatch):
     """The join on the hash table built across threads returns the pairs of
     the join on the one-thread table, in the same order."""
     from pandas.lazy.backends.numpy import join as nj
-    from pandas.lazy.engine.morsel import jointree as jt
+    from pandas.lazy.engine.morsel import key_lookup
 
     rng = np.random.default_rng(seed)
-    monkeypatch.setattr(jt, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    monkeypatch.setattr(key_lookup, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
     if seed % 2:
-        monkeypatch.setattr(jt, "_HASH_REGION_SLOTS", 16)
+        monkeypatch.setattr(key_lookup, "_HASH_REGION_SLOTS", 16)
     n_left = int(rng.choice([1, 50, 5_000, 250_000]))
     n_right = int(rng.choice([1, 40, 3_000]))
     span = int(rng.choice([10**4, 10**9, 10**15]))

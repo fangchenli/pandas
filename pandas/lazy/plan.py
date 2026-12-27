@@ -11,7 +11,6 @@ from contextlib import nullcontext
 import copy
 from dataclasses import (
     dataclass,
-    fields,
     replace,
 )
 from typing import (
@@ -48,6 +47,8 @@ import pyarrow as pa
 from pyarrow import csv
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+
+from pandas.errors import MergeError
 
 from pandas.lazy.backends.convert import (
     csv_convert_options,
@@ -92,6 +93,7 @@ from pandas.lazy.types import (
     Schema,
     column_names,
 )
+from pandas.lazy.walk import each_node
 
 
 def _fresh_range_index_fields(data_names: set[str]) -> dict[str, LazyDtype]:
@@ -174,26 +176,25 @@ _ESTIMATE_ERRORS = (
 
 class LogicalPlan:
     """
-    Base class for logical plan nodes.
-
-    Note: This is not a dataclass to avoid inheritance issues with
-    the schema cache field.
+    Base class for logical plan nodes, which are dataclasses.
     """
 
-    # Intentionally NOT slotted. The @dataclass subclasses are dict-backed
-    # (they'd each need their own slots=True to benefit, and the mutable
-    # _cached_schema memo rules out the frozen+slots combo the IR nodes use).
-    # Plan nodes are allocated in the single digits per query and hold no bulk
-    # data, so slotting them saves ~1 KB against MB-GB row payloads — not worth
-    # the per-subclass friction. Slots stay where they pay off: ir.py / types.py.
-
+    # the names of the fields that hold other nodes
+    _inputs: tuple[str, ...] = ()
+    # the one that holds the only input
+    _only_input: str | None = None
+    _cached_schema: Schema | None = None
     # what was found out with a schema, and holds as long as that is the schema
     _cached_hidden: tuple[Schema, bool] | None = None
     # (in a tuple, as None is an answer)
     _cached_rows: tuple[int | None] | None = None
+    # of a join: the schemas of both sides, and where its columns come from
+    _cached_origins: tuple[Schema, Schema, JoinColumnMapping] | None = None
 
-    def __init__(self) -> None:
-        self._cached_schema: Schema | None = None
+    def __init_subclass__(cls) -> None:
+        kinds = cls.__annotations__.items()
+        cls._inputs = tuple(name for name, kind in kinds if "LogicalPlan" in str(kind))
+        cls._only_input = "input" if cls._inputs == ("input",) else None
 
     def resolve_schema(self) -> Schema:
         """
@@ -216,9 +217,8 @@ class LogicalPlan:
         optimization guarantees nullability-dependent rewrites see the current
         dtypes rather than a stale snapshot captured at construction time.
         """
-        self._cached_schema = None
-        for child in self.children():
-            child.invalidate_schema_cache()
+        for node in each_node(self):
+            node._cached_schema = None
 
     def refresh_schema_cache(self, seen: dict[int, bool] | None = None) -> bool:
         """Read the frames under this plan again, and clear the cached
@@ -266,8 +266,17 @@ class LogicalPlan:
         return any(child.may_hide_missing() for child in self.children())
 
     def children(self) -> list[LogicalPlan]:
-        """Return child plan nodes."""
-        raise NotImplementedError(f"{type(self).__name__} must implement children()")
+        """The plans this one reads."""
+        if self._only_input is not None:
+            return [getattr(self, self._only_input)]
+        below: list[LogicalPlan] = []
+        for name in self._inputs:
+            value = getattr(self, name)
+            if isinstance(value, tuple):
+                below.extend(value)
+            else:
+                below.append(value)
+        return below
 
     def estimate_row_count(self) -> int | None:
         """
@@ -470,9 +479,6 @@ class DataFrameSource(LogicalPlan):
         if self.columns is None:
             return self.df
         return self.df.loc[:, list(self.columns)]
-
-    def children(self) -> list[LogicalPlan]:
-        return []
 
     def _estimate_row_count_impl(self) -> int | None:
         return len(self.df)
@@ -730,10 +736,6 @@ class ParquetSource(LogicalPlan):
     # The columns of which the metadata do not tell whether a value is missing
     _unknown: frozenset[str] = frozenset()
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-        # Don't set _parquet_schema here - it will be resolved lazily
-
     def _resolve_schema_impl(self) -> Schema:
 
         if self._parquet_schema is not None:
@@ -834,9 +836,6 @@ class ParquetSource(LogicalPlan):
         # out columns of such names (a projection that listed it failed over
         # a join).
         return Schema({n: t for n, t in schema.fields.items() if not is_index_col(n)})
-
-    def children(self) -> list[LogicalPlan]:
-        return []
 
     def _estimate_row_count_impl(self) -> int | None:
         """Estimate row count from Parquet metadata."""
@@ -964,10 +963,6 @@ class CSVSource(LogicalPlan):
     # Whether later rows have contradicted types that the query was planned with
     _again: bool = False
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-        # Don't set _csv_schema here - it will be resolved lazily
-
     def _resolve_schema_impl(self) -> Schema:
 
         if self._csv_schema is not None:
@@ -1093,9 +1088,6 @@ class CSVSource(LogicalPlan):
         arrow_schema = eager_csv_nulls(arrow_schema, self.dtype_backend)
         return _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
 
-    def children(self) -> list[LogicalPlan]:
-        return []
-
     def _estimate_row_count_impl(self) -> int | None:
         """
         Estimate row count from CSV file.
@@ -1204,9 +1196,6 @@ class Project(LogicalPlan):
     input: LogicalPlan
     exprs: tuple[Expr, ...]
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
 
         schema = self.input.resolve_schema()
@@ -1214,9 +1203,6 @@ class Project(LogicalPlan):
 
     def _may_hide_missing(self) -> bool:
         return super()._may_hide_missing() or _may_miss_by_value(self.exprs, self.input)
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # Projection doesn't change row count
@@ -1256,14 +1242,8 @@ class Filter(LogicalPlan):
     input: LogicalPlan
     predicate: Expr
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # Predicate-aware selectivity: equality is sized by 1/NDV, ranges by
@@ -1291,9 +1271,6 @@ class Aggregate(LogicalPlan):
     input: LogicalPlan
     group_by: tuple[Expr, ...]  # Grouping columns (empty for global agg)
     agg_exprs: tuple[Expr, ...]  # Aggregation expressions
-
-    def __post_init__(self) -> None:
-        self._cached_schema = None
 
     def _resolve_schema_impl(self) -> Schema:
         schema = self.input.resolve_schema()
@@ -1337,9 +1314,6 @@ class Aggregate(LogicalPlan):
         return super()._may_hide_missing() or _may_miss_by_value(
             (*self.group_by, *self.agg_exprs), self.input
         )
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # For global aggregation, result is 1 row
@@ -1402,14 +1376,8 @@ class Sort(LogicalPlan):
     by: tuple[Expr, ...]  # Sort keys
     descending: tuple[bool, ...]  # Descending flags for each key
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # Sort doesn't change row count
@@ -1434,14 +1402,8 @@ class Limit(LogicalPlan):
     n: int
     offset: int = 0  # For skip/offset functionality
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # Limit returns at most n rows (minus offset)
@@ -1463,14 +1425,8 @@ class Distinct(LogicalPlan):
     input: LogicalPlan
     subset: tuple[str, ...] | None = None  # Columns to consider for uniqueness
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # Distinct reduces rows, use sqrt heuristic similar to Aggregate
@@ -1498,14 +1454,8 @@ class GroupByHead(LogicalPlan):
     group_by: tuple[Expr, ...]
     n: int
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # At most n rows per group; bounded by the input row count.
@@ -1530,14 +1480,8 @@ class TopK(LogicalPlan):
     by: tuple[Expr, ...]  # Sort keys
     descending: tuple[bool, ...]  # Descending flags for each key
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # TopK returns exactly k rows (or fewer if input is smaller)
@@ -1585,16 +1529,32 @@ def _merged_key_dtype(left: LazyDtype, right: LazyDtype) -> LazyDtype:
     return replace(left, numpy_dtype=np.promote_types(a, b))
 
 
+def join_key_pairs(
+    on: tuple[str, ...] | None,
+    left_on: tuple[str, ...] | None,
+    right_on: tuple[str, ...] | None,
+) -> list[tuple[str, str]]:
+    """The columns a join compares, as (left, right); none for a cross join."""
+    if on is not None:
+        return [(name, name) for name in on]
+    return list(zip(left_on or (), right_on or (), strict=True))
+
+
 def join_merged_keys(join: Join) -> tuple[str, ...]:
     """The join keys that come out as one column: every ``on`` key, and
     each ``left_on``/``right_on`` pair with one name on both sides."""
-    if join.on is not None:
-        return tuple(join.on)
-    if join.left_on is None or join.right_on is None:
-        return ()
-    return tuple(
-        ln for ln, rn in zip(join.left_on, join.right_on, strict=True) if ln == rn
-    )
+    return tuple(left for left, right in join.key_pairs() if left == right)
+
+
+def _add_joined(columns: dict[str, LazyDtype], name: str, dtype: LazyDtype) -> None:
+    """Add a column of a join's result. As in pandas it is an error if it has the
+    name of another one, which would be lost."""
+    if name in columns:
+        raise MergeError(
+            f"Passing 'suffixes' which cause duplicate columns "
+            f"{{'{name}'}} is not allowed."
+        )
+    columns[name] = dtype
 
 
 @dataclass
@@ -1611,10 +1571,8 @@ class Join(LogicalPlan):
     # The rows of the result may come in any order, as they may in SQL
     any_order: bool = False
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-        # (the schemas of both sides, and where the columns come from)
-        self._cached_origins: tuple[Schema, Schema, JoinColumnMapping] | None = None
+    def key_pairs(self) -> list[tuple[str, str]]:
+        return join_key_pairs(self.on, self.left_on, self.right_on)
 
     def _resolve_schema_impl(self) -> Schema:
         left, right = self.left.resolve_schema(), self.right.resolve_schema()
@@ -1622,7 +1580,6 @@ class Join(LogicalPlan):
         return left.derive(parts, lambda: self._schema_over(left, right))
 
     def _schema_over(self, left_schema: Schema, right_schema: Schema) -> Schema:
-        from pandas.errors import MergeError
 
         if self.how in ("semi", "anti"):
             # only the left rows that (do not) match, with their columns
@@ -1656,18 +1613,6 @@ class Join(LogicalPlan):
         left_becomes_nullable = self.how in ("right", "outer")
         right_becomes_nullable = self.how in ("left", "outer")
 
-        def _add(name: str, dtype: LazyDtype) -> None:
-            # A suffixed name that collides with an existing column silently
-            # overwrote it before, so projection pruning could drop the
-            # original and optimized execution would lose user data. pandas
-            # raises MergeError here; mirror that.
-            if name in columns:
-                raise MergeError(
-                    f"Passing 'suffixes' which cause duplicate columns "
-                    f"{{'{name}'}} is not allowed."
-                )
-            columns[name] = dtype
-
         # Add all left columns
         for name in left_names:
             dtype = left_schema[name]
@@ -1677,7 +1622,9 @@ class Join(LogicalPlan):
                 dtype = _merged_key_dtype(dtype, right_schema[name])
             elif left_becomes_nullable:
                 dtype = dtype.after_introducing_nulls()
-            _add(name + self.suffix[0] if name in overlap else name, dtype)
+            _add_joined(
+                columns, name + self.suffix[0] if name in overlap else name, dtype
+            )
 
         # Add right columns (the collapsed ``on`` keys already came from left)
         for name in right_names:
@@ -1686,14 +1633,13 @@ class Join(LogicalPlan):
             dtype = right_schema[name]
             if right_becomes_nullable:
                 dtype = dtype.after_introducing_nulls()
-            _add(name + self.suffix[1] if name in overlap else name, dtype)
+            _add_joined(
+                columns, name + self.suffix[1] if name in overlap else name, dtype
+            )
 
         # A join produces a fresh RangeIndex; model it so a later
         # reset_index() reports the leading column like eager pandas.
         return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.left, self.right]
 
     def _estimate_row_count_impl(self) -> int | None:
         """
@@ -1792,11 +1738,7 @@ class AsofJoin(LogicalPlan):
     right: LogicalPlan
     spec: AsofSpec
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
-        from pandas.errors import MergeError
 
         spec = self.spec
         left_schema = self.left.resolve_schema()
@@ -1805,26 +1747,21 @@ class AsofJoin(LogicalPlan):
         overlap = (set(left_schema.names) & set(right_schema.names)) - merged
         columns: dict[str, LazyDtype] = {}
 
-        def add(name: str, dtype: LazyDtype) -> None:
-            if name in columns:
-                raise MergeError(
-                    f"Passing 'suffixes' which cause duplicate columns "
-                    f"{{'{name}'}} is not allowed."
-                )
-            columns[name] = dtype
-
         for name in left_schema.names:
-            add(name + spec.suffix[0] if name in overlap else name, left_schema[name])
+            _add_joined(
+                columns,
+                name + spec.suffix[0] if name in overlap else name,
+                left_schema[name],
+            )
         for name in right_schema.names:
             if name in merged:
                 continue
             # a left row without a match has no right values
             dtype = right_schema[name].after_introducing_nulls()
-            add(name + spec.suffix[1] if name in overlap else name, dtype)
+            _add_joined(
+                columns, name + spec.suffix[1] if name in overlap else name, dtype
+            )
         return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.left, self.right]
 
     def _estimate_row_count_impl(self) -> int | None:
         return self.left.estimate_row_count()
@@ -1846,9 +1783,6 @@ class TimeRolling(LogicalPlan):
     input: LogicalPlan
     spec: TimeRollingSpec
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         spec = self.spec
         schema = self.input.resolve_schema()
@@ -1856,9 +1790,6 @@ class TimeRolling(LogicalPlan):
         for name, column, _ in spec.aggregates:
             columns[name] = float_in_storage(schema[column])
         return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         return self.input.estimate_row_count()
@@ -1894,9 +1825,6 @@ class SetIndex(LogicalPlan):
     keys: tuple[str, ...]
     drop: bool = True
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
 
         input_schema = self.input.resolve_schema()
@@ -1918,9 +1846,6 @@ class SetIndex(LogicalPlan):
             return Schema(new_fields, index_fields=index_fields)
         # drop=False: keys stay as columns AND become the index.
         return Schema(dict(input_schema.fields), index_fields=index_fields)
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # SetIndex doesn't change row count
@@ -1952,9 +1877,6 @@ class ResetIndex(LogicalPlan):
     input: LogicalPlan
     drop: bool = False
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
 
         input_schema = self.input.resolve_schema()
@@ -1975,9 +1897,6 @@ class ResetIndex(LogicalPlan):
             new_fields[name] = dtype
         new_fields.update(input_schema.fields)
         return Schema(new_fields)
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         # ResetIndex doesn't change row count
@@ -2012,7 +1931,6 @@ class Concat(LogicalPlan):
     inputs: tuple[LogicalPlan, ...]
 
     def __post_init__(self) -> None:
-        self._cached_schema = None
         if len(self.inputs) == 0:
             raise ValueError("Concat requires at least one input")
         # Validate that all inputs have compatible schemas (same column
@@ -2053,9 +1971,6 @@ class Concat(LogicalPlan):
         # index metadata follows input 0, matching physical execution.
         return Schema(fields, index_fields=dict(base.index_fields))
 
-    def children(self) -> list[LogicalPlan]:
-        return list(self.inputs)
-
     def _estimate_row_count_impl(self) -> int | None:
         total = 0
         for inp in self.inputs:
@@ -2095,21 +2010,44 @@ class Concat(LogicalPlan):
         return f"Concat(inputs={len(self.inputs)})"
 
 
-def with_inputs(
-    node: LogicalPlan, visit: Callable[[LogicalPlan], LogicalPlan]
-) -> LogicalPlan:
-    """``node`` over the result of ``visit`` for each of its inputs; ``node``
-    itself when none changed."""
+def _with[PlanT: LogicalPlan](node: PlanT, values: dict[str, Any]) -> PlanT:
+    """
+    ``dataclasses.replace``, which took a tenth of the planning: every pass makes
+    most nodes again.
+    """
+    new = object.__new__(type(node))
+    # (only the fields: the rest was found out about the old node)
+    for name in type(node).__dataclass_fields__:  # type: ignore[attr-defined]
+        setattr(new, name, values[name] if name in values else getattr(node, name))
+    if isinstance(new, Concat):
+        new.__post_init__()
+    return new
+
+
+def with_fields[PlanT: LogicalPlan](node: PlanT, **values: object) -> PlanT:
+    """``node`` with other ``values`` of its fields; ``node`` itself if it has them."""
+    changed = {k: value for k, value in values.items() if getattr(node, k) is not value}
+    return _with(node, changed) if changed else node
+
+
+def with_inputs[PlanT: LogicalPlan](
+    node: PlanT, visit: Callable[[LogicalPlan], LogicalPlan]
+) -> PlanT:
+    """``node`` over the result of ``visit`` for each of its inputs; ``node`` itself
+    when none changed."""
     changed: dict[str, Any] = {}
-    for field_ in fields(node):  # type: ignore[arg-type]
-        value = getattr(node, field_.name)
-        if isinstance(value, LogicalPlan):
+    # (most nodes: planning passes them by the thousand)
+    if (name := node._only_input) is not None:
+        old = getattr(node, name)
+        new = visit(old)
+        return node if new is old else _with(node, {name: new})
+    for name in node._inputs:
+        value = getattr(node, name)
+        if not isinstance(value, tuple):
             if (new := visit(value)) is not value:
-                changed[field_.name] = new
-        elif isinstance(value, tuple) and any(
-            isinstance(item, LogicalPlan) for item in value
-        ):
-            items = tuple(map(visit, value))
-            if any(a is not b for a, b in zip(items, value, strict=True)):
-                changed[field_.name] = items
-    return replace(node, **changed) if changed else node  # type: ignore[type-var]
+                changed[name] = new
+            continue
+        items = tuple(map(visit, value))
+        if any(a is not b for a, b in zip(items, value, strict=True)):
+            changed[name] = items
+    return _with(node, changed) if changed else node

@@ -16,7 +16,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.numpy.distinct import distinct_count
+from pandas.lazy.backends.numpy.join import strictly_increasing
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -28,7 +30,6 @@ from pandas.lazy.physical.groupby.keys import (
     _SMALL_SPACE,
     _SMALL_SPACE_MAX_GROUPS,
     _is_sorted,
-    dictionary_codes,
     groupby_pool,
     known_group_sizes,
     min_max,
@@ -611,12 +612,12 @@ def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
             combined.dictionary.type
         ):
             return None
-        return dictionary_codes(combined.indices), len(combined.dictionary)
+        return index_codes(combined.indices), len(combined.dictionary)
     encoded = pc.dictionary_encode(chunked)
     if not encoded.num_chunks:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
-    codes = np.concatenate([dictionary_codes(c.indices) for c in encoded.chunks])
+    codes = np.concatenate([index_codes(c.indices) for c in encoded.chunks])
     return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
 
 
@@ -1134,28 +1135,6 @@ def _bincount_many(
     return totals
 
 
-_INCREASING_CHUNK_ROWS = 1_000_000
-
-
-def _strictly_increasing(arr: np.ndarray) -> bool:
-    """Whether each value of int column ``arr`` exceeds the one before it:
-    row chunks are checked side by side, without a row-sized temporary."""
-    from pandas._libs import lazy_groupby as lg
-
-    n = len(arr)
-    if arr.dtype != np.int64 or not arr.flags.c_contiguous:
-        return bool((arr[1:] > arr[:-1]).all())
-    n_chunks = min(thread_count(), n // _INCREASING_CHUNK_ROWS)
-    if n_chunks < 2 or on_engine_thread():
-        return bool(lg.strictly_increasing(arr, 0, n))
-    step = (n + n_chunks - 1) // n_chunks
-    checks = groupby_pool().map(
-        lambda lo: lg.strictly_increasing(arr, lo, min(n, lo + step + 1)),
-        range(0, n - 1, step),
-    )
-    return all(list(checks))
-
-
 def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
     """Whether NumPy int column ``name`` of source frame ``df`` is known to
     hold no duplicate (checked at execution, as the frame may have changed
@@ -1165,7 +1144,7 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
     arr = df[name].to_numpy() if name in df.columns else None
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or len(arr) < 1:
         return False
-    if len(arr) < 2 or _strictly_increasing(arr):
+    if len(arr) < 2 or strictly_increasing(arr):
         return True  # the usual primary-key layout
     lo, hi = int(arr.min()), int(arr.max())
     if hi - lo + 1 <= 4 * len(arr):

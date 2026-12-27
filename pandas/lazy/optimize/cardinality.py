@@ -47,6 +47,7 @@ from pandas.lazy.backends.numpy.distinct import (
     distinct_count,
     sorted_distinct,
 )
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Alias,
@@ -431,7 +432,7 @@ def _sample(
         # (Arrow's own take looks for the piece of each row again and again)
         chosen = in_arrow if rows is None else arrow_take(in_arrow, rows)
         present = chosen.drop_null()
-        if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        if is_text_type(kind):
             return present, len(chosen)
         return _in_seconds(present.to_numpy()), len(chosen)
     if mask is not None:

@@ -47,6 +47,7 @@ from pandas.lazy.plan import (
     Project,
     join_merged_keys,
 )
+from pandas.lazy.walk import reader_counts
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -348,7 +349,7 @@ class JoinReorder(PlanVisitor):
         self._in_any_order = joins_in_any_order(plan)
         # joins that are part of the block of another
         self._as_written: set[int] = set()
-        self._readers = _readers(plan)
+        self._readers = reader_counts(plan)
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
@@ -361,7 +362,7 @@ class JoinReorder(PlanVisitor):
                 order = _best_order(block, tree)
                 if order is not None:
                     return _with_columns_of(plan, _joined(block, order))
-        return super().visit_join(plan)
+        return self.over_visited(plan)
 
     def _collect(self, plan: LogicalPlan, block: _Block) -> _Tree | None:
         """Add the tables and keys below ``plan`` to ``block``."""
@@ -393,13 +394,13 @@ class JoinReorder(PlanVisitor):
 
     def _collect_join(self, plan: Join, block: _Block) -> _Tree | None:
         self._as_written.add(id(plan))
-        keys = _key_pairs(plan)
+        keys = plan.key_pairs()
         block.renamed |= _renamed(plan)
         first = len(block.tables)
         left = self._collect(plan.left, block)
         middle = len(block.tables)
         right = self._collect(plan.right, block)
-        if keys is None or left is None or right is None:
+        if not keys or left is None or right is None:
             return None
         for a, b in keys:
             end = len(block.tables)
@@ -417,15 +418,12 @@ class SemiJoinsLater(PlanVisitor):
     """
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
-        self._visit_memo = {}
-        self._readers = _readers(plan)
+        self._readers = reader_counts(plan)
         self._stay: dict[int, LogicalPlan] = {}
-        return self.visit(plan)
+        return super().optimize(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        visited = super().visit_join(plan)
-        if not isinstance(visited, Join):
-            return visited
+        visited = self.over_visited(plan)
         if visited.how in ("semi", "anti"):
             if self._readers[id(plan)] > 1 or self._readers[id(plan.right)] > 1:
                 self._stay[id(visited)] = visited
@@ -441,7 +439,7 @@ class SemiJoinsLater(PlanVisitor):
             or id(semi) in self._stay
         ):
             return inner
-        keys = {name for name, _ in _key_pairs(semi) or ()}
+        keys = {name for name, _ in semi.key_pairs()}
         renamed = keys & set(inner.right.resolve_schema().names)
         if renamed - set(join_merged_keys(inner)) or not _keeps_fewer(inner, semi):
             return inner
@@ -468,7 +466,7 @@ def _growth(left: LogicalPlan, join: Join) -> float | None:
     block = _Block()
     block.add(left)
     block.add(join.right)
-    for a, b in _key_pairs(join) or ():
+    for a, b in join.key_pairs():
         if not block.equate([0], a, [1], b):
             return None
     return _Estimates(block).growth([0], 1)
@@ -491,31 +489,11 @@ def rows_of_joins(plan: LogicalPlan) -> float | None:
     return max(1.0, rows * growth)
 
 
-def _readers(plan: LogicalPlan) -> Counter[int]:
-    """How many nodes read each node below ``plan``."""
-    readers: Counter[int] = Counter()
-    stack = [plan]
-    while stack:
-        for child in stack.pop().children():
-            readers[id(child)] += 1
-            if readers[id(child)] == 1:
-                stack.append(child)
-    return readers
-
-
 def _renamed(plan: Join) -> set[str]:
     """The names with a suffix that ``plan`` gives to columns of both sides."""
     left, right = plan.left.resolve_schema().names, plan.right.resolve_schema().names
     both = set(left) & set(right) - set(join_merged_keys(plan))
     return {name + suffix for name in both for suffix in plan.suffix if suffix}
-
-
-def _key_pairs(plan: Join) -> list[tuple[str, str]] | None:
-    if plan.on is not None:
-        return [(name, name) for name in plan.on]
-    if plan.left_on is None or plan.right_on is None:
-        return None
-    return list(zip(plan.left_on, plan.right_on, strict=True))
 
 
 def _best_order(block: _Block, tree: _Tree) -> list[int] | None:

@@ -16,7 +16,10 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import (
+    group_batches,
+    run,
+)
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.groupby import (
     gates,
@@ -199,9 +202,9 @@ class TestFiles:
     def small(self, monkeypatch):
         monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
         monkeypatch.setattr(batching, "STREAM_ROWS", 3_000)
-        monkeypatch.setattr(pipeline, "_NUMBERED_ROWS", 1_500)
-        monkeypatch.setattr(pipeline, "_TEXT_GROUPS_MIN_ROWS", 0)
-        monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", 0)
+        monkeypatch.setattr(run, "_NUMBERED_ROWS", 1_500)
+        monkeypatch.setattr(group_batches, "_TEXT_GROUPS_MIN_ROWS", 0)
+        monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", 0)
         monkeypatch.setattr(groupby_stream, "_MANY_GROUPS", 100)
 
     @pytest.fixture
@@ -232,8 +235,8 @@ class TestFiles:
     def test_batches_alone(self, frame, path, ways, monkeypatch, aggs, budget):
         # rows of a group lie close together: each batch is a partial table, and
         # there is no table of all groups
-        monkeypatch.setattr(pipeline, "coded_by_runs", lambda *args: False)
-        monkeypatch.setattr(pipeline, "_LEAST_BATCHES_PER_KEY", 0)
+        monkeypatch.setattr(group_batches, "coded_by_runs", lambda *args: False)
+        monkeypatch.setattr(group_batches, "_LEAST_BATCHES_PER_KEY", 0)
         monkeypatch.setattr(groupby_stream, "_LEAST_SHRUNK", 0.5)
         memory = MemoryBudget(10**9 if budget == "1GB" else budget)
         query = scan(path).group_by("id", "text").agg(*aggs)

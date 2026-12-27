@@ -61,15 +61,13 @@ class FirstRows(PlanVisitor):
     """Drop the rows that a filter on a row number or rank drops before the sort."""
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
-        visited = super().visit_filter(plan)
-        if not isinstance(visited, Filter):
-            return visited
+        plan = self.over_visited(plan)
         projects: list[Project] = []
-        below = visited.input
+        below = plan.input
         while isinstance(below, Project):
             projects.append(below)
             below = below.input
-        for part in split_conjuncts(visited.predicate._ir):
+        for part in split_conjuncts(plan.predicate._ir):
             bound = _bound(part)
             if bound is None:
                 continue
@@ -78,8 +76,8 @@ class FirstRows(PlanVisitor):
             if limited is not None:
                 for project in reversed(projects):
                     limited = Project(limited, project.exprs)
-                return Filter(limited, visited.predicate)
-        return visited
+                return Filter(limited, plan.predicate)
+        return plan
 
 
 def _bound(part: IRNode) -> tuple[str, int] | None:

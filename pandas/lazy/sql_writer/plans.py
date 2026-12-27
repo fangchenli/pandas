@@ -26,6 +26,7 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
@@ -70,7 +71,6 @@ from pandas.lazy.sql_writer.pieces import (
     number,
     order_by,
     string,
-    strip,
     window,
 )
 from pandas.lazy.sql_writer.totals import Total
@@ -404,7 +404,7 @@ class PlanWriter:
         return Block(columns, source, order=order)
 
     def _project(self, node: Project) -> Block:
-        irs = {extract_output_name(e): strip(e._ir) for e in node.exprs}
+        irs = {extract_output_name(e): unaliased(e._ir) for e in node.exprs}
         below, exprs = self._apart(node.input, [*irs.values()])
         if below is not node.input:
             named = [Expr(ir).alias(name) for name, ir in zip(irs, exprs, strict=True)]
@@ -431,7 +431,7 @@ class PlanWriter:
         return _windows_apart(plan, irs)
 
     def _filter(self, node: Filter) -> Block:
-        below, (apart,) = self._apart(node.input, [strip(node.predicate._ir)])
+        below, (apart,) = self._apart(node.input, [unaliased(node.predicate._ir)])
         if below is not node.input:
             kept = Filter(below, Expr(apart))
             return self._project(Project(kept, _all_of(node.input)))
@@ -439,7 +439,7 @@ class PlanWriter:
         if block.windows or not block.is_open:
             block = self._close(block)
         values = Values(self, block, node.input.resolve_schema())
-        test = strip(node.predicate._ir)
+        test = unaliased(node.predicate._ir)
         if has_window(test):
             # windows come after WHERE: their result is tested a step later
             names = list(block.columns)
@@ -480,7 +480,7 @@ class PlanWriter:
         values = Values(self, block, node.input.resolve_schema())
         columns, group = {}, []
         for key in node.group_by:
-            c = values.column(strip(key._ir))
+            c = values.column(unaliased(key._ir))
             if c.missing:
                 block.where.append(is_given(c.sql))
             columns[extract_output_name(key)] = c.with_missing(False)
@@ -488,7 +488,7 @@ class PlanWriter:
                 group.append(c.sql)
         for e in node.agg_exprs:
             columns[extract_output_name(e)] = values.aggregate(
-                strip(e._ir), may_be_empty=not node.group_by
+                unaliased(e._ir), may_be_empty=not node.group_by
             )
         block.columns, block.group, block.order = columns, group, []
         block.places = {}
@@ -498,7 +498,7 @@ class PlanWriter:
         return block
 
     def _sort(self, node: Sort | TopK) -> Block:
-        irs = [strip(e._ir) for e in node.by]
+        irs = [unaliased(e._ir) for e in node.by]
         below, apart = self._apart(node.input, irs)
         if below is not node.input:
             by = tuple(map(Expr, apart))
@@ -757,10 +757,7 @@ class PlanWriter:
 
     def _matches(self, node: Join, left: Block, right: Block) -> list[exp.Expr]:
         on = []
-        pairs = zip(
-            node.on or node.left_on or (), node.on or node.right_on or (), strict=True
-        )
-        for left_name, right_name in pairs:
+        for left_name, right_name in node.key_pairs():
             a, b = left.columns[left_name], right.columns[right_name]
             if not (a.missing and b.missing):
                 on.append(both(exp.EQ, a.sql, b.sql))
@@ -903,7 +900,7 @@ def _filled_by_groups(ir: IRNode, keys: list[str | Expr]) -> IRNode:
     """``ir`` without ``ffill`` and ``bfill``, for databases that cannot skip NULLs in
     a window: a value and the rows that it fills are a group, which has no other."""
     if isinstance(ir, Call) and ir.function == "window":
-        inner = strip(ir.args[0])
+        inner = unaliased(ir.args[0])
         if isinstance(inner, Call) and inner.function in ("ffill", "bfill"):
             return _filled_by_groups(
                 inner, [Expr(key) for key in ir.kwargs["partition_by"]]
@@ -980,7 +977,7 @@ def _over_each_input(plan: LogicalPlan) -> dict[int, tuple[LogicalPlan, IRNode]]
         isinstance(plan, Aggregate) and not plan.group_by and not aggregated
     ):
         exprs = plan.exprs if isinstance(plan, Project) else plan.agg_exprs
-        made = {extract_output_name(e): strip(e._ir) for e in exprs}
+        made = {extract_output_name(e): unaliased(e._ir) for e in exprs}
         if isinstance(plan, Aggregate):
             aggregated = True
         elif aggregated and any(has_window(made[name]) for name in fields(ir)):

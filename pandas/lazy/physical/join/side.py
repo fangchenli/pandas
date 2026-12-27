@@ -43,6 +43,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.chunks import in_one_piece
 from pandas.lazy.backends.join_keys import (
     JoinKeys,
     int_values,
@@ -65,9 +66,6 @@ from pandas.lazy.physical.join.pairs import with_unmatched
 from pandas.lazy.physical.join.split import split_runs
 from pandas.lazy.physical.late import (
     without_index,
-)
-from pandas.lazy.physical.partitions import (
-    in_one_piece,
 )
 
 if TYPE_CHECKING:
@@ -176,7 +174,7 @@ def _marked(
     assert right.key_range is not None
     low, high = right.key_range
     members = KeyMembers(low, high - low + 1)
-    [(_, key)] = join.key_pairs() or []
+    [(_, key)] = join.key_pairs()
     for batch in right.execute_batches(context):
         keys = batch[key]
         if not isinstance(keys, np.ndarray) and keys.null_count:
@@ -221,7 +219,7 @@ def _through_left(
     semi or anti join notes which keys were seen; a left or outer join gives
     the matches as they come, an outer one with them the right rows without
     any, and last the left rows without one."""
-    pairs = join.key_pairs() or []
+    pairs = join.key_pairs()
     empty = empty_schema_arrays(right.output_schema)
     lookup = own = None
     if n_rows(left) and (asks_only(join) or join.pairs_rows(left, empty)):
@@ -297,7 +295,6 @@ class HeldSide:
         self.join = join
         self.context = context
         pairs = join.key_pairs()
-        assert pairs is not None
         self.left_keys = [left for left, _ in pairs]
         self.right_keys = [right for _, right in pairs]
         self.arrays: ArrayDict = {}

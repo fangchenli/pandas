@@ -601,60 +601,6 @@ class TestArrayEvaluatorRowIndex:
         assert result.tolist() == [0, 1, 2]
 
 
-class TestArrayEvaluatorPoolingStrategy:
-    """Tests for different pooling strategies."""
-
-    def test_scratch_pooling(self):
-        """Test evaluator with scratch pooling strategy."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.backends.memory_pool import PoolingStrategy
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-            Literal,
-        )
-
-        arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.SCRATCH)
-
-        node = Call("add", args=(FieldRef("a"), Literal(10)))
-        result = evaluator.evaluate(node)
-        tm.assert_numpy_array_equal(result, np.array([11, 12, 13]))
-
-    def test_no_pooling(self):
-        """Test evaluator with no pooling strategy."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.backends.memory_pool import PoolingStrategy
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-            Literal,
-        )
-
-        arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.NONE)
-
-        node = Call("add", args=(FieldRef("a"), Literal(10)))
-        result = evaluator.evaluate(node)
-        tm.assert_numpy_array_equal(result, np.array([11, 12, 13]))
-
-    def test_pooling_strategy_string(self):
-        """Test evaluator with string pooling strategy."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-            Literal,
-        )
-
-        arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(arrays, pooling_strategy="none")
-
-        node = Call("add", args=(FieldRef("a"), Literal(10)))
-        result = evaluator.evaluate(node)
-        tm.assert_numpy_array_equal(result, np.array([11, 12, 13]))
-
-
 class TestArrayEvaluatorUnknownNode:
     """Tests for error handling with unknown nodes."""
 

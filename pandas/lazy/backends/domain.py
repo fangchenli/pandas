@@ -28,6 +28,8 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy.backends.types import is_arrow
+
 ARITHMETIC = frozenset(
     {"add", "subtract", "multiply", "divide", "floor_divide", "modulo", "power"}
 )
@@ -89,7 +91,7 @@ def kind_of(value: Any) -> str:
     scalar's by its Python type."""
     if isinstance(value, np.ndarray):
         return _NUMPY_KINDS.get(value.dtype.kind, OTHER)
-    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(value):
         return arrow_kind(value.type)
     if isinstance(value, pa.Scalar):
         return arrow_kind(value.type) if value.is_valid else NULL

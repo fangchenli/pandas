@@ -13,7 +13,7 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import group_batches
 from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
 from pandas.lazy.physical import batching
 
@@ -76,9 +76,9 @@ def test_categorical_of_several_files(categories, query, budget, small_batches):
 
 
 def test_groups_of_two_row_groups_with_other_categories(categories, monkeypatch):
-    monkeypatch.setattr(pipeline, "_SOME_GROUPS_MIN_ROWS", 0)
-    monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0)
-    monkeypatch.setattr(pipeline, "_SOME_GROUPS", 1)
+    monkeypatch.setattr(group_batches, "_SOME_GROUPS_MIN_ROWS", 0)
+    monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0)
+    monkeypatch.setattr(group_batches, "_SOME_GROUPS", 1)
     query = scan(f"{categories}/*.parquet").group_by("c")
     query = query.agg(col("row").sum().alias("s"))
     total = pq.read_table(categories).to_pandas().dropna()["row"].sum()
@@ -87,9 +87,9 @@ def test_groups_of_two_row_groups_with_other_categories(categories, monkeypatch)
 
 def test_missing_categories_in_two_samples(tmp_path, monkeypatch):
     # (Arrow leaves the code of a missing value unset in the groups of a sample)
-    monkeypatch.setattr(pipeline, "_SOME_GROUPS_MIN_ROWS", 0)
-    monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0)
-    monkeypatch.setattr(pipeline, "_SOME_GROUPS", 1)
+    monkeypatch.setattr(group_batches, "_SOME_GROUPS_MIN_ROWS", 0)
+    monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0)
+    monkeypatch.setattr(group_batches, "_SOME_GROUPS", 1)
     rng = np.random.default_rng(0)
     schema = pa.schema(
         [("g", pa.int64()), ("c", pa.dictionary(pa.int32(), pa.string()))]
@@ -115,8 +115,8 @@ def test_missing_categories_in_two_samples(tmp_path, monkeypatch):
 
 def test_filter_beside_a_date_column(tmp_path, monkeypatch, small_batches):
     # a sample of the rows is filtered with all columns at hand, the date among them
-    monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", 0)
-    monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0)
+    monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", 0)
+    monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0)
     n = 4_000
     days = pa.array(np.arange(n) % 900, pa.int32()).cast(pa.date32())
     table = pa.table({"d": days, "g": np.arange(n), "row": np.arange(n)})

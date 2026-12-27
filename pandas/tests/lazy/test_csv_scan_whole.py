@@ -9,7 +9,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
-from pandas.lazy.physical import scans
+from pandas.lazy.physical.scan import csv as scans
 from pandas.lazy.scan import scan
 
 MODES = [
@@ -28,7 +28,7 @@ def mode(request):
 @pytest.fixture(params=[True, False], ids=["whole", "batches"])
 def whole(request, monkeypatch):
     if not request.param:
-        monkeypatch.setattr(scans, "_whole_read_budget", lambda: 0)
+        monkeypatch.setattr(scans, "whole_read_budget", lambda: 0)
     return request.param
 
 
@@ -91,7 +91,7 @@ def test_glob_same_whole_or_batches(files, mode, name, monkeypatch):
     query = _queries(path / "*.csv")[name]
     whole_result = query.collect(**mode)
     with monkeypatch.context() as m:
-        m.setattr(scans, "_whole_read_budget", lambda: 0)
+        m.setattr(scans, "whole_read_budget", lambda: 0)
         batch_result = query.collect(**mode)
     tm.assert_frame_equal(whole_result, batch_result)
     if name == "all":

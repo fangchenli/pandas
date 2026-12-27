@@ -397,7 +397,7 @@ kept ones, and the join read nothing but the key.
 
 Now the planner moves a filter that compares an `n_unique` with an
 integer into the aggregate below it (`PhysicalHashAggregate.having`,
-switch `planner._GROUP_FILTERS`). Over one sorted int64 key the aggregate
+switch `planning/group_filters._GROUP_FILTERS`). Over one sorted int64 key the aggregate
 finds each run, counts its distinct values and tests the count in one
 pass (`runs_nunique_keep_i8`), writing only the groups that pass. When
 the aggregate builds a side of a join chain that reads only its key
@@ -443,7 +443,7 @@ probe, with the interpreter in between (pick buffers, carry the earlier
 probes' build rows, count). `lm.MorselProgram` runs all of it, and TPC-H
 q5's comparison of two joined columns, under one release of the GIL;
 `MorselProgram.results` copies the survivors out in one more. Switch:
-`jointree._COMPILED_MORSELS`. All 44 join pipelines of the 22 queries run
+`engine/morsel/table_pipeline._COMPILED_MORSELS`. All 44 join pipelines of the 22 queries run
 this way.
 
 Machine: 16 vCPU (cpu5m), hugepage advice off. Lazy pandas alone, a call

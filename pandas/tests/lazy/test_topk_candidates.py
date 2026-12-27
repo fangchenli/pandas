@@ -11,18 +11,16 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
-from pandas.lazy.backends.numpy.core import (
+from pandas.lazy.backends.numpy.reductions import (
     numpy_max,
     numpy_min,
-    numpy_select_k,
 )
-from pandas.lazy.physical import (
-    sort_limit,
-)
+from pandas.lazy.backends.numpy.sort import numpy_top_k
 from pandas.lazy.physical.groupby import (
     gates as physical_groupby_gates,
     reduce as physical_groupby_reduce,
 )
+from pandas.lazy.physical.sort import order
 
 MODES = [
     {"use_physical_planner": False},
@@ -40,8 +38,8 @@ def mode(request):
 @pytest.fixture(params=[1, 4], ids=["one-thread", "four-threads"])
 def small_gates(request, monkeypatch):
     # the candidate search starts at 65,536 rows; run it on small frames
-    monkeypatch.setattr(sort_limit, "_TOPK_PREFILTER_MIN_ROWS", 64)
-    monkeypatch.setattr(sort_limit, "_TOPK_PREFILTER_CHUNK_ROWS", 64)
+    monkeypatch.setattr(order, "_TOPK_PREFILTER_MIN_ROWS", 64)
+    monkeypatch.setattr(order, "_TOPK_PREFILTER_CHUNK_ROWS", 64)
     with pd.option_context("compute.lazy.threads", request.param):
         yield
 
@@ -185,24 +183,22 @@ class TestPrefixKeys:
 
     def test_coarse_key_of_text(self, small_gates):
         arr = pa.chunked_array([pa.array(TEXTS[:9]), pa.array(TEXTS[9:])])
-        up = sort_limit._coarse_first_key(arr, False)
-        down = sort_limit._coarse_first_key(arr, True)
-        order = np.argsort([t.encode() for t in TEXTS], kind="stable")
-        assert (np.diff(up[order].astype(object)) >= 0).all()
-        assert (np.diff(down[order].astype(object)) <= 0).all()
+        up = order._coarse_key(arr, False)
+        down = order._coarse_key(arr, True)
+        by = np.argsort([t.encode() for t in TEXTS], kind="stable")
+        assert (np.diff(up[by].astype(object)) >= 0).all()
+        assert (np.diff(down[by].astype(object)) <= 0).all()
 
     @pytest.mark.parametrize(
         "arr",
         [
             pa.array(["a", None, "b"]),
-            pa.array([1, 2, 3]),
             np.array(["a", "b"], dtype=object),
-            np.array(["2020-01-01", "NaT"], dtype="M8[s]"),
         ],
-        ids=["text-null", "arrow-int", "object", "nat"],
+        ids=["text-null", "object"],
     )
     def test_no_coarse_key(self, arr):
-        assert sort_limit._coarse_first_key(arr, False) is None
+        assert order._coarse_key(arr, False) is None
 
 
 class TestDatetimeReductions:
@@ -241,7 +237,7 @@ class TestDatetimeReductions:
     def test_select_k(self, order, kind):
         rng = np.random.default_rng(1)
         arr = rng.integers(-500, 500, 3000).view(kind)
-        result = numpy_select_k(arr, 25, order=order)
+        result = numpy_top_k(arr, 25, order == "descending")
         expected = np.argsort(
             -arr.view(np.int64) if order == "descending" else arr.view(np.int64),
             kind="stable",
@@ -258,7 +254,7 @@ class TestDatetimeReductions:
         arr = np.ones(5000, dtype=dtype)
         arr[rng.choice(5000, 4, replace=False)] = 2
         arr[rng.choice(5000, 3, replace=False)] = 0
-        result = numpy_select_k(arr, k, order=order)
+        result = numpy_top_k(arr, k, order == "descending")
         key = -arr.astype(np.int64) if order == "descending" else arr
         expected = np.argsort(key, kind="stable")[:k]
         tm.assert_numpy_array_equal(np.asarray(result), expected)

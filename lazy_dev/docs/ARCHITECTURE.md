@@ -17,7 +17,7 @@ Logical Plan (plan.py)            built incrementally by LazyDataFrame methods
 Optimizer (optimize/)             12 rule-based passes, cached per LazyDataFrame
     │
     ▼
-Physical Planner (physical/)      logical → physical operators, operator fusion
+Physical Planner (planning/)      logical → physical operators, operator fusion
     │                             (unless use_physical_planner=False)
     ▼
 Execution                         array-based (ArrayDict) or pandas fallback
@@ -28,11 +28,13 @@ pd.DataFrame                      constructed once, at collect()
 
 Two execution paths exist:
 
-1. **Physical planner** (`physical/` package) — operates on raw arrays via
-   backend kernels. The default of `collect()` since 2026-12-22. Supports
-   streaming, spilling, and parallel execution. Split by operator family:
-   `base`, `scans`, `project_filter`, `groupby`, `join`, `reshape`, `fused`,
-   `sort_limit`, and `planner` (the `PhysicalPlanner` + `execute_physical_plan`).
+1. **Physical engine** — operates on raw arrays via backend kernels. The
+   default of `collect()` since 2026-12-22. Supports streaming, spilling, and
+   parallel execution. `planning/` makes the physical plan (`planner`), fuses
+   operators (`fusion`), marks what join chains and sorts leave for later
+   (`join_chains`, `kept_rows`, `group_filters`) and runs it (`run`); the
+   operators are in `physical/`: `base`, `project_filter`, `fused`, `reshape`,
+   `limit` and the packages `scan`, `groupby`, `join`, `sort`, `distinct`.
 2. **Pandas evaluator** (`eval.py`, `eval_plan.py`) — operates on
    DataFrames/Series with eager pandas calls. `collect(use_physical_planner=False)`;
    the reference the engine is tested against.
@@ -44,9 +46,9 @@ upward one, also inside a function body):
 
 | Layer | Package | Knows about |
 |---|---|---|
-| Frame and planner | `frame.py`, `eval_plan.py`, `physical/planner.py` | everything below |
+| Frame and planner | `frame.py`, `eval_plan.py`, `planning/` | everything below |
 | Pipeline engine | `engine/` | operators, kernels |
-| Physical operators | `physical/` (except the planner) | kernels |
+| Physical operators | `physical/` | kernels |
 | Kernels | `backends/` | types and expressions |
 | Core | `ir.py`, `expr.py`, `types.py`, `plan.py`, `optimize/`, `cost.py`, `threads.py` | itself |
 
@@ -61,15 +63,15 @@ What operators and the engine both need lives in `physical/base.py`:
 `take_finished` (a projection finished by the operator below), and
 `PhysicalPlan.projection_levels()`.
 
-`physical/__init__.py` loads the planner on first use, so importing an
-operator does not import the engine. A size gate or an entry point that tests
+A size gate or an entry point that tests
 patch is read through its module (`parallel.MIN_PARALLEL_ROWS`), never
 imported by name, which would freeze a copy.
 
-Four small import cycles remain, each inside one package: the optimizer
-passes and their base class, `expr` / `ir` / `types` / `type_inference`,
-`fused` / `groupby` / `join` / `late`, and `engine.pipeline` / `parallel` /
-`decisions`.
+The engine's modules, from the bottom: `graph` (pipelines, sinks and their
+compiler), `batch_ops`, `group_batches` and `batches` (which pipelines take or
+hand on batches), `decisions`, `parallel`, `run` (one pipeline) and `pipeline`
+(all of them). Under `engine/morsel/`: `scheduler`, `row_tests`, `key_lookup`,
+`project`, `table_pipeline`, `row_order` and `jointree` (a join chain).
 
 ## Annotations
 
@@ -196,10 +198,6 @@ operands when needed. It integrates:
   subtrees over large NumPy arrays (≥100K elements) are compiled into a single
   multi-threaded NumExpr evaluation, avoiding intermediate allocations
   (2–10x for complex expressions).
-- **Memory pooling** (`backends/memory_pool.py`) — `PoolingStrategy.SCRATCH`
-  (default) rotates pre-allocated buffers through expression chains (~3x for
-  chained arithmetic); `ArrowPoolBackend` selects the Arrow allocator
-  (mimalloc default).
 
 ## Operations pandas computes
 

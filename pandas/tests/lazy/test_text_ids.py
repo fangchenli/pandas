@@ -1,6 +1,6 @@
 """
 The numbers given to the texts of a stream (pandas/_libs/lazy_text_join.pyx
-``TextIds``), the keys packed from them (pandas/lazy/physical/seen_keys.py) and
+``TextIds``), the keys packed from them (pandas/lazy/physical/distinct/seen_keys.py) and
 text held as codes (pandas/lazy/physical/text_codes.py).
 """
 
@@ -17,8 +17,8 @@ pa = pytest.importorskip("pyarrow")
 from pandas._libs.lazy_text_join import TextIds
 
 from pandas.lazy.backends.arrow.text_keys import text_column
-from pandas.lazy.physical import seen_keys
-from pandas.lazy.physical.seen_keys import (
+from pandas.lazy.physical.distinct import seen_keys
+from pandas.lazy.physical.distinct.seen_keys import (
     NO_KEY,
     pack_plan,
     packed,

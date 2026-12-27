@@ -1,0 +1,251 @@
+"""Predicates as filters for Arrow's reader of datasets."""
+
+from __future__ import annotations
+
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    cast,
+)
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas._config import is_nan_na
+
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+    Literal as IRLiteral,
+)
+from pandas.lazy.physical.scan.arrays import (
+    masked_arrow_type,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.types import (
+        Schema,
+    )
+
+# Comparisons pushed into the Arrow dataset filter
+_ARROW_COMPARISONS = {
+    "greater": pc.greater,
+    "greater_equal": pc.greater_equal,
+    "less": pc.less,
+    "less_equal": pc.less_equal,
+    "equal": pc.equal,
+    "not_equal": pc.not_equal,
+}
+
+
+@dataclass
+class ArrowFilter:
+    """Predicates on the columns of ``schema``, as read with ``dtype_backend``, as
+    filters that keep the rows that eager pandas keeps."""
+
+    schema: Schema
+    dtype_backend: str | None
+
+    def of(self, predicate: Expr) -> pc.Expression | None:
+        """The filter for ``predicate``; None if Arrow has none, or it reads no
+        column."""
+        expr = self._converted(predicate._ir)
+        return expr if isinstance(expr, pc.Expression) else None
+
+    def _converted(self, ir: IRNode, negated: bool = False) -> Any:
+        """Convert an IR predicate to a PyArrow compute expression.
+
+        The filter keeps rows where the expression is True, so null acts as
+        False. For a column with eager NaN semantics (see ``_nan_semantics``)
+        that matches eager under an even number of inversions, because AND/OR
+        are monotone; there the raw comparison is kept, which lets Arrow prune
+        row groups by their statistics. ``!=`` is True for a missing value in
+        eager, and under an inversion a leaf must be False rather than null
+        before it is inverted, so those leaves are rewritten.
+        """
+        if isinstance(ir, FieldRef):
+            return pc.field(ir.name)
+
+        if isinstance(ir, IRLiteral):
+            return ir.value
+
+        if not isinstance(ir, Call):
+            return None
+
+        func = ir.function
+        if func in _ARROW_COMPARISONS and len(ir.args) == 2:
+            left = self._converted(ir.args[0])
+            right = self._converted(ir.args[1])
+            if left is None or right is None:
+                return None
+            if not isinstance(left, pc.Expression) and not isinstance(
+                right, pc.Expression
+            ):
+                return None
+            if not isinstance(left, pc.Expression):
+                left = pc.scalar(left)  # (Arrow looks at the first one only)
+            expr = _ARROW_COMPARISONS[func](left, right)
+            nan_fields = self._nan_fields(ir)
+            if nan_fields and func == "not_equal":
+                for name in nan_fields:
+                    expr = pc.or_kleene(
+                        expr, pc.is_null(pc.field(name), nan_is_null=True)
+                    )
+                return expr
+            if negated or func == "not_equal":
+                # a NaN in a masked float column is a missing value: the
+                # comparison is null there, not True
+                for name in self._masked_float_fields(ir):
+                    expr = pc.if_else(
+                        pc.is_nan(pc.field(name)), pa.scalar(None, pa.bool_()), expr
+                    )
+            return self._two_valued(expr, ir, negated)
+
+        if func in ("and_", "or_") and len(ir.args) == 2:
+            left = self._converted(ir.args[0], negated)
+            right = self._converted(ir.args[1], negated)
+            if left is None or right is None:
+                return None
+            combine = pc.and_kleene if func == "and_" else pc.or_kleene
+            return combine(left, right)
+
+        if func == "invert" and len(ir.args) == 1:
+            arg = self._converted(ir.args[0], not negated)
+            return None if arg is None else pc.invert(arg)
+
+        if func in ("is_null", "is_not_null") and len(ir.args) == 1:
+            arg = self._converted(ir.args[0])
+            if arg is None:
+                return None
+            target = ir.args[0]
+            # eager's isna counts a float NaN as missing; Arrow keeps NaN valid
+            nan_is_null = (
+                isinstance(target, FieldRef)
+                and self._nan_semantics(target.name)
+                and self._is_float(target.name)
+            ) or bool(self._masked_float_fields(ir))
+            expr = pc.is_null(arg, nan_is_null=nan_is_null)
+            return pc.invert(expr) if func == "is_not_null" else expr
+
+        if func == "isin" and len(ir.args) >= 1:
+            col = self._converted(ir.args[0])
+            # Values can be in args[1] or kwargs["values"]
+            values: Any = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
+            if col is None or values is None:
+                return None
+            try:
+                if isinstance(values, (list, tuple)):
+                    value_set = pa.array(values)
+                else:
+                    value_set = pa.array(list(values))
+            except (TypeError, pa.ArrowInvalid):
+                # Cannot convert values to Arrow, fall back
+                return None
+            return self._two_valued(pc.is_in(col, value_set=value_set), ir, negated)
+
+        if func in ("str_startswith", "str_endswith", "str_contains"):
+            if not ir.args:
+                return None
+            col = self._converted(ir.args[0])
+            key = {
+                "str_startswith": "prefix",
+                "str_endswith": "suffix",
+                "str_contains": "pattern",
+            }[func]
+            arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get(key)
+            # Extract value if it's a Literal
+            value = arg.value if isinstance(arg, IRLiteral) else arg
+            if col is None or not isinstance(value, str):
+                return None
+            if self._is_categorical(ir.args[0]):
+                return None  # Arrow has no text kernel for a dictionary
+            if func == "str_startswith":
+                expr = pc.starts_with(col, value)
+            elif func == "str_endswith":
+                expr = pc.ends_with(col, value)
+            else:
+                # Expr.str.contains defaults to REGEX semantics (pandas
+                # str.contains), but pc.match_substring is LITERAL — a
+                # regex pattern pushed as a literal silently filters
+                # everything out (TPC-H q16's 'Customer.*Complaints'
+                # matched 0 rows through a scan). Push down only when
+                # the match is literal-safe; otherwise leave the filter
+                # in-engine where the regex kernel evaluates it.
+                regex = ir.kwargs.get("regex", True)
+                if regex and set(".^$*+?{}[]\\|()") & set(value):
+                    return None
+                expr = pc.match_substring(col, value)
+            return self._two_valued(expr, ir, negated)
+
+        # Cannot convert this expression
+        return None
+
+    def _two_valued(self, expr: Any, ir: Call, negated: bool) -> Any:
+        """``expr`` with a missing value as False where eager has no null.
+
+        Only needed under an inversion: elsewhere a null result is already
+        dropped by the filter, as eager's False would be.
+        """
+        if negated and self._nan_fields(ir):
+            return pc.coalesce(expr, False)
+        return expr
+
+    def _nan_semantics(self, name: str) -> bool:
+        """Whether eager reads column ``name`` with NaN-like missing values.
+
+        A NumPy float, datetime, object or ``str`` column holds NaN/NaT, which
+        compares False (and ``!=`` True) and so drops out of a filter only
+        where the comparison is False. The Arrow filter sees those rows as
+        null instead. A masked or Arrow column compares as Kleene null, which
+        a pandas boolean filter also treats as False, so Arrow's semantics are
+        eager's there.
+        """
+        if self.dtype_backend is not None:
+            return False
+        dt = self.schema.fields.get(name)
+        return dt is None or dt.na_semantics == "nan"
+
+    def _is_categorical(self, ir: IRNode) -> bool:
+        """Whether ``ir`` is a column read as an Arrow dictionary."""
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        return (
+            dt is not None
+            and dt.arrow_type is not None
+            and pa.types.is_dictionary(dt.arrow_type)
+        )
+
+    def _nan_fields(self, ir: Call) -> list[str]:
+        """The NaN-semantics columns a leaf predicate's arguments reference."""
+        return [
+            a.name
+            for a in ir.args
+            if isinstance(a, FieldRef) and self._nan_semantics(a.name)
+        ]
+
+    def _masked_float_fields(self, ir: Call) -> list[str]:
+        """The masked float columns (``Float64``) a leaf predicate's
+        arguments reference, unless a NaN is kept apart from a missing
+        value (``future.distinguish_nan_and_na``)."""
+        if not is_nan_na():
+            return []
+        out = []
+        for arg in ir.args:
+            dt = self.schema.fields.get(arg.name) if isinstance(arg, FieldRef) else None
+            kind = None if dt is None else masked_arrow_type(dt)
+            if kind is not None and pa.types.is_floating(kind):
+                out.append(cast("FieldRef", arg).name)
+        return out
+
+    def _is_float(self, name: str) -> bool:
+        dt = self.schema.fields.get(name)
+        return (
+            dt is not None
+            and dt.numpy_dtype is not None
+            and np.dtype(dt.numpy_dtype).kind == "f"
+        )

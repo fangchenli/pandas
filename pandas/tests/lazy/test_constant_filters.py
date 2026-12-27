@@ -19,7 +19,7 @@ from pandas.lazy import (
     col,
     lit,
 )
-from pandas.lazy.optimize.passes import AggregatePushdown
+from pandas.lazy.optimize.aggregate_pushdown import AggregatePushdown
 from pandas.lazy.physical import fused
 
 MODES = [

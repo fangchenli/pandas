@@ -13,6 +13,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends.arrow.codes import column_codes
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.physical.gather import take_all_columns
 
 if TYPE_CHECKING:
@@ -39,9 +40,7 @@ def string_codes(arr: ArrayLike) -> tuple[np.ndarray, pa.Array] | None:
         if arr.num_chunks != 1:
             return None
         arr = arr.chunk(0)
-    if not isinstance(arr, pa.Array) or not (
-        pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)
-    ):
+    if not isinstance(arr, pa.Array) or not is_text_type(arr.type):
         return None
     encoded = pa.compute.dictionary_encode(arr)
     codes = selection_to_numpy(encoded.indices.fill_null(-1))

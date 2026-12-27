@@ -33,6 +33,7 @@ from pandas.lazy.ir import (
     Cast,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.types import LazyDtype
 
@@ -86,8 +87,8 @@ _CALLS_MAX = 4096
 
 def infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     """Infer output dtype of an IR node."""
-    while isinstance(node, Alias):
-        node = node.arg
+    if isinstance(node, Alias):
+        node = unaliased(node)
     if isinstance(node, FieldRef):
         return schema[node.name]
     if not isinstance(node, Call):
@@ -1217,132 +1218,140 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
 def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
     """The dtype of an aggregate in a group-by (the whole-column form is
     derived from it)."""
-    if node.function in {"n_unique", "nunique", "count_distinct"}:
+    function = node.function
+    if function in {"n_unique", "nunique", "count_distinct"}:
         # eager nunique is NumPy int64 whatever the input storage
         return LazyDtype("numeric", np.dtype("int64"), None, False)
-    # temporal and string ArrowDtype counts are Arrow too
-    arrow_value = bool(node.args) and (
-        _arrow_operand(node, schema, temporal=node.function == "count")
-        or (
-            node.function == "count"
-            and any(map(_is_arrow_string, _operand_dtypes(node, schema)))
-        )
-    )
-    grouped = _GROUPED.get()
-    masked = not arrow_value and bool(node.args) and _na_operand(node, schema)
-    if node.function == "count":
-        # a count of an ArrowDtype column is int64[pyarrow], of a masked
-        # one Int64, grouped or over the whole column
-        if masked and not _operand_dtypes(node, schema)[0].is_string():
-            return LazyDtype("numeric", np.dtype("int64"), None, True, "na")
-        return LazyDtype(
-            "numeric", np.dtype("int64"), pa.int64() if arrow_value else None, False
-        )
-    if node.function in {"mean", "std", "var"}:
-        # float64, or float32 for a float32 column; Float64/Float32 for a
-        # masked one (NumPy scalars of that width outside a group-by)
-        in_dts = _operand_dtypes(node, schema)
-        if not in_dts and node.args:  # (of a constant)
-            in_dts = [infer_expr_dtype(node.args[0], schema)]
-        if in_dts and _is_zoned(in_dts[0]) and node.function != "var":
-            if node.function == "mean":
-                return in_dts[0]
-            unit = in_dts[0].pandas_dtype.unit
-            return LazyDtype("object", np.dtype(f"m8[{unit}]"), None, True)
-        kind = _temporal_kind(in_dts[0]) if in_dts else None
-        if kind and node.function != "var":
-            # the mean of datetimes is a datetime; a standard deviation of
-            # datetimes or timedeltas is a timedelta
-            temporal = in_dts[0]
-            spread = None
-            if node.function == "std" and kind == "M":
-                spread = _temporal_arith_dtype("subtract", [temporal, temporal])
-            return (spread or temporal).with_nullable(True)
-        of = in_dts[0].arrow_type if in_dts else None
-        if of is not None and pa.types.is_time(of) and node.function != "var":
-            if node.function == "mean":
-                return in_dts[0]
-            return LazyDtype(
-                "object", np.dtype(f"m8[{of.unit}]"), pa.duration(of.unit), True
-            )
-        in_dt = in_dts[0].numpy_dtype if in_dts else None
-        single = in_dt is not None and np.dtype(in_dt) == np.float32
-        if arrow_value:
-            # a grouped mean of a float32 Arrow column stays float32
-            single = single and grouped
-            return LazyDtype(
-                "numeric",
-                np.dtype("float32" if single else "float64"),
-                pa.float32() if single else pa.float64(),
-                True,
-            )
-        width = np.dtype("float32") if single else np.dtype("float64")
-        if masked:
-            result = LazyDtype("numeric", width, None, True, "na")
-            return result if grouped else _scalar_agg_dtype(result)
-        return LazyDtype("numeric", width, None, True)
+    if function == "count":
+        return _count_dtype(node, schema)
+    if function in {"mean", "std", "var"}:
+        return _moment_dtype(node, schema)
     if not node.args:
         return None
+    if function in {"any", "all"}:
+        return _dtype_truth_aggregate(node, schema)
     # sum/min/max preserve the input's nullability: an aggregate of a
     # NumPy int column stays NumPy int64 (eager semantics), while one of
     # a masked Int64 column stays nullable — keeping ``nullable`` a
     # reliable masked-vs-NumPy signal for the output dtype contract.
-    arg_dtype = infer_expr_dtype(node.args[0], schema)
-    if node.function in {"any", "all"}:
-        return _dtype_truth_aggregate(node, schema)
-    kind = (
-        np.dtype(arg_dtype.numpy_dtype).kind
-        if arg_dtype.numpy_dtype is not None and not _temporal_kind(arg_dtype)
-        else ""
-    )
-    if node.function == "quantile" and kind and kind in "iubf":
+    of = infer_expr_dtype(node.args[0], schema)
+    kind = ""
+    if of.numpy_dtype is not None and not _temporal_kind(of):
+        kind = np.dtype(of.numpy_dtype).kind
+    if function == "quantile" and kind and kind in "iubf":
         if node.kwargs.get("interpolation", "linear") in ELEMENT_INTERPOLATIONS:
-            return arg_dtype  # one of the column's own values
+            return of  # one of the column's own values
         # interpolated: a float64 whatever the column's width
-        return _in_storage("float64", pa.float64(), arg_dtype).with_nullable(True)
-    if node.function == "median" and kind and kind in "iub":
+        return _in_storage("float64", pa.float64(), of).with_nullable(True)
+    if function == "median" and kind and kind in "iub":
         # the median of integers or booleans is a float
-        return _in_storage("float64", pa.float64(), arg_dtype).with_nullable(True)
-    if node.function == "product" and kind and kind in "iub":
+        return _in_storage("float64", pa.float64(), of).with_nullable(True)
+    if function == "product" and kind and kind in "iub":
         # a product is 64 bits wide, as a sum
         wide = "uint64" if kind == "u" else "int64"
-        arrow_wide = pa.uint64() if kind == "u" else pa.int64()
-        return _in_storage(wide, arrow_wide, arg_dtype)
-    if node.function == "sum" and arg_dtype.is_boolean():
-        # eager sums booleans as integers
-        arrow = pa.int64() if arg_dtype.arrow_type is not None else None
-        result = LazyDtype("numeric", np.dtype("int64"), arrow, arg_dtype.nullable)
-    elif (
-        node.function == "sum"
-        and arg_dtype.arrow_type is not None
-        and pa.types.is_integer(arg_dtype.arrow_type)
-    ):
-        # as below, in Arrow storage
-        unsigned = pa.types.is_unsigned_integer(arg_dtype.arrow_type)
-        return LazyDtype(
-            "numeric",
-            np.dtype("uint64" if unsigned else "int64"),
-            pa.uint64() if unsigned else pa.int64(),
-            True,
+        return _in_storage(wide, pa.uint64() if kind == "u" else pa.int64(), of)
+    if function == "sum":
+        if of.is_boolean():
+            # eager sums booleans as integers
+            arrow = pa.int64() if of.arrow_type is not None else None
+            of = LazyDtype("numeric", np.dtype("int64"), arrow, of.nullable)
+        else:
+            whole = _whole_sum_dtype(of)
+            if whole is not None:
+                return whole
+    return of if _GROUPED.get() else _scalar_agg_dtype(of)
+
+
+def _count_dtype(node: Call, schema: Schema) -> LazyDtype:
+    """The type of a count: int64[pyarrow] of an ArrowDtype column, Int64 of a masked
+    one, grouped or over the whole column."""
+    arrow = masked = False
+    if node.args:
+        # (temporal and string ArrowDtype counts are Arrow too)
+        dtypes = _operand_dtypes(node, schema)
+        arrow = _arrow_operand(node, schema, temporal=True) or any(
+            map(_is_arrow_string, dtypes)
         )
-    elif (
-        node.function == "sum"
-        and arg_dtype.arrow_type is None
-        and arg_dtype.numpy_dtype is not None
-        and np.dtype(arg_dtype.numpy_dtype).kind in "iu"
-    ):
-        # the sum of NumPy or masked integers is 64 bits wide, whatever
-        # the column's width, over the whole column or per group (eager's
-        # grouped sum keeps a narrow type while every group's total fits
-        # and widens when one does not: the type would depend on the data;
-        # lazy_dev/docs/EAGER_DIFFERENCES.md)
-        kind = np.dtype(arg_dtype.numpy_dtype).kind
-        if arg_dtype.na_semantics == "na":
-            return LazyDtype("numeric", np.dtype(f"{kind}8"), None, True, "na")
-        return LazyDtype("numeric", np.dtype(f"{kind}8"), None, False)
-    else:
-        result = arg_dtype
-    return result if grouped else _scalar_agg_dtype(result)
+        masked = not arrow and _na_operand(node, schema) and not dtypes[0].is_string()
+    if masked:
+        return LazyDtype("numeric", np.dtype("int64"), None, True, "na")
+    return LazyDtype("numeric", np.dtype("int64"), pa.int64() if arrow else None, False)
+
+
+def _moment_dtype(node: Call, schema: Schema) -> LazyDtype:
+    """The type of a mean, standard deviation or variance: float64, or float32 for a
+    float32 column; Float64 or Float32 for a masked one (NumPy scalars of that width
+    outside a group-by)."""
+    dtypes = _operand_dtypes(node, schema)
+    if not dtypes and node.args:  # (of a constant)
+        dtypes = [infer_expr_dtype(node.args[0], schema)]
+    of = dtypes[0] if dtypes else None
+    if of is not None and node.function != "var":
+        temporal = _temporal_moment_dtype(node.function, of)
+        if temporal is not None:
+            return temporal
+    grouped = _GROUPED.get()
+    single = (
+        of is not None
+        and of.numpy_dtype is not None
+        and np.dtype(of.numpy_dtype) == np.float32
+    )
+    if node.args and _arrow_operand(node, schema):
+        # a grouped mean of a float32 Arrow column stays float32
+        if single and grouped:
+            return LazyDtype("numeric", np.dtype("float32"), pa.float32(), True)
+        return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
+    width = np.dtype("float32") if single else np.dtype("float64")
+    if node.args and _na_operand(node, schema):
+        result = LazyDtype("numeric", width, None, True, "na")
+        return result if grouped else _scalar_agg_dtype(result)
+    return LazyDtype("numeric", width, None, True)
+
+
+def _temporal_moment_dtype(function: str, of: LazyDtype) -> LazyDtype | None:
+    """The type of the ``mean`` or ``std`` of dates, durations or times of day: the
+    column's own, or a duration. None for another column."""
+    if _is_zoned(of):
+        if function == "mean":
+            return of
+        return LazyDtype("object", np.dtype(f"m8[{of.pandas_dtype.unit}]"), None, True)
+    kind = _temporal_kind(of)
+    if kind:
+        spread = None
+        if function == "std" and kind == "M":
+            spread = _temporal_arith_dtype("subtract", [of, of])
+        return (spread or of).with_nullable(True)
+    if of.arrow_type is not None and pa.types.is_time(of.arrow_type):
+        if function == "mean":
+            return of
+        unit = of.arrow_type.unit
+        return LazyDtype("object", np.dtype(f"m8[{unit}]"), pa.duration(unit), True)
+    return None
+
+
+def _whole_sum_dtype(of: LazyDtype) -> LazyDtype | None:
+    """The type of a sum of whole numbers, 64 bits whatever the column's width; None
+    for another column.
+
+    Eager's grouped sum keeps a narrow type while every group's total fits and widens
+    when one does not: the type would depend on the data
+    (lazy_dev/docs/EAGER_DIFFERENCES.md).
+    """
+    if of.arrow_type is not None:
+        if not pa.types.is_integer(of.arrow_type):
+            return None
+        if pa.types.is_unsigned_integer(of.arrow_type):
+            return LazyDtype("numeric", np.dtype("uint64"), pa.uint64(), True)
+        return LazyDtype("numeric", np.dtype("int64"), pa.int64(), True)
+    if of.numpy_dtype is None:
+        return None
+    dtype = np.dtype(of.numpy_dtype)
+    if dtype.kind not in "iu":
+        return None
+    wide = np.dtype(f"{dtype.kind}8")
+    if of.na_semantics == "na":
+        return LazyDtype("numeric", wide, None, True, "na")
+    return LazyDtype("numeric", wide, None, False)
 
 
 def _dtype_from_first_argument(node: Call, schema: Schema) -> LazyDtype:

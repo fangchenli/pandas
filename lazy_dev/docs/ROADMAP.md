@@ -576,7 +576,7 @@ logical shape through whole-array pc / Acero / our fused kernel / our engine
   but ~5x is left in our own path at small-medium scale.
 
 **Fix landed**: route `filter→select(scalar-agg)` to
-`PhysicalFusedFilterAgg` (`physical/planner.py` `_fuse_filter_aggregates` Shape B;
+`PhysicalFusedFilterAgg` (`planning/fusion.py` `fuse_filter_aggregates` Shape B;
 the ungrouped scalar-agg `select` lowers to a tail reducing-project, not a
 HashAggregate, so it was missed). Column pruning falls out for free. Measured
 controlled on/off at 10M: `select(sum)` 0.21→0.82x, `select(count)`

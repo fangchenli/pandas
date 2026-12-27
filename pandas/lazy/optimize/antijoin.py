@@ -24,11 +24,11 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
 from pandas.lazy.optimize.key_sets import never_missing
-from pandas.lazy.optimize.passes import (
-    PredicatePushdown,
+from pandas.lazy.optimize.predicates import all_of
+from pandas.lazy.optimize.projection_pruning import (
     ProjectionPruning,
-    all_of,
     columns_read,
 )
 from pandas.lazy.optimize.utils import (
@@ -117,11 +117,9 @@ class AntiJoinRewrite(PlanVisitor):
         return Concat(ProjectionPruning.same_columns(plan, visited))
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
-        visited = super().visit_filter(plan)
-        assert isinstance(visited, Filter)
+        visited = self.over_visited(plan)
         if not (isinstance(visited.input, Join) and visited.input.how == "left"):
             return visited
         if self._read is None:
             self._read = columns_read(self._plan)
-        anti = _as_anti_join(visited, self._read[id(plan)])
-        return visited if anti is None else anti
+        return _as_anti_join(visited, self._read[id(plan)]) or visited

@@ -374,7 +374,7 @@ def test_no_deferral_past_non_row_wise_projection(make, ref):
 
 
 def test_deferral_still_applies_to_row_wise_projection():
-    from pandas.lazy.physical.planner import _can_defer_selection
+    from pandas.lazy.planning.kept_rows import _can_defer_selection
 
     class Op:
         def __init__(self, op_type, exprs=(), predicate=None):

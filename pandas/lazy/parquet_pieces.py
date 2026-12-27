@@ -10,11 +10,11 @@ schema, which the first file sets) and what a reader needs to open the files.
 
 from __future__ import annotations
 
-import glob
 from dataclasses import (
     dataclass,
     replace,
 )
+import glob
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -101,14 +101,22 @@ class ParquetPieces:
         return [replace(self, files=tuple(part)) for part in parts]
 
 
-def resolve_paths(path: str) -> str | list[str]:
-    """``path``, or the files a glob pattern matches in name order."""
+def resolve_paths(path: str) -> list[str]:
+    """``path`` alone, or the files a glob pattern matches in name order."""
     if "*" in path and "://" not in path:
         files = sorted(glob.glob(path))
         if not files:
             raise FileNotFoundError(f"No files found matching pattern: {path}")
         return files
-    return path
+    return [path]
+
+
+def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
+    """What is at the file, directory, glob or URL ``path``."""
+    paths = resolve_paths(path)
+    # (a directory or URL has to be given by itself)
+    source = path if paths == [path] else paths
+    return ds.dataset(source, format="parquet", schema=schema)
 
 
 def has_view_types(schema: pa.Schema) -> bool:
@@ -142,7 +150,7 @@ def without_view_types(schema: pa.Schema) -> pa.Schema:
 def find_pieces(path: str) -> ParquetPieces:
     """Every row group of the Parquet file, directory, glob or URL ``path``,
     in the order a scan of ``path`` reads them."""
-    dataset = ds.dataset(resolve_paths(path), format="parquet")
+    dataset = open_dataset(path)
     files = []
     for fragment in dataset.get_fragments():
         groups = fragment.row_groups

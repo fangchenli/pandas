@@ -31,8 +31,8 @@ from pandas.lazy.backends.budget import (
 from pandas.lazy.physical import (
     batching,
     by_parts,
-    distinct_stream,
 )
+from pandas.lazy.physical.distinct import stream as distinct_stream
 from pandas.lazy.physical.partitions import (
     InTurn,
     Partitions,

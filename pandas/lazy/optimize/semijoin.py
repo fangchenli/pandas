@@ -60,6 +60,7 @@ from pandas.lazy.plan import (
     LogicalPlan,
     ParquetSource,
     Project,
+    with_fields,
 )
 
 if TYPE_CHECKING:
@@ -109,11 +110,8 @@ def _key_sources(
         return
     lnames = set(plan.left.resolve_schema().names)
     rnames = _right_names(plan)
-    if plan.on is not None:
-        pairs = [(c, c) for c in plan.on]
-    elif plan.left_on and plan.right_on:
-        pairs = list(zip(plan.left_on, plan.right_on, strict=True))
-    else:
+    pairs = plan.key_pairs()
+    if not pairs:
         return
     on = set(plan.on or ())
     if name in lnames and (name not in rnames or name in on):
@@ -425,19 +423,13 @@ def _use_reduced(
     """
     if not _is_row_wise(plan):
         return plan
-    if isinstance(plan, Filter):
+    if isinstance(plan, (Filter, Project)):
         inner = _use_reduced(plan.input, replaced, other)
-        return plan if inner is plan.input else Filter(inner, plan.predicate)
-    if isinstance(plan, Project):
-        inner = _use_reduced(plan.input, replaced, other)
-        return plan if inner is plan.input else Project(inner, plan.exprs)
+        return with_fields(plan, input=inner)
     if not (isinstance(plan, Join) and plan.how == "inner"):
         return plan
-    if plan.on is not None:
-        pairs = [(c, c) for c in plan.on]
-    elif plan.left_on and plan.right_on:
-        pairs = list(zip(plan.left_on, plan.right_on, strict=True))
-    else:
+    pairs = plan.key_pairs()
+    if not pairs:
         return plan
     left, right = plan.left, plan.right
     hit = replaced.get(id(right))
@@ -455,9 +447,7 @@ def _use_reduced(
         left = _use_reduced(left, replaced, other)
     if right is plan.right:
         right = _use_reduced(right, replaced, other)
-    if left is plan.left and right is plan.right:
-        return plan
-    return replace(plan, left=left, right=right)
+    return with_fields(plan, left=left, right=right)
 
 
 def _reduce_base(
@@ -519,11 +509,8 @@ def _reduce_semi_right(plan: Join) -> LogicalPlan:
     rows, and its key is gathered for them only (a quarter's orders against
     the late lineitem rows: 33 ms -> 13, as the inner join with a distinct
     right side already ran)."""
-    if plan.on is not None:
-        pairs = [(c, c) for c in plan.on]
-    elif plan.left_on and plan.right_on:
-        pairs = list(zip(plan.left_on, plan.right_on, strict=True))
-    else:
+    pairs = plan.key_pairs()
+    if not pairs:
         return plan
     if len(pairs) != 1:
         return plan
@@ -552,17 +539,13 @@ class SemiJoinReduction(PlanVisitor):
     """Filter an aggregate/distinct joined on its keys to the other side's keys."""
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        visited = super().visit_join(plan)
-        if isinstance(visited, Join) and visited.how in ("semi", "anti"):
-            return _reduce_semi_right(visited)
-        if not isinstance(visited, Join) or visited.how != "inner":
-            return visited
-        plan = visited
-        if plan.on is not None:
-            pairs = [(c, c) for c in plan.on]
-        elif plan.left_on and plan.right_on:
-            pairs = list(zip(plan.left_on, plan.right_on, strict=True))
-        else:
+        plan = self.over_visited(plan)
+        if plan.how in ("semi", "anti"):
+            return _reduce_semi_right(plan)
+        if plan.how != "inner":
+            return plan
+        pairs = plan.key_pairs()
+        if not pairs:
             return plan
         left, right = plan.left, plan.right
         for flip in (False, True):
@@ -598,9 +581,7 @@ class SemiJoinReduction(PlanVisitor):
                 else:
                     right = _use_reduced(right, nodes, by)
             break
-        if left is plan.left and right is plan.right:
-            return plan
-        return replace(plan, left=left, right=right)
+        return with_fields(plan, left=left, right=right)
 
 
 # The left side of a semi join must be estimated this much smaller than a table on
@@ -620,26 +601,20 @@ class SemiJoinSides(PlanVisitor):
     """
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        visited = super().visit_join(plan)
-        if not isinstance(visited, Join) or visited.how not in ("semi", "anti"):
-            return visited
-        pairs = _pairs(visited)
-        left = visited.left
+        plan = self.over_visited(plan)
+        if plan.how not in ("semi", "anti"):
+            return plan
+        pairs = plan.key_pairs()
+        left = plan.left
         if len(pairs) != 1 or _is_table(left):
-            return visited
+            return plan
         ((name, right_name),) = pairs
         rows = rows_of_joins(left)
         if rows is None or not is_plain_int_key(left, name):
-            return visited
+            return plan
         keys = Project(left, (Expr(FieldRef(name)),))
-        right = _of_keys(visited.right, right_name, keys, rows * _CHAIN_RATIO)
-        return visited if right is None else replace(visited, right=right)
-
-
-def _pairs(plan: Join) -> list[tuple[str, str]]:
-    if plan.on is not None:
-        return [(name, name) for name in plan.on]
-    return list(zip(plan.left_on or (), plan.right_on or (), strict=True))
+        right = _of_keys(plan.right, right_name, keys, rows * _CHAIN_RATIO)
+        return plan if right is None else replace(plan, right=right)
 
 
 def _of_keys(
@@ -689,7 +664,7 @@ def _joined_of_keys(
     if source is None:
         return None
     left, right = below(plan.left, source), None
-    for column, other in _pairs(plan):
+    for column, other in plan.key_pairs():
         if column == source and is_plain_int_key(plan.right, other):
             right = below(plan.right, other)
     if left is None and right is None:

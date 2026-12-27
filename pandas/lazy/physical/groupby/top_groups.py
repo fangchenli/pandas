@@ -21,7 +21,11 @@ from pandas._libs.lazy_string import (
     first_texts,
 )
 
-from pandas.lazy.backends.convert import in_one_piece
+from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 from pandas.lazy.physical.groupby.keys import (
     _hash_str_buffers,
     _whole_numbers,
@@ -199,14 +203,14 @@ def _numbers_of(column: object) -> np.ndarray | None:
     """A column of numbers or times that ``_in_order_of_integers`` may take."""
     if isinstance(column, np.ndarray):
         return column
-    if not isinstance(column, (pa.Array, pa.ChunkedArray)) or column.null_count:
+    if not is_arrow(column) or column.null_count:
         return None
     if not (pa.types.is_integer(column.type) or pa.types.is_temporal(column.type)):
         return None
     if pa.types.is_uint64(column.type):
         return None
     if isinstance(column, pa.ChunkedArray):
-        column = in_one_piece(column)
+        column = unsliced(column)
     return _whole_numbers(column)
 
 
@@ -253,12 +257,12 @@ def _texts(
         column = column.source
     else:
         rows = at
-    if not isinstance(column, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(column):
         return None
-    if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+    if not is_text_type(column.type):
         return None
     if isinstance(column, pa.ChunkedArray):
-        column = in_one_piece(column)
+        column = unsliced(column)
     buffers = _hash_str_buffers(column)
     if buffers is None:
         return None

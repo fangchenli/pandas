@@ -291,7 +291,7 @@ class TestParquetSourcePushdown:
 
     def test_predicate_pushdown(self):
         """Test that predicates are pushed into ParquetSource."""
-        from pandas.lazy.optimize.passes import PredicatePushdown
+        from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
 
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
 
@@ -310,7 +310,7 @@ class TestParquetSourcePushdown:
 
     def test_projection_pushdown(self):
         """Test that column selection is pushed into ParquetSource."""
-        from pandas.lazy.optimize.passes import ProjectionPruning
+        from pandas.lazy.optimize.projection_pruning import ProjectionPruning
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]})
 
@@ -337,10 +337,8 @@ class TestParquetSourcePushdown:
 
     def test_combined_pushdown(self):
         """Test combined predicate and projection pushdown."""
-        from pandas.lazy.optimize.passes import (
-            PredicatePushdown,
-            ProjectionPruning,
-        )
+        from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
+        from pandas.lazy.optimize.projection_pruning import ProjectionPruning
 
         df = pd.DataFrame({"a": range(100), "b": range(100), "c": range(100)})
 
@@ -520,7 +518,7 @@ class TestCSVSourcePushdown:
 
     def test_predicate_pushdown_to_csv(self):
         """Test that predicates are pushed into CSVSource."""
-        from pandas.lazy.optimize.passes import PredicatePushdown
+        from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
 
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
 
@@ -539,7 +537,7 @@ class TestCSVSourcePushdown:
 
     def test_projection_pushdown_to_csv(self):
         """Test that column selection is pushed into CSVSource."""
-        from pandas.lazy.optimize.passes import ProjectionPruning
+        from pandas.lazy.optimize.projection_pruning import ProjectionPruning
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]})
 
@@ -566,10 +564,8 @@ class TestCSVSourcePushdown:
 
     def test_combined_pushdown_csv(self):
         """Test combined predicate and projection pushdown for CSV."""
-        from pandas.lazy.optimize.passes import (
-            PredicatePushdown,
-            ProjectionPruning,
-        )
+        from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
+        from pandas.lazy.optimize.projection_pruning import ProjectionPruning
 
         df = pd.DataFrame({"a": range(100), "b": range(100), "c": range(100)})
 

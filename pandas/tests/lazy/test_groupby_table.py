@@ -22,21 +22,21 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import group_batches
 from pandas.lazy.physical import (
     PhysicalParquetScan,
     batching,
 )
-from pandas.lazy.physical.groupby import (
-    stream as groupby_stream,
-    table as groupby_table,
-)
-from pandas.lazy.physical.seen_keys import (
+from pandas.lazy.physical.distinct.seen_keys import (
     NO_KEY,
     pack_plan,
     packed,
     unpacked,
     without_key,
+)
+from pandas.lazy.physical.groupby import (
+    stream as groupby_stream,
+    table as groupby_table,
 )
 
 N = 40_000
@@ -414,13 +414,13 @@ def test_an_error(path, tables, monkeypatch):
 
 class TestFileThatFits:
     # a file that could be read whole: its batches are added to a table where
-    # that is faster (engine/pipeline.py ``_many_rows``)
+    # that is faster (engine/group_batches.py)
     @pytest.fixture(autouse=True)
     def gates(self, tables, monkeypatch):
         monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: False)
-        monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", N // 2)
+        monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", N // 2)
         # (a sample of so few rows has all values of a key many times)
-        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.0003)
+        monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0.0003)
 
     @pytest.mark.parametrize(
         "query, taken",

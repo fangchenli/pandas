@@ -19,9 +19,9 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.physical import (
     batching,
-    distinct_stream,
     reshape,
 )
+from pandas.lazy.physical.distinct import stream as distinct_stream
 from pandas.lazy.physical.join import memory as join_memory
 
 pytest.importorskip("pyarrow")

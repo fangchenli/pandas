@@ -67,37 +67,6 @@ def empty_schema_arrays(schema: Schema) -> ArrayDict:
     return arrays
 
 
-def get_ordered_columns(batches: list[ArrayDict]) -> list[str]:
-    """
-    Get column names in deterministic order from a list of batches.
-
-    When concatenating batches, we need to iterate over columns in a
-    consistent order. Simply using `set()` would produce non-deterministic
-    ordering because set iteration order depends on hash values.
-
-    This function preserves the column order from the first batch that
-    contains each column, ensuring deterministic output column order.
-
-    Parameters
-    ----------
-    batches : list of ArrayDict
-        List of batches to get column names from.
-
-    Returns
-    -------
-    list of str
-        Column names in deterministic order (preserving first occurrence order).
-    """
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for batch in batches:
-        for col_name in batch.keys():
-            if col_name not in seen:
-                seen.add(col_name)
-                ordered.append(col_name)
-    return ordered
-
-
 # =============================================================================
 # Physical Plan Nodes
 # =============================================================================
@@ -108,31 +77,36 @@ def get_ordered_columns(batches: list[ArrayDict]) -> list[str]:
 ProjectionLevels: TypeAlias = "tuple[tuple[Expr, ...], ...]"
 
 
-@dataclass
 class PhysicalPlan(ABC):
-    """
-    Base class for physical plan nodes.
+    """A node of a physical plan: an operator, and how it does its work.
 
-    Physical plans represent concrete execution strategies with backend
-    and algorithm choices already made.
+    An operator that can work batch by batch has ``execute_batches`` and says so with
+    ``supports_streaming``; for others that is ``execute`` as one batch. A new one
+    without inputs has only ``execute`` to write, one with one input is a
+    ``PhysicalUnary``."""
 
-    Streaming Execution
-    -------------------
-    Physical plan nodes can support streaming execution through the
-    `execute_batches()` method. This enables:
-
-    - Memory efficiency: Process data larger than RAM
-    - Early termination: Stop reading when limit is satisfied
-    - Better cache locality: Process in L3-cache-friendly batches
-
-    Operators that support streaming should override `execute_batches()`
-    and set `supports_streaming` to True. The default implementation
-    calls `execute()` and yields a single batch.
-    """
+    # the columns of the result
+    schema: Schema
 
     # True for a node that only hands on arrays it already holds: executing
     # it is not worth a thread
     result_is_ready: ClassVar[bool] = False
+
+    # Whether all of the input is read before the first row comes out
+    is_pipeline_breaker: ClassVar[bool] = False
+
+    @abstractmethod
+    def execute(self, context: ExecutionContext) -> ArrayDict:
+        """All rows of the result; its index comes as columns "__index__" or
+        "__index_N__"."""
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The rows of the result in batches."""
+        yield self.execute(context)
+
+    @property
+    def supports_streaming(self) -> bool:
+        return False
 
     def projection_levels(self) -> ProjectionLevels | None:
         """The projections this node applies, innermost first, as
@@ -140,127 +114,22 @@ class PhysicalPlan(ABC):
         (or a fused run of projections)."""
         return None
 
-    @abstractmethod
-    def execute(self, context: ExecutionContext) -> ArrayDict:
-        """
-        Execute this physical plan node and return all results at once.
-
-        Parameters
-        ----------
-        context : ExecutionContext
-            Execution context with runtime state.
-
-        Returns
-        -------
-        ArrayDict
-            The result as a dictionary mapping column names to arrays.
-            Index columns are stored as "__index__" or "__index_N__".
-        """
-        ...
-
-    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
-        """
-        Execute this physical plan node and yield batches of results.
-
-        This method enables streaming execution for memory efficiency
-        and early termination. Override this method for operators that
-        can process data in batches (e.g., scan, filter, project, limit).
-
-        The default implementation calls execute() and yields a single batch.
-        Operators that need all data (e.g., sort, aggregate) should use
-        the default implementation.
-
-        Parameters
-        ----------
-        context : ExecutionContext
-            Execution context with runtime state.
-
-        Yields
-        ------
-        ArrayDict
-            Batches of results, each as a dictionary mapping column names
-            to arrays.
-
-        Notes
-        -----
-        Streaming operators should:
-        1. Override this method to yield batches from input
-        2. Set `supports_streaming` property to True
-        3. Check `context.batch_size` for suggested batch size
-
-        Pipeline breakers (sort, aggregate, distinct) should use the
-        default implementation which materializes all data.
-        """
-        yield self.execute(context)
-
-    @property
-    def supports_streaming(self) -> bool:
-        """
-        Whether this operator supports batch-by-batch streaming execution.
-
-        Returns True if this operator can process data incrementally
-        without needing all input data at once. Pipeline breakers
-        (sort, aggregate, distinct, join) return False.
-
-        Returns
-        -------
-        bool
-            True if streaming is supported, False otherwise.
-        """
-        return False
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        """
-        Whether this operator breaks the streaming pipeline.
-
-        Pipeline breakers are operators that must consume ALL input data
-        before producing ANY output. This creates a materialization boundary
-        in the execution pipeline.
-
-        The physical planner wraps inputs to breaker operators with explicit
-        PhysicalMaterialize nodes, making boundaries visible in the plan.
-
-        Returns
-        -------
-        bool
-            True if this operator requires all input before producing output.
-        """
-        return False
-
-    def _materialize_input(
-        self, input_plan: PhysicalPlan, context: ExecutionContext
-    ) -> ArrayDict:
-        """
-        Materialize input from a potentially streaming source.
-
-        This helper should be used by pipeline breakers (sort, aggregate,
-        distinct, join) that need all data before processing.
-
-        Parameters
-        ----------
-        input_plan : PhysicalPlan
-            The input plan to execute.
-        context : ExecutionContext
-            Execution context.
-
-        Returns
-        -------
-        ArrayDict
-            Materialized data from the input.
-        """
-        return input_plan.execute(context)
-
-    @abstractmethod
     def children(self) -> list[PhysicalPlan]:
-        """Return child plan nodes."""
-        ...
+        return []
 
     @property
-    @abstractmethod
     def output_schema(self) -> Schema:
-        """Return the output schema of this node."""
-        ...
+        return self.schema
+
+
+@dataclass
+class PhysicalUnary(PhysicalPlan):
+    """An operator over one input."""
+
+    input: PhysicalPlan
+
+    def children(self) -> list[PhysicalPlan]:
+        return [self.input]
 
 
 # Boolean row-selection column a fused pipeline with ``defer_selection`` adds
@@ -357,6 +226,11 @@ class ExecutionContext:
     # the free memory is not known.
     memory_budget: MemoryBudget | None = field(default=None, repr=False)
 
+    def number_rows(self) -> None:
+        """Note that the rows have no index but their number, as those of a file."""
+        self.index_is_multi = False
+        self.index_names = [None]
+
     def clone_for_subplan(self) -> ExecutionContext:
         """
         Create an independent context for executing a subplan concurrently.
@@ -426,126 +300,23 @@ class ExecutionContext:
 
 
 @dataclass
-class PhysicalMaterialize(PhysicalPlan):
-    """
-    Explicit materialization boundary in the execution pipeline.
+class PhysicalMaterialize(PhysicalUnary):
+    """The rows of an input that streams, taken whole: marks in the plan where that is
+    needed, and why (``reason``, for ``explain``)."""
 
-    This node forces full materialization of its input, converting a streaming
-    iterator into a complete in-memory (or spilled) dataset. It serves as an
-    explicit boundary between streaming pipelines.
+    is_pipeline_breaker: ClassVar[bool] = True
 
-    Purpose
-    -------
-    Making materialization explicit enables:
-
-    1. **Clear pipeline boundaries**: The plan clearly shows where streaming
-       stops and full data access is required.
-
-    2. **Centralized spill management**: All spill logic happens here, not
-       scattered across operator implementations.
-
-    3. **Operator fusion boundaries**: Fusion can safely combine operators
-       within a pipeline but knows not to cross Materialize nodes.
-
-    4. **Explain/debug clarity**: Query plans clearly show where data
-       is fully buffered.
-
-    When Materialize is Inserted
-    ----------------------------
-    The physical planner inserts Materialize nodes before:
-
-    - **Sort**: Needs all rows to determine global order
-    - **Distinct**: Needs all values to deduplicate globally
-    - **Aggregate**: Needs all rows per group (without partial agg)
-    - **HashJoin build side**: Must build complete hash table before probe
-
-    Example
-    -------
-    Before (implicit materialization inside Sort):
-        Sort(input=Filter(Project(Scan)))
-
-    After (explicit boundary):
-        Sort(input=Materialize(Filter(Project(Scan)), reason="sort"))
-
-    The execution result is identical, but now:
-    - Spill decisions are centralized in Materialize
-    - explain() shows the boundary clearly
-    - Fusion knows not to cross it
-
-    Parameters
-    ----------
-    input : PhysicalPlan
-        The input plan to materialize.
-    reason : str
-        Why materialization is required. Used for debugging and explain().
-        Common values: "sort", "distinct", "aggregate", "hash_join_build",
-        "backend_convert".
-
-    Attributes
-    ----------
-    is_pipeline_breaker : bool
-        Always True - this node is the pipeline breaker.
-    supports_streaming : bool
-        Always False - output is fully materialized.
-    """
-
-    input: PhysicalPlan
     reason: str
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        """
-        Materialize all input batches into a single result.
-
-        This consumes the entire input (via execute_batches if streaming,
-        otherwise via execute) and returns the complete dataset.
-        """
-
-        # If input doesn't support streaming, just execute directly
         if not self.input.supports_streaming:
             return self.input.execute(context)
-
-        # Consume all batches from streaming input
-        batches: list[ArrayDict] = list(self.input.execute_batches(context))
-
-        if not batches:
-            # nothing passed (a filter matched no row): the columns stay
-            return empty_schema_arrays(self.output_schema)
-
-        if len(batches) == 1:
-            return batches[0]
-
-        # Concatenate all batches
-        columns = get_ordered_columns(batches)
-        result: ArrayDict = {}
-
-        for col in columns:
-            arrays_to_concat = [batch[col] for batch in batches if col in batch]
-            if not arrays_to_concat:
-                continue
-
-            # Arrow parts stay a ChunkedArray: combine_chunks on string
-            # columns overflows int32 offsets past 2 GB (TPC-H q13's
-            # o_comment at SF-100), and downstream kernels accept chunks.
-            result[col] = concat_parts(arrays_to_concat, "materialize")
-
-        return result
-
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
+        batches = list(self.input.execute_batches(context))
+        return concat_batches(batches, self.output_schema)
 
     @property
     def output_schema(self) -> Schema:
         return self.input.output_schema
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        """Materialize is always a pipeline breaker by definition."""
-        return True
-
-    @property
-    def supports_streaming(self) -> bool:
-        """Materialize does not support streaming output."""
-        return False
 
 
 class Projected(dict[Any, Any]):
@@ -621,7 +392,7 @@ class StreamedBatches(PhysicalPlan):
     supports_streaming: ClassVar[bool] = True
 
     batches: Iterator[ArrayDict]
-    schema: Schema | None = None
+    schema: Schema | None = None  # type: ignore[assignment]
     # how a join chain splits this table by key, when it is one of those
     # that would not fit (physical/join/memory.py); None for the table that
     # streams through the chain
@@ -634,7 +405,7 @@ class StreamedBatches(PhysicalPlan):
     coded: dict[str, pa.DataType] | None = None
     # values of its key, for an outer join in ranges (physical/join/ranges.py)
     sample_key: Callable[[], list[KeySample]] | None = None
-    # set where reading them once more is cheap (distinct_two_passes.py)
+    # set where reading them once more is cheap (distinct/two_passes.py)
     again: Again | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
@@ -642,13 +413,6 @@ class StreamedBatches(PhysicalPlan):
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         yield from self.batches
-
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema  # type: ignore[return-value]
 
 
 @dataclass
@@ -669,7 +433,7 @@ class PrecomputedInput(PhysicalPlan):
     result_is_ready: ClassVar[bool] = True
 
     arrays: ArrayDict
-    schema: Schema | None = None
+    schema: Schema | None = None  # type: ignore[assignment]
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -681,10 +445,3 @@ class PrecomputedInput(PhysicalPlan):
         if self.user_set_index:
             context.user_set_index = True
         return self.arrays
-
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema  # type: ignore[return-value]

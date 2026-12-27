@@ -41,17 +41,19 @@ from pandas.lazy.optimize import (
 )
 from pandas.lazy.physical import (
     PhysicalFilter,
-    PhysicalPlanner,
     PhysicalProject,
     PhysicalScan,
     PhysicalTopK,
-    execute_physical_plan,
 )
 from pandas.lazy.plan import (
     Filter,
     Limit,
     Sort,
     TopK,
+)
+from pandas.lazy.planning import (
+    PhysicalPlanner,
+    execute_physical_plan,
 )
 
 # =============================================================================

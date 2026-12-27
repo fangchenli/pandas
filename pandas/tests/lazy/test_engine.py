@@ -24,8 +24,8 @@ from pandas.lazy.engine import (
 from pandas.lazy.physical import (
     PhysicalHashAggregate,
     PhysicalHashJoin,
-    PhysicalPlanner,
 )
+from pandas.lazy.planning import PhysicalPlanner
 
 
 def compile_graph(ldf):
@@ -931,14 +931,12 @@ class TestOrderRelaxedCollect:
     def _order_free_flags(q, order_relaxed):
         """order_free for each join sink under the given order mode."""
         from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.engine.pipeline import (
+        from pandas.lazy.engine.graph import (
             NodeSink,
             PipelineCompiler,
         )
-        from pandas.lazy.physical import (
-            PhysicalHashJoin,
-            PhysicalPlanner,
-        )
+        from pandas.lazy.physical import PhysicalHashJoin
+        from pandas.lazy.planning import PhysicalPlanner
 
         plan = q._get_optimized_plan()
         pplan = PhysicalPlanner().plan(plan)
@@ -981,8 +979,8 @@ class TestOrderRelaxedCollect:
 
     def test_relaxed_label_in_decision(self):
         from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.engine.pipeline import PipelineCompiler
-        from pandas.lazy.physical import PhysicalPlanner
+        from pandas.lazy.engine.graph import PipelineCompiler
+        from pandas.lazy.planning import PhysicalPlanner
 
         left, right = self._frames()
         q = left.lazy().join(right.lazy(), on="k", how="left")
@@ -1139,11 +1137,11 @@ class TestCostModel:
     def test_scattered_constants_come_from_cost(self):
         from pandas.lazy import cost
         from pandas.lazy.backends import keycache
-        from pandas.lazy.backends.numpy import core
+        from pandas.lazy.backends.numpy import sort
         from pandas.lazy.engine import parallel
 
         assert parallel.MAX_WORKERS is cost.MAX_WORKERS
-        assert core.RADIX_MIN_ROWS is cost.RADIX_MIN_ROWS
+        assert sort.RADIX_MIN_ROWS is cost.RADIX_MIN_ROWS
         assert keycache.MIN_ENCODE_ROWS is cost.MIN_ENCODE_ROWS
 
 

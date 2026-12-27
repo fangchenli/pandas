@@ -20,18 +20,23 @@ import pyarrow.compute as pc
 
 from pandas._libs.lazy_rows import number_keys
 
-from pandas.lazy.backends.arrow.core import (
-    arrow_take,
-    grouped_text_extremes,
-)
+from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.arrow.codes import index_codes
+from pandas.lazy.backends.arrow.core import arrow_take
+from pandas.lazy.backends.arrow.string import grouped_text_extremes
 from pandas.lazy.backends.convert import (
-    in_one_piece,
     mask_nan_to_null,
+    missing_values,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.grouped_window import (
     _with_missing,
     register_partition_aggregate,
+)
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text,
+    is_text_type,
 )
 from pandas.lazy.naming import (
     fresh_name,
@@ -50,7 +55,6 @@ from pandas.lazy.physical.groupby.keys import (
     _mostly_selected,
     _remember_groups,
     _selected_text_key_codes,
-    dictionary_codes,
     groupby_pool,
     known_complete,
     known_first_rows,
@@ -127,10 +131,10 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
     """Whether aggregate ``func`` of value column ``v`` is acero's to compute
     on the coded group ids: the min, max or distinct count of Arrow text, or
     the mean (a text length) or sum of an Arrow integer column."""
-    if func not in _ARROW_BY_CODES or not isinstance(v, (pa.Array, pa.ChunkedArray)):
+    if func not in _ARROW_BY_CODES or not is_arrow(v):
         return False
     t = v.type
-    if pa.types.is_string(t) or pa.types.is_large_string(t):
+    if is_text_type(t):
         return func not in ("mean", "sum")
     # (the sum of an integer column with missing values)
     return func in ("mean", "sum") and pa.types.is_integer(t)
@@ -153,12 +157,10 @@ def _coded_beats_acero(
         or not any(_is_float(input_arrays[c]) for c in group_cols)
     ):
         return True
-    if not isinstance(first, (pa.Array, pa.ChunkedArray)) or len(first) < (
-        gates.PARALLEL_GROUPBY_MIN_ROWS
-    ):
+    if not is_arrow(first) or len(first) < (gates.PARALLEL_GROUPBY_MIN_ROWS):
         return False
     keys = [input_arrays.get(c) for c in group_cols]
-    if any(isinstance(k, (pa.Array, pa.ChunkedArray)) and _is_text(k) for k in keys):
+    if any(is_text(k) for k in keys):
         return True
     return {f for _, _, f in agg_specs} <= _MANY_GROUP_AGGS and _many_groups(keys)
 
@@ -171,7 +173,7 @@ def _sums_floats(input_arrays: ArrayDict, agg_specs: list[AggSpec]) -> bool:
 
 
 def _is_float(v: object) -> bool:
-    return isinstance(v, (pa.Array, pa.ChunkedArray)) and pa.types.is_floating(v.type)
+    return is_arrow(v) and pa.types.is_floating(v.type)
 
 
 # Float keys (which only one thread numbers) stay in acero from this many rows on
@@ -189,7 +191,7 @@ def _many_groups(keys: list[ArrayLike | None]) -> bool:
     numbers, dates, times or bools of Arrow."""
     sample = {}
     for i, key in enumerate(keys):
-        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+        if not is_arrow(key):
             return False
         if not (
             pa.types.is_integer(key.type)
@@ -203,10 +205,6 @@ def _many_groups(keys: list[ArrayLike | None]) -> bool:
     table = pa.table(sample)
     groups = table.group_by(table.column_names, use_threads=False).aggregate([])
     return groups.num_rows >= _MANY_GROUPS * table.num_rows
-
-
-def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
-    return pa.types.is_string(v.type) or pa.types.is_large_string(v.type)
 
 
 def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
@@ -280,7 +278,7 @@ def _arrow_by_codes(
         name = f"{in_col}_{_ARROW_BY_CODES[func]}"
         arr = grouped.column(name).take(order)
         if isinstance(arr, pa.ChunkedArray):
-            arr = in_one_piece(arr)
+            arr = unsliced(arr)
         if func in _CODED_DISTINCT_AGGS:
             if pa.types.is_null(columns[in_col].type):
                 # (where Arrow counts the missing value)
@@ -320,13 +318,8 @@ def _grouped_at_position(
     ``v`` (eager ``first`` / ``last`` skip NaN and NaT); missing where a
     group has none. ``reps`` are the groups' first rows."""
     n = len(v)
-    present = None
-    if v.dtype.kind == "f":
-        present = ~np.isnan(v)
-    elif v.dtype.kind in "mM":
-        present = ~np.isnat(v)
-    if present is not None and present.all():
-        present = None
+    missing = missing_values(v)
+    present = None if missing is None else ~missing
     if func == "first" and present is None:
         return v[reps]
     keep = valid if present is None else valid & present
@@ -427,7 +420,7 @@ def _category_codes(
         not chunk.dictionary.equals(dictionary) for chunk in chunks[1:]
     ):
         return None
-    codes = [dictionary_codes(chunk.indices) for chunk in chunks]
+    codes = [index_codes(chunk.indices) for chunk in chunks]
     return (codes[0] if len(codes) == 1 else np.concatenate(codes)), dictionary
 
 
@@ -476,7 +469,7 @@ def _value_columns(
             if ddof != 1:
                 cols.ddof[(in_col, func)] = ddof
         v = input_arrays.get(in_col)
-        if isinstance(v, (pa.Array, pa.ChunkedArray)) and _category_on_codes(v, func):
+        if is_arrow(v) and _category_on_codes(v, func):
             if in_col not in cols.categories:
                 coded = _category_codes(v)
                 if coded is None:
@@ -490,11 +483,11 @@ def _value_columns(
             else:
                 cols.on_codes.add((in_col, func))
             continue
-        if isinstance(v, (pa.Array, pa.ChunkedArray)):
-            if func in _CODED_MINMAX_AGGS and _is_text(v):
+        if is_arrow(v):
+            if func in _CODED_MINMAX_AGGS and is_text(v):
                 cols.text_extremes[(in_col, func)] = v
                 continue
-            if func in _CODED_DISTINCT_AGGS and _is_text(v):
+            if func in _CODED_DISTINCT_AGGS and is_text(v):
                 if in_col in cols.distinct:
                     continue
                 numbers = _text_as_numbers(v)
@@ -985,11 +978,7 @@ def partition_aggregate(
     if out is None:
         return None
     per_group = out["out"]
-    if (
-        isinstance(values, (pa.Array, pa.ChunkedArray))
-        and isinstance(per_group, np.ndarray)
-        and not all_valid
-    ):
+    if is_arrow(values) and isinstance(per_group, np.ndarray) and not all_valid:
         # (a count of an Arrow column: a row with no group is missing in
         # the column's storage, as eager reindexes it)
         per_group = pa.array(per_group, from_pandas=True)
@@ -1005,7 +994,7 @@ def _at_group_rows(
     """Each row's group's value; missing where a row has no group (NumPy
     integers and booleans become float64 then, as eager's transform
     reindexes them; None for a NumPy type with no missing value)."""
-    if isinstance(per_group, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(per_group):
         if all_valid:
             return per_group.take(pa.array(gid))
         return per_group.take(pa.array(np.where(valid, gid, 0), mask=~valid))

@@ -92,7 +92,6 @@ from pandas.lazy.backends.convert import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Iterator,
     )
 
     from pandas.lazy.backends.types import (
@@ -104,6 +103,8 @@ from typing import (
     TYPE_CHECKING,
     Self,
 )
+
+from pandas.lazy.backends.types import is_arrow
 
 # =============================================================================
 # Grace-partition hashing
@@ -124,7 +125,7 @@ def canonical_hash_input(arr: ArrayLike) -> np.ndarray | None:
     keys together.
     """
 
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         t = arr.type
         if pa.types.is_dictionary(t):
             return None
@@ -507,15 +508,6 @@ class SpillFileManager:
             return spill_file.delete()
         return False
 
-    def delete_by_prefix(self, prefix: str) -> int:
-        """Delete all spill files with a given prefix. Returns count."""
-        to_delete = [name for name in self._files if name.startswith(prefix)]
-        count = 0
-        for name in to_delete:
-            if self.delete_file(name):
-                count += 1
-        return count
-
     def cleanup(self) -> None:
         """Delete all spill files and directory."""
         for name in list(self._files.keys()):
@@ -897,23 +889,6 @@ class SpillManager:
 
         return arrays
 
-    def reload_iterator(self, prefix: str) -> Iterator[tuple[str, ArrayDict]]:
-        """
-        Iterate over spilled files with a given prefix.
-
-        Useful for processing partitioned data one partition at a time.
-
-        Yields
-        ------
-        (name, arrays) : tuple
-            Name and arrays for each spill file.
-        """
-        files = self._file_manager.get_files_by_prefix(prefix)
-        for spill_file in sorted(files, key=lambda f: f.partition_id or 0):
-            arrays = self.reload(spill_file.name, keep_file=True)
-            if arrays is not None:
-                yield spill_file.name, arrays
-
     # -------------------------------------------------------------------------
     # Partitioned Spilling (for joins)
     # -------------------------------------------------------------------------
@@ -972,7 +947,7 @@ class SpillManager:
             # Extract partition
             part_arrays = {}
             for col_name, arr in arrays.items():
-                if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                if is_arrow(arr):
                     if isinstance(arr, pa.ChunkedArray):
                         arr = arr.combine_chunks()
                     part_arrays[col_name] = arr.filter(selection_to_arrow(mask))
@@ -1227,8 +1202,6 @@ class ExternalSorter:
 
 def _concat(parts: list[Any]) -> Any:
     """One column's parts concatenated in their storage."""
-    from pandas.lazy.backends.convert import concat_parts
-
     return concat_parts(parts)
 
 

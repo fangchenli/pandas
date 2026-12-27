@@ -33,7 +33,10 @@ import numpy as np
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.backends.convert import selection_to_numpy
-from pandas.lazy.backends.types import is_index_col
+from pandas.lazy.backends.types import (
+    is_index_col,
+    is_text_type,
+)
 from pandas.lazy.naming import (
     extract_output_name,
     renamed_column,
@@ -177,9 +180,7 @@ def late_source(arr: ArrayLike) -> bool:
         if arr.num_chunks != 1:
             return False
         arr = arr.chunk(0)
-    return isinstance(arr, pa.Array) and (
-        pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)
-    )
+    return isinstance(arr, pa.Array) and is_text_type(arr.type)
 
 
 class LateColumns(dict[Any, Any]):

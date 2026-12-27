@@ -31,6 +31,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -187,7 +192,7 @@ def column_codes(arr: ArrayLike | None, *, peek: bool = False) -> CodedColumn | 
     ``peek`` only reports codes that already exist: it neither encodes nor
     counts as a test of the column.
     """
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)) or len(arr) < _MIN_ROWS:
+    if not is_arrow(arr) or len(arr) < _MIN_ROWS:
         return None
     key = id(arr)
     entry = _CACHE.get(key)
@@ -198,7 +203,7 @@ def column_codes(arr: ArrayLike | None, *, peek: bool = False) -> CodedColumn | 
         return state if _enabled() else None
     if state is False or peek or not _enabled():
         return None
-    if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+    if not is_text_type(arr.type):
         return None
     seen = state + 1
     result: object
@@ -308,3 +313,10 @@ def selection(result: PyArrowArray, coded: CodedColumn) -> np.ndarray | None:
     if table is None:
         return None
     return coded.lookup_table(table)
+
+
+def index_codes(indices: pa.Array) -> np.ndarray:
+    """The indices of a dictionary column as int64 codes, -1 where missing."""
+    if pa.types.is_unsigned_integer(indices.type):
+        indices = indices.cast(pa.int64())  # (these cannot hold the -1)
+    return selection_to_numpy(indices.fill_null(-1)).astype(np.int64, copy=False)

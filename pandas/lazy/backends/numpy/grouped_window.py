@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.chunks import take_numbers
+from pandas.lazy.backends.types import is_arrow
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -269,7 +270,7 @@ def grouped_window(
         if aggregate is None or values is None:
             return None
         return aggregate(function, values, keys, options or {})
-    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(values):
         if function in _FILLS:
             return _arrow_fill(function, values, keys, options or {})
         if function not in _CUMULATIVE and function not in _SHIFTS:

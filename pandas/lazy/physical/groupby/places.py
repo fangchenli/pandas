@@ -24,6 +24,7 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby.exact_sums import exact_total
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
@@ -250,7 +251,7 @@ def _may_have_places(key: object) -> bool:
     gathered yet: it stays so.)"""
     if isinstance(key, np.ndarray):
         return key.dtype.kind in "iubmM" or key.dtype == np.float64
-    return isinstance(key, (pa.Array, pa.ChunkedArray)) and any(
+    return is_arrow(key) and any(
         test(key.type)
         for test in (
             pa.types.is_integer,

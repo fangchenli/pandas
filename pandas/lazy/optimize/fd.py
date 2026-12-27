@@ -26,9 +26,8 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
-)
-from pandas.lazy.ir import (
     Literal as IRLiteral,
+    unaliased,
 )
 from pandas.lazy.plan import (
     DataFrameSource,
@@ -37,6 +36,7 @@ from pandas.lazy.plan import (
     LogicalPlan,
     Project,
 )
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from pandas import DataFrame
@@ -78,8 +78,7 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
         for e in plan.exprs:
             ir = e._ir
             out_name = ir.name if isinstance(ir, Alias) else None
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(ir)
             if isinstance(ir, FieldRef):
                 rename.setdefault(ir.name, out_name or ir.name)
             elif out_name is not None:
@@ -171,13 +170,10 @@ def _closure(det: str, fds: list[_FD]) -> tuple[set[str], list[tuple[DataFrame, 
     return closure, guards
 
 
-def _join_keys(plan: LogicalPlan, acc: set[str]) -> set[str]:
-    if isinstance(plan, Join):
-        for keys in (plan.on, plan.left_on, plan.right_on):
-            acc.update(keys or ())
-    for c in plan.children():
-        _join_keys(c, acc)
-    return acc
+def _join_keys(plan: LogicalPlan) -> set[str]:
+    """The names of the keys of every join in ``plan``."""
+    joins = (node for node in each_node(plan) if isinstance(node, Join))
+    return {name for join in joins for pair in join.key_pairs() for name in pair}
 
 
 def dependent_group_keys(
@@ -187,7 +183,7 @@ def dependent_group_keys(
     one key determines all the others. None when no such key is found."""
     if len(group_names) < 2 or len(set(group_names)) != len(group_names):
         return None
-    candidates = set(group_names) | _join_keys(plan, set())
+    candidates = set(group_names) | _join_keys(plan)
     fds = _fds(plan, candidates)
     if not fds:
         return None

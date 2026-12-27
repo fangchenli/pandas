@@ -666,19 +666,6 @@ class Schema:
     def __len__(self) -> int:
         return len(self.fields)
 
-    def dominant_backend(self) -> str:
-        """
-        Return the dominant storage backend for this schema.
-
-        Returns 'arrow' if majority of columns are Arrow-backed,
-        otherwise 'numpy'.
-        """
-        if not self.fields:
-            return "numpy"
-        backends = [dtype.storage_backend for dtype in self.fields.values()]
-        arrow_count = sum(1 for b in backends if b == "arrow")
-        return "arrow" if arrow_count > len(backends) // 2 else "numpy"
-
     def __repr__(self) -> str:
         fields_str = ", ".join(f"{k}: {v.category}" for k, v in self.fields.items())
         return f"Schema({{{fields_str}}})"

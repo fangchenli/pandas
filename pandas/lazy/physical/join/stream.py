@@ -31,6 +31,7 @@ from typing import (
 )
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.chunks import in_one_piece
 from pandas.lazy.physical.base import (
     Projected,
     StreamedBatches,
@@ -44,9 +45,6 @@ from pandas.lazy.physical.join.split import (
     split_runs,
 )
 from pandas.lazy.physical.late import LateColumns
-from pandas.lazy.physical.partitions import (
-    in_one_piece,
-)
 from pandas.lazy.physical.string_keys import string_codes
 
 if TYPE_CHECKING:

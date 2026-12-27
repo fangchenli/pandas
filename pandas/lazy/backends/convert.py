@@ -41,10 +41,13 @@ from pandas.errors import PerformanceWarning
 from pandas.core.dtypes.generic import ABCSeries
 from pandas.core.dtypes.missing import isna
 
+from pandas.lazy.backends.arrow.chunks import unsliced
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     index_col_name,
+    is_arrow,
     is_index_col,
+    is_text_type,
 )
 from pandas.lazy.threads import thread_count
 from pandas.lazy.types import arrow_zone_type
@@ -291,7 +294,7 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
 
     import pandas as pd
 
-    if all(pa.types.is_string(t) or pa.types.is_large_string(t) for t in types):
+    if all(is_text_type(t) for t in types):
         return pa.large_string()
     try:
         common = find_common_type([pd.ArrowDtype(t) for t in types])
@@ -443,16 +446,14 @@ def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
     (``pd.concat``, a recorded fallback), which picks the same result dtype
     eager would.
     """
-    is_arrow = [isinstance(p, (pa.Array, pa.ChunkedArray)) for p in parts]
+    in_arrow = [is_arrow(p) for p in parts]
     reason = "parts in mixed NumPy/Arrow storage"
-    if all(is_arrow):
+    if all(in_arrow):
         chunks: list[pa.Array] = []
         for p in parts:
             chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
         # the parts' own types: a part with no chunks still has one
-        types = list(
-            {p.type: None for p in parts if isinstance(p, (pa.Array, pa.ChunkedArray))}
-        )
+        types = list({p.type: None for p in parts if is_arrow(p)})
         if len(types) <= 1:
             return pa.chunked_array(chunks, type=types[0] if types else None)
         target = _arrow_common_type(types)
@@ -465,11 +466,11 @@ def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
                 pass
         reason = "Arrow parts with no common Arrow type"
-    elif not any(is_arrow):
+    elif not any(in_arrow):
         return _numpy_joined(cast("list[np.ndarray]", parts))
     import pandas as pd
 
-    record_fallback(op, reason, "coverage" if all(is_arrow) else "coercion")
+    record_fallback(op, reason, "coverage" if all(in_arrow) else "coercion")
     combined = pd.concat(
         [series_of_array(array_to_pandas(p)) for p in parts],
         ignore_index=True,
@@ -643,7 +644,7 @@ def array_to_pandas(
                 categories=pd.Index(combined.dictionary.to_pandas()),
                 ordered=arr.type.ordered,
             )
-        if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+        if is_text_type(arr.type):
             from pandas.core.arrays.string_arrow import ArrowStringArray
 
             return ArrowStringArray(arr).astype(pd.StringDtype(na_value=np.nan))
@@ -653,11 +654,7 @@ def array_to_pandas(
 
 def is_zoned_timestamp(arr: ArrayLike) -> TypeGuard[pa.Array | pa.ChunkedArray]:
     """Whether ``arr`` holds Arrow timestamps with a zone."""
-    return (
-        isinstance(arr, (pa.Array, pa.ChunkedArray))
-        and pa.types.is_timestamp(arr.type)
-        and arr.type.tz is not None
-    )
+    return is_arrow(arr) and pa.types.is_timestamp(arr.type) and arr.type.tz is not None
 
 
 def _as_zoned_times(
@@ -690,12 +687,12 @@ def _wrap_declared(
     ``ArrowDtype``), or None when the storage does not fit it."""
     import pandas as pd
 
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
         t = chunked.type
         if dtype.na_semantics == "arrow":
             return pd.arrays.ArrowExtensionArray(chunked)
-        if dtype.is_string() and (pa.types.is_string(t) or pa.types.is_large_string(t)):
+        if dtype.is_string() and is_text_type(t):
             from pandas.core.arrays.string_arrow import ArrowStringArray
 
             values = ArrowStringArray(chunked)
@@ -827,10 +824,7 @@ def broadcast_scalar(
     if (
         dtype is not None
         and dtype.arrow_type is not None
-        and (
-            pa.types.is_string(dtype.arrow_type)
-            or pa.types.is_large_string(dtype.arrow_type)
-        )
+        and is_text_type(dtype.arrow_type)
         and (value is None or isinstance(value, str))
     ):
         # text (``str`` too, Arrow underneath): a NumPy column of it would
@@ -884,22 +878,9 @@ def broadcast_scalar(
     return np.full(length, value)
 
 
-def in_one_piece(chunked: pa.ChunkedArray) -> pa.Array:
-    """``chunked`` as one array. ``combine_chunks`` copies even a single
-    chunk (38 ms for two million URLs), so one unsliced chunk is handed
-    over as it is."""
-    if chunked.num_chunks == 1:
-        only = chunked.chunk(0)
-        if only.offset == 0:
-            return only
-    return chunked.combine_chunks()
-
-
 def is_arrow_number(arr: object) -> TypeGuard[PyArrowArray]:
     """Whether a column is int64 or double in Arrow."""
-    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and (
-        arr.type in (pa.int64(), pa.float64())
-    )
+    return is_arrow(arr) and (arr.type in (pa.int64(), pa.float64()))
 
 
 def arrow_values(chunk: pa.Array) -> np.ndarray:
@@ -924,6 +905,21 @@ def unpacked_bits(bits: np.ndarray, start: int, n: int) -> np.ndarray:
     first = start >> 3
     part = bits[first : (start + n + 7) >> 3]
     return np.unpackbits(part, bitorder="little")[start - (first << 3) :][:n]
+
+
+def missing_values(arr: ArrayLike, nan: bool = False) -> np.ndarray | None:
+    """Which values of a column are missing: null in Arrow (with ``nan`` also NaN), NaN
+    or NaT in NumPy. None when none is."""
+    if isinstance(arr, np.ndarray):
+        kind = arr.dtype.kind
+        if kind not in "fmM":
+            return None
+        found = np.isnan(arr) if kind == "f" else np.isnat(arr)
+        return found if found.any() else None
+    if nan and pa.types.is_floating(arr.type):
+        found = selection_to_numpy(arr.is_null(nan_is_null=True))
+        return found if found.any() else None
+    return selection_to_numpy(arr.is_null()) if arr.null_count else None
 
 
 def _true_rows(mask: PyArrowArray) -> np.ndarray:
@@ -957,7 +953,7 @@ def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
         if sel.dtype == object and sel.ndim:
             return np.where(isna(sel), False, sel).astype(bool)
         return sel
-    if isinstance(sel, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(sel):
         record_conversion("selection", "arrow->numpy", len(sel))
         if pa.types.is_boolean(sel.type):
             return _true_rows(sel)
@@ -1004,70 +1000,15 @@ def selection_to_arrow(sel: ArrayLike) -> pa.Array:
 
 
 def is_arrow_backed(arr: ArrayLike) -> bool:
-    """
-    Check if array is Arrow-backed (Array, ChunkedArray, or ArrowExtensionArray).
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to check.
-
-    Returns
-    -------
-    bool
-        True if Arrow-backed.
-    """
-    # Direct PyArrow types
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        return True
-    # Pandas ArrowExtensionArray (ArrowStringArray, ArrowDtype-backed, etc.)
-    # These wrap PyArrow ChunkedArrays internally via _pa_array attribute
-    if hasattr(arr, "_pa_array") and isinstance(
-        getattr(arr, "_pa_array", None), pa.ChunkedArray
-    ):
-        return True
-    return False
-
-
-def is_numpy_backed(arr: ArrayLike) -> bool:
-    """
-    Check if array is NumPy-backed.
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to check.
-
-    Returns
-    -------
-    bool
-        True if NumPy-backed.
-    """
-    return isinstance(arr, np.ndarray)
+    """Whether ``arr`` is an Arrow array or a pandas array that holds one."""
+    return is_arrow(arr) or isinstance(getattr(arr, "_pa_array", None), pa.ChunkedArray)
 
 
 def get_array_backend(arr: ArrayLike) -> Literal["arrow", "numpy"]:
-    """
-    Get the backend type of an array.
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to check.
-
-    Returns
-    -------
-    {"arrow", "numpy"}
-        The backend type.
-
-    Raises
-    ------
-    TypeError
-        If array type is not recognized.
-    """
+    """The library whose kernels compute with ``arr``."""
     if is_arrow_backed(arr):
         return "arrow"
-    if is_numpy_backed(arr):
+    if isinstance(arr, np.ndarray):
         return "numpy"
     raise TypeError(f"Unknown array type: {type(arr)}")
 
@@ -1129,9 +1070,7 @@ def column_array(arr: np.ndarray | ExtensionArray) -> ArrayLike:
         dictionary = pa.array(arr.categories)
         return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=arr.ordered)
     # ArrowExtensionArray may store data in _ndarray (ChunkedArray)
-    if hasattr(arr, "_ndarray") and isinstance(
-        arr._ndarray, (pa.Array, pa.ChunkedArray)
-    ):
+    if hasattr(arr, "_ndarray") and is_arrow(arr._ndarray):
         return arr._ndarray
     # Other ExtensionArrays - try to get underlying
     # Do NOT extract _data from masked arrays (IntegerArray, etc.): it is
@@ -1199,9 +1138,7 @@ def extract_array(obj: Any) -> ArrayLike:
     # ArrowExtensionArray directly
     if hasattr(obj, "_pa_array"):
         return obj._pa_array
-    if hasattr(obj, "_ndarray") and isinstance(
-        obj._ndarray, (pa.Array, pa.ChunkedArray)
-    ):
+    if hasattr(obj, "_ndarray") and is_arrow(obj._ndarray):
         return obj._ndarray
 
     # Already an array type
@@ -1239,7 +1176,7 @@ def to_arrow(arr: ArrayLike) -> PyArrowArray:
         Arrow array (Array or ChunkedArray).
     """
     # Direct PyArrow types - return as-is
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         return arr
     # Pandas ArrowExtensionArray - extract underlying PyArrow ChunkedArray
     if hasattr(arr, "_pa_array") and isinstance(
@@ -1295,7 +1232,7 @@ def to_numpy(arr: ArrayLike) -> np.ndarray:
     np.ndarray
         NumPy array.
     """
-    if is_numpy_backed(arr):
+    if isinstance(arr, np.ndarray):
         return arr
     # Pandas ArrowExtensionArray - extract and convert
     if hasattr(arr, "_pa_array") and isinstance(
@@ -1303,28 +1240,7 @@ def to_numpy(arr: ArrayLike) -> np.ndarray:
     ):
         arr = arr._pa_array
     record_conversion("data", "arrow->numpy", len(arr))
-    return arr.to_numpy(zero_copy_only=False)  # type: ignore[union-attr]
-
-
-def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayLike:
-    """
-    Ensure array is in the specified backend format.
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to convert if needed.
-    backend : {"arrow", "numpy"}
-        Target backend.
-
-    Returns
-    -------
-    ArrayLike
-        Array in the target format.
-    """
-    if backend == "arrow":
-        return to_arrow(arr)
-    return to_numpy(arr)
+    return arr.to_numpy(zero_copy_only=False)
 
 
 # =============================================================================
@@ -1370,18 +1286,18 @@ def _legacy_pandas_array(
     """Legacy representation for internal round-trips (schema=None)."""
     import pandas as pd
 
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         if not use_arrow_dtype:
             return arr.to_pandas()
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
         if pa.types.is_dictionary(chunked.type):
-            combined = in_one_piece(chunked)
+            combined = unsliced(chunked)
             return pd.Categorical.from_codes(
                 np.asarray(combined.indices.fill_null(-1)),
                 categories=combined.dictionary.to_pylist(),
                 ordered=combined.type.ordered,
             )
-        if pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type):
+        if is_text_type(chunked.type):
             try:
                 from pandas.core.arrays.string_arrow import ArrowStringArray
 
@@ -1478,7 +1394,7 @@ def _contract_pandas_array(arr: ArrayLike, dt: LazyDtype | None) -> Any:
     """Enforce the output dtype contract for a user-facing column."""
     if (
         dt is not None
-        and isinstance(arr, (pa.Array, pa.ChunkedArray))
+        and is_arrow(arr)
         and pa.types.is_dictionary(arr.type)
         and not (dt.arrow_type is not None and pa.types.is_dictionary(dt.arrow_type))
         and dt.category != "object"
@@ -1579,7 +1495,7 @@ def _contract_by_storage(
         masked = _contract_masked(arr, target)
         if masked is not None:
             return masked
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         return _contract_arrow(arr, dt)
     return _contract_numpy(arr, dt)
 
@@ -1616,9 +1532,9 @@ def _contract_masked(
     fit it (the caller then applies the rules of the array's own type)."""
     import pandas as pd
 
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-        if pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type):
+        if is_text_type(chunked.type):
             record_conversion("output", "arrow->numpy", len(chunked))
             values = chunked.to_pandas()
         else:
@@ -1668,13 +1584,13 @@ def _contract_arrow(
         # "numeric" category with a dictionary arrow type
         return pd.arrays.ArrowExtensionArray(chunked)
     if pa.types.is_dictionary(atype):
-        combined = in_one_piece(chunked)
+        combined = unsliced(chunked)
         return pd.Categorical.from_codes(
             np.asarray(combined.indices.fill_null(-1)),
             categories=combined.dictionary.to_pylist(),
             ordered=combined.type.ordered,
         )
-    if pa.types.is_string(atype) or pa.types.is_large_string(atype):
+    if is_text_type(atype):
         return _arrow_string_contract(chunked, dt)
     # Genuine Arrow/extension input column: preserve zero-copy.
     if dt is not None and dt.arrow_type is not None:
@@ -1788,7 +1704,7 @@ def _restore_index(
     if index_cols:
         # Convert index arrays to pandas-compatible format
         def to_pandas_index_array(arr: ArrayLike) -> np.ndarray | pd.Series:
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            if is_arrow(arr):
                 return arr.to_pandas()
             return arr
 

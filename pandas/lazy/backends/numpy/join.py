@@ -16,11 +16,12 @@ import numpy as np
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
-    dispatch_kernel,
     register_kernel,
 )
+from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.threads import (
     LazyPool,
+    in_parts,
     shared_pool,
     thread_count,
 )
@@ -108,22 +109,13 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
 
     from pandas._libs.lazy_join import dense_build_range_i8
 
-    span = len(pos)
-    n_threads = thread_count()
-    if len(keys) < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
-        return not dense_build_range_i8(keys, kmin, 0, span, pos)
-
-    bounds = np.linspace(0, span, n_threads + 1).astype(np.int64)
-    ranges = [
-        (int(bounds[i]), int(bounds[i + 1]))
-        for i in range(n_threads)
-        if bounds[i] < bounds[i + 1]
-    ]
-    ex = join_pool()
-    dups = list(
-        ex.map(lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges)
+    repeated = in_parts(
+        len(pos),
+        lambda lo, hi: dense_build_range_i8(keys, kmin, lo, hi, pos),
+        1 if len(keys) >= PARALLEL_JOIN_MIN_ROWS else len(pos) + 1,
+        join_pool,
     )
-    return not any(dups)
+    return not any(repeated)
 
 
 def dense_unique_join(
@@ -238,10 +230,10 @@ def _row_codes(columns: list[np.ndarray]) -> np.ndarray:
     codes = np.zeros(len(columns[0]), dtype=np.int64)
     size = 1  # codes are below it
     for column in columns:
-        found, uniques, _ = dispatch_kernel("factorize", "numpy", column)
+        found, uniques = factorized(column)
         n_values = len(uniques) + 1  # (0 for a missing key)
         if size * n_values >= 1 << 63:
-            codes, uniques, _ = dispatch_kernel("factorize", "numpy", codes)
+            codes, uniques = factorized(codes)
             size = len(uniques)
         codes = codes * n_values + (found + 1)
         size *= n_values
@@ -355,12 +347,7 @@ class KeyMembers:
 
 def by_slices(n: int, run: Callable[[int, int], object]) -> None:
     """``run(lo, hi)`` over ``n`` rows, a slice for each thread if they are many."""
-    if n < _SLICED_MIN_ROWS:
-        if n:
-            run(0, n)
-        return
-    step = max(-(-n // thread_count()), 1)
-    list(join_pool().map(lambda lo: run(lo, min(lo + step, n)), range(0, n, step)))
+    in_parts(n, run, _SLICED_MIN_ROWS, join_pool)
 
 
 def key_member_mask(
@@ -389,24 +376,24 @@ def key_member_mask(
 
 
 _SORTED_PROBE_MIN_ROWS = 20_000
-_INCREASING_CHUNK_ROWS = 1_000_000
+_INCREASING_MIN_ROWS = 2_000_000
 
 
-def _strictly_increasing(keys: np.ndarray) -> bool:
-    """Whether each of the contiguous int64 ``keys`` exceeds the one before
-    it, checked in row chunks side by side."""
-    from pandas._libs.lazy_groupby import strictly_increasing
+def strictly_increasing(keys: np.ndarray) -> bool:
+    """Whether each of the integers ``keys`` exceeds the one before it."""
+    from pandas._libs.lazy_groupby import strictly_increasing as increasing
 
     n = len(keys)
-    n_chunks = min(thread_count(), n // _INCREASING_CHUNK_ROWS)
-    if n_chunks < 2:
-        return bool(strictly_increasing(keys, 0, n))
-    step = (n + n_chunks - 1) // n_chunks
-    checks = join_pool().map(
-        lambda lo: strictly_increasing(keys, lo, min(n, lo + step + 1)),
-        range(0, n - 1, step),
+    if keys.dtype != np.int64 or not keys.flags.c_contiguous:
+        return bool((keys[1:] > keys[:-1]).all())
+    # (each part reads the first row of the next one too)
+    parts = in_parts(
+        n,
+        lambda lo, hi: bool(increasing(keys, lo, min(hi + 1, n))),
+        _INCREASING_MIN_ROWS,
+        join_pool,
     )
-    return all(list(checks))
+    return all(parts)
 
 
 def _sorted_unique_join(
@@ -424,7 +411,7 @@ def _sorted_unique_join(
         left_keys.dtype == np.int64
         and right_keys.dtype == np.int64
         and left_keys.flags.c_contiguous
-        and _strictly_increasing(left_keys)
+        and strictly_increasing(left_keys)
     ):
         return None
     n_left, n_right = len(left_keys), len(right_keys)

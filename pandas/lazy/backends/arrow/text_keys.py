@@ -17,7 +17,6 @@ from __future__ import annotations
 import functools
 from typing import (
     TYPE_CHECKING,
-    TypeGuard,
 )
 
 import numpy as np
@@ -30,7 +29,6 @@ if TYPE_CHECKING:
     from pandas._libs.lazy_text_join import TextColumn
 
     from pandas.lazy.backends.types import (
-        ArrayLike,
         PyArrowArray,
     )
 
@@ -41,17 +39,6 @@ _LARGE_ROWS = 1 << 24
 _LARGE_SLOTS = 1.5
 _MAX_ROWS = int(2**32 / 2) - 1
 _SLOT_BYTES = 8
-
-
-def is_text(arr: ArrayLike | None) -> TypeGuard[PyArrowArray]:
-    """Whether ``arr`` is a plain Arrow text column."""
-    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and is_text_type(arr.type)
-
-
-def is_text_type(typ: pa.DataType | None) -> bool:
-    return typ is not None and (
-        pa.types.is_string(typ) or pa.types.is_large_string(typ)
-    )
 
 
 def text_keys_bytes(n: int) -> int:

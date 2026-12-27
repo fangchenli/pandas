@@ -36,6 +36,7 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    PhysicalUnary,
 )
 from pandas.lazy.physical.join.composite import (
     SelectedArrays,
@@ -75,13 +76,6 @@ class PhysicalCachedSubplan(PhysicalPlan):
     inner: PhysicalPlan
     key: int
     schema: Schema
-
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         result = self.execute_selection(context)
@@ -125,7 +119,7 @@ class PhysicalCachedSubplan(PhysicalPlan):
 
 
 @dataclass
-class PhysicalSetIndex(PhysicalPlan):
+class PhysicalSetIndex(PhysicalUnary):
     """
     Physical set_index operation.
 
@@ -133,7 +127,6 @@ class PhysicalSetIndex(PhysicalPlan):
     happens during arrays_to_dataframe conversion when preserve_index=True.
     """
 
-    input: PhysicalPlan
     keys: tuple[str, ...]
     drop: bool
     schema: Schema
@@ -170,23 +163,15 @@ class PhysicalSetIndex(PhysicalPlan):
 
         return result
 
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
 
 @dataclass
-class PhysicalResetIndex(PhysicalPlan):
+class PhysicalResetIndex(PhysicalUnary):
     """
     Physical reset_index operation.
 
     Converts index columns back to regular columns and sets a fresh RangeIndex.
     """
 
-    input: PhysicalPlan
     drop: bool
     schema: Schema
 
@@ -234,13 +219,6 @@ class PhysicalResetIndex(PhysicalPlan):
         context.index_is_multi = False
 
         return result
-
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
 
 
 @dataclass
@@ -357,10 +335,6 @@ class PhysicalConcat(PhysicalPlan):
     def children(self) -> list[PhysicalPlan]:
         return list(self.inputs)
 
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
 
 def _one_type(fields: list[LazyDtype], target: LazyDtype) -> bool:
     """Whether every array of a column planned as one of ``fields`` can be
@@ -433,13 +407,6 @@ class PhysicalAsofJoin(PhysicalPlan):
     spec: AsofSpec
     schema: Schema
 
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
     def execute(self, context: ExecutionContext) -> ArrayDict:
         left = _result_frame(self.left, context)
         right = _result_frame(self.right, context)
@@ -466,13 +433,6 @@ class PhysicalTimeRolling(PhysicalPlan):
     spec: TimeRollingSpec
     schema: Schema
 
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
     def execute(self, context: ExecutionContext) -> ArrayDict:
         planned = {
             name: field.to_pandas_dtype() for name, field in self.schema.fields.items()
@@ -487,3 +447,10 @@ class PhysicalTimeRolling(PhysicalPlan):
             f"PhysicalTimeRolling({self.spec.index_column}, "
             f"{self.spec.length}, input={type(self.input).__name__})"
         )
+
+
+def children_and_inner(node: PhysicalPlan) -> list[PhysicalPlan]:
+    """The inputs of ``node``, a subplan with several readers opened up."""
+    if isinstance(node, PhysicalCachedSubplan):
+        return [node.inner]
+    return node.children()

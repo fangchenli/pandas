@@ -215,7 +215,7 @@ def benchmark_phases(
 
     Returns detailed timing breakdown.
     """
-    from pandas.lazy.physical import PhysicalPlanner
+    from pandas.lazy.planning import PhysicalPlanner
 
     # Phase 1: Logical plan construction
     def build_plan():

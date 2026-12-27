@@ -11,6 +11,7 @@ copies).
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 import weakref
 
 import numpy as np
@@ -24,6 +25,9 @@ from pandas.lazy.threads import (
     shared_pool,
     thread_count,
 )
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayDict
 
 # Below this many bytes one thread copies as fast.
 _PARALLEL_MIN_BYTES = 64 << 20
@@ -68,6 +72,20 @@ def one_chunk(arr: pa.ChunkedArray | pa.Array) -> pa.Array:
     if _fixed_width(typ):
         return _joined_fixed(arr)
     return arr.combine_chunks()
+
+
+def unsliced(arr: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """``arr`` as one array that starts where its buffers do."""
+    whole = one_chunk(arr)
+    return whole if whole.offset == 0 else pa.concat_arrays([whole])
+
+
+def in_one_piece(arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` with every column in one chunk."""
+    return {
+        name: one_chunk(arr) if isinstance(arr, pa.ChunkedArray) else arr
+        for name, arr in arrays.items()
+    }
 
 
 def joined_as_large(arr: pa.ChunkedArray) -> pa.Array | None:

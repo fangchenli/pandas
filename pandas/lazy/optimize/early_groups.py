@@ -110,11 +110,8 @@ class EarlyGroups(PlanVisitor):
     """A group-by below aggregates with conditions, and below joins."""
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        visited = super().visit_aggregate(plan)
-        if not isinstance(visited, Aggregate):
-            return visited
-        rewritten = _grouped_early(visited)
-        return visited if rewritten is None else rewritten
+        plan = self.over_visited(plan)
+        return _grouped_early(plan) or plan
 
 
 def _grouped_early(plan: Aggregate) -> LogicalPlan | None:

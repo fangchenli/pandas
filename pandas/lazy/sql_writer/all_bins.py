@@ -24,17 +24,11 @@ class AllBins(LogicalPlan):
     time: str
     step: tuple[int, str]
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         schema = self.input.resolve_schema()
         ends = (self.first, self.last)
         columns = {name: schema[name] for name in schema.names if name not in ends}
         return Schema({**columns, self.time: schema[self.first]})
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     def _estimate_row_count_impl(self) -> int | None:
         return None

@@ -9,7 +9,10 @@ from pandas.lazy import (
     col,
     concat,
 )
-from pandas.lazy.engine.morsel import jointree
+from pandas.lazy.engine.morsel import (
+    jointree,
+    table_pipeline,
+)
 
 pa = pytest.importorskip("pyarrow")
 
@@ -157,7 +160,7 @@ def test_float_total(offset):
 def low_gates(monkeypatch):
     monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
     monkeypatch.setattr(jointree, "_LONE_MAX_BUILD", 1e9)
-    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 7)
+    monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 7)
 
 
 @pytest.fixture
@@ -238,8 +241,8 @@ def test_missing_keys_match(storage, low_gates, ran):
 def test_arrow_integers_of_several_tables(types, missing, compiled, ran, monkeypatch):
     # one key and a pair of keys, looked up from a column in pieces
     monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
-    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 11)
-    monkeypatch.setattr(jointree, "_COMPILED_MORSELS", compiled)
+    monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 11)
+    monkeypatch.setattr(table_pipeline, "_COMPILED_MORSELS", compiled)
     rng = np.random.default_rng(3)
 
     def keys(values, share):

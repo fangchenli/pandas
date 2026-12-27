@@ -167,3 +167,56 @@ def test_an_error_gives_the_budget_back(
     assert len(query(scan(path)).collect(memory_budget=budget))
     assert budget.used == 0
     budget.close()
+
+
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("dtype", ["float64", "double[pyarrow]"])
+@pytest.mark.parametrize("function", ["cum_max", "cum_min"])
+def test_running_extreme_of_a_real_infinity(function, dtype, planned):
+    # the start value of a running extreme is infinite too
+    eager = function.replace("_", "")
+    values = [np.nan, -np.inf, np.inf, 1.0, np.nan, 2.0, -np.inf]
+    for part in (values, values[::-1]):
+        df = pd.DataFrame({"k": [1, 1, 1, 1, 2, 2, 2], "x": part}).astype({"x": dtype})
+        plan = df.lazy().select(
+            getattr(col("x"), function)().alias("whole"),
+            getattr(col("x"), function)().over("k").alias("groups"),
+        )
+        result = plan.collect(use_physical_planner=planned)
+        x = df["x"].astype("float64")
+        expected = pd.DataFrame(
+            {
+                "whole": getattr(x, eager)(),
+                "groups": getattr(x.groupby(df["k"]), eager)(),
+            }
+        )
+        tm.assert_frame_equal(result.astype("float64"), expected)
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_rolling_after_an_infinity(planned):
+    # an infinity spoils the windows that hold it, not those after it
+    x = pd.Series([1.0, 2.0, np.inf, 4.0, 5.0, 7.0, 6.0, -np.inf, 1.0, 3.0, 2.0])
+    df = pd.DataFrame({"x": x, "y": np.arange(11.0) ** 2 % 7})
+    one = {
+        name: getattr(col("x"), f"rolling_{name}")(window=3)
+        for name in ("sum", "mean", "std", "var")
+    }
+    two = {
+        name: getattr(col("x"), f"rolling_{name}")(col("y"), window=3)
+        for name in ("cov", "corr")
+    }
+    result = (
+        df.lazy()
+        .select(*(e.alias(name) for name, e in (one | two).items()))
+        .collect(use_physical_planner=planned)
+    )
+    # each window by itself
+    clean = [
+        i for i in range(2, len(df)) if np.isfinite(df["x"].iloc[i - 2 : i + 1]).all()
+    ]
+    assert clean == [5, 6, 10]
+    for i in clean:
+        a, b = (df[name].iloc[i - 2 : i + 1] for name in ("x", "y"))
+        expected = [getattr(a, name)() for name in one] + [a.cov(b), a.corr(b)]
+        assert result.loc[i].to_list() == pytest.approx(expected, abs=1e-12)

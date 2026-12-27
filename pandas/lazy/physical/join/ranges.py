@@ -70,7 +70,7 @@ def range_batches(
     """``join``'s rows in its order, a range of its first key at a time."""
     budget = context.memory_budget
     assert budget is not None
-    keys = (join.key_pairs() or [])[0]
+    keys = join.key_pairs()[0]
     sides: list[PhysicalPlan] = []
     samples: list[KeySample] = []
     for side, key in zip((join.left, join.right), keys, strict=True):

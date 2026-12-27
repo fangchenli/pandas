@@ -29,6 +29,7 @@ from typing import (
 import numpy as np
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.chunks import in_one_piece
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import (
@@ -52,7 +53,6 @@ from pandas.lazy.physical.partitions import (
     InTurn,
     Partitions,
     Placed,
-    in_one_piece,
     key_hashes,
 )
 

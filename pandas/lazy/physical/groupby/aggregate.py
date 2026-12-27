@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
 )
 
 import numpy as np
@@ -35,13 +36,15 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
-from pandas.lazy.backends.numpy.core import sliced_reduce
+from pandas.lazy.backends.numpy.reductions import sliced_reduce
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
     ArrayDict,
     index_col_name,
+    is_arrow,
     is_index_col,
+    is_text,
 )
 from pandas.lazy.expr import (
     Expr,
@@ -53,6 +56,7 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.optimize.utils import (
     get_referenced_columns,
@@ -63,12 +67,11 @@ from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     OrderDropped,
-    PhysicalPlan,
+    PhysicalUnary,
     PrecomputedInput,
     StreamedBatches,
 )
 from pandas.lazy.physical.gather import (
-    is_arrow,
     parallel_index,
     take_all_columns,
 )
@@ -80,7 +83,6 @@ from pandas.lazy.physical.groupby import (
 from pandas.lazy.physical.groupby.coded import (
     _coded_beats_acero,
     _coded_grouped_arrays,
-    _is_text,
     _keys_beside_values,
     _quantiles_together,
     grouped_by_place,
@@ -198,9 +200,9 @@ _PANDAS_AGG_NAMES = {
 }
 
 
-def has_no_missing(column: ArrayLike) -> bool:
+def _known_complete(column: ArrayLike) -> bool:
     """Whether a column is known to be complete, after a look at floats."""
-    if isinstance(column, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(column):
         return column.null_count == 0 and not pa.types.is_floating(column.type)
     if not isinstance(column, np.ndarray):
         return False
@@ -210,7 +212,7 @@ def has_no_missing(column: ArrayLike) -> bool:
 
 
 @dataclass
-class PhysicalHashAggregate(PhysicalPlan):
+class PhysicalHashAggregate(PhysicalUnary):
     """
     Hash-based aggregation.
 
@@ -235,7 +237,8 @@ class PhysicalHashAggregate(PhysicalPlan):
     std, var, any, all, count_distinct/nunique, prod
     """
 
-    input: PhysicalPlan
+    is_pipeline_breaker: ClassVar[bool] = True
+
     group_by: tuple[Expr, ...]
     agg_exprs: tuple[Expr, ...]
     schema: Schema
@@ -421,9 +424,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         agg_specs: list[AggSpec] = []
         for expr in self.agg_exprs:
             output_name = extract_output_name(expr)
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(expr._ir)
             if isinstance(ir, Call) and ir.is_aggregate:
                 if ir.args and isinstance(ir.args[0], FieldRef):
                     col_name = ir.args[0].name
@@ -438,21 +439,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             # a file scan's batches as they are read (groupby/stream.py)
             return execute_streamed(self, group_cols, agg_specs, context)
         if self.sorted_by:
-            from pandas.lazy.physical.sort_limit import PhysicalSort
-
-            schema = self.input.output_schema
-            ordered = PhysicalSort(
-                self.input,
-                by=tuple(Expr(FieldRef(name)) for name, _ in self.sorted_by),
-                descending=tuple(descending for _, descending in self.sorted_by),
-                schema=schema,
-            )
-            return dataclasses.replace(
-                self,
-                input=PrecomputedInput(ordered.execute(context), schema=schema),
-                sorted_by=(),
-            )._execute(context)
-
+            return self._execute_sorted(context)
         if (
             self.input.supports_streaming
             and not self.deferred_keys
@@ -488,25 +475,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         selection = None
         if SELECTION_COL in input_arrays:
             # a deferred filter (PhysicalFusedPipeline.defer_selection)
-            selection = input_arrays[SELECTION_COL]
-            # the filter kept every column in place; only these are read
-            keep = set(self._relevant_columns(group_cols, agg_specs))
-            input_arrays = {
-                k: v
-                for k, v in input_arrays.items()
-                if k in keep or (is_index_col(k) and k != SELECTION_COL)
-            }
             if not group_cols:
-                counted = _selected_counts(input_arrays, agg_specs, selection)
-                if counted is not None:
-                    return counted
-            if selection.all():
-                # (a filter that gathered its rows already: every row is
-                # kept, and gathering them again copied every column)
-                selection = None
-            elif not group_cols:
-                input_arrays = _apply_selection(input_arrays, selection)
-                selection = None
+                return self._totals_of_selected(input_arrays, agg_specs)
+            input_arrays, selection = self._kept_in_place(
+                input_arrays, group_cols, agg_specs
+            )
 
         if any(isinstance(dict.get(input_arrays, k), BlankedText) for k in group_cols):
             grouped = self._group_blanked(
@@ -520,6 +493,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 for k, v in dict.items(input_arrays)
             }
 
+        if not group_cols:
+            return self._execute_global_aggregation(input_arrays, agg_specs)
+
         # Storage decides: the relevant columns' own format picks the path.
         present = [
             c
@@ -530,10 +506,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             {get_array_backend(input_arrays[c]) for c in present}
         )
 
-        if not group_cols:
-            # Global aggregation - no grouping keys
-            return self._execute_global_aggregation(input_arrays, agg_specs)
-
         if self.dependent_keys and not context.preserve_index:
             reduced = self._execute_dependent_keys(
                 input_arrays, group_cols, agg_specs, selection, deferred
@@ -542,7 +514,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 return reduced
         if deferred:
             # regular path: gather the deferred keys for every row after all
-
             for d, (arr, idx) in deferred.items():
                 input_arrays[d] = (
                     arr if idx is None else take_all_columns({d: arr}, idx)[d]
@@ -552,6 +523,48 @@ class PhysicalHashAggregate(PhysicalPlan):
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
         )
+
+    def _execute_sorted(self, context: ExecutionContext) -> ArrayDict:
+        """The groups of the input sorted by ``sorted_by`` first."""
+        from pandas.lazy.physical.sort.sort import PhysicalSort
+
+        schema = self.input.output_schema
+        ordered = PhysicalSort(
+            self.input,
+            by=tuple(Expr(FieldRef(name)) for name, _ in self.sorted_by),
+            descending=tuple(descending for _, descending in self.sorted_by),
+            schema=schema,
+        )
+        rows = PrecomputedInput(ordered.execute(context), schema=schema)
+        return dataclasses.replace(self, input=rows, sorted_by=())._execute(context)
+
+    def _kept_in_place(
+        self, arrays: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
+    ) -> tuple[ArrayDict, np.ndarray | None]:
+        """The columns read, each with every row, and which rows a filter kept: None
+        for all (one that gathered its rows already: to gather them again would copy
+        every column)."""
+        selection = arrays[SELECTION_COL]
+        keep = set(self._relevant_columns(group_cols, agg_specs))
+        columns = {
+            k: v
+            for k, v in arrays.items()
+            if k in keep or (is_index_col(k) and k != SELECTION_COL)
+        }
+        return columns, None if selection.all() else selection
+
+    def _totals_of_selected(
+        self, arrays: ArrayDict, agg_specs: list[AggSpec]
+    ) -> ArrayDict:
+        """The totals, without keys, of the rows that a filter kept."""
+        mask = arrays[SELECTION_COL]
+        columns, selection = self._kept_in_place(arrays, [], agg_specs)
+        counted = _selected_counts(columns, agg_specs, mask)
+        if counted is not None:
+            return counted
+        if selection is not None:
+            columns = _apply_selection(columns, selection)
+        return self._execute_global_aggregation(columns, agg_specs)
 
     def _over_table_keys(
         self,
@@ -714,7 +727,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # (a group with a missing dependent key is dropped below, so only when
         # there can be none are the top groups known here)
         complete = all(
-            has_no_missing(deferred[c][0] if c in deferred else input_arrays[c])
+            _known_complete(deferred[c][0] if c in deferred else input_arrays[c])
             for c in self.dependent_keys
         )
         coded = _coded_grouped_arrays(
@@ -761,7 +774,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                 continue
             arr = keys[c]
             miss = None
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            if is_arrow(arr):
                 if pa.types.is_floating(arr.type):
                     return None  # Arrow NaN is a value, unlike pandas'
                 if arr.null_count:
@@ -807,8 +820,8 @@ class PhysicalHashAggregate(PhysicalPlan):
                 given = {**given, "q": q, "interpolation": interpolation}
             if (
                 agg_func in _CODED_DISTINCT_AGGS
-                and isinstance(arr, (pa.Array, pa.ChunkedArray))
-                and _is_text(arr)
+                and is_arrow(arr)
+                and is_text(arr)
                 and len(arr) >= _TEXT_DISTINCT_MIN_ROWS
             ):
                 # the group-by's text key codes (parallel hashing) count the
@@ -1113,9 +1126,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         defaults the kernels compute with (``ddof`` other than 1)."""
         found: dict[str, dict[str, int]] = {}
         for expr in self.agg_exprs:
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(expr._ir)
             if not (isinstance(ir, Call) and ir.is_aggregate):
                 continue
             ddof = ir.kwargs.get("ddof", 1) if ir.kwargs else 1
@@ -1127,9 +1138,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         """Per quantile output, its ``(q, interpolation)``."""
         found = {}
         for expr in self.agg_exprs:
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(expr._ir)
             if isinstance(ir, Call) and ir.function == "quantile":
                 found[extract_output_name(expr)] = quantile_arguments(ir)
         return found
@@ -1153,12 +1162,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         needed = self._relevant_columns(group_cols, agg_specs)
         storage = relevant_storage(
-            {
-                "arrow"
-                if isinstance(input_arrays[c], (pa.Array, pa.ChunkedArray))
-                else "numpy"
-                for c in needed
-            }
+            {"arrow" if is_arrow(input_arrays[c]) else "numpy" for c in needed}
         )
         aggs = ",".join(sorted({f for _, _, f in agg_specs}))
         if needed and len(input_arrays[needed[0]]):
@@ -1173,7 +1177,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         fields = self.input.output_schema.fields
         columns = {c: input_arrays[c] for c in needed}
         for c, arr in columns.items():
-            if c not in group_cols and isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            if c not in group_cols and is_arrow(arr):
                 # (NaN in an Arrow column is a missing value to every kernel here,
                 # and a number to eager pandas)
                 columns[c] = mask_nan_to_null(arr)
@@ -1216,15 +1220,12 @@ class PhysicalHashAggregate(PhysicalPlan):
             wanted = None if planned_field is None else planned_field.arrow_type
             if (
                 wanted is not None
-                and isinstance(values, (pa.Array, pa.ChunkedArray))
+                and is_arrow(values)
                 and pa.types.is_null(values.type)
             ):
                 values = values.cast(wanted)  # every group is missing
             result[output_name] = values
         return self._place_group_keys(result, group_cols, context)
-
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
 
     @property
     def output_schema(self) -> Schema:
@@ -1237,11 +1238,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 },
             )
         return self.schema
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        """Aggregate requires all rows per group before emitting results."""
-        return True
 
 
 # windows over partitions (backends/numpy/grouped_window.py) code their keys

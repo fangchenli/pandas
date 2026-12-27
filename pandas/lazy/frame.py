@@ -89,6 +89,7 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
@@ -97,11 +98,7 @@ from pandas.lazy.optimize.find_missing import WithTypes
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalMaterialize,
-    PhysicalPlanner,
-    execute_physical_plan,
-    write_physical_plan,
 )
-from pandas.lazy.physical.planner import result_schema
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -121,7 +118,14 @@ from pandas.lazy.plan import (
     Sort,
     TimeRolling,
 )
+from pandas.lazy.planning import (
+    PhysicalPlanner,
+    execute_physical_plan,
+    write_physical_plan,
+)
+from pandas.lazy.planning.run import result_schema
 from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.walk import each_node
 
 
 def _as_lazy(frame: DataFrame) -> LazyDataFrame:
@@ -2685,20 +2689,18 @@ def _plan_has_file_source(plan: LogicalPlan) -> bool:
     The eager evaluator has no scan operator, so such plans must run through
     the physical planner.
     """
-    if isinstance(plan, (ParquetSource, CSVSource)):
-        return True
-    return any(_plan_has_file_source(child) for child in plan.children())
+    return any(isinstance(n, (ParquetSource, CSVSource)) for n in each_node(plan))
 
 
 def _plan_reads_pandas_categories(plan: LogicalPlan) -> bool:
     """True if a frame source of the plan has a categorical whose categories
     Arrow cannot hold (see ``LazyDtype.categories_outside_arrow``)."""
-    if isinstance(plan, DataFrameSource):
-        return any(
-            dtype.categories_outside_arrow
-            for dtype in plan.resolve_schema().fields.values()
-        )
-    return any(_plan_reads_pandas_categories(child) for child in plan.children())
+    return any(
+        dtype.categories_outside_arrow
+        for node in each_node(plan)
+        if isinstance(node, DataFrameSource)
+        for dtype in node.resolve_schema().fields.values()
+    )
 
 
 def _is_trivial_agg(ir: IRNode) -> bool:
@@ -2803,8 +2805,7 @@ class LazyRolling:
         for expr in aggs:
             node = expr._ir
             name = extract_output_name(expr)
-            if isinstance(node, Alias):
-                node = node.arg
+            node = unaliased(node)
             if not (
                 isinstance(node, Call)
                 and node.is_aggregate

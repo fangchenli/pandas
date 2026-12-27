@@ -21,7 +21,6 @@ from pandas.lazy.distributed.placement import (
     ONE_WORKER,
     Placement,
     join_placement,
-    key_pairs,
 )
 from pandas.lazy.distributed.properties import (
     CARRY_FUNCTIONS,
@@ -365,7 +364,7 @@ def test_join_placement_holds(how, keys, moved):
     ):
         pytest.skip("not an input this join may broadcast")
     node = Join(left.lazy()._plan, right.lazy()._plan, how=how, **keys)
-    pairs = key_pairs(node)
+    pairs = node.key_pairs()
     left_keys, right_keys = zip(*pairs, strict=True)
     left_part, right_part = _part_of(left, left_keys), _part_of(right, right_keys)
 
@@ -422,7 +421,7 @@ def test_broadcast_join_keeps_runs_of_rows(how, moved):
     node = Join(left.lazy()._plan, right.lazy()._plan, on=("a",), how=how)
     sides = [Placement(True), Placement(True)]
     sides[0 if moved == "left" else 1] = ONE_WORKER
-    placement = join_placement(node, *sides, key_pairs(node))
+    placement = join_placement(node, *sides, node.key_pairs())
     stays = right if moved == "left" else left
     parts = []
     for rows in np.array_split(np.arange(len(stays)), N_PARTS):

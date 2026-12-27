@@ -17,7 +17,10 @@ from typing import (
 
 import numpy as np
 
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    n_rows,
+    slice_rows,
+)
 from pandas.lazy.physical.base import concat_batches
 
 if TYPE_CHECKING:
@@ -76,16 +79,12 @@ class SortedRun:
         at = int(np.searchsorted(key, key[-1], "left"))
         if not at and len(key) > _LONG_KEY:
             return None
-        self.rest = _rows(arrays, at, len(key))
-        return _rows(arrays, 0, at)
+        self.rest = slice_rows(arrays, at, len(key))
+        return slice_rows(arrays, 0, at)
 
     def _go_on(self, rest: ArrayDict, arrays: ArrayDict, n: int) -> ArrayDict:
         """``rest`` and ``arrays``, whose first ``n`` rows have the same key."""
         if self.merge is None or not n:
             return concat_batches([rest, arrays], None)
-        same = self.merge([rest, _rows(arrays, 0, n)])
-        return concat_batches([same, _rows(arrays, n, n_rows(arrays))], None)
-
-
-def _rows(arrays: ArrayDict, lo: int, hi: int) -> ArrayDict:
-    return {name: arr[lo:hi] for name, arr in arrays.items()}
+        same = self.merge([rest, slice_rows(arrays, 0, n)])
+        return concat_batches([same, slice_rows(arrays, n, n_rows(arrays))], None)

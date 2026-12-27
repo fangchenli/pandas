@@ -21,7 +21,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.numpy.grouped_window import partition_codes
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
@@ -46,7 +51,7 @@ def _key_codes(arr: ArrayLike) -> tuple[np.ndarray, int] | None:
             return None
         codes, uniques = pd.factorize(arr)  # -0.0 is 0.0, NaN / NaT are -1
         return codes.astype(np.int64, copy=False), len(uniques)
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(arr):
         return None
     t = arr.type
     if not (
@@ -54,8 +59,7 @@ def _key_codes(arr: ArrayLike) -> tuple[np.ndarray, int] | None:
         or pa.types.is_floating(t)
         or pa.types.is_boolean(t)
         or pa.types.is_temporal(t)
-        or pa.types.is_string(t)
-        or pa.types.is_large_string(t)
+        or is_text_type(t)
     ):
         return None
     if pa.types.is_floating(t):
@@ -81,7 +85,7 @@ def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
     """(uint64 integers in the order of the values, equal where they are;
     the valid mask, None when no value is missing)."""
     valid = None
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         t = arr.type
         if not (
             pa.types.is_integer(t)
@@ -104,15 +108,9 @@ def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
             # a NaN that is not missing ranks last, all with one another
             values = np.where(np.isnan(values), np.nan, values)
     elif isinstance(arr, np.ndarray) and arr.dtype.kind in "iufbmM":
-        values = arr
-        if arr.dtype.kind == "f":
-            missing = np.isnan(arr)
-        elif arr.dtype.kind in "mM":
-            missing = np.isnat(arr)
-            values = arr.view(np.int64)
-        else:
-            missing = None
-        if missing is not None and missing.any():
+        values = arr.view(np.int64) if arr.dtype.kind in "mM" else arr
+        missing = missing_values(arr)
+        if missing is not None:
             valid = ~missing
     else:
         return None

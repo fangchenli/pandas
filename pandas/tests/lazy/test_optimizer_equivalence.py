@@ -830,7 +830,7 @@ class TestOptimizerRewriteSafety:
             assert list(out.columns) == ["z", "a", "m"]
 
     def test_constant_fold_is_applied_not_discarded(self):
-        from pandas.lazy.optimize.passes import ConstantFolding
+        from pandas.lazy.optimize.constant_folding import ConstantFolding
 
         df = pd.DataFrame({"v": [1, 2, 3]})
         plan = df.lazy((col("v") + (lit(1) + lit(2))).alias("w"))._plan

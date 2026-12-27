@@ -335,7 +335,7 @@ The rules the engine follows where it does not mirror eager are in
 | P42 | Does **not** mirror: a nullable number times a Timedelta is held as `timedelta64` with NaT (`array_eval._planned_timedelta`) |
 | P43 | Does **not** mirror: Arrow text keys are made `large_string` in one chunk (`backends/asof.py`) |
 | P45 | Does **not** mirror: local times come from pandas' table for every storage (`backends/zones.py`) |
-| P47 | Does **not** mirror: both keys become float64 before the join (`physical/planner._numbers_of_categories`) |
+| P47 | Does **not** mirror: both keys become float64 before the join (`planning/planner._numbers_of_categories`) |
 | P48 | Does **not** mirror: values are looked up to the nanosecond in both evaluators (`arrow/core.arrow_isin`) |
 | P49 | Does **not** mirror: such a column gets a chunk first (`backends/asof.py`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |

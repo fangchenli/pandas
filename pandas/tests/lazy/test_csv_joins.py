@@ -24,7 +24,7 @@ from pandas.lazy.physical.join import (
     stream as join_stream,
 )
 from pandas.lazy.physical.join.csv_tables import CSVTable
-from pandas.lazy.physical.planner import PhysicalPlanner
+from pandas.lazy.planning.planner import PhysicalPlanner
 
 N = 6000
 SMALL = 60_000

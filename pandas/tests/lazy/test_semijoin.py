@@ -416,7 +416,7 @@ class TestLiteralChainContains:
         ["special.*requests", "fox", "a.*b.*c", "ü.*ß", "x.*x"],
     )
     def test_matches_regex(self, pattern, large):
-        from pandas.lazy.backends.arrow.core import arrow_str_contains
+        from pandas.lazy.backends.arrow.string import arrow_str_contains
 
         values = [
             "special requests",
@@ -445,7 +445,7 @@ class TestLiteralChainContains:
             )
 
     def test_metacharacters_use_regex(self):
-        from pandas.lazy.backends.arrow.core import _literal_chain
+        from pandas.lazy.backends.arrow.string import _literal_chain
 
         assert _literal_chain("special.*requests") == [b"special", b"requests"]
         assert _literal_chain("fox") == [b"fox"]
@@ -475,7 +475,7 @@ def test_nested_shared_subplans_do_not_deadlock():
 
     df = pd.DataFrame({"a": np.arange(10)})
     inner_plan = Optimizer().optimize(df.lazy()._plan)
-    from pandas.lazy.physical.planner import PhysicalPlanner
+    from pandas.lazy.planning.planner import PhysicalPlanner
 
     inner = PhysicalPlanner().plan(inner_plan)
     schema = inner.output_schema
@@ -558,7 +558,7 @@ class TestChainPrefilter:
             .filter(col("g1") == col("g2"))
         )
         from pandas.lazy.physical.join.chain import PhysicalJoinChain
-        from pandas.lazy.physical.planner import PhysicalPlanner
+        from pandas.lazy.planning.planner import PhysicalPlanner
 
         physical = PhysicalPlanner().plan(query._get_optimized_plan())
         chains = [

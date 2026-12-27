@@ -11,16 +11,15 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
-from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
-    get_array_backend,
     selection_to_arrow,
     selection_to_numpy,
 )
 from pandas.lazy.backends.types import (
     ArrayDict,
+    is_arrow,
     is_index_col,
     n_rows as row_count,
 )
@@ -32,7 +31,7 @@ from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
-    PhysicalPlan,
+    PhysicalUnary,
     take_finished,
 )
 from pandas.lazy.physical.late import (
@@ -67,7 +66,7 @@ _PARALLEL_PROJECT_MIN_ROWS = 30_000
 
 
 @dataclass
-class PhysicalProject(PhysicalPlan):
+class PhysicalProject(PhysicalUnary):
     """
     Physical projection (column selection/computation).
 
@@ -80,7 +79,6 @@ class PhysicalProject(PhysicalPlan):
     independently.
     """
 
-    input: PhysicalPlan
     exprs: tuple[Expr, ...]
     schema: Schema
 
@@ -245,13 +243,6 @@ class PhysicalProject(PhysicalPlan):
 
         return result
 
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
 
 # =============================================================================
 # Filter Nodes
@@ -259,7 +250,7 @@ class PhysicalProject(PhysicalPlan):
 
 
 @dataclass
-class PhysicalFilter(PhysicalPlan):
+class PhysicalFilter(PhysicalUnary):
     """
     Physical filter (row selection).
 
@@ -272,7 +263,6 @@ class PhysicalFilter(PhysicalPlan):
     Empty batches (where all rows are filtered out) are skipped.
     """
 
-    input: PhysicalPlan
     predicate: Expr
     schema: Schema
 
@@ -324,33 +314,19 @@ class PhysicalFilter(PhysicalPlan):
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = np.full(n_rows, bool(mask))
 
-        arrow_cols = {
-            k: v
-            for k, v in input_arrays.items()
-            if isinstance(v, (pa.Array, pa.ChunkedArray))
-        }
-        result: ArrayDict = {}
+        arrow_cols = {k: v for k, v in input_arrays.items() if is_arrow(v)}
+        filtered: ArrayDict = {}
         if arrow_cols:
-            pa_mask = selection_to_arrow(mask)
             # One Table.filter over every Arrow column (chunked arrays stay
             # chunked; no consolidation copy).
-            filtered = pa.table(arrow_cols).filter(pa_mask)
-            arrow_out = {name: filtered.column(name) for name in arrow_cols}
-        else:
-            arrow_out = {}
+            table = pa.table(arrow_cols).filter(selection_to_arrow(mask))
+            filtered = {name: table.column(name) for name in arrow_cols}
         if len(arrow_cols) < len(input_arrays):
-            indices = np.flatnonzero(selection_to_numpy(mask))
-        for name, arr in input_arrays.items():
-            if name in arrow_out:
-                result[name] = arrow_out[name]
-            elif isinstance(arr, np.ndarray):
-                result[name] = arr.take(indices)
-            else:
-                result[name] = dispatch_kernel(
-                    "filter", get_array_backend(arr), arr, selection_to_numpy(mask)
-                )
-
-        return result
+            rows = np.flatnonzero(selection_to_numpy(mask))
+        return {
+            name: arr.take(rows) if isinstance(arr, np.ndarray) else filtered[name]
+            for name, arr in input_arrays.items()
+        }
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """
@@ -360,10 +336,3 @@ class PhysicalFilter(PhysicalPlan):
         """
         input_arrays = self.input.execute(context)
         return self._filter_batch(input_arrays, context)
-
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema

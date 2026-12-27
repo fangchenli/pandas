@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import os
 from typing import TYPE_CHECKING
 
+from pandas.lazy.walk import each_node
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
@@ -53,21 +55,8 @@ def mark(
 
 def reads(plan: LogicalPlan) -> list[Read]:
     """The reads that ``plan`` depends on."""
-    found: dict[int, Read] = {}
-    seen: set[int] = set()
-
-    def visit(node: LogicalPlan) -> None:
-        if id(node) in seen:
-            return
-        seen.add(id(node))
-        read = node.__dict__.get(_READ)
-        if read is not None:
-            found[id(read)] = read
-        for child in node.children():
-            visit(child)
-
-    visit(plan)
-    return list(found.values())
+    found = (node.__dict__.get(_READ) for node in each_node(plan))
+    return list({id(read): read for read in found if read is not None}.values())
 
 
 def workers_of(plan: LogicalPlan) -> Workers | None:

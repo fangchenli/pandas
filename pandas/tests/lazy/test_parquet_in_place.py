@@ -21,7 +21,10 @@ from pandas.lazy.backends import (
     convert,
     parquet_files,
 )
-from pandas.lazy.physical import scans
+from pandas.lazy.physical.scan import (
+    parquet as scans,
+    tasks,
+)
 
 N = 5_000
 
@@ -29,7 +32,7 @@ N = 5_000
 @pytest.fixture(autouse=True)
 def small(monkeypatch):
     monkeypatch.setattr(scans, "_PLACED_MIN_ROWS", 1)
-    monkeypatch.setattr(scans, "_PLACED_ROWS", 700)
+    monkeypatch.setattr(tasks, "_PLACED_ROWS", 700)
     monkeypatch.setattr(convert, "_PARALLEL_JOIN_MIN_BYTES", 1)
 
 
@@ -130,7 +133,7 @@ def test_files_of_other_types(tmp_path, placed):
 
 @pytest.mark.parametrize("kept_open", [0, 32])
 def test_many_files(frame, tmp_path, placed, kept_open, monkeypatch):
-    monkeypatch.setattr(scans, "_FILES_KEPT_OPEN", kept_open)
+    monkeypatch.setattr(tasks, "_FILES_KEPT_OPEN", kept_open)
     frame = frame[["i8", "f64", "text"]]
     for i in range(10):
         part = frame.iloc[i * N // 10 : (i + 1) * N // 10]

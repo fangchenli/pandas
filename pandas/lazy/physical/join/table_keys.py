@@ -27,10 +27,10 @@ from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical.base import PrecomputedInput
@@ -311,8 +311,7 @@ def _is_filled(levels: ProjectionLevels, name: str) -> bool:
     ``fill_null(k, 0), is_null(k)`` of a key ``k``."""
     for exprs in reversed(levels):
         node = next(e._ir for e in exprs if extract_output_name(e) == name)
-        while isinstance(node, Alias):
-            node = node.arg
+        node = unaliased(node)
         if isinstance(node, FieldRef):
             name = node.name
             continue

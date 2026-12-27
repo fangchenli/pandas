@@ -1,6 +1,6 @@
 """
 Sorts larger than their budget by ranges of the first key
-(pandas/lazy/physical/sort_ranges.py).
+(pandas/lazy/physical/sort/ranges.py).
 """
 
 import numpy as np
@@ -15,11 +15,11 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.physical import (
-    sort_ranges,
-    sort_stream,
+from pandas.lazy.physical.sort import (
+    ranges as sort_ranges,
+    stream as sort_stream,
 )
-from pandas.lazy.physical.sort_ranges import Cuts
+from pandas.lazy.physical.sort.ranges import Cuts
 
 BUDGET = 200_000
 

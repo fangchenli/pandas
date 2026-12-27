@@ -25,7 +25,7 @@ from pandas.lazy.backends.numpy.core import (
     numpy_fill_null,
     numpy_isin,
 )
-from pandas.lazy.backends.numpy.misc import numpy_diff
+from pandas.lazy.backends.numpy.neighbors import numpy_diff
 
 MODES = [
     {"use_physical_planner": False},
@@ -488,11 +488,11 @@ ROLLING_GAPS = pd.DataFrame(
 def test_rolling_over_windows_without_values(
     monkeypatch, mode, bottleneck, func, min_periods
 ):
-    from pandas.lazy.backends.numpy import misc
+    from pandas.lazy.backends.numpy import window
 
-    if bottleneck and misc.bn is None:
+    if bottleneck and window.bn is None:
         pytest.skip("Bottleneck is not installed")
-    monkeypatch.setattr(misc, "use_bottleneck", lambda: bottleneck)
+    monkeypatch.setattr(window, "use_bottleneck", lambda: bottleneck)
     query = ROLLING_GAPS.lazy().select(
         getattr(col("a"), func)(3, min_periods=min_periods).alias("r")
     )

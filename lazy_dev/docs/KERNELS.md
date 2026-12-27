@@ -340,17 +340,18 @@ result = ldf.collect(use_physical_planner=True)
 | File | Description |
 |------|-------------|
 | `pandas/lazy/scan.py` | `scan()` function and format detection |
-| `pandas/lazy/physical/` | Physical operators (package: base, scans, project_filter, groupby, join, reshape, fused, sort_limit, planner) |
+| `pandas/lazy/physical/` | Physical operators (scan, groupby, join, sort, distinct, fused, ...) |
 | `pandas/lazy/backends/__init__.py` | Kernel registry and dispatch |
 | `pandas/lazy/backends/_bottleneck.py` | Bottleneck integration and configuration |
 | `pandas/lazy/backends/router.py` | Backend routing logic |
 | `pandas/lazy/backends/array_eval.py` | Expression evaluation |
 | `pandas/lazy/backends/numpy/core.py` | NumPy arithmetic/comparison kernels |
-| `pandas/lazy/backends/numpy/string.py` | NumPy string kernels |
 | `pandas/lazy/backends/numpy/datetime.py` | NumPy datetime kernels |
-| `pandas/lazy/backends/numpy/groupby.py` | NumPy groupby kernels |
 | `pandas/lazy/backends/numpy/join.py` | Matching rows of integer keys, semi join |
-| `pandas/lazy/backends/numpy/misc.py` | Rolling, cumulative, fill kernels (with Bottleneck) |
+| `pandas/lazy/backends/{numpy,arrow}/window.py` | Rolling and cumulative kernels |
+| `pandas/lazy/backends/{numpy,arrow}/neighbors.py` | Shifts and fills |
+| `pandas/lazy/backends/{numpy,arrow}/sort.py` | Sorts, ranks, top-k |
+| `pandas/lazy/backends/{numpy,arrow}/reductions.py` | Totals of a column |
 | `pandas/lazy/backends/arrow/core.py` | Arrow arithmetic/comparison kernels |
 | `pandas/lazy/backends/arrow/string.py` | Arrow string kernels |
 | `pandas/lazy/backends/arrow/datetime.py` | Arrow datetime kernels |

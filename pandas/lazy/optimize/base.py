@@ -13,56 +13,57 @@ from abc import (
     ABC,
     abstractmethod,
 )
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from pandas.lazy.expr import Expr
+from pandas.lazy.optimize.utils import rewritten
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
     Concat,
+    CSVSource,
     DataFrameSource,
     Distinct,
     Filter,
     GroupByHead,
     Join,
     Limit,
+    LogicalPlan,
+    ParquetSource,
     Project,
     ResetIndex,
     SetIndex,
     Sort,
     TimeRolling,
     TopK,
+    with_fields,
+    with_inputs,
 )
 
 if TYPE_CHECKING:
-    from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.ir import IRNode
 
-# Built once on first dispatch (function-local import keeps the module-load
-# order cycle-free: plan.py imports optimize only function-locally).
-_DISPATCH_TABLE: dict[type, str] | None = None
-
-
-def _dispatch_table() -> dict[type, str]:
-    global _DISPATCH_TABLE
-    if _DISPATCH_TABLE is None:
-        _DISPATCH_TABLE = {
-            DataFrameSource: "visit_source",
-            Project: "visit_project",
-            Filter: "visit_filter",
-            Aggregate: "visit_aggregate",
-            Sort: "visit_sort",
-            Limit: "visit_limit",
-            Distinct: "visit_distinct",
-            GroupByHead: "visit_group_by_head",
-            Join: "visit_join",
-            TopK: "visit_topk",
-            SetIndex: "visit_set_index",
-            ResetIndex: "visit_reset_index",
-            Concat: "visit_concat",
-            AsofJoin: "visit_asof_join",
-            TimeRolling: "visit_time_rolling",
-        }
-    return _DISPATCH_TABLE
+# the method of a pass for each kind of node (a pass has those it needs). Nodes of
+# other modules, such as the rows of a recursive query, are kept as they are
+_METHODS: dict[type[LogicalPlan], str] = {
+    DataFrameSource: "visit_source",
+    ParquetSource: "visit_file",
+    CSVSource: "visit_file",
+    Project: "visit_project",
+    Filter: "visit_filter",
+    Aggregate: "visit_aggregate",
+    Sort: "visit_sort",
+    Limit: "visit_limit",
+    Distinct: "visit_distinct",
+    GroupByHead: "visit_group_by_head",
+    Join: "visit_join",
+    TopK: "visit_topk",
+    SetIndex: "visit_set_index",
+    ResetIndex: "visit_reset_index",
+    Concat: "visit_concat",
+    AsofJoin: "visit_asof_join",
+    TimeRolling: "visit_time_rolling",
+}
 
 
 class OptimizationPass(ABC):
@@ -89,21 +90,16 @@ class PlanVisitor(OptimizationPass):
     """
     Base class for optimization passes using the visitor pattern.
 
-    Subclasses can override specific visit_* methods to customize behavior
-    for particular node types, while the default implementation handles
-    recursive traversal.
-
-    This eliminates the boilerplate of manually recursing through all node
-    types in each optimization pass.
+    A subclass has a method for each kind of node that it changes (``_METHODS``
+    names them); the other nodes are kept, over their inputs after the visit.
 
     Example
     -------
     class MyPass(PlanVisitor):
         def visit_filter(self, plan: Filter) -> LogicalPlan:
-            # Custom filter handling
-            new_input = self.visit(plan.input)
+            plan = self.over_visited(plan)
             # ... custom logic ...
-            return Filter(new_input, plan.predicate)
+            return plan
     """
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
@@ -144,136 +140,62 @@ class PlanVisitor(OptimizationPass):
         return result
 
     def _dispatch(self, plan: LogicalPlan) -> LogicalPlan:
-        # Exact-type -> visit-method dispatch, built once and cached. All plan
-        # nodes subclass LogicalPlan directly (no inter-node inheritance), so an
-        # exact type() lookup is correct and avoids both the per-call import and
-        # the linear isinstance chain that dominated trivial-query collect()
-        # overhead (see lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md Part IV). getattr
-        # resolves the (possibly subclass-overridden) visit_* method at runtime.
-        method = _dispatch_table().get(type(plan))
-        if method is None:
-            return self._visit_default(plan)  # unknown node type
-        return getattr(self, method)(plan)
+        # (by the exact type, which none of the nodes shares with another: a chain of
+        # isinstance took most of the planning of a small query)
+        name = _METHODS.get(type(plan))
+        if name is None:
+            return plan
+        method = getattr(self, name, None)
+        return with_inputs(plan, self.visit) if method is None else method(plan)
 
-    def _visit_default(self, plan: LogicalPlan) -> LogicalPlan:
-        """
-        Default handler for unknown node types.
+    def over_visited[PlanT: LogicalPlan](self, plan: PlanT) -> PlanT:
+        """``plan`` over its inputs after their visit."""
+        return with_inputs(plan, self.visit)
 
-        Tries to handle nodes with standard children() interface.
-        """
-        return plan
 
-    # ==========================================================================
-    # Default visit methods - subclasses override these
-    # ==========================================================================
+class ExpressionPass(PlanVisitor):
+    """A pass that rewrites the expressions of a plan, one at a time."""
 
-    def visit_source(self, plan: DataFrameSource) -> LogicalPlan:
-        """Visit a DataFrameSource node. Default: return unchanged."""
-        return plan
+    def rewrite_ir(self, node: IRNode) -> IRNode:
+        """The expression in place of ``node``, or ``node`` itself."""
+        raise NotImplementedError
+
+    def reads(self, source: LogicalPlan) -> None:
+        """Called before the expressions over the columns of ``source``."""
+
+    def rewrite_expr(self, expr: Expr) -> Expr:
+        new = self.rewrite_ir(expr._ir)
+        return expr if new is expr._ir else Expr(new)
+
+    def _with_exprs[PlanT: (Project, Aggregate, Sort, TopK)](
+        self, plan: PlanT, *names: str
+    ) -> PlanT:
+        """``plan`` over its visited input, with its fields ``names`` rewritten."""
+        plan = self.over_visited(plan)
+        self.reads(plan.input)
+        changed = {}
+        for name in names:
+            old = getattr(plan, name)
+            if (new := rewritten(old, self.rewrite_expr)) is not old:
+                changed[name] = new
+        return with_fields(plan, **changed) if changed else plan
 
     def visit_project(self, plan: Project) -> LogicalPlan:
-        """Visit a Project node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Project(new_input, plan.exprs)
-        return plan
+        return self._with_exprs(plan, "exprs")
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
-        """Visit a Filter node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Filter(new_input, plan.predicate)
-        return plan
+        plan = self.over_visited(plan)
+        self.reads(plan.input)
+        return with_fields(plan, predicate=self.rewrite_expr(plan.predicate))
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        """Visit an Aggregate node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Aggregate(new_input, plan.group_by, plan.agg_exprs)
-        return plan
+        return self._with_exprs(plan, "group_by", "agg_exprs")
 
     def visit_sort(self, plan: Sort) -> LogicalPlan:
-        """Visit a Sort node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Sort(new_input, plan.by, plan.descending)
-        return plan
-
-    def visit_limit(self, plan: Limit) -> LogicalPlan:
-        """Visit a Limit node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Limit(new_input, plan.n, plan.offset)
-        return plan
-
-    def visit_distinct(self, plan: Distinct) -> LogicalPlan:
-        """Visit a Distinct node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return Distinct(new_input, plan.subset)
-        return plan
-
-    def visit_group_by_head(self, plan: GroupByHead) -> LogicalPlan:
-        """Visit a GroupByHead node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return GroupByHead(new_input, plan.group_by, plan.n)
-        return plan
-
-    def visit_asof_join(self, plan: AsofJoin) -> LogicalPlan:
-        """Visit an AsofJoin node. Default: recurse into both inputs. No
-        pass moves anything through it: its result depends on every row of
-        both sides and on their order."""
-        new_left = self.visit(plan.left)
-        new_right = self.visit(plan.right)
-        if new_left is not plan.left or new_right is not plan.right:
-            return AsofJoin(new_left, new_right, plan.spec)
-        return plan
-
-    def visit_time_rolling(self, plan: TimeRolling) -> LogicalPlan:
-        """Visit a TimeRolling node. Default: recurse into the input. No
-        pass moves anything through it: a row's window is made of its
-        neighbours."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return TimeRolling(new_input, plan.spec)
-        return plan
-
-    def visit_join(self, plan: Join) -> LogicalPlan:
-        """Visit a Join node. Default: recurse into both inputs."""
-        new_left = self.visit(plan.left)
-        new_right = self.visit(plan.right)
-        if new_left is not plan.left or new_right is not plan.right:
-            return replace(plan, left=new_left, right=new_right)
-        return plan
+        return self._with_exprs(plan, "by")
 
     def visit_topk(self, plan: TopK) -> LogicalPlan:
-        """Visit a TopK node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return TopK(new_input, plan.k, plan.by, plan.descending)
-        return plan
-
-    def visit_set_index(self, plan: SetIndex) -> LogicalPlan:
-        """Visit a SetIndex node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return SetIndex(new_input, plan.keys, plan.drop)
-        return plan
-
-    def visit_reset_index(self, plan: ResetIndex) -> LogicalPlan:
-        """Visit a ResetIndex node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            return ResetIndex(new_input, plan.drop)
-        return plan
-
-    def visit_concat(self, plan: Concat) -> LogicalPlan:
-        """Visit a Concat node. Default: recurse into all inputs."""
-        new_inputs = tuple(self.visit(inp) for inp in plan.inputs)
-        if any(a is not b for a, b in zip(new_inputs, plan.inputs, strict=True)):
-            return Concat(new_inputs)
-        return plan
+        return self._with_exprs(plan, "by")
 
 
 class Optimizer:
@@ -325,11 +247,21 @@ class Optimizer:
         # default) only rewrites order-free blocks it is confident about
         # (see join_reorder.py).
         from pandas import get_option
+        from pandas.lazy.optimize.aggregate_pushdown import AggregatePushdown
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
+        from pandas.lazy.optimize.common_subexpressions import (
+            CommonSubexpressionElimination,
+        )
+        from pandas.lazy.optimize.constant_folding import ConstantFolding
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
+        from pandas.lazy.optimize.dead_code import DeadCodeElimination
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.early_groups import EarlyGroups
         from pandas.lazy.optimize.equal_keys import EqualKeys
+        from pandas.lazy.optimize.filter_pushdown import (
+            FilterFusion,
+            PredicatePushdown,
+        )
         from pandas.lazy.optimize.find_missing import FindMissing
         from pandas.lazy.optimize.first_rows import FirstRows
         from pandas.lazy.optimize.group_filters import GroupFilters
@@ -338,25 +270,19 @@ class Optimizer:
             SemiJoinsLater,
         )
         from pandas.lazy.optimize.key_sets import KeySets
-        from pandas.lazy.optimize.one_row_joins import OneRowJoinsLater
-        from pandas.lazy.optimize.passes import (
-            AggregatePushdown,
-            CommonSubexpressionElimination,
-            ConstantFolding,
-            DeadCodeElimination,
-            ExpressionSimplification,
-            FilterFusion,
+        from pandas.lazy.optimize.limit_pushdown import (
             LimitPushdown,
-            PredicatePushdown,
-            ProjectionPruning,
             SortLimitToTopK,
         )
+        from pandas.lazy.optimize.one_row_joins import OneRowJoinsLater
         from pandas.lazy.optimize.project_lift import ProjectAboveJoin
+        from pandas.lazy.optimize.projection_pruning import ProjectionPruning
         from pandas.lazy.optimize.semijoin import (
             SemiJoinReduction,
             SemiJoinSides,
         )
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
         from pandas.lazy.optimize.totals_of_unions import TotalsOfUnions
         from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 

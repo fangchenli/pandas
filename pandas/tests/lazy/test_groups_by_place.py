@@ -22,7 +22,11 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import (
+    batches,
+    group_batches,
+    run,
+)
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.groupby import (
     coded,
@@ -357,9 +361,9 @@ class TestBatches:
     def small_batches(self, monkeypatch):
         monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
         monkeypatch.setattr(batching, "STREAM_ROWS", 2_000)
-        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.02)
-        monkeypatch.setattr(pipeline, "_TEXT_GROUPS_MIN_ROWS", 0)
-        monkeypatch.setattr(pipeline, "_NUMBERED_ROWS", 1_000)
+        monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0.02)
+        monkeypatch.setattr(group_batches, "_TEXT_GROUPS_MIN_ROWS", 0)
+        monkeypatch.setattr(run, "_NUMBERED_ROWS", 1_000)
 
     @pytest.fixture
     def grouped(self, monkeypatch):
@@ -433,15 +437,15 @@ class TestBatches:
         )
         path = tmp_path / "t.parquet"
         frame.to_parquet(path, index=False, row_group_size=1_000)
-        monkeypatch.setattr(pipeline, "_GROUP_SAMPLE_ROWS", 800)
+        monkeypatch.setattr(group_batches, "_GROUP_SAMPLE_ROWS", 800)
         found = []
-        whole = pipeline._few_groups
+        whole = batches.few_groups
 
         def recorded(*args):
             found.append(whole(*args))
             return found[-1]
 
-        monkeypatch.setattr(pipeline, "_few_groups", recorded)
+        monkeypatch.setattr(batches, "few_groups", recorded)
 
         def few(key):
             found.clear()
@@ -451,9 +455,9 @@ class TestBatches:
             return found
 
         assert few("some") == [False]  # (a small file)
-        monkeypatch.setattr(pipeline, "_SOME_GROUPS_MIN_ROWS", 0)
+        monkeypatch.setattr(group_batches, "_SOME_GROUPS_MIN_ROWS", 0)
         assert few("some") == [True]
         assert few("later") == [False]
         assert few("near") == [True]  # (by its range)
-        monkeypatch.setattr(pipeline, "_SOME_VALUES", 1_000)
+        monkeypatch.setattr(group_batches, "_SOME_VALUES", 1_000)
         assert few("near") == [False]

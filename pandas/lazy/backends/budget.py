@@ -43,6 +43,9 @@ DEFAULT_SHARE = 0.6
 # A file scan that decodes to more than this share of the budget is read in
 # batches by the group-by, distinct or join chain over it
 STREAM_SHARE = 0.25
+# The state of the operators takes at most this share; the rest is for the batch
+# being read and what is made of it
+STATE_SHARE = 0.5
 
 _UNITS = {
     "": 1,
@@ -286,3 +289,39 @@ def arrays_nbytes(arrays: ArrayDict) -> int:
     from pandas.lazy.backends.spill import get_array_bytes
 
     return sum(get_array_bytes(arr) for arr in arrays.values())
+
+
+class HeldMemory:
+    """What one operator holds of a query's budget, if that has one. It gets more only
+    while all operators together hold no more than ``share`` of the budget."""
+
+    def __init__(self, budget: MemoryBudget | None, share: float = STATE_SHARE) -> None:
+        self.budget = budget
+        self.share = share
+        self.nbytes = 0
+
+    def fits(self, size: int) -> bool:
+        budget = self.budget
+        return budget is None or budget.used + size <= budget.share(self.share)
+
+    def reserve(self, size: int) -> bool:
+        """Take ``size`` bytes of the budget, which the caller counts itself."""
+        return self.fits(size) and (self.budget is None or self.budget.reserve(size))
+
+    def release(self, size: int) -> None:
+        """Give back bytes that ``reserve`` took."""
+        if self.budget is not None:
+            self.budget.release(size)
+
+    def take(self, size: int) -> bool:
+        """Hold ``size`` bytes more; False if they do not fit."""
+        if not self.reserve(size):
+            return False
+        self.nbytes += size
+        return True
+
+    def give(self, size: int | None = None) -> None:
+        """Give back ``size`` bytes, or all."""
+        size = self.nbytes if size is None else size
+        self.release(size)
+        self.nbytes -= size

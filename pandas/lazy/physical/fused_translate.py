@@ -20,6 +20,7 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical import bounds
@@ -217,16 +218,13 @@ class _Translation:
         for e in op.exprs or ():
             ir = e._ir
             name = extract_output_name(e)
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(ir)
             new_env[name] = self.resolve(ir)
         self.env = new_env
 
     def add_group_keys(self, agg: PhysicalHashAggregate) -> bool:
         for g in agg.group_by:
-            g_ir = self.resolve(g._ir if not isinstance(g._ir, Alias) else g._ir.arg)
-            if isinstance(g_ir, Alias):
-                g_ir = g_ir.arg
+            g_ir = unaliased(self.resolve(g._ir))
             if not isinstance(g_ir, FieldRef):
                 return False
             self.spec.group_cols.append(g_ir.name)
@@ -238,9 +236,7 @@ class _Translation:
         if out_name.startswith("__fused_"):
             # the prefix of this path's own helper columns
             return False
-        ir = e._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(e._ir)
         if not (isinstance(ir, Call) and ir.is_aggregate and ir.args):
             return False
         fn = ir.function

@@ -433,6 +433,20 @@ class TestStringSplitMethods:
         assert result["parts"].iloc[0] == ["a_b_c", "d"]
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("planned", [True, False])
+    def test_str_rsplit_of_chunks(self, planned):
+        """The rows of a column stored in two pieces, from the right too."""
+        pa = pytest.importorskip("pyarrow")
+        chunks = pa.chunked_array([["a_b_c", None], ["d_e_f_g", "x"]], pa.string())
+        df = pd.DataFrame({"text": pd.arrays.ArrowExtensionArray(chunks)})
+        result = (
+            df.lazy()
+            .select(col("text").str.rsplit("_", n=1).alias("parts"))
+            .collect(use_physical_planner=planned)
+        )
+        parts = [p if p is pd.NA else list(p) for p in result["parts"]]
+        assert parts == [["a_b", "c"], pd.NA, ["d_e_f", "g"], ["x"]]
+
     def test_str_rsplit_with_limit_n2(self):
         """Test rsplit with limit n=2."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})

@@ -6,16 +6,18 @@ streaming operator chains between breaker Sinks — executed single-morsel
 with behavior identical to the recursive executor.
 """
 
-from pandas.lazy.engine.morsel import jointree  # noqa: F401  (sets engine_entry)
-from pandas.lazy.engine.pipeline import (
+from pandas.lazy.engine.graph import (
     CollectSink,
     Morsel,
     NodeSink,
     Pipeline,
     PipelineCompiler,
-    PipelineExecutor,
     PipelineGraph,
     Sink,
+)
+from pandas.lazy.engine.morsel import jointree  # noqa: F401  (sets engine_entry)
+from pandas.lazy.engine.pipeline import (
+    PipelineExecutor,
     execute_as_pipelines,
     render_pipelines,
     write_as_pipelines,

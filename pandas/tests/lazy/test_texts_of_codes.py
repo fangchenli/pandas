@@ -18,7 +18,10 @@ import pandas._testing as tm
 from pandas.lazy import scan
 from pandas.lazy.backends.arrow import coded_text
 from pandas.lazy.backends.arrow.coded_text import texts_of
-from pandas.lazy.physical import scans
+from pandas.lazy.physical.scan import (
+    parquet as scans,
+    tasks,
+)
 
 TEXTS = ["", "a", "é" * 5, "x" * 15, "y" * 16, "z" * 17, "w" * 64, "v" * 65, "u" * 300]
 
@@ -27,7 +30,7 @@ TEXTS = ["", "a", "é" * 5, "x" * 15, "y" * 16, "z" * 17, "w" * 64, "v" * 65, "u
 def small(monkeypatch):
     monkeypatch.setattr(coded_text, "_ROWS", 300)
     monkeypatch.setattr(scans, "_PLACED_MIN_ROWS", 1)
-    monkeypatch.setattr(scans, "_PLACED_ROWS", 700)
+    monkeypatch.setattr(tasks, "_PLACED_ROWS", 700)
 
 
 def chunk(rng, n, texts=TEXTS, missing=0.0, kind=pa.large_string()):

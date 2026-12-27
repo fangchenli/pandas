@@ -14,11 +14,11 @@ from pandas.lazy import col
 pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 
-from pandas.lazy.backends.arrow.core import grouped_text_extremes
 from pandas.lazy.backends.arrow.regex_tail import (
     compile_head,
     split_tail,
 )
+from pandas.lazy.backends.arrow.string import grouped_text_extremes
 
 HOST = r"^https?://(?:www\.)?([^/]+)/.*$"
 

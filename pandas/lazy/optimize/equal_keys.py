@@ -24,9 +24,9 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.cardinality import estimate_selectivity
-from pandas.lazy.optimize.passes import (
+from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
+from pandas.lazy.optimize.predicates import (
     MOST_KEPT,
-    PredicatePushdown,
     all_of,
 )
 from pandas.lazy.optimize.utils import (
@@ -45,6 +45,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
     TopK,
+    with_fields,
 )
 
 if TYPE_CHECKING:
@@ -79,19 +80,17 @@ class EqualKeys(PlanVisitor):
         return super().optimize(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        visited = super().visit_join(plan)
-        if not isinstance(visited, Join) or visited.how not in _LIMITED:
-            return visited
-        limit_left, limit_right = _LIMITED[visited.how]
-        pairs = _comparable_keys(visited)
-        left, right = visited.left, visited.right
+        plan = self.over_visited(plan)
+        if plan.how not in _LIMITED:
+            return plan
+        limit_left, limit_right = _LIMITED[plan.how]
+        pairs = _comparable_keys(plan)
+        left, right = plan.left, plan.right
         if limit_right:
             right = self._limited(right, left, pairs)
         if limit_left:
             left = self._limited(left, right, {b: a for a, b in pairs.items()})
-        if left is visited.left and right is visited.right:
-            return visited
-        return dataclasses.replace(visited, left=left, right=right)
+        return with_fields(plan, left=left, right=right)
 
     def _limited(
         self, plan: LogicalPlan, other: LogicalPlan, keys: dict[str, str]
@@ -209,10 +208,9 @@ def _is_plain_constant(value: object) -> bool:
 def _comparable_keys(join: Join) -> dict[str, str]:
     """The left keys of ``join`` -> the right ones, for those that a comparison takes
     alike."""
-    left_on, right_on = join.on or join.left_on or (), join.on or join.right_on or ()
     left, right = join.left.resolve_schema(), join.right.resolve_schema()
     out = {}
-    for a, b in zip(left_on, right_on, strict=True):
+    for a, b in join.key_pairs():
         one, other = left[a], right[b]
         numbers = one.category == other.category == "numeric"
         if (numbers or one == other) and not (one.categorical or other.categorical):

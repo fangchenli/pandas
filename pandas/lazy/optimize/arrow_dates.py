@@ -218,11 +218,9 @@ class _Uses:
 
     def _joined(self, plan: Join, left: Columns, right: Columns) -> Columns:
         merged = join_merged_keys(plan)
-        left_on = plan.on or plan.left_on or ()
-        right_on = plan.on or plan.right_on or ()
         pairs = {
             (one, other): self._as_one([left.get(one, _NONE), right.get(other, _NONE)])
-            for one, other in zip(left_on, right_on, strict=True)
+            for one, other in plan.key_pairs()
             if one in left or other in right
         }
         if plan.how in ("semi", "anti"):

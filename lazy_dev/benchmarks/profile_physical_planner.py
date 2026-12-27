@@ -110,7 +110,7 @@ def profile_physical_planner_detailed():
 
     from pandas.lazy import col
     from pandas.lazy.optimize import Optimizer
-    from pandas.lazy.physical import (
+    from pandas.lazy.planning import (
         PhysicalPlanner,
         execute_physical_plan,
     )

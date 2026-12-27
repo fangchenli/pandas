@@ -34,7 +34,6 @@ import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.text_keys import (
     TextKeys,
-    is_text,
     key_slots,
     ranked_codes,
 )
@@ -44,6 +43,10 @@ from pandas.lazy.backends.numpy.join import (
     by_slices,
 )
 from pandas.lazy.backends.numpy.objects import shared_codes
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -73,7 +76,7 @@ def is_i64_key(arr: ArrayLike | None) -> TypeGuard[np.ndarray]:
 
 def is_arrow_i64_key(arr: ArrayLike | None) -> TypeGuard[PyArrowArray]:
     """Whether a join key column is Arrow integers that an int64 holds."""
-    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and is_arrow_i64(arr.type)
+    return is_arrow(arr) and is_arrow_i64(arr.type)
 
 
 def is_arrow_i64(typ: pa.DataType | None) -> bool:

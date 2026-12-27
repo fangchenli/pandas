@@ -1,7 +1,7 @@
 """The layers of pandas.lazy import downwards only.
 
 Bottom up: ``backends`` (kernels), ``physical`` (operators), ``engine``
-(pipelines), then the planner and the frame. A lower layer that needs the
+(pipelines), ``planning``, then the frame. A lower layer that needs the
 engine at run time goes through ``pandas.lazy.engine_entry``.
 """
 
@@ -15,20 +15,18 @@ import pandas.lazy
 ROOT = Path(pandas.lazy.__file__).parent
 # layer -> the layers it may not import, in a function body either
 FORBIDDEN = {
-    "backends": ("pandas.lazy.physical", "pandas.lazy.engine."),
-    "physical": ("pandas.lazy.engine.",),
+    "backends": (
+        "pandas.lazy.physical",
+        "pandas.lazy.engine.",
+        "pandas.lazy.planning",
+    ),
+    "physical": ("pandas.lazy.engine.", "pandas.lazy.planning"),
+    "engine": ("pandas.lazy.planning",),
 }
-# the planner turns a logical plan into operators AND pipelines: it sits
-# above the engine although it lives in the physical package
-ABOVE_ITS_PACKAGE = {"physical/planner.py"}
 
 
 def _modules(layer):
-    return sorted(
-        path
-        for path in (ROOT / layer).rglob("*.py")
-        if str(path.relative_to(ROOT)) not in ABOVE_ITS_PACKAGE
-    )
+    return sorted((ROOT / layer).rglob("*.py"))
 
 
 def _imports(path):

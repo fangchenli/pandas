@@ -547,9 +547,9 @@ def test_chunked_predicate_matches_whole_columns(monkeypatch, threads):
 def test_sliced_whole_column_reductions(monkeypatch, threads):
     # one long column's sum / mean / min / max by row slices: the same as
     # the one-pass kernels (integer sums wrap alike, floats within rounding)
-    from pandas.lazy.backends.numpy import core
+    from pandas.lazy.backends.numpy import reductions
 
-    monkeypatch.setattr(core, "_SLICED_REDUCE_MIN_ROWS", 1)
+    monkeypatch.setattr(reductions, "_SLICED_REDUCE_MIN_ROWS", 1)
     rng = np.random.default_rng(3)
     n = 101
     f = rng.random(n)

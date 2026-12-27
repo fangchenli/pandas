@@ -27,10 +27,8 @@ class FindMissing(PlanVisitor):
     """Give the file sources of a plan the types of the columns they read
     (``with_missing_found``). Last, when they read no others."""
 
-    def _visit_default(self, plan: LogicalPlan) -> LogicalPlan:
-        if isinstance(plan, (ParquetSource, CSVSource)):
-            return plan.with_missing_found()
-        return plan
+    def visit_file(self, plan: ParquetSource | CSVSource) -> LogicalPlan:
+        return plan.with_missing_found()
 
 
 class WithTypes(PlanVisitor):
@@ -40,7 +38,7 @@ class WithTypes(PlanVisitor):
         self.key = key
         self.types = types
 
-    def _visit_default(self, plan: LogicalPlan) -> LogicalPlan:
+    def visit_file(self, plan: ParquetSource | CSVSource) -> LogicalPlan:
         if isinstance(plan, CSVSource) and plan.key() == self.key:
             return plan.with_types(self.types)
         return plan

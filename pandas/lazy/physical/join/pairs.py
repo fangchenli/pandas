@@ -22,12 +22,12 @@ from pandas.lazy.backends.join_keys import (
     packed_keys,
     paired_keys,
 )
-from pandas.lazy.backends.numpy.core import stable_argsort
 from pandas.lazy.backends.numpy.join import (
     dense_unique_join,
     inner_join_indexers_i8,
     key_member_mask,
 )
+from pandas.lazy.backends.numpy.sort import stable_argsort
 from pandas.lazy.physical.gather import (
     chunks_of,
     is_arrow,

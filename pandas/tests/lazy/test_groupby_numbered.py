@@ -13,7 +13,10 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import (
+    group_batches,
+    run,
+)
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.groupby import (
     dense,
@@ -66,9 +69,9 @@ def path(frame, tmp_path_factory, request):
 def small(monkeypatch):
     monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
     monkeypatch.setattr(batching, "STREAM_ROWS", 3_000)
-    monkeypatch.setattr(pipeline, "_NUMBERED_ROWS", 1_500)
-    monkeypatch.setattr(pipeline, "_TEXT_GROUPS_MIN_ROWS", 0)
-    monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", 0)
+    monkeypatch.setattr(run, "_NUMBERED_ROWS", 1_500)
+    monkeypatch.setattr(group_batches, "_TEXT_GROUPS_MIN_ROWS", 0)
+    monkeypatch.setattr(group_batches, "_TABLE_MIN_ROWS", 0)
     monkeypatch.setattr(groupby_stream, "_MANY_GROUPS", 100)
 
 
@@ -265,7 +268,7 @@ def test_texts_need_the_memory(tmp_path, monkeypatch):
 
     def noted(self):
         make_room(self)
-        assert self.table is None and not self.held
+        assert self.table is None and not self.memory.nbytes
         keys.append(self.numbers)
 
     monkeypatch.setattr(groupby_stream._Streamed, "_make_room", noted)

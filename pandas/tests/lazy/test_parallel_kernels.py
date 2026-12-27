@@ -18,11 +18,11 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.backends.numpy import (
-    core as ncore,
     join as nj,
     objects,
+    sort as nsort,
 )
-from pandas.lazy.engine.morsel import jointree
+from pandas.lazy.engine.morsel import key_lookup
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -96,7 +96,7 @@ class TestSortedUniqueJoin:
     @pytest.mark.parametrize("sorted_left", [True, False])
     def test_through_the_join(self, rng, monkeypatch, sorted_left):
         monkeypatch.setattr(nj, "_PRESCREEN_MIN_ROWS", 0)
-        monkeypatch.setattr(nj, "_INCREASING_CHUNK_ROWS", 500)
+        monkeypatch.setattr(nj, "_INCREASING_MIN_ROWS", 500)
         left = np.arange(4000, dtype=np.int64) * 3
         if not sorted_left:
             left = rng.permutation(left)
@@ -306,19 +306,19 @@ class TestMemberTableAcrossWorkers:
     def test_matches_one_call(self, rng, monkeypatch, n_pieces):
         keys = (rng.permutation(60_000)[:9000] + 11).astype(np.int64)
         pieces = [np.ascontiguousarray(p) for p in np.array_split(keys, n_pieces)]
-        monkeypatch.setattr(jointree, "_PARALLEL_MEMBER_MIN_KEYS", 10**12)
-        one = jointree.Lookup.member_of(pieces)
-        monkeypatch.setattr(jointree, "_PARALLEL_MEMBER_MIN_KEYS", 0)
-        many = jointree.Lookup.member_of(pieces)
+        monkeypatch.setattr(key_lookup, "_PARALLEL_MEMBER_MIN_KEYS", 10**12)
+        one = key_lookup.Lookup.member_of(pieces)
+        monkeypatch.setattr(key_lookup, "_PARALLEL_MEMBER_MIN_KEYS", 0)
+        many = key_lookup.Lookup.member_of(pieces)
         assert many.kmin == one.kmin and many.kind == "member"
         tm.assert_numpy_array_equal(many.table, one.table)
 
     def test_repeat_and_span(self, rng, monkeypatch):
-        monkeypatch.setattr(jointree, "_PARALLEL_MEMBER_MIN_KEYS", 0)
+        monkeypatch.setattr(key_lookup, "_PARALLEL_MEMBER_MIN_KEYS", 0)
         keys = np.arange(100, dtype=np.int64)
-        assert jointree.Lookup.member_of([keys, keys[:1].copy()]) is None
+        assert key_lookup.Lookup.member_of([keys, keys[:1].copy()]) is None
         wide = np.array([0, 2**40], dtype=np.int64)
-        assert jointree.Lookup.member_of([wide]) is None
+        assert key_lookup.Lookup.member_of([wide]) is None
 
     def test_kernels(self, rng):
         keys = np.ascontiguousarray(rng.choice(1000, 400, replace=False)) + 7
@@ -447,7 +447,7 @@ COMPARE = [np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.no
 
 
 def _plan_nodes(query):
-    from pandas.lazy.physical.planner import PhysicalPlanner
+    from pandas.lazy.planning.planner import PhysicalPlanner
 
     out = []
     stack = [PhysicalPlanner().plan(query._get_optimized_plan())]
@@ -595,9 +595,9 @@ class TestGroupsKeptByDistinctCount:
     @pytest.mark.parametrize("pushed", [True, False])
     @pytest.mark.parametrize("op", ["==", ">", "<=", "!="])
     def test_query_matches_eager(self, rng, monkeypatch, sorted_key, pushed, op):
-        from pandas.lazy.physical import planner
+        from pandas.lazy.planning import group_filters
 
-        monkeypatch.setattr(planner, "_GROUP_FILTERS", pushed)
+        monkeypatch.setattr(group_filters, "_GROUP_FILTERS", pushed)
         monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         c = pd.lazy.col
         line, supplier = self._frames(rng, sorted_key)
@@ -993,7 +993,7 @@ def test_clock_fields_off_the_ticks(unit, field, monkeypatch):
 class TestKeysInOneWord:
     @pytest.fixture(autouse=True)
     def low_gate(self, monkeypatch):
-        monkeypatch.setattr(ncore, "RADIX_MIN_ROWS", 1)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 1)
 
     @pytest.mark.parametrize(
         "descending", [(False, False), (True, False), (True, True)]
@@ -1010,8 +1010,8 @@ class TestKeysInOneWord:
             keys = [key.astype(np.float64) for key in keys]
             for key in keys:
                 key[rng.random(n) < 0.1] = np.nan
-        assert ncore._keys_in_one_word(keys, descending) is not None
-        got = ncore.radix_lexsort(keys, descending)
+        assert nsort._keys_in_one_word(keys, descending) is not None
+        got = nsort.radix_lexsort(keys, descending)
         frame = pd.DataFrame(dict(enumerate(keys)))
         by = [-frame[i] if desc else frame[i] for i, desc in enumerate(descending)]
         expected = pd.concat(by, axis=1).sort_values([0, 1], kind="stable").index
@@ -1032,7 +1032,7 @@ class TestKeysInOneWord:
     def test_other_values(self, key):
         # (the last but one: 2 ** 52 and the other key do not fit)
         other = np.array([0, 2**12, 5])
-        assert ncore._keys_in_one_word([key, other], (False, False)) is None
+        assert nsort._keys_in_one_word([key, other], (False, False)) is None
 
 
 @pytest.mark.parametrize("dtype", ["int64", "float32", "float64", "M8[us]", "m8[ns]"])

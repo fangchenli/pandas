@@ -16,6 +16,7 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import (
+    HeldMemory,
     MemoryBudget,
     parse_size,
 )
@@ -389,9 +390,9 @@ def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
     from pandas.lazy.physical import (
         batching,
         by_parts,
-        distinct_stream,
         partitions,
     )
+    from pandas.lazy.physical.distinct import stream as distinct_stream
 
     monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 100)
@@ -417,3 +418,16 @@ def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
         # (read_parquet gives decimals as objects, which are kept whole)
         assert budget.spilled_bytes or pa.types.is_decimal(kind)
         tm.assert_frame_equal(got, query(scan(path)).collect(memory_budget="4GB"))
+
+
+def test_held_memory_leaves_a_share():
+    budget = MemoryBudget(100)
+    one, two = HeldMemory(budget, share=0.5), HeldMemory(budget, share=0.5)
+    assert one.take(30) and not two.take(30) and two.take(20)
+    assert (one.nbytes, two.nbytes, budget.used) == (30, 20, 50)
+    one.give(10)
+    one.give()
+    assert (one.nbytes, budget.used) == (0, 20)
+    # (without a budget everything fits)
+    free = HeldMemory(None)
+    assert free.take(10**12) and free.nbytes == 10**12

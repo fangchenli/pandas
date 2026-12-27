@@ -28,6 +28,10 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 from pandas.lazy.cost import MIN_ENCODE_ROWS
 
 if TYPE_CHECKING:
@@ -68,9 +72,9 @@ def maybe_dictionary_encode(arr: PyArrowArray) -> pa.ChunkedArray:
     """Return a dictionary-encoded version of a string key array when
     the cache policy says it pays; otherwise return ``arr`` unchanged.
     """
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(arr):
         return arr
-    if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+    if not is_text_type(arr.type):
         return arr
     if pa.types.is_dictionary(arr.type):
         return arr

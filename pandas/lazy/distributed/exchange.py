@@ -18,11 +18,13 @@ from pandas.core.dtypes.common import (
 )
 from pandas.core.dtypes.dtypes import CategoricalDtype
 
-from pandas.core.util.hashing import hash_array
-
 import pandas as pd
+from pandas.core.util.hashing import hash_array
 from pandas.lazy.backends.convert import extract_array
 from pandas.lazy.backends.spill import canonical_hash_input
+from pandas.lazy.backends.types import (
+    is_text,
+)
 from pandas.lazy.distributed.frames import together
 
 if TYPE_CHECKING:
@@ -81,7 +83,7 @@ def _hash_key(column: Series) -> np.ndarray:
     numbers = canonical_hash_input(values)
     if numbers is not None:
         return hash_array(numbers)
-    if isinstance(values, (pa.Array, pa.ChunkedArray)) and _is_text(values.type):
+    if is_text(values):
         return _hash_text(values)
     values = column.astype(object).to_numpy()
     # each value for itself: another partition can have only text in the column
@@ -97,10 +99,6 @@ def _hash_key(column: Series) -> np.ndarray:
     if text.any():
         hashes[text] = _hash_text(_utf8(values[text]))
     return hashes
-
-
-def _is_text(dtype: pa.DataType) -> bool:
-    return pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
 
 
 def _utf8(values: np.ndarray) -> pa.Array:

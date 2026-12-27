@@ -199,13 +199,6 @@ class TestFormatConversion:
         assert is_arrow_backed(pa.chunked_array([[1, 2], [3]]))
         assert not is_arrow_backed(np.array([1, 2, 3]))
 
-    def test_is_numpy_backed(self):
-        """Test NumPy format detection."""
-        from pandas.lazy.backends.convert import is_numpy_backed
-
-        assert is_numpy_backed(np.array([1, 2, 3]))
-        assert not is_numpy_backed(pa.array([1, 2, 3]))
-
     def test_get_array_backend(self):
         """Test getting array backend type."""
         from pandas.lazy.backends.convert import get_array_backend
@@ -241,21 +234,6 @@ class TestFormatConversion:
         np_arr = np.array([1, 2, 3])
         result = to_numpy(np_arr)
         assert result is np_arr
-
-    def test_ensure_backend(self):
-        """Test ensuring array is in target backend."""
-        from pandas.lazy.backends.convert import ensure_backend
-
-        np_arr = np.array([1, 2, 3])
-        pa_arr = pa.array([1, 2, 3])
-
-        # NumPy to Arrow
-        result = ensure_backend(np_arr, "arrow")
-        assert isinstance(result, (pa.Array, pa.ChunkedArray))
-
-        # Arrow to NumPy
-        result = ensure_backend(pa_arr, "numpy")
-        assert isinstance(result, np.ndarray)
 
 
 class TestArrayExtraction:
@@ -534,7 +512,7 @@ class TestSortKernels:
         from pandas.lazy.backends import dispatch_kernel
 
         arr = pa.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel("array_sort_indices", "arrow", arr)
+        result = dispatch_kernel("sort_indices", "arrow", arr)
         expected = [1, 3, 6, 0, 2, 4, 7, 5]
         assert result.to_pylist() == expected
 
@@ -543,7 +521,7 @@ class TestSortKernels:
         from pandas.lazy.backends import dispatch_kernel
 
         arr = pa.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel("array_sort_indices", "arrow", arr, order="descending")
+        result = dispatch_kernel("sort_indices", "arrow", arr, descending=True)
         expected = [5, 7, 4, 2, 0, 6, 1, 3]
         assert result.to_pylist() == expected
 
@@ -575,7 +553,7 @@ class TestSortKernels:
         from pandas.lazy.backends import dispatch_kernel
 
         arr = np.array([3.0, np.nan, 1.0, 4.0])
-        result = dispatch_kernel("sort_indices", "numpy", arr, null_placement="at_end")
+        result = dispatch_kernel("sort_indices", "numpy", arr)
         # NaN should be at the end
         assert result[-1] == 1  # index of NaN
 
@@ -647,98 +625,39 @@ class TestUniqueKernels:
         tm.assert_numpy_array_equal(result, np.array([1, 2, 3]))
 
 
-class TestIsInKernels:
-    """Tests for set membership kernels."""
-
-    def test_arrow_is_in(self):
-        """Test Arrow is_in kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([1, 2, 3, 4, 5])
-        value_set = pa.array([2, 4])
-        result = dispatch_kernel("is_in", "arrow", arr, value_set)
-        assert result.to_pylist() == [False, True, False, True, False]
-
-    def test_numpy_is_in(self):
-        """Test NumPy is_in kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1, 2, 3, 4, 5])
-        value_set = np.array([2, 4])
-        result = dispatch_kernel("is_in", "numpy", arr, value_set)
-        tm.assert_numpy_array_equal(result, np.array([False, True, False, True, False]))
-
-
-class TestSelectKKernels:
+class TestTopKKernels:
     """Tests for TopK selection kernels."""
 
-    def test_arrow_select_k(self):
-        """Test Arrow select_k_unstable kernel."""
+    def test_arrow_top_k(self):
+        """Test Arrow top_k kernel."""
         from pandas.lazy.backends import dispatch_kernel
 
         arr = pa.array([3, 1, 4, 1, 5, 9, 2, 6])
         # Get indices of 3 smallest
-        result = dispatch_kernel("select_k_unstable", "arrow", arr, 3)
+        result = dispatch_kernel("top_k", "arrow", arr, 3)
         # Values at these indices should be [1, 1, 2]
         values = pa.array([arr[i].as_py() for i in result.to_pylist()])
         assert sorted(values.to_pylist()) == [1, 1, 2]
 
-    def test_numpy_select_k_ascending(self):
-        """Test NumPy select_k_unstable with ascending order."""
+    def test_numpy_top_k_ascending(self):
+        """Test NumPy top_k with ascending order."""
         from pandas.lazy.backends import dispatch_kernel
 
         arr = np.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel(
-            "select_k_unstable", "numpy", arr, 3, order="ascending"
-        )
+        result = dispatch_kernel("top_k", "numpy", arr, 3, descending=False)
         # Should give indices of 3 smallest, sorted by value
         values = arr[result]
         tm.assert_numpy_array_equal(np.sort(values), np.array([1, 1, 2]))
 
-    def test_numpy_select_k_descending(self):
-        """Test NumPy select_k_unstable with descending order."""
+    def test_numpy_top_k_descending(self):
+        """Test NumPy top_k with descending order."""
         from pandas.lazy.backends import dispatch_kernel
 
         arr = np.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel(
-            "select_k_unstable", "numpy", arr, 3, order="descending"
-        )
+        result = dispatch_kernel("top_k", "numpy", arr, 3, descending=True)
         # Should give indices of 3 largest
         values = arr[result]
         tm.assert_numpy_array_equal(np.sort(values), np.array([5, 6, 9]))
-
-
-class TestIfElseKernels:
-    """Tests for conditional kernels."""
-
-    def test_arrow_if_else(self):
-        """Test Arrow if_else kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        cond = pa.array([True, False, True, False])
-        true_val = pa.array([1, 1, 1, 1])
-        false_val = pa.array([0, 0, 0, 0])
-        result = dispatch_kernel("if_else", "arrow", cond, true_val, false_val)
-        assert result.to_pylist() == [1, 0, 1, 0]
-
-    def test_numpy_if_else(self):
-        """Test NumPy if_else kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        cond = np.array([True, False, True, False])
-        true_val = 100
-        false_val = 0
-        result = dispatch_kernel("if_else", "numpy", cond, true_val, false_val)
-        tm.assert_numpy_array_equal(result, np.array([100, 0, 100, 0]))
-
-    def test_numpy_case_when(self):
-        """Test NumPy case_when kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1, 5, 3, 8, 2])
-        # case when arr > 5 then 100, when arr > 2 then 50, else 0
-        result = dispatch_kernel("case_when", "numpy", arr > 5, 100, arr > 2, 50, 0)
-        tm.assert_numpy_array_equal(result, np.array([0, 50, 50, 100, 0]))
 
 
 class TestGroupByTableKernels:
@@ -1036,30 +955,6 @@ class TestDatetimeKernels:
         expected = np.array([0, 12, 23])
         tm.assert_numpy_array_equal(result, expected, check_dtype=False)
 
-    def test_arrow_dt_day_of_week(self):
-        """Test Arrow day of week extraction."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        # 2020-01-06 is Monday (0), 2020-01-07 is Tuesday (1)
-        arr = pa.array(
-            pd.to_datetime(["2020-01-06", "2020-01-07", "2020-01-12"]),
-            type=pa.timestamp("ns"),
-        )
-        result = dispatch_kernel("dt_day_of_week", "arrow", arr, count_from_zero=True)
-        expected = [0, 1, 6]
-        assert result.to_pylist() == expected
-
-    def test_numpy_dt_day_of_week(self):
-        """Test NumPy day of week extraction."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(
-            ["2020-01-06", "2020-01-07", "2020-01-12"], dtype="datetime64[ns]"
-        )
-        result = dispatch_kernel("dt_day_of_week", "numpy", arr, count_from_zero=True)
-        expected = np.array([0, 1, 6])
-        tm.assert_numpy_array_equal(result, expected, check_dtype=False)
-
     def test_arrow_dt_quarter(self):
         """Test Arrow quarter extraction."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1082,29 +977,6 @@ class TestDatetimeKernels:
         result = dispatch_kernel("dt_quarter", "numpy", arr)
         expected = np.array([1, 2, 4])
         tm.assert_numpy_array_equal(result, expected, check_dtype=False)
-
-    def test_arrow_dt_is_leap_year(self):
-        """Test Arrow is_leap_year."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array(
-            pd.to_datetime(["2020-01-01", "2021-01-01", "2024-01-01"]),
-            type=pa.timestamp("ns"),
-        )
-        result = dispatch_kernel("dt_is_leap_year", "arrow", arr)
-        expected = [True, False, True]
-        assert result.to_pylist() == expected
-
-    def test_numpy_dt_is_leap_year(self):
-        """Test NumPy is_leap_year."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(
-            ["2020-01-01", "2021-01-01", "2024-01-01"], dtype="datetime64[ns]"
-        )
-        result = dispatch_kernel("dt_is_leap_year", "numpy", arr)
-        expected = np.array([True, False, True])
-        tm.assert_numpy_array_equal(result, expected)
 
     def test_arrow_dt_strftime(self):
         """Test Arrow strftime."""
@@ -1142,15 +1014,6 @@ class TestAdditionalStringKernels:
         expected = pa.array(["Hello", "World", "Test"])
         assert result.equals(expected)
 
-    def test_numpy_str_capitalize(self):
-        """Test NumPy string capitalize."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["hello", "WORLD", "tEsT"])
-        result = dispatch_kernel("str_capitalize", "numpy", arr)
-        expected = np.array(["Hello", "World", "Test"])
-        tm.assert_numpy_array_equal(result, expected)
-
     def test_arrow_str_title(self):
         """Test Arrow string title."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1159,15 +1022,6 @@ class TestAdditionalStringKernels:
         result = dispatch_kernel("str_title", "arrow", arr)
         expected = pa.array(["Hello World", "Hello World"])
         assert result.equals(expected)
-
-    def test_numpy_str_title(self):
-        """Test NumPy string title."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["hello world", "HELLO WORLD"])
-        result = dispatch_kernel("str_title", "numpy", arr)
-        expected = np.array(["Hello World", "Hello World"])
-        tm.assert_numpy_array_equal(result, expected)
 
     def test_arrow_str_swapcase(self):
         """Test Arrow string swapcase."""
@@ -1178,15 +1032,6 @@ class TestAdditionalStringKernels:
         expected = pa.array(["hELLO", "world", "TeSt"])
         assert result.equals(expected)
 
-    def test_numpy_str_swapcase(self):
-        """Test NumPy string swapcase."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["Hello", "WORLD", "tEsT"])
-        result = dispatch_kernel("str_swapcase", "numpy", arr)
-        expected = np.array(["hELLO", "world", "TeSt"])
-        tm.assert_numpy_array_equal(result, expected)
-
     def test_arrow_str_is_alpha(self):
         """Test Arrow string is_alpha."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1195,15 +1040,6 @@ class TestAdditionalStringKernels:
         result = dispatch_kernel("str_is_alpha", "arrow", arr)
         expected = pa.array([True, False, False])
         assert result.equals(expected)
-
-    def test_numpy_str_is_alpha(self):
-        """Test NumPy string is_alpha."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["Hello", "Hello123", "123"])
-        result = dispatch_kernel("str_is_alpha", "numpy", arr)
-        expected = np.array([True, False, False])
-        tm.assert_numpy_array_equal(result, expected)
 
     def test_arrow_str_is_digit(self):
         """Test Arrow string is_digit."""
@@ -1214,15 +1050,6 @@ class TestAdditionalStringKernels:
         expected = pa.array([True, False, False])
         assert result.equals(expected)
 
-    def test_numpy_str_is_digit(self):
-        """Test NumPy string is_digit."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["123", "12a", "abc"])
-        result = dispatch_kernel("str_is_digit", "numpy", arr)
-        expected = np.array([True, False, False])
-        tm.assert_numpy_array_equal(result, expected)
-
     def test_arrow_str_count(self):
         """Test Arrow string count."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1231,15 +1058,6 @@ class TestAdditionalStringKernels:
         result = dispatch_kernel("str_count", "arrow", arr, pattern="hello")
         expected = [1, 2, 0]
         assert result.to_pylist() == expected
-
-    def test_numpy_str_count(self):
-        """Test NumPy string count."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["hello", "hello hello", "world"])
-        result = dispatch_kernel("str_count", "numpy", arr, pattern="hello")
-        expected = np.array([1, 2, 0])
-        tm.assert_numpy_array_equal(result, expected)
 
     def test_arrow_str_find(self):
         """Test Arrow string find."""
@@ -1250,15 +1068,6 @@ class TestAdditionalStringKernels:
         expected = [1, -1, 1]
         assert result.to_pylist() == expected
 
-    def test_numpy_str_find(self):
-        """Test NumPy string find."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["hello", "world", "help"])
-        result = dispatch_kernel("str_find", "numpy", arr, pattern="el")
-        expected = np.array([1, -1, 1])
-        tm.assert_numpy_array_equal(result, expected)
-
     def test_arrow_str_center(self):
         """Test Arrow string center."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1267,16 +1076,6 @@ class TestAdditionalStringKernels:
         result = dispatch_kernel("str_center", "arrow", arr, width=5)
         expected = pa.array(["  a  ", " ab  ", " abc "])
         assert result.equals(expected)
-
-    def test_numpy_str_center(self):
-        """Test NumPy string center."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["a", "ab", "abc"])
-        result = dispatch_kernel("str_center", "numpy", arr, width=5)
-        # NumPy center puts extra space on the right for odd padding
-        expected = np.array(["  a  ", "  ab ", " abc "])
-        tm.assert_numpy_array_equal(result, expected)
 
     def test_arrow_str_zfill(self):
         """Test Arrow string zfill."""
@@ -1287,15 +1086,6 @@ class TestAdditionalStringKernels:
         expected = pa.array(["00001", "00012", "00123"])
         assert result.equals(expected)
 
-    def test_numpy_str_zfill(self):
-        """Test NumPy string zfill."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["1", "12", "123"])
-        result = dispatch_kernel("str_zfill", "numpy", arr, width=5)
-        expected = np.array(["00001", "00012", "00123"])
-        tm.assert_numpy_array_equal(result, expected)
-
     def test_arrow_str_match(self):
         """Test Arrow string match."""
         from pandas.lazy.backends import dispatch_kernel
@@ -1304,15 +1094,6 @@ class TestAdditionalStringKernels:
         result = dispatch_kernel("str_match", "arrow", arr, pattern="hell.*")
         expected = pa.array([True, False, False])
         assert result.equals(expected)
-
-    def test_numpy_str_match(self):
-        """Test NumPy string match."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array(["hello", "world", "helper"])
-        result = dispatch_kernel("str_match", "numpy", arr, pattern="hell.*")
-        expected = np.array([True, False, False])
-        tm.assert_numpy_array_equal(result, expected)
 
 
 class TestRollingWindowKernels:
@@ -1918,10 +1699,10 @@ class TestBottleneckReductionRouting:
 
     def test_min_max_never_use_bottleneck(self):
         # bn.nanmin/nanmax are far slower; these must stay on NumPy regardless.
-        from pandas.lazy.backends.numpy import core
+        from pandas.lazy.backends.numpy import reductions
 
-        assert "bn." not in _kernel_source(core.numpy_min)
-        assert "bn." not in _kernel_source(core.numpy_max)
+        assert "bn." not in _kernel_source(reductions.numpy_min)
+        assert "bn." not in _kernel_source(reductions.numpy_max)
 
 
 def _kernel_source(fn):
@@ -1990,16 +1771,6 @@ class TestArrowArithmeticAndDatetime:
         arr = pa.array(pd.to_datetime(dts), type=pa.timestamp("ns"))
         got = get_kernel("dt_is_month_end", "arrow")(arr).to_pylist()
         assert got == pd.Series(pd.to_datetime(dts)).dt.is_month_end.tolist()
-
-    def test_dt_microsecond_full_range(self):
-        from pandas.lazy.backends import get_kernel
-
-        ts = pd.to_datetime(
-            ["2020-01-01 12:00:00.123456", "2020-06-15 03:30:00.000789"]
-        )
-        arr = pa.array(ts, type=pa.timestamp("ns"))
-        got = get_kernel("dt_microsecond", "arrow")(arr).to_pylist()
-        assert got == pd.Series(ts).dt.microsecond.tolist()  # 0-999999, not 0-999
 
     def test_n_unique_excludes_nulls(self):
         from pandas.lazy.backends import get_kernel

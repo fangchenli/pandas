@@ -398,10 +398,10 @@ class TestTextAggregatesAmongNumbers:
 
 class TestOnePiece:
     def test_single_chunk_is_not_copied(self):
-        from pandas.lazy.backends.convert import in_one_piece
+        from pandas.lazy.backends.arrow.chunks import unsliced
 
         arr = pa.array(["a", "bb", "ccc"], type=pa.large_string())
-        got = in_one_piece(pa.chunked_array([arr]))
+        got = unsliced(pa.chunked_array([arr]))
         assert got.buffers()[2].address == arr.buffers()[2].address
         assert got.to_pylist() == ["a", "bb", "ccc"]
 
@@ -414,20 +414,20 @@ class TestOnePiece:
         ],
     )
     def test_several_chunks_are_combined(self, chunks):
-        from pandas.lazy.backends.convert import in_one_piece
+        from pandas.lazy.backends.arrow.chunks import unsliced
 
         chunked = pa.chunked_array(
             [pa.array(c, type=pa.string()) for c in chunks], type=pa.string()
         )
-        got = in_one_piece(chunked)
+        got = unsliced(chunked)
         assert isinstance(got, pa.Array)
         assert got.to_pylist() == [x for c in chunks for x in c]
 
     def test_sliced_chunk_keeps_its_rows(self):
-        from pandas.lazy.backends.convert import in_one_piece
+        from pandas.lazy.backends.arrow.chunks import unsliced
 
         arr = pa.array(["a", "bb", "ccc", "dddd"], type=pa.string()).slice(1, 2)
-        got = in_one_piece(pa.chunked_array([arr]))
+        got = unsliced(pa.chunked_array([arr]))
         assert got.to_pylist() == ["bb", "ccc"]
 
 
@@ -844,7 +844,7 @@ class TestCharLengths:
     def test_matches_arrow(self, large, piece):
         import pyarrow.compute as pc
 
-        from pandas.lazy.backends.arrow.core import _char_lengths
+        from pandas.lazy.backends.arrow.string import _char_lengths
 
         arr = pa.array(self.VALUES * 50, type=pa.large_string() if large else None)
         if piece == "sliced":

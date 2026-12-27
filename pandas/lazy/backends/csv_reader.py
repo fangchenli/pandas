@@ -35,6 +35,7 @@ from pandas.errors import ParserError
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.parquet_files import kept
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.threads import (
     READ_PREFIX,
     LazyPool,
@@ -507,7 +508,7 @@ def _as_planned(
         nullable or planned.missing or wanted in (pa.float64(), pa.null())
     ):
         return pa.nulls(n, wanted)
-    if pa.types.is_string(read) or pa.types.is_large_string(read):
+    if is_text_type(read):
         if wanted == pa.string():
             return values.cast(wanted) if nullable else values
         return _from_text(values, wanted)

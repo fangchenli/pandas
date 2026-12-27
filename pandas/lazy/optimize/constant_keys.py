@@ -21,6 +21,7 @@ from pandas.lazy.ir import (
     FieldRef,
     IRNode,
     Literal,
+    unaliased,
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
@@ -50,11 +51,10 @@ def _constant(plan: LogicalPlan, name: str) -> Literal | None:
     column = name
     source = plan
     while isinstance(source, Project):
-        node = next(
-            (e._ir for e in source.exprs if extract_output_name(e) == column), None
-        )
-        if isinstance(node, Alias):
-            node = node.arg
+        expr = next((e for e in source.exprs if extract_output_name(e) == column), None)
+        if expr is None:
+            return None
+        node = unaliased(expr._ir)
         if isinstance(node, Literal):
             known = isinstance(node.value, (bool, int, float, str))
             return node if known and not isna(node.value) else None
@@ -86,20 +86,17 @@ class ConstantKeyRemoval(PlanVisitor):
         return super().optimize(plan)
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        visited = super().visit_aggregate(plan)
-        if not isinstance(visited, Aggregate):
-            return visited
-        rewritten = self._rewrite(visited)
-        return visited if rewritten is None else rewritten
+        plan = self.over_visited(plan)
+        return self._rewrite(plan) or plan
 
     def visit_sort(self, plan: Sort) -> LogicalPlan:
-        return self._below_constants(super().visit_sort(plan), plan.by)
+        return self._below_constants(self.over_visited(plan), plan.by)
 
     def visit_topk(self, plan: TopK) -> LogicalPlan:
-        return self._below_constants(super().visit_topk(plan), plan.by)
+        return self._below_constants(self.over_visited(plan), plan.by)
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
-        return self._below_constants(super().visit_filter(plan), [plan.predicate])
+        return self._below_constants(self.over_visited(plan), [plan.predicate])
 
     def _below_constants(self, plan: LogicalPlan, read: Iterable[Expr]) -> LogicalPlan:
         """``plan``, a node that reads the columns of ``read``, with the constants

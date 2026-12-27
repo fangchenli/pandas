@@ -23,7 +23,7 @@ from pandas.lazy.backends.convert import (
     selection_to_arrow,
     selection_to_numpy,
 )
-from pandas.lazy.backends.numpy.core import in_slices
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.late import (
@@ -34,11 +34,16 @@ from pandas.lazy.physical.late import (
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
+    in_slices,
     on_elementwise_thread,
     thread_count,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Mapping,
+    )
     from typing import Any
 
     from pandas.lazy.backends.types import (
@@ -143,10 +148,6 @@ def take_column(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
     return dispatch_kernel("take", get_array_backend(arr), arr, idx)
 
 
-def is_arrow(arr: ArrayLike) -> bool:
-    return isinstance(arr, (pa.Array, pa.ChunkedArray))
-
-
 _PARALLEL_STRING_TAKE_MIN_ROWS = 10_000
 _SPLIT_STRING_TAKE_MIN_ROWS = 20_000
 
@@ -164,32 +165,39 @@ def take_all_columns(
     (physical/late.py) unless ``late`` is False: their values are gathered
     when somebody reads them.
     """
+    moved = _taken_late(input_arrays, indices) if late else {}
+    if not moved:
+        return _taken_now(input_arrays, indices)
+    plain = {name: arr for name, arr in dict.items(input_arrays) if name not in moved}
+    taken = _taken_now(plain, indices) if plain else {}
+    return LateColumns(
+        (name, moved[name] if name in moved else taken[name])
+        for name in dict.keys(input_arrays)
+    )
 
+
+def _taken_late(input_arrays: ArrayDict, indices: ArrayLike) -> dict[str, LateColumn]:
+    """The columns of which only the row numbers are taken for now."""
     moved = {}
-    if late:
-        rows = None
-        make = len(indices) >= late_columns._LATE_MIN_ROWS
-        for name, arr in dict.items(input_arrays):
-            if isinstance(arr, LateColumn):
-                # still not needed: only its row numbers are selected
-                moved[name] = arr.take(indices)
-            elif make and late_source(arr):
-                if rows is None:
-                    rows = indices
-                    if not isinstance(rows, np.ndarray):
-                        rows = selection_to_numpy(rows)
-                    if rows.dtype.kind != "i":
-                        rows = rows.astype(np.intp)
-                moved[name] = LateColumn(arr, rows)
-    if moved:
-        plain = {
-            name: arr for name, arr in dict.items(input_arrays) if name not in moved
-        }
-        taken = take_all_columns(plain, indices, late=False) if plain else {}
-        return LateColumns(
-            (name, moved[name] if name in moved else taken[name])
-            for name in dict.keys(input_arrays)
-        )
+    rows = None
+    make = len(indices) >= late_columns._LATE_MIN_ROWS
+    for name, arr in dict.items(input_arrays):
+        if isinstance(arr, LateColumn):
+            # still not needed: only its row numbers are selected
+            moved[name] = arr.take(indices)
+        elif make and late_source(arr):
+            if rows is None:
+                rows = indices
+                if not isinstance(rows, np.ndarray):
+                    rows = selection_to_numpy(rows)
+                if rows.dtype.kind != "i":
+                    rows = rows.astype(np.intp)
+            moved[name] = LateColumn(arr, rows)
+    return moved
+
+
+def _taken_now(input_arrays: ArrayDict, indices: ArrayLike) -> ArrayDict:
+    """``take_all_columns`` with the values of every column."""
     backends = {name: get_array_backend(arr) for name, arr in input_arrays.items()}
     np_indices = pa_indices = indices
     if not isinstance(indices, np.ndarray) and "numpy" in backends.values():
@@ -200,6 +208,8 @@ def take_all_columns(
             np_indices = np_indices.astype(np.int64)
     if isinstance(indices, np.ndarray) and "arrow" in backends.values():
         pa_indices = selection_to_arrow(indices)
+    if _is_every_row(np_indices, input_arrays):
+        return dict(input_arrays)
 
     def take_one(item: tuple[str, ArrayLike]) -> tuple[str, ArrayLike]:
         name, arr = item
@@ -209,17 +219,18 @@ def take_all_columns(
 
     items = list(input_arrays.items())
     n_idx = len(indices)
-    if (
-        n_idx
-        and isinstance(np_indices, np.ndarray)
-        and all(len(a) == n_idx for a in input_arrays.values())
-        and np_indices[0] == 0
-        and np_indices[n_idx - 1] == n_idx - 1
-        and bool((np_indices[1:] > np_indices[:-1]).all())
-    ):
-        # every row, in order (a join that matched each row once): nothing
-        # to gather (q15: three supplier string columns)
-        return dict(input_arrays)
+    n_strings = sum(backend == "arrow" for backend in backends.values())
+    on_pool = on_elementwise_thread()
+    # a lone string column is gathered in row pieces (q4: 57K order
+    # priorities, q14: 76K part types, 3 ms each on one core)
+    split = n_idx >= _SPLIT_STRING_TAKE_MIN_ROWS and n_strings >= 1
+    if split and not on_pool and isinstance(pa_indices, pa.Array):
+        return _taken_in_pieces(items, backends, pa_indices, take_one)
+    if n_idx >= _PARALLEL_INDEX_MIN_ROWS and not on_pool:
+        if _all_plain_numbers(items, np_indices):
+            # (each column in pieces)
+            taken = parallel_take_many([(arr, np_indices) for _, arr in items])
+            return dict(zip(input_arrays, taken, strict=True))
     # A sparse gather out of columns far larger than the cache is bound by
     # cache misses, so it fans out much earlier (q19: 128K of 6M rows, five
     # columns, 8.4 ms on one core).
@@ -229,60 +240,7 @@ def take_all_columns(
     )
     # Arrow gathers variable-width values row by row, ~30x a fixed-width
     # row (q10: five string keys at 38K groups, 7 ms on one core).
-    n_strings = sum(backend == "arrow" for backend in backends.values())
     strings = n_idx >= _PARALLEL_STRING_TAKE_MIN_ROWS and n_strings >= 2
-    # ... and a lone string column is gathered in row pieces (q4: 57K order
-    # priorities, q14: 76K part types, 3 ms each on one core)
-    split = n_idx >= _SPLIT_STRING_TAKE_MIN_ROWS and n_strings >= 1
-
-    on_pool = on_elementwise_thread()
-    if split and not on_pool and isinstance(pa_indices, pa.Array):
-        pool = elementwise_pool()
-        n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
-        step = -(-n_idx // n_pieces)
-        tasks: list[tuple[str, ArrayLike, int | None]] = []
-        chunked = set()
-        for name, arr in items:
-            if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
-                chunked.add(name)
-                arr = arr.chunk(0)
-            if backends[name] == "arrow" and isinstance(arr, pa.Array):
-                tasks.extend((name, arr, lo) for lo in range(0, n_idx, step))
-            else:
-                tasks.append((name, arr, None))
-
-        def run(task: tuple[str, ArrayLike, int | None]) -> tuple[str, ArrayLike]:
-            name, arr, lo = task
-            if lo is None:
-                return take_one((name, arr))
-            return name, dispatch_kernel(
-                "take", "arrow", arr, pa_indices.slice(lo, step)
-            )
-
-        pieces: dict[str, list[ArrayLike]] = {}
-        for name, part in pool.map(run, tasks):
-            pieces.setdefault(name, []).append(part)
-        out = {}
-        for name, _ in items:
-            parts = pieces[name]
-            col = parts[0] if len(parts) == 1 else one_chunk(pa.chunked_array(parts))
-            if name in chunked and isinstance(col, pa.Array):
-                col = pa.chunked_array([col])
-            out[name] = col
-        return out
-    if (
-        items
-        and n_idx >= _PARALLEL_INDEX_MIN_ROWS
-        and not on_pool
-        and isinstance(np_indices, np.ndarray)
-        and np_indices.dtype.kind in "iu"
-        and all(isinstance(a, np.ndarray) and not a.dtype.hasobject for _, a in items)
-        and int(np_indices.min()) >= 0
-        and int(np_indices.max()) < min(len(a) for _, a in items)
-    ):
-        # (each column in pieces)
-        taken_all = parallel_take_many([(arr, np_indices) for _, arr in items])
-        return dict(zip(input_arrays, taken_all, strict=True))
     if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
         if not on_pool:
             # leaf tasks on the shared pool (no pool per call)
@@ -291,6 +249,74 @@ def take_all_columns(
         with LazyPool(n_workers) as ex:
             return dict(ex.map(take_one, items))
     return dict(map(take_one, items))
+
+
+def _is_every_row(indices: ArrayLike, input_arrays: ArrayDict) -> bool:
+    """Whether ``indices`` are all rows in order, as after a join that matched each
+    row once: then there is nothing to gather (q15: three supplier string columns)."""
+    n = len(indices)
+    return (
+        n > 0
+        and isinstance(indices, np.ndarray)
+        and all(len(a) == n for a in input_arrays.values())
+        and indices[0] == 0
+        and indices[n - 1] == n - 1
+        and bool((indices[1:] > indices[:-1]).all())
+    )
+
+
+def _all_plain_numbers(items: list[tuple[str, ArrayLike]], indices: ArrayLike) -> bool:
+    """Whether all columns are NumPy without objects, and ``indices`` NumPy row
+    numbers within them."""
+    return (
+        bool(items)
+        and isinstance(indices, np.ndarray)
+        and indices.dtype.kind in "iu"
+        and all(isinstance(a, np.ndarray) and not a.dtype.hasobject for _, a in items)
+        and int(indices.min()) >= 0
+        and int(indices.max()) < min(len(a) for _, a in items)
+    )
+
+
+def _taken_in_pieces(
+    items: list[tuple[str, ArrayLike]],
+    backends: Mapping[str, str],
+    indices: pa.Array,
+    take_one: Callable[[tuple[str, ArrayLike]], tuple[str, ArrayLike]],
+) -> ArrayDict:
+    """The columns taken side by side, those of Arrow in pieces of ``indices``."""
+    n_idx = len(indices)
+    pool = elementwise_pool()
+    n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
+    step = -(-n_idx // n_pieces)
+    tasks: list[tuple[str, ArrayLike, int | None]] = []
+    chunked = set()
+    for name, arr in items:
+        if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
+            chunked.add(name)
+            arr = arr.chunk(0)
+        if backends[name] == "arrow" and isinstance(arr, pa.Array):
+            tasks.extend((name, arr, lo) for lo in range(0, n_idx, step))
+        else:
+            tasks.append((name, arr, None))
+
+    def run(task: tuple[str, ArrayLike, int | None]) -> tuple[str, ArrayLike]:
+        name, arr, lo = task
+        if lo is None:
+            return take_one((name, arr))
+        return name, dispatch_kernel("take", "arrow", arr, indices.slice(lo, step))
+
+    pieces: dict[str, list[ArrayLike]] = {}
+    for name, part in pool.map(run, tasks):
+        pieces.setdefault(name, []).append(part)
+    out = {}
+    for name, _ in items:
+        parts = pieces[name]
+        col = parts[0] if len(parts) == 1 else one_chunk(pa.chunked_array(parts))
+        if name in chunked and isinstance(col, pa.Array):
+            col = pa.chunked_array([col])
+        out[name] = col
+    return out
 
 
 def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:

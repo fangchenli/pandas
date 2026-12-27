@@ -26,19 +26,17 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas.lazy.ir import Alias, Call, FieldRef, Literal
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    FieldRef,
+    Literal,
+    unaliased,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.ir import IRNode
-
-
-# Minimum array size for NumExpr to be beneficial (default value)
-# Below this threshold, NumPy is faster due to numexpr overhead.
-# Overridable via the ``compute.lazy.numexpr_min_elements`` option.
-MIN_ELEMENTS_FOR_NUMEXPR = 100_000
-# Above this size memory bandwidth dominates and fusion helps more.
-LARGE_ARRAY_FOR_NUMEXPR = 1_000_000
 
 
 def get_numexpr_min_elements() -> int:
@@ -134,12 +132,6 @@ def is_numexpr_available() -> bool:
     return _NUMEXPR_AVAILABLE
 
 
-def _unaliased(node: IRNode) -> IRNode:
-    while isinstance(node, Alias):
-        node = node.arg
-    return node
-
-
 def _result_kind(node: Call, kinds: list[str]) -> str | None:
     """The kind of ``node``'s result from its arguments' kinds, None where
     numexpr and NumPy part ways."""
@@ -152,7 +144,7 @@ def _result_kind(node: Call, kinds: list[str]) -> str | None:
     if func == "divide":
         # a constant divisor becomes a multiplication by its reciprocal
         # (the last bit differs from NumPy's division)
-        if "b" in kinds or any(isinstance(_unaliased(a), Literal) for a in node.args):
+        if "b" in kinds or any(isinstance(unaliased(a), Literal) for a in node.args):
             return None
         return "f"
     if func == "abs":
@@ -163,7 +155,7 @@ def _result_kind(node: Call, kinds: list[str]) -> str | None:
     if func in ("less", "less_equal", "greater", "greater_equal"):
         return "b" if "b" not in kinds else None
     if func in ("and_", "or_", "invert"):
-        if func != "invert" and isinstance(_unaliased(node.args[0]), Literal):
+        if func != "invert" and isinstance(unaliased(node.args[0]), Literal):
             return None  # numexpr's parser cannot start ``&`` with a constant
         return "b" if all(k == "b" for k in kinds) else None  # not bitwise
     return None
@@ -205,7 +197,7 @@ def _fused_kind(n: IRNode, arrays: ArrayDict | None, ops: list[int]) -> str | No
     elif isinstance(n, Call):
         if n.function not in FUSEABLE_OPS:
             return None
-        if all(isinstance(_unaliased(a), Literal) for a in n.args):
+        if all(isinstance(unaliased(a), Literal) for a in n.args):
             # numexpr types a constant expression its own way (an int
             # literal is int32); constant folding is the place for it
             return None
@@ -364,34 +356,3 @@ def fuse_expression(node: IRNode, arrays: ArrayDict) -> np.ndarray:
 
     # Execute the fused expression
     return ne.evaluate(expr_str, local_dict=local_dict)
-
-
-def count_fuseable_ops(node: IRNode) -> int:
-    """
-    Count the number of fuseable operations in an expression tree.
-
-    Parameters
-    ----------
-    node : IRNode
-        The root of the expression tree.
-
-    Returns
-    -------
-    int
-        Number of fuseable operations.
-    """
-
-    count = 0
-
-    def visit(n: IRNode) -> None:
-        nonlocal count
-        if isinstance(n, Call):
-            if n.function in FUSEABLE_OPS:
-                count += 1
-            for arg in n.args:
-                visit(arg)
-        elif isinstance(n, Alias):
-            visit(n.arg)
-
-    visit(node)
-    return count

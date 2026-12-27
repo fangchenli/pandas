@@ -56,12 +56,6 @@ def renamed(placement: Placement, renames: list[tuple[str, str]]) -> Placement:
     return Placement(placement.split, keys if all(keys) else (), placement.in_order)
 
 
-def key_pairs(node: Join) -> list[tuple[str, str]]:
-    if node.on is not None:
-        return [(key, key) for key in node.on]
-    return list(zip(node.left_on or (), node.right_on or (), strict=True))
-
-
 def placed_alike(
     left: Placement, right: Placement, pairs: list[tuple[str, str]]
 ) -> bool:

@@ -25,20 +25,24 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     IRNode,
+    unaliased,
 )
 from pandas.lazy.naming import (
     extract_output_name,
     renamed_column,
 )
+from pandas.lazy.plan import Project
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import (
+        Callable,
+        Mapping,
+    )
 
     from pandas.lazy.expr import Expr
     from pandas.lazy.plan import (
         Join,
         LogicalPlan,
-        Project,
     )
     from pandas.lazy.types import Schema
 
@@ -176,16 +180,7 @@ def build_project_lineage(project: Project) -> dict[str, IRNode]:
     """
     lineage: dict[str, IRNode] = {}
     for expr in project.exprs:
-        ir = expr._ir
-        output_name = extract_output_name(ir)
-
-        # Unwrap Alias to get the actual expression
-        if isinstance(ir, Alias):
-            source_ir = ir.arg
-        else:
-            source_ir = ir
-
-        lineage[output_name] = source_ir
+        lineage[extract_output_name(expr._ir)] = unaliased(expr._ir)
     return lineage
 
 
@@ -552,3 +547,33 @@ def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
         and np.dtype(dt.numpy_dtype).kind in "iu"
         and not plan.may_hide_missing()
     )
+
+
+def rewritten(
+    exprs: tuple[Expr, ...], rewrite: Callable[[Expr], Expr]
+) -> tuple[Expr, ...]:
+    """``rewrite`` of each expression; ``exprs`` itself if it changes none of them
+    (it gives the same object back then: ``==`` of two expressions is a comparison
+    of columns)."""
+    new = tuple(map(rewrite, exprs))
+    for a, b in zip(new, exprs, strict=True):
+        if a is not b:
+            return new
+    return exprs
+
+
+def sources_of_columns(plan: LogicalPlan) -> dict[str, str] | None:
+    """The column that each output of a Project holds, if it only selects and renames
+    columns; None for others."""
+    if not isinstance(plan, Project):
+        return None
+    pairs = [renamed_column(e) for e in plan.exprs]
+    if any(pair is None or "*" in pair for pair in pairs):
+        return None
+    return dict(pair for pair in pairs if pair is not None)
+
+
+def reads_no_star(exprs: tuple[Expr, ...]) -> bool:
+    """No entry of ``exprs`` reads every column (``*``), which would see
+    the columns an inner selection dropped."""
+    return not any("*" in get_referenced_columns(e) for e in exprs)

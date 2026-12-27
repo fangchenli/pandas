@@ -34,9 +34,8 @@ from pandas import (
 from pandas.core.arrays._arrow_string_mixins import ArrowStringArrayMixin
 from pandas.lazy.backends.arrow.regex_compat import python_rows
 from pandas.lazy.threads import (
-    elementwise_pool,
-    on_engine_thread,
-    thread_count,
+    in_parts,
+    on_threads,
 )
 
 from pandas.tseries.api import guess_datetime_format
@@ -68,12 +67,9 @@ def _text_of(values: Series) -> pa.Array | None:
 
 def _in_parts(text: pa.Array, read: Callable[[pa.Array], Any]) -> list[Any]:
     """``read`` of slices of the text, side by side."""
-    parts = min(thread_count(), len(text) // _MIN_ROWS_OF_A_PART)
-    if parts < 2 or on_engine_thread():
-        return [read(text)]
-    size = -(-len(text) // parts)
-    slices = [text.slice(i * size, size) for i in range(parts)]
-    return list(elementwise_pool().map(read, slices))
+    return in_parts(
+        len(text), lambda lo, hi: read(text[lo:hi]), 2 * _MIN_ROWS_OF_A_PART
+    )
 
 
 def _cast(text: pa.Array, to: pa.DataType) -> pa.ChunkedArray | None:
@@ -267,13 +263,7 @@ def text_of_array(values: Any) -> Any:
         return values
     n, width = len(values), values.dtype.itemsize // 4
     letters = np.ascontiguousarray(values).view(np.uint32).reshape(n, width)
-    parts = 1 if on_engine_thread() else thread_count()
-    cuts = [i * n // parts for i in range(parts + 1)]
-    pieces = list(
-        elementwise_pool().map(
-            lambda i: _ascii_text(letters[cuts[i] : cuts[i + 1]]), range(parts)
-        )
-    )
+    pieces = in_parts(n, lambda lo, hi: _ascii_text(letters[lo:hi]), 1)
     if any(piece is None for piece in pieces):
         return values
     dtype = StringDtype(na_value=np.nan)
@@ -330,7 +320,7 @@ class Pieces:
         )
 
     def _column(self, make: Callable[[pa.Array], pa.Array], name: Any) -> Series:
-        parts = list(elementwise_pool().map(make, self._lists))
+        parts = on_threads(make, self._lists)
         return _as_stored(pa.chunked_array(parts), self._values, name)
 
     def get(self, at: int) -> Series:

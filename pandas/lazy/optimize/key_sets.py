@@ -17,7 +17,6 @@ of the sales of an order with each other had 9 million rows for 720 thousand sal
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pandas.compat._optional import import_optional_dependency
@@ -57,6 +56,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
     is_number_cast,
+    with_fields,
 )
 from pandas.lazy.types import _cheap_has_nulls
 
@@ -80,14 +80,11 @@ class KeySets(PlanVisitor):
         return super().optimize(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        visited = super().visit_join(plan)
-        if not isinstance(visited, Join) or visited.how not in ("semi", "anti"):
-            return visited
-        keys = visited.on or visited.right_on or ()
-        right = self._as_set(visited.right, frozenset(keys))
-        if right is visited.right:
-            return visited
-        return replace(visited, right=right)
+        plan = self.over_visited(plan)
+        if plan.how not in ("semi", "anti"):
+            return plan
+        keys = plan.on or plan.right_on or ()
+        return with_fields(plan, right=self._as_set(plan.right, frozenset(keys)))
 
     def _as_set(self, plan: LogicalPlan, names: frozenset[str]) -> LogicalPlan:
         """A plan whose columns ``names`` have the same rows as those of ``plan``, but
@@ -115,7 +112,7 @@ class KeySets(PlanVisitor):
                 return several
             tested = get_referenced_columns(plan.predicate)
             below = self._as_set(plan.input, names | tested)
-            return plan if below is plan.input else Filter(below, plan.predicate)
+            return with_fields(plan, input=below)
         if isinstance(plan, Sort) or (
             isinstance(plan, Distinct) and plan.subset is None
         ):
@@ -124,15 +121,14 @@ class KeySets(PlanVisitor):
         if isinstance(plan, Join) and plan.how == "inner":
             return self._as_semi_join(plan, names) or self._of_sets(plan, names)
         if isinstance(plan, Join) and plan.how in ("semi", "anti"):
-            on = plan.on or plan.left_on or ()
-            left = self._as_set(plan.left, names | set(on))
-            return plan if left is plan.left else replace(plan, left=left)
+            on = {left for left, _ in plan.key_pairs()}
+            left = self._as_set(plan.left, names | on)
+            return with_fields(plan, left=left)
         return plan
 
     def _of_sets(self, plan: Join, names: frozenset[str]) -> LogicalPlan:
         """An inner join with the rows that each side has, however often."""
-        left_on = plan.on or plan.left_on or ()
-        right_on = plan.on or plan.right_on or ()
+        left_on, right_on = _keys(plan)
         both = {*plan.left.resolve_schema().names} & {
             *plan.right.resolve_schema().names
         }
@@ -148,14 +144,11 @@ class KeySets(PlanVisitor):
         ]
         left = self._as_set(plan.left, frozenset(read[0]))
         right = self._as_set(plan.right, frozenset(read[1]))
-        if left is plan.left and right is plan.right:
-            return plan
-        return replace(plan, left=left, right=right)
+        return with_fields(plan, left=left, right=right)
 
     def _as_semi_join(self, plan: Join, names: frozenset[str]) -> LogicalPlan | None:
         """An inner join of which only columns of one side are read."""
-        left_on = plan.on or plan.left_on or ()
-        right_on = plan.on or plan.right_on or ()
+        left_on, right_on = _keys(plan)
         if not left_on:
             return None
         origin = build_join_column_mapping(plan)
@@ -180,6 +173,12 @@ class KeySets(PlanVisitor):
             joined = Join(kept, keys, left_on=on, right_on=other_on, how="semi")
             return Project(joined, exprs)
         return None
+
+
+def _keys(join: Join) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The keys of either side."""
+    pairs = join.key_pairs()
+    return tuple(left for left, _ in pairs), tuple(right for _, right in pairs)
 
 
 def _output(expr: Expr) -> str | None:
@@ -241,8 +240,7 @@ def _keys_of_several(plan: Filter, names: frozenset[str]) -> LogicalPlan | None:
         and all(isinstance(arg, FieldRef) for arg in ir.args)
     ):
         return None
-    left_on = join.on or join.left_on or ()
-    right_on = join.on or join.right_on or ()
+    left_on, right_on = _keys(join)
     origin = build_join_column_mapping(join)
     left_columns, right_columns = origin.left_columns, origin.right_columns
     x, y = (arg.name for arg in ir.args if isinstance(arg, FieldRef))

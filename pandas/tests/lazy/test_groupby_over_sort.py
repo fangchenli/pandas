@@ -19,11 +19,9 @@ from pandas.lazy.backends.budget import (
     parse_size,
 )
 from pandas.lazy.engine import pipeline
-from pandas.lazy.physical import (
-    batching,
-    distinct_stream,
-)
+from pandas.lazy.physical import batching
 from pandas.lazy.physical.by_parts import KeyParts
+from pandas.lazy.physical.distinct import stream as distinct_stream
 from pandas.lazy.physical.groupby import over_sort as groupby_over_sort
 from pandas.lazy.physical.partitions import key_hashes
 
@@ -103,14 +101,14 @@ def distinct(monkeypatch):
 def streamed(monkeypatch):
     """How many sorts gave their result in batches."""
     sorts = []
-    original = pipeline._note_batches
+    original = pipeline.note_batches
 
     def noted(graph, ctx):
         original(graph, ctx)
         sinks = [p.sink for p in graph.pipelines]
         sorts.extend(s.node for s in sinks if getattr(s, "stream_out", False))
 
-    monkeypatch.setattr(pipeline, "_note_batches", noted)
+    monkeypatch.setattr(pipeline, "note_batches", noted)
     return sorts
 
 

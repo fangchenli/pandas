@@ -27,6 +27,7 @@ from pandas.lazy.ir import (
     FieldRef,
     IRNode,
     Literal,
+    unaliased,
 )
 from pandas.lazy.sql_writer.block import Column
 from pandas.lazy.sql_writer.errors import SQLWriteError
@@ -46,7 +47,6 @@ from pandas.lazy.sql_writer.pieces import (
     ordered,
     paren,
     string,
-    strip,
     window,
 )
 from pandas.lazy.sql_writer.totals import Total
@@ -126,14 +126,14 @@ _MOST_VALUES = 1000  # of an IN list
 
 def without_missing(ir: IRNode) -> Iterator[str]:
     """Columns that have no missing value where the test ``ir`` holds."""
-    ir = strip(ir)
+    ir = unaliased(ir)
     if not isinstance(ir, Call):
         return
     if ir.function == "and_":
         for arg in ir.args:
             yield from without_missing(arg)
     elif ir.function in {"is_not_null", "between", *_COMPARE} - {"not_equal"}:
-        for arg in map(strip, ir.args):
+        for arg in map(unaliased, ir.args):
             if isinstance(arg, FieldRef):
                 yield arg.name
 
@@ -173,7 +173,7 @@ def _function(name: str, *args: exp.Expr) -> exp.Expr:
 def _texts_of(ir: IRNode) -> set[object]:
     """All texts that ``when / then`` of constants can give, or something that is
     no category."""
-    ir = strip(ir)
+    ir = unaliased(ir)
     if isinstance(ir, Literal):
         return set() if ir.value is None else {ir.value}
     if isinstance(ir, Call) and ir.function == "case_when":
@@ -236,7 +236,7 @@ class Values:
             return Column(None, error=str(err))
 
     def column(self, ir: IRNode) -> Column:
-        ir = strip(ir)
+        ir = unaliased(ir)
         if isinstance(ir, FieldRef):
             return self.block.columns[ir.name]
         if isinstance(ir, Literal) and isinstance(ir.value, Total):
@@ -267,7 +267,7 @@ class Values:
 
     def holds(self, ir: IRNode) -> exp.Expr:
         """``ir`` as a test, for which NULL is as good as false."""
-        ir = strip(ir)
+        ir = unaliased(ir)
         if isinstance(ir, Call) and ir.function in ("and_", "or_"):
             a, b = (self.holds(arg) for arg in ir.args)
             if ir.function == "and_":
@@ -288,7 +288,7 @@ class Values:
         kinds = [
             self._dtype(arg).na_semantics
             for arg in ir.args
-            if not isinstance(strip(arg), Literal)
+            if not isinstance(unaliased(arg), Literal)
         ]
         if not missing or any(kind != "nan" for kind in kinds):
             return Column(sql, missing)
@@ -321,7 +321,7 @@ class Values:
     def _lengths(self, ir: Call) -> tuple[exp.Expr, bool] | None:
         """How often a length of time, the constant that is divided by, is in the
         lengths of a column. None if they are numbers."""
-        a, b = ir.args[0], strip(ir.args[1])
+        a, b = ir.args[0], unaliased(ir.args[1])
         if self._kind(a) != "m":
             return None
         if not isinstance(b, Literal) or not isinstance(
@@ -405,7 +405,7 @@ class Values:
 
     def _divisor(self, ir: Call, b: Column) -> Column:
         """NULL for zero. Databases raise, or give NULL or infinity (as pandas)."""
-        divisor = strip(ir.args[1])
+        divisor = unaliased(ir.args[1])
         if (
             isinstance(divisor, Literal)
             and not isinstance(divisor.value, Total)
@@ -577,7 +577,7 @@ class Values:
         return Column(exp.TimeToStr(this=c.sql, format=string(form)), c.missing)
 
     def _pattern(self, ir: Call) -> tuple[Column, str]:
-        pattern = strip(ir.args[1])
+        pattern = unaliased(ir.args[1])
         if not isinstance(pattern, Literal) or not isinstance(pattern.value, str):
             raise SQLWriteError(f"{ir.function} with a pattern that is not a text")
         return self.column(ir.args[0]), pattern.value
@@ -631,7 +631,7 @@ class Values:
 
     def _replace(self, ir: Call) -> Column:
         c, text = self._pattern(ir)
-        new = strip(ir.args[2])
+        new = unaliased(ir.args[2])
         if not isinstance(new, Literal) or not isinstance(new.value, str):
             raise SQLWriteError("str.replace() by something that is not a text")
         if ir.kwargs.get("regex", True) and re.search(r"[.^$*+?{}\[\]\\|()]", text):
@@ -829,7 +829,7 @@ class Values:
         if before == "O" and str(ir.target_dtype) == "boolean":
             # (true, false and None in a NumPy column)
             return Column(cast(c.sql, "BOOLEAN"), c.missing)
-        arg = strip(ir.arg)
+        arg = unaliased(ir.arg)
         part_of_time = isinstance(arg, Call) and arg.function.startswith("dt_")
         # (the year of a time that may be missing is a float in pandas)
         if after == "text" and (before in ("i", "u") or part_of_time):
@@ -849,7 +849,7 @@ class Values:
             return self._correlation(ir)
         if not isinstance(ir, Call) or len(ir.args) != 1:
             raise SQLWriteError("an aggregate of several columns")
-        f, arg = ir.function, strip(ir.args[0])
+        f, arg = ir.function, unaliased(ir.args[0])
 
         def make(e: exp.Expr) -> exp.Expr:
             return e if over is None else window(e, over)
@@ -957,7 +957,7 @@ class Values:
     # --- windows ---
 
     def _window(self, ir: Call) -> Column:
-        inner = strip(ir.args[0])
+        inner = unaliased(ir.args[0])
         keys = [self.column(key) for key in ir.kwargs["partition_by"]]
         by = [key.sql for key in keys]
         if not isinstance(inner, Call):

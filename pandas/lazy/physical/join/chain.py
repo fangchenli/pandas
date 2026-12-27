@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    ClassVar,
     cast,
 )
 
@@ -125,6 +126,8 @@ class PhysicalJoinChain(PhysicalPlan):
     contexts skip composition entirely and run the cascade.
     """
 
+    is_pipeline_breaker: ClassVar[bool] = True
+
     bases: tuple[PhysicalPlan, ...]  # base inputs, left-most first
     steps: tuple[PhysicalHashJoin, ...]  # original nodes, bottom-up
     schema: Schema
@@ -184,14 +187,6 @@ class PhysicalJoinChain(PhysicalPlan):
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        return True
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         base_arrays = self._execute_bases(context)

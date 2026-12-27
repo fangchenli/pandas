@@ -22,7 +22,7 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
-from pandas.lazy.engine.pipeline import (
+from pandas.lazy.engine.graph import (
     NodeSink,
     Pipeline,
     PipelineGraph,
@@ -32,10 +32,10 @@ from pandas.lazy.expr_props import (
     is_row_wise,
 )
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
     Literal,
+    unaliased,
 )
 from pandas.lazy.naming import (
     extract_output_name,
@@ -124,9 +124,7 @@ def _constant_columns(operators: list[PhysicalPlan]) -> frozenset[str]:
     for exprs in projections:
         made = set()
         for e in exprs:
-            ir = e._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
+            ir = unaliased(e._ir)
             if isinstance(ir, Literal) or (
                 isinstance(ir, FieldRef) and ir.name in constant
             ):
@@ -228,9 +226,7 @@ def _plan_groupby_backend(node: PhysicalHashAggregate, input_schema: Schema) -> 
     for expr in node.group_by:
         relevant.add(extract_output_name(expr))
     for expr in node.agg_exprs:
-        ir = expr._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(expr._ir)
         if isinstance(ir, Call):
             for arg in ir.args:
                 if isinstance(arg, FieldRef):

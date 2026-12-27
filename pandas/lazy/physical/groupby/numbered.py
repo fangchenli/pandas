@@ -23,18 +23,20 @@ import pyarrow as pa
 
 from pandas._libs.lazy_text_join import TextIds
 
-from pandas.lazy.backends.arrow.text_keys import is_text_type
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_text_type,
+    n_rows,
+)
 from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.by_parts import INPUT_ROW
+from pandas.lazy.physical.distinct.seen_keys import text_numbers
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import (
     LateColumn,
     with_late,
 )
 from pandas.lazy.physical.partitions import bounded_map
-from pandas.lazy.physical.seen_keys import text_numbers
 from pandas.lazy.physical.text_codes import codes_at
 from pandas.lazy.threads import shared_pool
 

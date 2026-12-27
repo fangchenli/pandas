@@ -21,8 +21,8 @@ from typing import (
 )
 
 import numpy as np
-import pyarrow as pa
 
+from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
@@ -77,7 +77,6 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import (
         ArrayDict,
-        ArrayLike,
     )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import (
@@ -166,8 +165,12 @@ class WindowStage:
         """The first of ``rows`` where the key ``name`` is missing, or (None)
         where none is."""
         if name is not None:
-            return _first(_missing(rows[name]))
-        absent = [m for key in self.all_keys if (m := _missing(rows[key])) is not None]
+            return _first(missing_values(rows[name], nan=True))
+        absent = [
+            m
+            for key in self.all_keys
+            if (m := missing_values(rows[key], nan=True)) is not None
+        ]
         if not absent:
             return 0
         return _first(~np.logical_or.reduce(absent))
@@ -213,17 +216,6 @@ def run_stages(
     for stage in stages:
         batches = stage.run(batches, context, ordered)
     return batches
-
-
-def _missing(arr: ArrayLike) -> np.ndarray | None:
-    """Which values are missing (null, NaN, NaT); None when none can be."""
-    if isinstance(arr, np.ndarray):
-        if arr.dtype.kind == "f":
-            return np.isnan(arr)
-        return np.isnat(arr) if arr.dtype.kind in "mM" else None
-    if not arr.null_count and not pa.types.is_floating(arr.type):
-        return None
-    return np.asarray(arr.is_null(nan_is_null=True))
 
 
 def _first(mask: np.ndarray | None) -> int | None:

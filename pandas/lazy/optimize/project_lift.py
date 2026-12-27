@@ -40,6 +40,7 @@ from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
     Join,
     Project,
+    with_fields,
 )
 
 if TYPE_CHECKING:
@@ -98,9 +99,7 @@ class ProjectAboveJoin(PlanVisitor):
             lifted = self._lifted(plan, left, right)
             if lifted is not None:
                 return lifted
-        if left is plan.left and right is plan.right:
-            return plan
-        return replace(plan, left=left, right=right)
+        return with_fields(plan, left=left, right=right)
 
     def _lifted(
         self, plan: Join, left: LogicalPlan, right: LogicalPlan

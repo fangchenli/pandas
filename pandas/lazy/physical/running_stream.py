@@ -21,7 +21,10 @@ import pyarrow as pa
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import concat_parts
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_arrow,
+    n_rows,
+)
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     is_row_wise,
@@ -220,7 +223,7 @@ def _runs(call: Call, batch: ArrayDict, schema: Schema) -> bool:
     values = ArrayEvaluator(few, schema=schema).evaluate(call.args[0])
     if isinstance(values, np.ndarray):
         return values.dtype.kind in "iufbmM"
-    if not isinstance(values, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(values):
         return False
     t = values.type
     return bool(
@@ -283,7 +286,7 @@ def running_apart(
     if isinstance(op, PhysicalFilter):
         kept = PhysicalFilter(source, Expr(changed[0]), after)
         columns = tuple(Expr(FieldRef(name)) for name in schema.names)
-        rest = [
+        rest: list[PhysicalPlan] = [
             kept,
             PhysicalProject(
                 PrecomputedInput(arrays={}, schema=after), columns, op.output_schema

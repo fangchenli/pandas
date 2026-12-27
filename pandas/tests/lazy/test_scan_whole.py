@@ -12,9 +12,9 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.physical import scans
 from pandas.lazy.physical.base import ExecutionContext
-from pandas.lazy.physical.scans import PhysicalParquetScan
+from pandas.lazy.physical.scan import parquet_info as scans
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 
 PHYSICAL = [
     {"use_physical_planner": True},
@@ -78,7 +78,7 @@ def in_batches(monkeypatch):
     """Make every scan too large to read in one piece."""
 
     def switch():
-        monkeypatch.setattr(scans, "_whole_read_budget", lambda: 0)
+        monkeypatch.setattr(scans, "whole_read_budget", lambda: 0)
 
     return switch
 
@@ -162,13 +162,13 @@ class TestWhenTheScanReadsWhole:
 
     def test_a_file_past_the_budget_reads_batches(self, one_file, monkeypatch):
         node, _ = _scan_node(one_file)
-        monkeypatch.setattr(scans, "_whole_read_budget", lambda: 1000)
+        monkeypatch.setattr(scans, "whole_read_budget", lambda: 1000)
         assert not node.reads_whole()
         # one narrow column of the same file fits a budget the file does not
         full = scans._decoded_size(pq.ParquetFile(one_file).metadata, None)
         narrow = scans._decoded_size(pq.ParquetFile(one_file).metadata, ("small",))
         assert 0 < narrow < full
-        monkeypatch.setattr(scans, "_whole_read_budget", lambda: narrow * 2)
+        monkeypatch.setattr(scans, "whole_read_budget", lambda: narrow * 2)
         assert PhysicalParquetScan(
             path=one_file, schema=node.schema, columns=("small",)
         ).reads_whole()
@@ -176,7 +176,7 @@ class TestWhenTheScanReadsWhole:
 
     def test_unknown_memory_reads_whole(self, one_file, monkeypatch):
         node, _ = _scan_node(one_file)
-        monkeypatch.setattr(scans, "_whole_read_budget", lambda: None)
+        monkeypatch.setattr(scans, "whole_read_budget", lambda: None)
         assert node.reads_whole()
 
     def test_one_batch_for_the_whole_file(self, one_file, frame):
@@ -205,7 +205,7 @@ class TestWhenTheScanReadsWhole:
         )
 
     def test_the_limit_flag_is_put_back(self, one_file):
-        from pandas.lazy.physical.sort_limit import PhysicalLimit
+        from pandas.lazy.physical.limit import PhysicalLimit
 
         node, _ = _scan_node(one_file)
         limit = PhysicalLimit(input=node, n=5, offset=0, schema=node.schema)

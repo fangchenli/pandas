@@ -14,8 +14,7 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 import numpy as np
-
-from pandas.compat._optional import import_optional_dependency
+import pyarrow as pa
 
 from pandas.lazy.physical.base import PrecomputedInput
 from pandas.lazy.physical.groupby.partials import (
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
     from pandas.lazy.physical.groupby.partials import _Plan
 
-pa = import_optional_dependency("pyarrow")
 
 # Before the name of a column of partial results (no name a frame's column can have)
 _PART = "\0part:"

@@ -24,8 +24,8 @@ import pyarrow.compute as pc
 from pandas.lazy.backends.arrow.coded_text import texts_of
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.ir import (
-    Alias,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
@@ -61,9 +61,7 @@ def carried_columns(
         elif isinstance(op, PhysicalProject):
             passed = set()
             for expr in op.exprs:
-                ir = expr._ir
-                while isinstance(ir, Alias):
-                    ir = ir.arg
+                ir = unaliased(expr._ir)
                 if isinstance(ir, FieldRef) and ir.name == extract_output_name(expr):
                     passed.add(ir.name)
                 else:

@@ -55,16 +55,15 @@ from pandas.lazy.backends.convert import (
     series_of_array,
 )
 from pandas.lazy.backends.domain import outside_kernel_domain
-from pandas.lazy.backends.memory_pool import (
-    ArrowPoolBackend,
-    PoolingStrategy,
-    can_use_pooled_output,
-    get_arrow_memory_pool,
-)
+from pandas.lazy.backends.numpy.core import UFUNCS
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+    n_rows,
+)
 from pandas.lazy.equivalents import (
     filled_in_common_type,
     shifted_in_groups,
@@ -80,9 +79,11 @@ from pandas.lazy.ir import (
     Cast,
     FieldRef,
     Literal as LiteralNode,
+    unaliased,
 )
 from pandas.lazy.threads import (
     elementwise_pool,
+    in_parts,
     on_elementwise_thread,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
@@ -144,25 +145,17 @@ def _Timestamp() -> type[Timestamp]:
 def _parallel_ufunc(
     ufunc: Callable[..., Any], args: list[Any], out: np.ndarray
 ) -> np.ndarray:
-    """``ufunc(*args, out=out)`` over row slices on the elementwise pool."""
+    """``ufunc(*args, out=out)``, a long column on several threads."""
 
-    pool = elementwise_pool()
-    n = len(out)
-    n_parts = pool._max_workers
-    if n_parts <= 1:
+    def run(lo: int, hi: int) -> None:
+        # division by zero and overflow give no warning, as in pandas
         with np.errstate(all="ignore"):
-            return ufunc(*args, out=out)
-    step = -(-n // n_parts)
-
-    def run(lo: Any) -> None:
-        hi = min(lo + step, n)
-        with np.errstate(all="ignore"):  # a pool thread has its own state
             ufunc(
                 *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
                 out=out[lo:hi],
             )
 
-    list(pool.map(run, range(0, n, step)))
+    in_parts(len(out), run, _PARALLEL_UFUNC_MIN_ROWS)
     return out
 
 
@@ -450,7 +443,7 @@ def _condition_to_bool_array(condition: ArrayLike) -> np.ndarray:
     ``False`` so the row falls through to the otherwise branch, matching
     pandas semantics and avoiding ``bool(NA)`` errors in ``np.where``.
     """
-    if isinstance(condition, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(condition):
         # A condition is a selection vector, not a column: applying it to
         # NumPy values reformats the mask only (nulls -> False).
         condition = selection_to_numpy(condition)
@@ -508,7 +501,7 @@ def _arrow_bool_scalars(args: list[Any]) -> list[Any]:
         (
             a.type
             for a in args
-            if isinstance(a, (pa.Array, pa.ChunkedArray))
+            if is_arrow(a)
             and (pa.types.is_integer(a.type) or pa.types.is_floating(a.type))
         ),
         None,
@@ -556,9 +549,7 @@ def _eager_string_column(arr: PyArrowArray) -> bool:
     """An object or categorical column, whose string methods eager runs."""
     if isinstance(arr, np.ndarray):
         return arr.dtype == object
-    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
-        arr.type
-    )
+    return is_arrow(arr) and pa.types.is_dictionary(arr.type)
 
 
 def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
@@ -567,11 +558,7 @@ def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
     With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
     replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
     """
-    if (
-        not isinstance(result, (pa.Array, pa.ChunkedArray))
-        or not pa.types.is_floating(result.type)
-        or not is_nan_na()
-    ):
+    if not is_arrow(result) or not pa.types.is_floating(result.type) or not is_nan_na():
         return result
     nan = pc.is_nan(result)
     if not pc.any(nan).as_py():
@@ -585,7 +572,7 @@ def _all_boolean(args: list[Any]) -> bool:
         if isinstance(a, np.ndarray):
             if a.dtype != np.bool_:
                 return False
-        elif isinstance(a, (pa.Array, pa.ChunkedArray)):
+        elif is_arrow(a):
             if not pa.types.is_boolean(a.type):
                 return False
     return True
@@ -604,7 +591,7 @@ def _reduces_in_pandas(func: str, values: ArrayLike) -> bool:
     """Whether a whole-column aggregate is left to pandas: one of
     ``_PANDAS_REDUCTIONS``, any but ``_TEMPORAL_KERNEL_REDUCTIONS`` of a temporal
     column, or a sum, mean and the like of Python objects."""
-    if func == "median" and isinstance(values, (pa.Array, pa.ChunkedArray)):
+    if func == "median" and is_arrow(values):
         # (Arrow's own is twice as fast)
         of = values.type
         return not (pa.types.is_integer(of) or pa.types.is_floating(of))
@@ -616,7 +603,7 @@ def _reduces_in_pandas(func: str, values: ArrayLike) -> bool:
         return values.dtype.kind in "mM" or (
             values.dtype == object and func in ("sum", "mean", "std", "var")
         )
-    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(values):
         return pa.types.is_temporal(values.type)
     return False
 
@@ -645,7 +632,7 @@ def _arrow_scalar(value: object) -> pa.Scalar:
 
 def _is_one_value(arg: object) -> bool:
     """Whether ``arg`` is a literal or a whole-column aggregate, not a column."""
-    if isinstance(arg, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arg):
         return False  # (``np.ndim`` would convert the column to NumPy)
     return isinstance(arg, pa.Scalar) or np.ndim(arg) == 0  # type: ignore[arg-type]
 
@@ -663,11 +650,7 @@ def _as_planned_time(value: object, planned: pa.DataType) -> object:
 
     if isinstance(value, pd.Timestamp):
         return pa.scalar(value, type=planned)
-    if (
-        isinstance(value, (pa.Array, pa.ChunkedArray))
-        and pa.types.is_timestamp(value.type)
-        and value.type != planned
-    ):
+    if is_arrow(value) and pa.types.is_timestamp(value.type) and value.type != planned:
         return value.cast(planned)
     return value
 
@@ -685,7 +668,7 @@ def _arrow_case_when(
     otherwise: Any, cases: list[tuple[ArrayLike, object]], n: int
 ) -> pa.Array | pa.ChunkedArray:
     """``when`` of Arrow columns and constants; ``cases`` from the last to the first."""
-    if not isinstance(otherwise, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(otherwise):
         otherwise = pa.repeat(_arrow_scalar(otherwise), n)
     result = otherwise
     for condition, value in cases:
@@ -694,7 +677,7 @@ def _arrow_case_when(
         condition = selection_to_arrow(condition)
         if condition.null_count:
             condition = pc.fill_null(condition, False)
-        if not isinstance(value, (pa.Array, pa.ChunkedArray)):
+        if not is_arrow(value):
             value = _arrow_scalar(value)
         result = pc.if_else(condition, value, result)
     return result
@@ -704,7 +687,7 @@ def _where(condition: np.ndarray, value: np.ndarray, other: np.ndarray) -> np.nd
     """``np.where``, numbers on several threads."""
     if other.dtype.kind not in "iufmM" or condition.shape != other.shape:
         return np.where(condition, value, other)
-    from pandas.lazy.backends.numpy.core import in_slices
+    from pandas.lazy.threads import in_slices
 
     out = np.empty(other.shape, dtype=np.result_type(value, other))
 
@@ -784,9 +767,7 @@ def _columns_read(node: IRNode) -> set[str] | None:
 
 def _decoded(arr: ArrayLike) -> ArrayLike:
     """Text held as codes into a dictionary, as text."""
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
-        arr.type
-    ):
+    if is_arrow(arr) and pa.types.is_dictionary(arr.type):
         return arr.cast(arr.type.value_type)
     return arr
 
@@ -876,7 +857,7 @@ def _computes_in_pandas(func: str, values: Any) -> bool:
     kernels on floats (NumPy) or any Arrow column, and the time rounding
     kernels on NumPy datetimes."""
     numpy = isinstance(values, np.ndarray)
-    arrow = isinstance(values, (pa.Array, pa.ChunkedArray))
+    arrow = is_arrow(values)
     if not (numpy or arrow):
         return False
     if func in _WIDE_NUMBER_FUNCTIONS:
@@ -897,7 +878,7 @@ def _clips_integers_to_fractions(values: ArrayLike, bounds: dict[str, Any]) -> b
     """Whether a clip has a fractional bound on an integer column."""
     if isinstance(values, np.ndarray):
         integers = values.dtype.kind in "iu"
-    elif isinstance(values, (pa.Array, pa.ChunkedArray)):
+    elif is_arrow(values):
         integers = pa.types.is_integer(values.type)
     else:
         return False
@@ -915,7 +896,7 @@ def _is_numpy_integer(value: Any) -> bool:
 
 def _has_zero(divisor: Any) -> bool:
     """Whether an Arrow array or a scalar divisor holds a zero."""
-    if isinstance(divisor, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(divisor):
         if not (
             pa.types.is_integer(divisor.type) or pa.types.is_floating(divisor.type)
         ):
@@ -1013,10 +994,10 @@ def _arrow_cast(arr: ArrayLike, dtype: object) -> PyArrowArray | None:
         if arr.dtype.kind not in ("iu" if text_target else "iufb"):
             return None  # (a float or boolean as text is eager's to write)
         source: PyArrowArray = pa.array(arr, from_pandas=True)
-    elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    elif is_arrow(arr):
         source = arr
         t = arr.type
-        if pa.types.is_string(t) or pa.types.is_large_string(t):
+        if is_text_type(t):
             if not text_target:
                 return None
         elif text_target:
@@ -1054,8 +1035,6 @@ class ArrayEvaluator:
         self,
         arrays: ArrayDict,
         use_numexpr: bool = True,
-        pooling_strategy: PoolingStrategy | str = PoolingStrategy.SCRATCH,
-        arrow_pool: ArrowPoolBackend | str = ArrowPoolBackend.DEFAULT,
         schema: Schema | None = None,
     ) -> None:
         """
@@ -1067,17 +1046,6 @@ class ArrayEvaluator:
             Dictionary mapping column names to arrays.
         use_numexpr : bool, default True
             Whether to use NumExpr for expression fusion when beneficial.
-        pooling_strategy : PoolingStrategy or str, default SCRATCH
-            Memory pooling strategy for NumPy operations:
-            - "scratch" / SCRATCH: Rotating scratch buffers (~3x speedup)
-            - "none" / NONE: No pooling (allocate new arrays)
-            - "acquire_release" / ACQUIRE_RELEASE: Explicit pool
-        arrow_pool : ArrowPoolBackend or str, default DEFAULT
-            Arrow memory pool backend for Arrow operations:
-            - "default" / DEFAULT: PyArrow's default (usually mimalloc)
-            - "mimalloc" / MIMALLOC: Microsoft's fast allocator
-            - "jemalloc" / JEMALLOC: Facebook's allocator
-            - "system" / SYSTEM: System malloc
         schema : Schema, optional
             The dtypes of ``arrays``. The storage does not tell every dtype
             apart (``str``, ``string[pyarrow]`` and
@@ -1095,18 +1063,6 @@ class ArrayEvaluator:
         self._dtype_cache: dict[int, LazyDtype | None] = {}
         self._use_numexpr = use_numexpr
 
-        # Normalize pooling strategy for NumPy
-        if isinstance(pooling_strategy, str):
-            pooling_strategy = PoolingStrategy(pooling_strategy)
-        self._pooling_strategy = pooling_strategy
-        self._array_pool = None  # Lazy init for acquire/release pool
-
-        # Arrow memory pool (lazy init)
-        if isinstance(arrow_pool, str):
-            arrow_pool = ArrowPoolBackend(arrow_pool)
-        self._arrow_pool_backend = arrow_pool
-        self._arrow_pool = None  # Lazy init
-
         # Determine array size for NumExpr threshold check
         self._array_size = 0
         # (``dict.values``: a late column is gathered when an expression
@@ -1115,7 +1071,7 @@ class ArrayEvaluator:
             if isinstance(arr, np.ndarray):
                 self._array_size = len(arr)
                 break
-            elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            elif is_arrow(arr):
                 self._array_size = len(arr)
                 break
 
@@ -1133,13 +1089,7 @@ class ArrayEvaluator:
         ArrayLike or scalar
             The result of the evaluation.
         """
-        from pandas.lazy.ir import (
-            Alias,
-            Call,
-            Cast,
-            FieldRef,
-            Literal,
-        )
+        from pandas.lazy.ir import Literal
 
         if isinstance(node, FieldRef):
             return self._arrays[node.name]
@@ -1179,13 +1129,11 @@ class ArrayEvaluator:
                 result = self._refused_call(node, err)
             if node.function in _TIME_PARTS and not isinstance(result, np.ndarray):
                 result = self._part_of_numpy_time(node, result)
-            if node.function in _ARITHMETIC and isinstance(
-                result, (pa.Array, pa.ChunkedArray)
-            ):
+            if node.function in _ARITHMETIC and is_arrow(result):
                 result = self._planned_timedelta(node, result)
             if (
                 node.function in _MISSING_IS_FALSE
-                and isinstance(result, (pa.Array, pa.ChunkedArray))
+                and is_arrow(result)
                 and result.null_count
                 and self._two_valued(node)
             ):
@@ -1219,7 +1167,7 @@ class ArrayEvaluator:
         """Storage of the array inputs: one format, a mix, or none (scalars)."""
         seen: set[str] = set()
         for a in input_arrays:
-            if isinstance(a, (pa.Array, pa.ChunkedArray)):
+            if is_arrow(a):
                 seen.add("arrow")
             elif isinstance(a, np.ndarray):
                 seen.add("numpy")
@@ -1341,11 +1289,7 @@ class ArrayEvaluator:
         in Arrow here: a flag is False where the time is missing, and a number makes
         the column ``float64``."""
         planned = self._node_dtype(node.args[0])
-        if (
-            planned is None
-            or planned.arrow_type is not None
-            or not isinstance(part, (pa.Array, pa.ChunkedArray))
-        ):
+        if planned is None or planned.arrow_type is not None or not is_arrow(part):
             return part
         if node.function.startswith("dt_is_"):
             return selection_to_numpy(part)
@@ -1604,8 +1548,7 @@ class ArrayEvaluator:
         a comparison of a plain NumPy column (number, bool, datetime) with
         a literal or another such column."""
 
-        while isinstance(node, Alias):
-            node = node.arg
+        node = unaliased(node)
         if not isinstance(node, Call):
             return None
         func = node.function
@@ -1636,11 +1579,7 @@ class ArrayEvaluator:
         rows; Arrow's dictionary comparison, and making its mask NumPy,
         took 6). Eager's NumPy-bool answer: a missing value is unequal to
         everything. None for other comparisons."""
-        from pandas.lazy.ir import (
-            Alias,
-            FieldRef,
-            Literal,
-        )
+        from pandas.lazy.ir import Literal
 
         if len(node.args) != 2:
             return None
@@ -1652,7 +1591,7 @@ class ArrayEvaluator:
         column = self._arrays.get(fields[0].name)
         value = literals[0].value
         if (
-            not isinstance(column, (pa.Array, pa.ChunkedArray))
+            not is_arrow(column)
             or not pa.types.is_dictionary(column.type)
             or not isinstance(value, (str, int, float))
             or isinstance(value, bool)
@@ -1674,18 +1613,13 @@ class ArrayEvaluator:
         """``_blank_text_sides`` of a comparison of a ``str`` column (NumPy
         bool semantics, so the NumPy booleans are its planned result) with
         the empty string."""
-        from pandas.lazy.ir import (
-            Alias,
-            FieldRef,
-            Literal,
-        )
+        from pandas.lazy.ir import Literal
 
         if node.function not in ("equal", "not_equal") or len(node.args) != 2:
             return None
         sides: list[object] = []
         for arg in node.args:
-            while isinstance(arg, Alias):
-                arg = arg.arg
+            arg = unaliased(arg)
             if isinstance(arg, FieldRef):
                 sides.append(self._arrays.get(arg.name))
             elif isinstance(arg, Literal):
@@ -1723,14 +1657,9 @@ class ArrayEvaluator:
 
     def _predicate_side(self, node: IRNode) -> object:
         """A column's NumPy array or a literal's value; None otherwise."""
-        from pandas.lazy.ir import (
-            Alias,
-            FieldRef,
-            Literal,
-        )
+        from pandas.lazy.ir import Literal
 
-        while isinstance(node, Alias):
-            node = node.arg
+        node = unaliased(node)
         if isinstance(node, FieldRef):
             arr = self._arrays.get(node.name)
             if isinstance(arr, np.ndarray) and arr.ndim == 1:
@@ -1812,23 +1741,8 @@ class ArrayEvaluator:
         if func == "case_when":
             return self._fallback_evaluate_call(node, args, backend)
 
-        # For Arrow backend, try cached function call for ~10% speedup
-        if backend == "arrow":
-            result = self._try_arrow_cached_call(func, args, node.kwargs)
-            if result is not None:
-                return arrow_nan_to_null(result) if func in _ARITHMETIC else result
-
-        # For NumPy backend with pooling, reuse an ephemeral intermediate as the
-        # output buffer to save an allocation. Only a freshly-computed
-        # sub-result (a Call/Cast node) is safe to overwrite in place; a source
-        # column (FieldRef) is shared and must never be mutated.
-        if (
-            backend == "numpy"
-            and self._pooling_strategy != PoolingStrategy.NONE
-            and not node.kwargs
-        ):
-            ephemeral = [self._is_ephemeral(a) for a in node.args]
-            result = self._try_pooled_numpy_call(func, args, ephemeral)
+        if backend == "numpy" and not node.kwargs:
+            result = self._try_ufunc(func, args, node.args)
             if result is not None:
                 return result
 
@@ -1851,9 +1765,7 @@ class ArrayEvaluator:
             # periods and intervals travel as Python objects, times with a zone
             # as Arrow timestamps: pandas computes on arrays of its own dtype
             return "extension dtype operand"
-        if func in ("dt_tz_convert", "dt_tz_localize") and not isinstance(
-            args[0], (pa.Array, pa.ChunkedArray)
-        ):
+        if func in ("dt_tz_convert", "dt_tz_localize") and not is_arrow(args[0]):
             # (NumPy has no times with a zone)
             return "a time zone in NumPy storage"
         if outside_kernel_domain(func, args, node.kwargs):
@@ -1906,20 +1818,13 @@ class ArrayEvaluator:
             backend == "eager"
             and func in _MASK_COMBINATORS
             and _all_boolean(args)
-            and not any(
-                a.null_count for a in args if isinstance(a, (pa.Array, pa.ChunkedArray))
-            )
+            and not any(a.null_count for a in args if is_arrow(a))
         ):
             # Null-free boolean masks are selection vectors: combining a NumPy
             # mask with an Arrow one (``(f > 3) & (s == "a")``) reformats the
             # Arrow mask. A mask with nulls needs Kleene logic (``NA & True``
             # is NA), so it goes to eager pandas.
-            args = [
-                selection_to_numpy(a)
-                if isinstance(a, (pa.Array, pa.ChunkedArray))
-                else a
-                for a in args
-            ]
+            args = [selection_to_numpy(a) if is_arrow(a) else a for a in args]
             return "numpy", args
         return backend, args
 
@@ -2008,17 +1913,12 @@ class ArrayEvaluator:
         """
         Fallback for operations without registered kernels.
 
-        This handles complex operations like window functions, datetime
-        accessors, and case_when that don't map cleanly to simple kernels.
+        This handles complex operations like window functions and case_when
+        that don't map cleanly to simple kernels.
         """
         func = node.function
 
-        # Datetime operations - extract component
-        if func.startswith("dt_"):
-            return self._evaluate_datetime(func, args[0])
-
-        # Conditional operations
-        elif func == "case_when":
+        if func == "case_when":
             return self._evaluate_case_when(node)
 
         # rank and dense_rank have registered kernels for both storages
@@ -2071,8 +1971,7 @@ class ArrayEvaluator:
             # to a type without room for them (it refuses)
             plain = not (
                 pa.types.is_dictionary(arr.type)
-                or pa.types.is_string(arr.type)
-                or pa.types.is_large_string(arr.type)
+                or is_text_type(arr.type)
                 or (arr.null_count and kind in "iub")
             )
         else:
@@ -2123,53 +2022,6 @@ class ArrayEvaluator:
             raise NotImplementedError(
                 f"Arrow-backed cast to dtype {dtype!r} is not supported"
             ) from err
-
-    def _evaluate_datetime(self, func: str, arr: ArrayLike) -> ArrayLike:
-        """Evaluate datetime accessor operations."""
-        component = func[3:]  # Remove "dt_" prefix
-
-        if is_arrow_backed(arr):
-            # Arrow datetime extraction
-            if component == "year":
-                return pc.year(arr)
-            elif component == "month":
-                return pc.month(arr)
-            elif component == "day":
-                return pc.day(arr)
-            elif component == "hour":
-                return pc.hour(arr)
-            elif component == "minute":
-                return pc.minute(arr)
-            elif component == "second":
-                return pc.second(arr)
-            elif component == "weekday":
-                return pc.day_of_week(arr)
-            elif component == "dayofyear":
-                return pc.day_of_year(arr)
-            elif component == "quarter":
-                return pc.quarter(arr)
-            elif component == "is_month_start":
-                return pc.equal(pc.day(arr), 1)
-            elif component == "is_year_start":
-                return pc.and_(pc.equal(pc.month(arr), 1), pc.equal(pc.day(arr), 1))
-            else:
-                raise NotImplementedError(
-                    f"Datetime component not implemented: {component}"
-                )
-        else:
-            from pandas.lazy.backends.numpy.datetime import clock_field
-
-            fast = clock_field(arr, component)
-            if fast is not None:
-                return fast
-            # NumPy datetime - convert to pandas for accessor
-            import pandas as pd
-
-            s = pd.Series(arr)
-            # the accessor's current names for the two that were renamed
-            current = {"dayofyear": "day_of_year", "weekday": "day_of_week"}
-            result = getattr(s.dt, current.get(component, component))
-            return result.to_numpy()
 
     def _evaluate_case_when(self, node: Call) -> ArrayLike:
         """Evaluate case_when expression."""
@@ -2413,54 +2265,6 @@ class ArrayEvaluator:
         return kernel(arr)
 
     # =========================================================================
-    # Arrow Memory Pool
-    # =========================================================================
-
-    def _get_arrow_pool(self) -> Any:
-        """Get the Arrow memory pool for this evaluator."""
-        if self._arrow_pool is None:
-            self._arrow_pool = get_arrow_memory_pool(self._arrow_pool_backend)
-        return self._arrow_pool
-
-    # =========================================================================
-    # Arrow Cached Function Calls
-    # =========================================================================
-
-    def _try_arrow_cached_call(
-        self, func: str, args: list[Any], kwargs: dict[Any, Any]
-    ) -> ArrayLike | None:
-        """
-        Try to evaluate using cached Arrow function reference.
-
-        This provides ~10% speedup by avoiding repeated function lookups,
-        and uses the configured memory pool for allocations.
-
-        Returns None if the function is not available in Arrow.
-        """
-        try:
-            from pandas.lazy.backends.arrow.cache import get_arrow_function
-        except ImportError:
-            return None
-
-        # Only use for basic operations without special kwargs
-        if kwargs:
-            return None
-
-        # Only allowlisted functions (arrow/cache.py ARROW_FUNC_MAP) are
-        # served here; every other name goes to its registered kernel.
-        fn = get_arrow_function(func)
-        if fn is None:
-            return None
-
-        try:
-            # Use configured memory pool for allocation
-            return fn.call(list(args), memory_pool=self._get_arrow_pool())
-        except (ValueError, TypeError, pa.ArrowInvalid, pa.ArrowNotImplementedError):
-            # Function not available or incompatible args (e.g., string type mismatch)
-            # Fall through to kernel-based dispatch which handles type conversion
-            return None
-
-    # =========================================================================
     # NumExpr Expression Fusion
     # =========================================================================
 
@@ -2503,30 +2307,8 @@ class ArrayEvaluator:
             return None
 
     # =========================================================================
-    # Pooled NumPy Evaluation
+    # NumPy ufuncs into a reused array
     # =========================================================================
-
-    # IR function to numpy ufunc mapping (shared)
-    _IR_TO_NUMPY_UFUNC = {
-        "add": np.add,
-        "subtract": np.subtract,
-        "multiply": np.multiply,
-        "divide": np.divide,
-        "floor_divide": np.floor_divide,
-        "power": np.power,
-        "modulo": np.mod,
-        "negate": np.negative,
-        "abs": np.absolute,
-        "equal": np.equal,
-        "not_equal": np.not_equal,
-        "less": np.less,
-        "less_equal": np.less_equal,
-        "greater": np.greater,
-        "greater_equal": np.greater_equal,
-        "and_": np.logical_and,
-        "or_": np.logical_or,
-        "invert": np.logical_not,
-    }
 
     # Operations that return boolean
     _BOOLEAN_OPS = frozenset(
@@ -2553,8 +2335,7 @@ class ArrayEvaluator:
         ``Literal``) is treated as non-ephemeral (conservative = safe).
         """
 
-        while isinstance(node, Alias):
-            node = node.arg
+        node = unaliased(node)
         return isinstance(node, (Call, Cast))
 
     def _is_of_column(self, arr: np.ndarray) -> bool:
@@ -2565,20 +2346,14 @@ class ArrayEvaluator:
             for column in dict.values(self._arrays)
         )
 
-    def _try_pooled_numpy_call(
-        self, func: str, args: list[Any], ephemeral: list[bool]
+    def _try_ufunc(
+        self, func: str, args: list[Any], nodes: tuple[IRNode, ...]
     ) -> ArrayLike | None:
-        """
-        Evaluate an elementwise op writing into a reusable output buffer.
-
-        When one of the array inputs is an ephemeral intermediate (a
-        freshly-computed sub-result, flagged in ``ephemeral``) of a matching
-        dtype, it is reused as the ``out=`` buffer so a chain of operations runs
-        in place without per-step allocation. A shared source column is never
-        reused. Returns None if pooled evaluation is not possible.
-        """
-
-        if not can_use_pooled_output(func):
+        """``func`` by its NumPy ufunc, written into the first argument that was
+        computed for this call alone and has the type of the result (never into a
+        column); None if a ufunc does not give pandas' result."""
+        ufunc = UFUNCS.get(func)
+        if ufunc is None:
             return None
 
         # Check if all args are numpy arrays or scalars
@@ -2630,10 +2405,6 @@ class ArrayEvaluator:
         if size is None:
             return None
 
-        ufunc = self._IR_TO_NUMPY_UFUNC.get(func)
-        if ufunc is None:
-            return None
-
         # Determine output dtype
         if func in self._BOOLEAN_OPS:
             out_dtype = np.dtype(np.bool_)
@@ -2642,12 +2413,10 @@ class ArrayEvaluator:
                 *[a for a in numpy_args if isinstance(a, np.ndarray)]
             )
 
-        # Reuse an ephemeral input of the right shape/dtype as the output
-        # buffer (safe in-place chaining); otherwise allocate a fresh output.
         out = None
-        for arg, is_eph in zip(args, ephemeral, strict=True):
+        for arg, node in zip(args, nodes, strict=True):
             if (
-                is_eph
+                self._is_ephemeral(node)
                 and isinstance(arg, np.ndarray)
                 and arg.dtype == out_dtype
                 and arg.shape == (size,)
@@ -2659,11 +2428,7 @@ class ArrayEvaluator:
             out = np.empty(size, dtype=out_dtype)
 
         try:
-            if size >= _PARALLEL_UFUNC_MIN_ROWS:
-                return _parallel_ufunc(ufunc, numpy_args, out)
-            # division by zero and overflow give no warning, as in pandas
-            with np.errstate(all="ignore"):
-                return ufunc(*numpy_args, out=out)
+            return _parallel_ufunc(ufunc, numpy_args, out)
         except (TypeError, ValueError):
             # Some edge cases may fail
             return None

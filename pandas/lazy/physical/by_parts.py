@@ -23,25 +23,27 @@ from typing import (
 
 import numpy as np
 
-from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.arrow.chunks import in_one_piece
+from pandas.lazy.backends.budget import (
+    HeldMemory,
+    arrays_nbytes,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_PREFIX,
     n_rows,
 )
 from pandas.lazy.physical.base import concat_batches
+from pandas.lazy.physical.distinct.seen_keys import SeenKeys
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,
     RESPLIT_ROWS,
-    STATE_SHARE,
     InTurn,
     Partitions,
     Placed,
     bounded_map,
-    in_one_piece,
 )
-from pandas.lazy.physical.seen_keys import SeenKeys
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
-    from pandas.lazy.physical.seen_keys import (
+    from pandas.lazy.physical.distinct.seen_keys import (
         KeyTable,
         PackedColumn,
     )
@@ -107,7 +109,7 @@ class KeyParts:
         self.reduce = reduce
         self.in_place = in_place
         self.parts = Partitions([], 0, f"k{id(self):x}")
-        self.held = 0
+        self.memory = HeldMemory(budget)
         # the share of the rows whose results were handed out
         self.done = 0.0
         self.seen: SeenKeys | None = None
@@ -138,7 +140,7 @@ class KeyParts:
         """From now on leave out rows whose ``keys`` came before, where that can
         be told as a batch is read. ``arrays`` are the rows added so far."""
         self.seen = SeenKeys.of(
-            arrays, keys, self._reserve, self._release, self._make_room
+            arrays, keys, self.memory.reserve, self.memory.release, self._make_room
         )
 
     def start_from(
@@ -147,7 +149,7 @@ class KeyParts:
         """Add ``arrays``, whose keys ``table`` holds, and leave out later rows
         with these keys."""
         seen = SeenKeys.of_table(
-            table, columns, self._reserve, self._release, self._make_room
+            table, columns, self.memory.reserve, self.memory.release, self._make_room
         )
         self.add(arrays)
         self.seen = seen
@@ -155,7 +157,7 @@ class KeyParts:
     def _make_room(self) -> bool:
         """Put the parts on disk, for a table that leaves out most of the rows
         to come; False when that frees nothing."""
-        if self.budget is None or not self.held:
+        if self.budget is None or not self.memory.nbytes:
             return False
         self._to_disk()
         return True
@@ -181,33 +183,13 @@ class KeyParts:
             if not self.seen.add(taken.keys, taken.n_before):
                 self.seen = None
         size = placed.stored
-        if self.parts.in_memory and not self._fits(size):
-            if not (self._reduced() and self._fits(size)):
+        if self.parts.in_memory and not self.memory.take(size):
+            if not (self._reduced() and self.memory.take(size)):
                 self._to_disk()
         written = self.parts.append(placed)
         if not self.parts.in_memory:
             assert self.budget is not None
             self.budget.spilled_bytes += written
-
-    def _fits(self, size: int) -> bool:
-        if not self._reserve(size):
-            return False
-        self.held += size
-        return True
-
-    def _reserve(self, size: int) -> bool:
-        budget = self.budget
-        return budget is None or (
-            budget.used + size <= budget.share(STATE_SHARE) and budget.reserve(size)
-        )
-
-    def _release(self, size: int) -> None:
-        if self.budget is not None:
-            self.budget.release(size)
-
-    def _free(self) -> None:
-        self._release(self.held)
-        self.held = 0
 
     def _reduced(self) -> bool:
         """Reduce the parts held in memory; whether that freed half."""
@@ -219,9 +201,9 @@ class KeyParts:
             self.parts.reduce, work=self.reduce, in_place=self.in_place
         )
         list(pool.map(reduce, range(PARTS)))
-        self._free()
+        self.memory.give()
         after = sum(self.parts.stored)
-        self._fits(after)
+        self.memory.take(after)
         if after * 2 > before:
             self.reduce = None  # the next time it goes to disk
         return after < before
@@ -229,7 +211,7 @@ class KeyParts:
     def _to_disk(self) -> None:
         assert self.budget is not None
         self.budget.spilled_bytes += self.parts.to_disk(self.budget.spill_dir())
-        self._free()
+        self.memory.give()
 
     def results(
         self, work: Callable[[ArrayDict], ArrayDict], factor: int
@@ -288,7 +270,7 @@ class KeyParts:
             self.seen = None
 
     def close(self) -> None:
-        self._free()
+        self.memory.give()
         self._forget_seen()
         for i in range(PARTS):
             self.parts.remove(i)
@@ -317,7 +299,7 @@ class InputOrder:
         # the first input row of each range on disk, and one past the last
         self.bounds = np.array([0, total_rows])
         self.pieces: list[ArrayDict] = []
-        self.held = 0
+        self.memory = HeldMemory(budget, 1)
         self.files: Partitions | None = None
 
     def add(self, piece: ArrayDict) -> None:
@@ -331,10 +313,10 @@ class InputOrder:
         budget = self.budget
         if budget is None:
             return
-        if self.held + size <= budget.share(_ORDER_SHARE) and budget.reserve(size):
-            self.held += size
+        held = self.memory.nbytes + size
+        if held <= budget.share(_ORDER_SHARE) and self.memory.take(size):
             return
-        self.bounds = self._ranges(self.held + size, budget.share(_RANGE_SHARE))
+        self.bounds = self._ranges(held, budget.share(_RANGE_SHARE))
         self.files = Partitions(
             [],
             0,
@@ -345,7 +327,7 @@ class InputOrder:
         pieces, self.pieces = self.pieces, []
         while pieces:
             self._write(pieces.pop())
-        self._free()
+        self.memory.give()
 
     def _ranges(self, held: int, wanted: int) -> np.ndarray:
         """Bounds between ranges of about ``wanted`` bytes, by the results so
@@ -369,17 +351,12 @@ class InputOrder:
         bounds = np.searchsorted(rows, self.bounds)
         self.budget.spilled_bytes += self.files.write_in_order(piece, bounds)
 
-    def _free(self) -> None:
-        if self.budget is not None:
-            self.budget.release(self.held)
-        self.held = 0
-
     def batches(self) -> Iterator[ArrayDict]:
         """The rows in input order, without ``INPUT_ROW``."""
         files = self.files
         if files is None:
             pieces, self.pieces = self.pieces, []
-            self._free()
+            self.memory.give()
             if pieces:
                 yield _in_order(concat_batches(pieces, None))
             return
@@ -396,7 +373,7 @@ class InputOrder:
             self.close()
 
     def close(self) -> None:
-        self._free()
+        self.memory.give()
         self.pieces = []
         if self.files is not None:
             for i in range(self.files.n_parts):

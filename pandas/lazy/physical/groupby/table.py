@@ -6,7 +6,7 @@ A key that comes a few times in the whole input hardly comes twice in a batch, s
 nothing is gained by grouping a batch alone, and to bring its rows together by
 splitting them moves every row, over and over, past the budget also to disk.
 Here a row is added to its group where it is. The keys are packed into one 64-bit
-number, or two (physical/seen_keys.py), the table is cut into regions by a hash of
+number, or two (distinct/seen_keys.py), the table is cut into regions by a hash of
 them, and each thread takes the rows of its regions, so they share nothing.
 
 When the budget has no room for more groups, a region lets no new one in: rows of
@@ -33,15 +33,15 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.types import n_rows
-from pandas.lazy.physical.groupby.dense import (
-    is_float,
-    is_whole,
-)
-from pandas.lazy.physical.seen_keys import (
+from pandas.lazy.physical.distinct.seen_keys import (
     key_words,
     pack_plan,
     packed,
     unpacked,
+)
+from pandas.lazy.physical.groupby.dense import (
+    is_float,
+    is_whole,
 )
 from pandas.lazy.threads import (
     shared_pool,
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
         AggSpec,
         ArrayDict,
     )
-    from pandas.lazy.physical.seen_keys import PackedColumn
+    from pandas.lazy.physical.distinct.seen_keys import PackedColumn
 
 _REGIONS = 64
 # A region has at most this share of its records in use, and takes more memory

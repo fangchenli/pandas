@@ -1183,7 +1183,7 @@ class TestSpillSortOrder:
             SpillConfig,
             SpillManager,
         )
-        from pandas.lazy.physical.sort_limit import multikey_sort_indices
+        from pandas.lazy.physical.sort.order import row_order
 
         rng = np.random.default_rng(1)
         batches = []
@@ -1204,7 +1204,7 @@ class TestSpillSortOrder:
                 manager,
                 run_size_mb=0.001,
                 descending=descending,
-                order=multikey_sort_indices,
+                order=row_order,
             )
             for batch in batches:
                 sorter.add_batch(batch, sort_keys=["key", "f"])
@@ -1215,7 +1215,7 @@ class TestSpillSortOrder:
             pa.chunked_array([c for b in batches for c in b["key"].chunks]),
             np.concatenate([b["f"] for b in batches]),
         ]
-        order = np.asarray(multikey_sort_indices(keys, descending))
+        order = np.asarray(row_order(keys, descending))
         got_rows = got["row"]
         got_rows = (
             got_rows.to_numpy()

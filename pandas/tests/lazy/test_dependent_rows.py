@@ -25,12 +25,10 @@ from pandas.lazy.expr_props import (
     is_row_wise,
 )
 from pandas.lazy.optimize import join_reorder
-from pandas.lazy.physical import (
-    batching,
-    distinct_stream,
-    sort_stream,
-)
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.distinct import stream as distinct_stream
 from pandas.lazy.physical.join import memory as join_memory
+from pandas.lazy.physical.sort import stream as sort_stream
 
 pytest.importorskip("pyarrow")
 

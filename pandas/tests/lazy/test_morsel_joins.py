@@ -22,7 +22,11 @@ import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.engine.morsel import (
     jointree,
+    key_lookup,
+    row_order,
+    row_tests,
     scheduler,
+    table_pipeline,
 )
 
 
@@ -271,8 +275,8 @@ class TestKernels:
     def test_dense_while_smaller_than_hash(self):
         # 75M keys (TPC-H orders at SF-50) over a 300M span: the int32
         # positions (1.2 GB) beat the hash table's 2^27 slots (2.1 GB)
-        assert jointree._hash_regions(75_000_000, 1)[0] == 2**27
-        assert jointree._dense_limit(75_000_000) == 2**29
+        assert key_lookup._hash_regions(75_000_000, 1)[0] == 2**27
+        assert key_lookup._dense_limit(75_000_000) == 2**29
 
     @pytest.mark.parametrize("kind", ["dense", "unique", "multi", "empty"])
     @pytest.mark.parametrize("wide", [False, True])
@@ -286,12 +290,12 @@ class TestKernels:
         else:
             build = rng.choice(span, 300, replace=False) - 40
         if kind == "unique":
-            monkeypatch.setattr(jointree, "_DENSE_MIN_SLOTS", 0)
+            monkeypatch.setattr(key_lookup, "_DENSE_MIN_SLOTS", 0)
             from pandas.lazy.backends.numpy import join as nj
 
             monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
-            monkeypatch.setattr(jointree, "_dense_limit", lambda n: 0)
-        lookup = jointree.Lookup(np.ascontiguousarray(build, dtype=np.int64))
+            monkeypatch.setattr(key_lookup, "_dense_limit", lambda n: 0)
+        lookup = key_lookup.Lookup(np.ascontiguousarray(build, dtype=np.int64))
         try:
             # few keys in a wide span: the position array is not cleared
             assert lookup.kind == ("sparse" if kind == "dense" and wide else kind)
@@ -326,7 +330,7 @@ class TestKernels:
 
     def test_probe_multi_reports_short_buffers(self):
         build = np.repeat(np.arange(5, dtype=np.int64), 4)
-        lookup = jointree.Lookup(build)
+        lookup = key_lookup.Lookup(build)
         assert lookup.kind == "multi"
         keys = np.arange(5, dtype=np.int64)
         short = np.full(10, -7, dtype=np.intp)
@@ -382,7 +386,7 @@ class TestMorselProgram:
 
     def test_fan_out_asks_for_longer_buffers(self):
         build = np.array([5, 5, 5, 7], dtype=np.int64)
-        lookup = jointree.Lookup(build)
+        lookup = key_lookup.Lookup(build)
         assert lookup.kind == "multi"
         keys = np.array([5, 7, 5, 1], dtype=np.int64)
         prog = lm.MorselProgram()
@@ -463,7 +467,7 @@ class TestCollectKernels:
 
     @pytest.mark.parametrize("floor", [0, 10**9])
     def test_collect(self, rng, monkeypatch, floor):
-        monkeypatch.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", floor)
+        monkeypatch.setattr(table_pipeline, "_PARALLEL_COLLECT_MIN_ROWS", floor)
         parts = [rng.integers(0, 50, 30), (5, 25), rng.integers(0, 50, 7)]
         flat = np.concatenate([parts[0], np.arange(5, 25), parts[2]])
         through = rng.integers(0, 1000, 50)
@@ -477,7 +481,7 @@ class TestCollectKernels:
             ),
         ]:
             tasks: list = []
-            out = jointree._collect(parts, tasks, **kwargs)
+            out = table_pipeline._collect(parts, tasks, **kwargs)
             for task in tasks:
                 task()
             assert (out == want).all()
@@ -517,7 +521,7 @@ class TestCompiledTests:
         df = self._frame(rng)
         df.loc[::23, "d"] = pd.NaT
         arrays = {c: df[c].to_numpy() for c in df.columns}
-        tests = jointree.compile_tests(arrays, [pred()._ir], None)
+        tests = row_tests.compile_tests(arrays, [pred()._ir], None)
         assert tests is not None
         want = np.flatnonzero(
             df.lazy()
@@ -530,7 +534,7 @@ class TestCompiledTests:
             cur, n = sel, count
             for t in tests:
                 out = np.empty(len(df), dtype=np.intp)
-                n = jointree._run_test(t, cur, lo, n, out)
+                n = row_tests.run_test(t, cur, lo, n, out)
                 cur = out
             got = cur[:n] if tests else live
             tm.assert_numpy_array_equal(
@@ -540,12 +544,12 @@ class TestCompiledTests:
     def test_string_column_without_codes_is_not_compiled(self):
         s = pd.array(["a", "b", "c"] * 10, dtype="string[pyarrow]")
         arrays = {"s": s._pa_array, "i": np.arange(30)}
-        assert jointree.compile_tests(arrays, [(col("s") == "a")._ir], None) is None
+        assert row_tests.compile_tests(arrays, [(col("s") == "a")._ir], None) is None
 
     def test_non_row_wise_is_not_compiled(self):
         arrays = {"i": np.arange(30)}
         pred = col("i").cum_sum() > 10
-        assert jointree.compile_tests(arrays, [pred._ir], None) is None
+        assert row_tests.compile_tests(arrays, [pred._ir], None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -559,13 +563,13 @@ def forced(monkeypatch):
     from pandas.lazy.physical import fused
 
     monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
-    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 37)
-    monkeypatch.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
-    monkeypatch.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
-    monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
-    monkeypatch.setattr(jointree, "_HASH_REGION_SLOTS", 16)
-    monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
-    monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+    monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 37)
+    monkeypatch.setattr(table_pipeline, "_PARALLEL_COLLECT_MIN_ROWS", 0)
+    monkeypatch.setattr(key_lookup, "_PARALLEL_SPARSE_MIN_KEYS", 0)
+    monkeypatch.setattr(key_lookup, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    monkeypatch.setattr(key_lookup, "_HASH_REGION_SLOTS", 16)
+    monkeypatch.setattr(row_order, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+    monkeypatch.setattr(row_order, "_RANK_BUCKET_ROWS", 64)
     monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
     monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
     runs = []
@@ -587,11 +591,11 @@ def _live_rows(n, sel, lo):
 def _check_one_call_against_steps(monkeypatch):
     """Every morsel that runs as one kernel call (``lm.MorselProgram``) is
     run again a kernel call per step: same rows, same build rows."""
-    compiled = jointree.TablePipeline._run_compiled
+    compiled = table_pipeline.TablePipeline._run_compiled
 
     def both(self, prog, st, lo, hi):
         n, sel, buf, refs = compiled(self, prog, st, lo, hi)
-        other = jointree._State(max(st.cap, hi - lo), len(self.edges))
+        other = table_pipeline._State(max(st.cap, hi - lo), len(self.edges))
         m, sel2, _, refs2 = self._run_steps(other, lo, hi)
         if m and self._program[1]:
             # the program applied the filter over the joined columns
@@ -610,7 +614,7 @@ def _check_one_call_against_steps(monkeypatch):
                 tm.assert_numpy_array_equal(rows, want[id(edge)][:n])
         return n, sel, buf, refs
 
-    monkeypatch.setattr(jointree.TablePipeline, "_run_compiled", both)
+    monkeypatch.setattr(table_pipeline.TablePipeline, "_run_compiled", both)
 
 
 def _sorted(df):
@@ -830,7 +834,7 @@ class TestJoinChains:
 
     @pytest.mark.parametrize("one_call", [True, False])
     def test_switch(self, rng, forced, one_call, monkeypatch):
-        monkeypatch.setattr(jointree, "_COMPILED_MORSELS", one_call)
+        monkeypatch.setattr(table_pipeline, "_COMPILED_MORSELS", one_call)
         fact, da, db, _, _ = self._star(rng, n=600)
         lazy = fact.lazy().join(da.lazy(), on="a").join(db.lazy(), on="b")
         _same_rows(lazy, fact.merge(da, on="a").merge(db, on="b"))
@@ -906,20 +910,20 @@ class TestJoinChains:
     def test_long_result_keeps_the_order_keeping_joins(self, rng, forced, monkeypatch):
         # putting rows back pays only for a result much shorter than the
         # table scanned: a few sampled runs of rows estimate its length
-        monkeypatch.setattr(jointree, "_PILOT_RUNS", 4)
-        monkeypatch.setattr(jointree, "_PILOT_RUN_ROWS", 16)
+        monkeypatch.setattr(table_pipeline, "_PILOT_RUNS", 4)
+        monkeypatch.setattr(table_pipeline, "_PILOT_RUN_ROWS", 16)
         monkeypatch.setattr(jointree, "_RESTORE_MAX_ROWS", 0)
         fact, da, db, _, _ = self._star(rng, n=3000)
         lazy = da.lazy().join(fact.lazy(), on="a").join(db.lazy(), on="b")
         eager = da.merge(fact, on="a").merge(db, on="b")
         estimates = []
-        orig = jointree.TablePipeline.estimate_rows
+        orig = table_pipeline.TablePipeline.estimate_rows
 
         def spy(self):
             estimates.append((orig(self), self.n_rows))
             return estimates[-1][0]
 
-        monkeypatch.setattr(jointree.TablePipeline, "estimate_rows", spy)
+        monkeypatch.setattr(table_pipeline.TablePipeline, "estimate_rows", spy)
         got = lazy.collect(use_physical_planner=True)
         tm.assert_frame_equal(got, eager, check_dtype=False)
         ((estimate, scanned),) = estimates
@@ -950,10 +954,11 @@ class TestJoinChains:
         # them in its own and puts the rows back where eager has them
         if how == "compare":
             # as if the rank did not fit a number
-            monkeypatch.setattr(jointree, "_RANK_LIMIT", 1)
+            monkeypatch.setattr(row_order, "_RANK_LIMIT", 1)
         elif how == "no_unique_check":
-            monkeypatch.setattr(jointree, "_UNIQUE_CHECK_ROWS", 0)
-            monkeypatch.setattr(jointree, "_UNIQUE_CHECK_MAX_ROWS", 0)
+            monkeypatch.setattr(row_order, "UNIQUE_CHECK_ROWS", 0)
+            monkeypatch.setattr(jointree, "UNIQUE_CHECK_ROWS", 0)
+            monkeypatch.setattr(row_order, "_UNIQUE_CHECK_MAX_ROWS", 0)
         lazy, eager = self._random_tree(seed)
         got = lazy.collect(use_physical_planner=True)
         tm.assert_frame_equal(got, eager.reset_index(drop=True), check_dtype=False)
@@ -1066,8 +1071,8 @@ class TestProjectedChains:
     def test_computed_and_passed_through(
         self, rng, forced, projected, monkeypatch, morsel, batch
     ):
-        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
-        monkeypatch.setattr(jointree, "_EVAL_MIN_ROWS", batch)
+        monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: morsel)
+        monkeypatch.setattr(table_pipeline, "_EVAL_MIN_ROWS", batch)
         fact, da, db = self._tables(rng)
         got = self._lazy(fact, da, db).collect(
             order="relaxed", use_physical_planner=True
@@ -1283,9 +1288,9 @@ class TestPartialAggregates:
     @pytest.mark.parametrize("morsel", [2, 37, 1000, 100_000])
     @pytest.mark.parametrize("batch", [1, 500, 32_768])
     def test_int_keys_two_sums(self, rng, forced, reduced, monkeypatch, morsel, batch):
-        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
-        monkeypatch.setattr(jointree, "_EVAL_MIN_ROWS", batch)
-        monkeypatch.setattr(jointree, "_FLUSH_MIN_ROWS", batch // 4)
+        monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: morsel)
+        monkeypatch.setattr(table_pipeline, "_EVAL_MIN_ROWS", batch)
+        monkeypatch.setattr(table_pipeline, "_FLUSH_MIN_ROWS", batch // 4)
         fact, da, db = self._tables(rng)
         lazy = (
             self._lazy(fact, da, db)
@@ -1310,9 +1315,9 @@ class TestPartialAggregates:
         # the small table first: the join engine starts from the large one,
         # and the aggregate above must still meet its groups in eager's
         # order (each reduced row carries its group's first rank)
-        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
+        monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: morsel)
         if how == "compare":
-            monkeypatch.setattr(jointree, "_RANK_LIMIT", 1)
+            monkeypatch.setattr(row_order, "_RANK_LIMIT", 1)
         fact, da, db = self._tables(rng)
         da = pd.concat([da, da.iloc[:20]], ignore_index=True)  # fan-out
         select = [
@@ -1353,7 +1358,7 @@ class TestPartialAggregates:
         )
 
         monkeypatch.setattr(string_keys, "CODE_KEYS_MIN_ROWS", 0)
-        monkeypatch.setattr(jointree, "get_morsel_size", lambda: 500)
+        monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 500)
         fact, da, db = self._tables(rng)
         da.loc[3, "name"] = pd.NA
         lazy = (
@@ -1443,7 +1448,7 @@ class TestPartialAggregates:
         assert list(got.columns) == ["grp", "total"]
 
     def test_same_result_on_every_run(self, rng, forced, reduced, monkeypatch):
-        monkeypatch.setattr(jointree, "get_morsel_size", lambda: 64)
+        monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 64)
         fact, da, db = self._tables(rng, n=20_000)
         lazy = (
             self._lazy(fact, da, db)
@@ -1531,9 +1536,9 @@ class TestMemberLookups:
         if pieces:
             cuts = [0, 0, 7, 150, 150, 300]
             parts = [build[a:b] for a, b in itertools.pairwise(cuts)]
-            lookup = jointree.Lookup.member_of(parts)
+            lookup = key_lookup.Lookup.member_of(parts)
         else:
-            lookup = jointree.Lookup(build, member=True)
+            lookup = key_lookup.Lookup(build, member=True)
         assert lookup.kind == "member" and lookup.unique and lookup.n == 300
         present = set(build.tolist())
         keys = rng.integers(-60, span + 20, 2000)
@@ -1549,20 +1554,20 @@ class TestMemberLookups:
 
     def test_repeated_key_is_not_a_member_lookup(self):
         build = np.array([5, 9, 5, 2], dtype=np.int64)
-        lookup = jointree.Lookup(build, member=True)
+        lookup = key_lookup.Lookup(build, member=True)
         assert lookup.kind == "multi" and not lookup.unique
-        assert jointree.Lookup.member_of([build[:2], build[2:]]) is None
+        assert key_lookup.Lookup.member_of([build[:2], build[2:]]) is None
 
     def test_wide_span_and_empty_decline(self, monkeypatch):
         from pandas.lazy.backends.numpy import join as nj
 
-        monkeypatch.setattr(jointree, "_DENSE_MIN_SLOTS", 0)
+        monkeypatch.setattr(key_lookup, "_DENSE_MIN_SLOTS", 0)
         monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
         build = np.array([1, 10**12], dtype=np.int64)
-        assert jointree.Lookup.member_of([build]) is None
-        assert jointree.Lookup(build, member=True).kind == "unique"
-        assert jointree.Lookup.member_of([build[:0]]) is None
-        assert jointree.Lookup(build[:0], member=True).kind == "empty"
+        assert key_lookup.Lookup.member_of([build]) is None
+        assert key_lookup.Lookup(build, member=True).kind == "unique"
+        assert key_lookup.Lookup.member_of([build[:0]]) is None
+        assert key_lookup.Lookup(build[:0], member=True).kind == "empty"
 
     def test_extreme_keys(self):
         lo, hi = np.iinfo(np.int64).min, np.iinfo(np.int64).max
@@ -1589,7 +1594,7 @@ class TestMemberLookups:
     def test_chain_under_an_aggregate(self, rng, forced, monkeypatch, member):
         # the aggregate reads the fact's columns only: both dimensions
         # just filter, the one with repeated keys still fans out
-        monkeypatch.setattr(jointree, "_MEMBER_LOOKUPS", member)
+        monkeypatch.setattr(key_lookup, "_MEMBER_LOOKUPS", member)
         n = 3000
         fact = pd.DataFrame(
             {
@@ -1618,8 +1623,11 @@ class TestMemberLookups:
         assert kinds == (["member", "multi"] if member else ["dense", "multi"])
 
     def test_aggregate_names_the_chain_outputs(self, rng, monkeypatch):
-        from pandas.lazy.physical import planner
         from pandas.lazy.physical.join.chain import PhysicalJoinChain
+        from pandas.lazy.planning import (
+            join_chains,
+            planner,
+        )
 
         fact = pd.DataFrame({"a": rng.integers(0, 9, 50), "v": rng.random(50)})
         da = pd.DataFrame({"a": np.arange(9), "x": rng.random(9)})
@@ -1643,7 +1651,7 @@ class TestMemberLookups:
             return found
 
         assert outputs() == [frozenset({"a", "x"})]
-        monkeypatch.setattr(planner, "_AGGREGATE_CHAIN_OUTPUTS", False)
+        monkeypatch.setattr(join_chains, "_AGGREGATE_CHAIN_OUTPUTS", False)
         assert outputs() == [None]
 
 
@@ -1654,29 +1662,25 @@ class TestRankOrder:
     @pytest.mark.parametrize("high", [1, 3, 1000, 2**40, 2**61])
     @pytest.mark.parametrize("threads", [1, 4])
     def test_is_the_stable_argsort(self, n, high, threads, monkeypatch):
-        from pandas.lazy.engine.morsel import jointree
-
-        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
-        monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+        monkeypatch.setattr(row_order, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        monkeypatch.setattr(row_order, "_RANK_BUCKET_ROWS", 64)
         rng = np.random.default_rng(n + high % 97)
         rank = rng.integers(0, high, n)
         if n > 10:
             # most ranks in a narrow band, a few far away
             rank[: n // 10] += high
         with pd.option_context("compute.lazy.threads", threads):
-            order = jointree._rank_order(rank)
+            order = row_order._rank_order(rank)
         tm.assert_numpy_array_equal(
             np.asarray(order, dtype=np.int64),
             np.argsort(rank, kind="stable").astype(np.int64),
         )
 
     def test_equal_ranks_everywhere(self, monkeypatch):
-        from pandas.lazy.engine.morsel import jointree
-
-        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        monkeypatch.setattr(row_order, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
         rank = np.full(3000, 7, dtype=np.int64)
         with pd.option_context("compute.lazy.threads", 4):
-            order = jointree._rank_order(rank)
+            order = row_order._rank_order(rank)
         tm.assert_numpy_array_equal(
             np.asarray(order, dtype=np.int64), np.arange(3000, dtype=np.int64)
         )
@@ -1695,10 +1699,8 @@ class TestRankOrder:
     @pytest.mark.parametrize("threads", [1, 4])
     @pytest.mark.parametrize("ties", [False, True])
     def test_columns_order_is_lexsort(self, n, highs, threads, ties, monkeypatch):
-        from pandas.lazy.engine.morsel import jointree
-
-        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
-        monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+        monkeypatch.setattr(row_order, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        monkeypatch.setattr(row_order, "_RANK_BUCKET_ROWS", 64)
         rng = np.random.default_rng(n + len(highs))
         columns = [rng.integers(0, high, n) for high in highs]
         if ties:
@@ -1707,7 +1709,7 @@ class TestRankOrder:
                 (rng.integers(0, 3, n) * (high // 3)).astype(np.int64) for high in highs
             ]
         with pd.option_context("compute.lazy.threads", threads):
-            order = jointree._columns_order(columns)
+            order = row_order._columns_order(columns)
         tm.assert_numpy_array_equal(
             np.asarray(order, dtype=np.int64),
             np.lexsort(columns[::-1]).astype(np.int64),
@@ -1743,10 +1745,8 @@ class TestParallelHashBuild:
     def test_same_lookups_as_serial(self, n, kind, region_slots, threads, monkeypatch):
         from pandas._libs import lazy_join
 
-        from pandas.lazy.engine.morsel import jointree
-
-        monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
-        monkeypatch.setattr(jointree, "_HASH_REGION_SLOTS", region_slots)
+        monkeypatch.setattr(key_lookup, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+        monkeypatch.setattr(key_lookup, "_HASH_REGION_SLOTS", region_slots)
         rng = np.random.default_rng(n + region_slots)
         if kind == "unique":
             keys = rng.permutation(n * 7)[:n].astype(np.int64) * 3 - n
@@ -1760,7 +1760,7 @@ class TestParallelHashBuild:
             keys = rng.integers(-3, 3, n)
         keys = np.ascontiguousarray(keys, dtype=np.int64)
         with pd.option_context("compute.lazy.threads", threads):
-            built = jointree.hash_build(keys)
+            built = key_lookup.hash_build(keys)
         slots, _, counts, offsets, group_rows = lazy_join.build_join_table_i8(keys)
         serial = (slots, counts, offsets, group_rows)
         assert (built[1] is None) == (len(counts) == n)
@@ -1775,19 +1775,19 @@ class TestParallelHashBuild:
 class TestMorselRows:
     def test_default_grows_with_threads(self):
         from pandas.lazy import cost
-        from pandas.lazy.engine.morsel import jointree
+        from pandas.lazy.engine.morsel import table_pipeline
 
         with pd.option_context("compute.lazy.threads", 4):
-            assert jointree._morsel_rows() == cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows() == cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 8):
-            assert jointree._morsel_rows() == 4 * cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows() == 4 * cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 16):
-            assert jointree._morsel_rows() == 8 * cost.MORSEL_SIZE
+            assert table_pipeline._morsel_rows() == 8 * cost.MORSEL_SIZE
 
     def test_a_set_size_is_kept(self):
-        from pandas.lazy.engine.morsel import jointree
+        from pandas.lazy.engine.morsel import table_pipeline
 
         with pd.option_context(
             "compute.lazy.threads", 16, "compute.lazy.morsel_size", 50_000
         ):
-            assert jointree._morsel_rows() == 50_000
+            assert table_pipeline._morsel_rows() == 50_000

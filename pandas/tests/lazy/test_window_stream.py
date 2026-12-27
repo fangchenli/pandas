@@ -1,7 +1,7 @@
 """Windows, rankings, running statistics and distincts of Parquet files too
 big to read whole: part by part of their keys, or batch by batch
 (pandas/lazy/physical/window_stream.py, running_stream.py,
-distinct_stream.py, by_parts.py)."""
+distinct/stream.py, by_parts.py)."""
 
 import warnings
 
@@ -26,7 +26,6 @@ from pandas.lazy.backends.numpy.grouped_rank import grouped_rank
 from pandas.lazy.physical import (
     batching,
     by_parts,
-    distinct_stream,
 )
 from pandas.lazy.physical.by_parts import (
     INPUT_ROW,
@@ -34,6 +33,7 @@ from pandas.lazy.physical.by_parts import (
     KeyParts,
     bounded_map,
 )
+from pandas.lazy.physical.distinct import stream as distinct_stream
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")

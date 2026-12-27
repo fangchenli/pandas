@@ -235,3 +235,40 @@ def elementwise_pool() -> LazyPool:
     """The pool row slices of elementwise kernels run on. Work already on
     one of its threads (``on_elementwise_thread``) must not wait on it."""
     return shared_pool(_ELEMENTWISE_PREFIX)
+
+
+def in_parts[T](
+    n: int,
+    run: Callable[[int, int], T],
+    min_rows: int,
+    pool: Callable[[], LazyPool] = elementwise_pool,
+    part_rows: int | None = None,
+) -> list[T]:
+    """What ``run(lo, hi)`` returns for each part of ``n`` rows, by the threads of
+    ``pool``: parts of ``part_rows`` rows, or one for each thread. One call for all rows
+    if they are fewer than ``min_rows``, or if the caller is itself a worker of one of
+    the engine's pools."""
+    threads = thread_count()
+    if n < max(min_rows, 1) or threads < 2 or on_engine_thread():
+        return [run(0, n)]
+    size = part_rows or -(-n // threads)
+    return list(pool().map(lambda lo: run(lo, min(lo + size, n)), range(0, n, size)))
+
+
+def on_threads[T, R](run: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    """``run`` of each item, several at a time but for a caller that is itself a worker
+    of one of the engine's pools."""
+    if thread_count() < 2 or on_engine_thread():
+        return list(map(run, items))
+    return list(elementwise_pool().map(run, items))
+
+
+# Rows from which cheap elementwise work is done in slices, and those of a slice (which
+# stays in the processor's cache)
+SLICED_MIN_ROWS = 500_000
+SLICE_ROWS = 1 << 16
+
+
+def in_slices(n: int, run: Callable[[int, int], object]) -> None:
+    """``run(lo, hi)`` for each slice of ``n`` rows, or once for a short column."""
+    in_parts(n, run, SLICED_MIN_ROWS, part_rows=SLICE_ROWS)

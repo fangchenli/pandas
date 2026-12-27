@@ -28,6 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -207,10 +208,7 @@ def _repeats(column: pa.ChunkedArray) -> bool:
     if pa.types.is_primitive(kind) or pa.types.is_decimal(kind):
         width = kind.bit_width / 8
     elif (
-        pa.types.is_string(kind)
-        or pa.types.is_large_string(kind)
-        or pa.types.is_binary(kind)
-        or pa.types.is_large_binary(kind)
+        is_text_type(kind) or pa.types.is_binary(kind) or pa.types.is_large_binary(kind)
     ):
         width = 0
     else:

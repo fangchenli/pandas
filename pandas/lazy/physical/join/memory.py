@@ -32,10 +32,7 @@ from pandas._libs.lazy_rows import range_parts
 from pandas.util._exceptions import find_stack_level
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.arrow.text_keys import (
-    is_text_type,
-    text_keys_bytes,
-)
+from pandas.lazy.backends.arrow.text_keys import text_keys_bytes
 from pandas.lazy.backends.budget import (
     MemoryBudget,
     MemoryBudgetWarning,
@@ -46,6 +43,7 @@ from pandas.lazy.backends.join_keys import (
     is_arrow_i64,
     kind_of_time,
 )
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
 from pandas.lazy.physical.join.chain import (
@@ -60,7 +58,7 @@ from pandas.lazy.physical.partitions import (
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.reshape import PhysicalConcat
-from pandas.lazy.physical.scans import PhysicalParquetScan
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 from pandas.lazy.types import arrow_type_of_times
 
 if TYPE_CHECKING:
@@ -262,7 +260,7 @@ def _streamed_sides(
         sides[0] = StreamedSide()
     pairs = join.key_pairs()
     scan = base_scan(join.right)
-    if pairs is None or scan is None or scan.limit is not None:
+    if not pairs or scan is None or scan.limit is not None:
         return sides
     too_big = _largest_scan([join.right], budget) is not None
     if not too_big and not asks_only(join) and join.order_free and not sides:
@@ -307,7 +305,7 @@ def reads_keys_in_place(join: PhysicalHashJoin) -> bool:
     left, right = join.left.output_schema, join.right.output_schema
     keys = [
         dtype
-        for a, b in join.key_pairs() or ()
+        for a, b in join.key_pairs()
         for dtype in (left.fields[a], right.fields[b])
     ]
     return all(key.is_numeric() for key in keys) and any(
@@ -387,7 +385,7 @@ def probes_from(chain: PhysicalJoinChain, slot: int) -> dict[int, Probe] | None:
     owner: dict[str, int] = dict.fromkeys(chain.bases[0].output_schema.fields, 0)
     links: list[tuple[int, list[str], int, list[str]]] = []
     for i, step in enumerate(chain.steps, start=1):
-        pairs = step.key_pairs() or []
+        pairs = step.key_pairs()
         owners = {owner.get(left) for left, _ in pairs}
         parent = owners.pop() if len(owners) == 1 else None
         if parent is None:

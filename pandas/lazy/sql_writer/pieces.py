@@ -20,7 +20,6 @@ from pandas import (
 )
 from pandas.lazy.expr_props import child_nodes
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
     IRNode,
@@ -35,12 +34,6 @@ if TYPE_CHECKING:
 
 # what rows are sorted by: the expression, and whether it goes down
 Order: TypeAlias = "list[tuple[exp.Expr, bool]]"
-
-
-def strip(ir: IRNode) -> IRNode:
-    while isinstance(ir, Alias):
-        ir = ir.arg
-    return ir
 
 
 def fields(ir: IRNode) -> Iterator[str]:

@@ -24,6 +24,7 @@ from pandas.lazy.physical.join.split import split_runs
 pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy.backends.arrow import text_keys
+from pandas.lazy.backends.types import is_text
 
 # Integers of a side that may have no match come as floats here even when
 # every row has one, not in eager pandas: those joins compare values alone.
@@ -253,7 +254,7 @@ def links(monkeypatch):
     orig = jointree._numbered_links
 
     def numbered(made, root, texts):
-        seen.append(sum(text_keys.is_text(k) for link in made for k in link[1]))
+        seen.append(sum(is_text(k) for link in made for k in link[1]))
         return orig(made, root, texts)
 
     monkeypatch.setattr(jointree, "_numbered_links", numbered)

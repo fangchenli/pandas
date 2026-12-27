@@ -39,9 +39,10 @@ from pandas.core.arrays._arrow_string_mixins import (
     _escaped_unicode_char,
 )
 from pandas.core.arrays.string_arrow import _unescaped_end_anchor
-from pandas.lazy.backends.convert import in_one_piece
+from pandas.lazy.backends.arrow.chunks import unsliced
 from pandas.lazy.threads import (
     elementwise_pool,
+    in_parts,
     on_elementwise_thread,
 )
 
@@ -81,9 +82,7 @@ class PythonRows:
         if found is not None:
             rows = np.asarray(
                 pc.fill_null(
-                    in_one_piece(found)
-                    if isinstance(found, pa.ChunkedArray)
-                    else found,
+                    unsliced(found) if isinstance(found, pa.ChunkedArray) else found,
                     False,
                 )
             )
@@ -95,7 +94,7 @@ class PythonRows:
         return rows if rows.any() else None
 
 
-_ROWS_PER_TASK = 65_536
+_PARALLEL_MIN_ROWS = 131_072
 
 
 def _ends_in_newline(arr: PyArrowArray) -> np.ndarray:
@@ -127,13 +126,8 @@ def _ends_in_newline(arr: PyArrowArray) -> np.ndarray:
         nonempty = ends > starts
         out[lo:hi][nonempty] = data[ends[nonempty] - 1] == 10
 
-    # one cache miss a row (~13 ns): split over the threads when large
-    if n >= 2 * _ROWS_PER_TASK and not on_elementwise_thread():
-        pool = elementwise_pool()
-        step = max(_ROWS_PER_TASK, -(-n // pool._max_workers))
-        list(pool.map(lambda lo: part(lo, min(lo + step, n)), range(0, n, step)))
-    else:
-        part(0, n)
+    # (one cache miss a row, ~13 ns)
+    in_parts(n, part, _PARALLEL_MIN_ROWS)
     if arr.null_count:
         out &= np.asarray(arr.is_valid())
     return out

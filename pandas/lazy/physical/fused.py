@@ -8,6 +8,7 @@ import math
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Literal,
     TypeAlias,
     cast,
@@ -20,16 +21,16 @@ import pyarrow.compute as pc
 from pandas._libs.algos import groupsort_indexer
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.chunks import unsliced
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,
     column_codes,
     selection,
     selection_table,
 )
-from pandas.lazy.backends.arrow.core import string_literals_mask
+from pandas.lazy.backends.arrow.string import string_literals_mask
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
-    in_one_piece,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.join import (
@@ -38,7 +39,9 @@ from pandas.lazy.backends.numpy.join import (
 )
 from pandas.lazy.backends.types import (
     ArrayDict,
+    is_arrow,
     is_index_col,
+    is_text_type,
     n_rows as row_count,
 )
 from pandas.lazy.expr import (
@@ -50,10 +53,10 @@ from pandas.lazy.expr_props import (
     split_conjuncts,
 )
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
     Literal as IRLiteral,
+    unaliased,
 )
 from pandas.lazy.optimize.utils import (
     collect_columns,
@@ -64,6 +67,7 @@ from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
+    PhysicalUnary,
     PrecomputedInput,
     take_finished,
 )
@@ -143,7 +147,7 @@ def has_no_missing(arr: ArrayLike | None) -> bool:
     """Whether ``arr`` provably holds no missing value (null, NaN, NaT, None)."""
     if arr is None:
         return False
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         if arr.null_count:
             return False
         if pa.types.is_floating(arr.type):
@@ -311,8 +315,7 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
 def blanked_text_parts(ir: IRNode) -> tuple[IRNode, str] | None:
     """(condition, text column) of ``when(cond).then(col(text))
     .otherwise("")``, aliased or not; None for anything else."""
-    if isinstance(ir, Alias):
-        ir = ir.arg
+    ir = unaliased(ir)
     if not (isinstance(ir, Call) and ir.function == "case_when"):
         return None
     cases = ir.kwargs.get("cases", ())
@@ -338,19 +341,17 @@ def _blanked_text(
         return None
     condition, name = parts
     text = dict.get(arrays, name)
-    if not isinstance(text, (pa.Array, pa.ChunkedArray)) or not (
-        pa.types.is_string(text.type) or pa.types.is_large_string(text.type)
-    ):
+    if not is_arrow(text) or not is_text_type(text.type):
         return None
     if text.null_count or len(text) != n:
         return None
     keep = evaluator.evaluate(condition)
-    if isinstance(keep, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(keep):
         keep = selection_to_numpy(pc.fill_null(keep, False))
     if not isinstance(keep, np.ndarray) or keep.dtype != np.bool_ or len(keep) != n:
         return None
     if isinstance(text, pa.ChunkedArray):
-        text = in_one_piece(text)
+        text = unsliced(text)
     return BlankedText(text, None, keep)
 
 
@@ -415,7 +416,7 @@ def _masked_string_test(
     else:
         return None
     arr = arrays.get(col.name)
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)) or len(arr) != len(mask):
+    if not is_arrow(arr) or len(arr) != len(mask):
         return None
     return string_literals_mask(arr, values, mask)
 
@@ -731,7 +732,7 @@ def _narrowest(arrays: ArrayDict) -> tuple[str, ArrayLike]:
 
 
 @dataclass
-class PhysicalFusedPipeline(PhysicalPlan):
+class PhysicalFusedPipeline(PhysicalUnary):
     """
     Fused execution of multiple operators in a single pass.
 
@@ -782,7 +783,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
         Output schema after all operations.
     """
 
-    input: PhysicalPlan
     operations: tuple[FusedOperation, ...]
     schema: Schema
     # Set by the planner when the consumer is a grouped aggregate that takes a
@@ -1197,13 +1197,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
             result[name] = arr[start:end]
         return result
 
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
 
 # Fuse an inner join feeding a hash aggregate: instead of materializing the full
 # join output and re-reading it in the aggregate (the physical plan shows a
@@ -1240,7 +1233,7 @@ def _any_nan(a: np.ndarray) -> bool:
 class FusedAggSpec:
     """Plan-time translation of filter+project+aggregate onto the fused
     Cython kernel (pandas._libs.lazy_fused_agg). Built by
-    PhysicalPlanner._fuse_filter_aggregates; None fields mean untranslatable.
+    ``planning/fusion.fuse_filter_aggregates``; None fields mean untranslatable.
     """
 
     def __init__(self) -> None:
@@ -1277,10 +1270,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
     def children(self) -> list[PhysicalPlan]:
         return [self.scan]
 
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
     @staticmethod
     def _derive_group_codes(
         arrays: ArrayDict, spec: FusedAggSpec
@@ -1300,9 +1289,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         cards = []
         for name in spec.group_cols:
             arr = arrays.get(name)
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            if is_arrow(arr):
                 codes = None
-                if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+                if is_text_type(arr.type):
                     codes = single_byte_string_codes(arr)
                 if codes is not None:
                     key_codes.append(codes)
@@ -1514,7 +1503,7 @@ def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     arr = arrays.get(name)
     if arr is None:
         return None
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         # the fused kernel reads NumPy buffers; an Arrow column keeps
         # its storage and runs on the regular (fallback) path
         return None
@@ -1741,6 +1730,8 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     out inapplicable at runtime (rare given the planner's static gate).
     """
 
+    is_pipeline_breaker: ClassVar[bool] = True
+
     left: PhysicalPlan
     right: PhysicalPlan
     join: PhysicalHashJoin
@@ -1759,14 +1750,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         if self.reducer is not None:
             return [self.left, self.right, self.reducer]
         return [self.left, self.right]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
-
-    @property
-    def is_pipeline_breaker(self) -> bool:
-        return True
 
     def _needed_columns(self) -> set[str]:
         """Every source column the group keys and aggregates reference."""
@@ -1797,8 +1780,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
         rj = self.reducer_join
         assert rj is not None
-        lname = (rj.on or rj.left_on or ())[0]
-        rname = (rj.on or rj.right_on or ())[0]
+        lname, rname = rj.key_pairs()[0]
         present = reducer_arrays.get(rname)
         key = None
         for cols, idx in cols_idx:

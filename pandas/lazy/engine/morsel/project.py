@@ -24,14 +24,14 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas._libs import lazy_morsel as lm
-from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.physical.base import (  # noqa: F401
     Projected,
@@ -53,9 +53,6 @@ if TYPE_CHECKING:
         ProjectionLevels,
     )
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
-
-
-pa = import_optional_dependency("pyarrow")
 
 
 def projection_levels(node: PhysicalPlan) -> ProjectionLevels | None:
@@ -140,9 +137,7 @@ def partial_sums(aggregate: PhysicalHashAggregate) -> PartialSums | None:
         keys.append(ir.name)
     sums = []
     for expr in aggregate.agg_exprs:
-        ir = expr._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(expr._ir)
         if not (
             isinstance(ir, Call)
             and ir.function == "sum"

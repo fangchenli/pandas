@@ -27,10 +27,12 @@ from pandas.lazy.physical import (
     PhysicalHashJoin,
     PhysicalLimit,
     PhysicalMaterialize,
-    PhysicalPlanner,
     PhysicalProject,
     PhysicalScan,
     PhysicalSort,
+)
+from pandas.lazy.planning import (
+    PhysicalPlanner,
     execute_physical_plan,
 )
 
@@ -671,7 +673,7 @@ class TestParallelExecutionPaths:
         # The Cython LSD radix kernel (pandas._libs.lazy_radix) must return
         # the EXACT np.argsort(kind="stable") permutation for every numeric
         # dtype, including the IEEE edge cases (-0.0 == +0.0 ties, +/-inf).
-        from pandas.lazy.backends.numpy.core import _radix_argsort
+        from pandas.lazy.backends.numpy.sort import _radix_argsort
 
         rng = np.random.default_rng(7)
         arrays = [
@@ -699,7 +701,7 @@ class TestParallelExecutionPaths:
 
     def test_radix_argsort_returns_none_for_unsupported_dtype(self):
         # Non-numeric kinds fall back to np.argsort.
-        from pandas.lazy.backends.numpy.core import _radix_argsort
+        from pandas.lazy.backends.numpy.sort import _radix_argsort
 
         assert _radix_argsort(np.array(["b", "a", "c"], dtype=object)) is None
 
@@ -707,10 +709,10 @@ class TestParallelExecutionPaths:
         # The thread-parallel radix (per-chunk histogram + partitioned
         # scatter) must produce the exact same stable permutation as the
         # serial kernel and np.argsort, across dtypes and IEEE edge cases.
-        from pandas.lazy.backends.numpy import core
+        from pandas.lazy.backends.numpy import sort
 
         # Force the parallel path on modest sizes.
-        monkeypatch.setattr(core, "RADIX_PARALLEL_MIN_ROWS", 1_000)
+        monkeypatch.setattr(sort, "RADIX_PARALLEL_MIN_ROWS", 1_000)
         rng = np.random.default_rng(99)
         arrays = [
             rng.standard_normal(50_000),
@@ -723,15 +725,15 @@ class TestParallelExecutionPaths:
             ),
         ]
         for arr in arrays:
-            assert len(arr) >= core.RADIX_PARALLEL_MIN_ROWS
+            assert len(arr) >= sort.RADIX_PARALLEL_MIN_ROWS
             tm.assert_numpy_array_equal(
-                core._radix_argsort(arr), np.argsort(arr, kind="stable")
+                sort._radix_argsort(arr), np.argsort(arr, kind="stable")
             )
 
     def test_parallel_radix_does_not_mutate_keys(self):
         # The driver copies the keys before scattering; the order-preserving
         # key array a caller might reuse must be left intact.
-        from pandas.lazy.backends.numpy.core import _radix_sort_parallel
+        from pandas.lazy.backends.numpy.sort import _radix_sort_parallel
 
         keys = np.array([5, 1, 9, 1, 7, 3, 3, 8], dtype=np.uint64)
         snapshot = keys.copy()
@@ -748,7 +750,7 @@ class TestParallelExecutionPaths:
         # The radix lexsort must equal the eager lexicographic order. NumPy's
         # lexsort is all-ascending, so build the reference with negated keys
         # for descending columns (heavy ties exercise the stable composition).
-        from pandas.lazy.backends.numpy.core import radix_lexsort
+        from pandas.lazy.backends.numpy.sort import radix_lexsort
 
         rng = np.random.default_rng(5)
         g = rng.integers(0, 20, 40_000).astype(np.int64)  # primary, many ties
@@ -767,9 +769,9 @@ class TestParallelExecutionPaths:
         # At/above the multikey threshold with all-numeric keys, the physical
         # sort must match eager exactly (ascending + descending + a float key
         # with NaN, which the per-key NaN handling places last).
-        from pandas.lazy.physical import sort_limit as physical
+        from pandas.lazy.backends.numpy import sort as nsort
 
-        monkeypatch.setattr(physical, "ARROW_MULTIKEY_SORT_MIN_ROWS", 1_000)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 1_000)
         rng = np.random.default_rng(6)
         n = 5_000
         df = pd.DataFrame(
@@ -805,9 +807,9 @@ class TestParallelExecutionPaths:
         # order-preserving codes and rides the radix lexsort; the result must
         # match eager exactly, including null-bearing string keys (nulls last)
         # and per-key descending.
-        from pandas.lazy.physical import sort_limit as physical
+        from pandas.lazy.backends.numpy import sort as nsort
 
-        monkeypatch.setattr(physical, "ARROW_MULTIKEY_SORT_MIN_ROWS", 1_000)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 1_000)
         rng = np.random.default_rng(11)
         n = 6_000
         df = pd.DataFrame(
@@ -843,24 +845,35 @@ class TestParallelExecutionPaths:
                 check_dtype=False,
             )
 
-    def test_keys_for_radix_lexsort_codes_strings_and_rejects_datetime(self):
-        from pandas.lazy.physical.sort_limit import _keys_for_radix_lexsort
+    @pytest.mark.parametrize("descending", [False, True])
+    @pytest.mark.parametrize(
+        "key",
+        [
+            np.array(["b", None, "a", "c", "a"], dtype=object),
+            np.array([3.0, np.nan, -0.0, np.inf, 0.0]),
+            np.array([2**63, 1, 0, 2**64 - 1, 1], dtype=np.uint64),
+            np.array([-(2**63), 1, 0, 2**63 - 1, 1]),
+            np.array(["2020", "NaT", "2019", "2021", "2019"], dtype="M8[ns]"),
+            np.array([True, False, True, True, False]),
+        ],
+        ids=["text", "float", "uint64", "int64", "datetime", "bool"],
+    )
+    def test_key_as_numbers_sorts_alike(self, key, descending):
+        # numbers that sort upwards in the wanted direction, missing ones last
+        from pandas.lazy.physical.sort.order import _number_key
 
-        # String key -> order-preserving float codes (alpha<beta<gamma).
-        keyed = _keys_for_radix_lexsort([np.array(["beta", "alpha", "gamma"])])
-        assert keyed is not None
-        tm.assert_numpy_array_equal(keyed[0], np.array([1.0, 0.0, 2.0]))
-        # null in a string key -> NaN (sorts last).
-        keyed = _keys_for_radix_lexsort([np.array(["b", None, "a"], dtype=object)])
-        assert keyed is not None and np.isnan(keyed[0][1])
-        # datetime key is not coded -> None (caller falls back to Arrow).
-        dt = np.array(["2020-01-01", "2019-01-01"], dtype="datetime64[ns]")
-        assert _keys_for_radix_lexsort([dt]) is None
+        got = np.argsort(_number_key(key, descending), kind="stable")
+        expected = (
+            pd.Series(key)
+            .sort_values(ascending=not descending, kind="stable")
+            .index.to_numpy()
+        )
+        tm.assert_numpy_array_equal(got, expected)
 
     def test_sort_kernel_uses_parallel_path(self, monkeypatch):
-        import pandas.lazy.backends.numpy.core as np_core
+        import pandas.lazy.backends.numpy.sort as np_sort
 
-        monkeypatch.setattr(np_core, "RADIX_MIN_ROWS", 10)
+        monkeypatch.setattr(np_sort, "RADIX_MIN_ROWS", 10)
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"k": rng.standard_normal(5_000), "v": np.arange(5_000)})
 
@@ -873,10 +886,10 @@ class TestParallelExecutionPaths:
         # Duplicate keys: payload order for tied rows must be identical
         # between the eager evaluator and the physical engine (stable sort
         # contract), including through the parallel argsort path.
-        import pandas.lazy.backends.numpy.core as np_core
+        import pandas.lazy.backends.numpy.sort as np_sort
         from pandas.lazy.physical import gather
 
-        monkeypatch.setattr(np_core, "RADIX_MIN_ROWS", 10)
+        monkeypatch.setattr(np_sort, "RADIX_MIN_ROWS", 10)
         monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(3)
         df = pd.DataFrame(
@@ -896,10 +909,10 @@ class TestParallelExecutionPaths:
             assert (np.diff(payloads) > 0).all()
 
     def test_multikey_sort_ties_match_across_engines(self, monkeypatch):
+        from pandas.lazy.backends.numpy import sort as nsort
         from pandas.lazy.physical import gather
-        import pandas.lazy.physical.sort_limit as phys_sort
 
-        monkeypatch.setattr(phys_sort, "ARROW_MULTIKEY_SORT_MIN_ROWS", 10)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 10)
         monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(4)
         df = pd.DataFrame(
@@ -916,10 +929,10 @@ class TestParallelExecutionPaths:
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
     def test_arrow_multikey_sort_path(self, monkeypatch):
+        from pandas.lazy.backends.numpy import sort as nsort
         from pandas.lazy.physical import gather
-        import pandas.lazy.physical.sort_limit as phys_sort
 
-        monkeypatch.setattr(phys_sort, "ARROW_MULTIKEY_SORT_MIN_ROWS", 10)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 10)
         monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(0)
         df = pd.DataFrame(
@@ -935,9 +948,9 @@ class TestParallelExecutionPaths:
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
     def test_arrow_multikey_sort_mixed_directions(self, monkeypatch):
-        import pandas.lazy.physical.sort_limit as phys_sort
+        from pandas.lazy.backends.numpy import sort as nsort
 
-        monkeypatch.setattr(phys_sort, "ARROW_MULTIKEY_SORT_MIN_ROWS", 10)
+        monkeypatch.setattr(nsort, "RADIX_MIN_ROWS", 10)
         rng = np.random.default_rng(1)
         df = pd.DataFrame(
             {
@@ -2177,12 +2190,12 @@ class TestIntDistinct:
         tm.assert_frame_equal(result, expected)
 
     def test_helper(self):
-        from pandas.lazy.physical.sort_limit import _int_first_occurrence
+        from pandas.lazy.physical.distinct.equality import first_rows_of_numbers
 
         a = np.array([5, 3, 5, 1, 3, 9])
-        assert _int_first_occurrence(a).tolist() == [0, 1, 3, 5]
-        assert _int_first_occurrence(np.array([1, 1, 2, 2, 2, 7])).tolist() == [0, 2, 5]
-        assert _int_first_occurrence(np.array([2**60, 0, 5])) is None
+        assert first_rows_of_numbers(a).tolist() == [0, 1, 3, 5]
+        assert first_rows_of_numbers(np.array([1, 1, 2, 2, 2, 7])).tolist() == [0, 2, 5]
+        assert first_rows_of_numbers(np.array([2**60, 0, 5])) is None
 
     def test_count_skips_nan_on_fast_path(self, monkeypatch):
         from pandas.lazy.physical.groupby import (
@@ -2259,7 +2272,7 @@ class TestDependentGroupKeys:
     @pytest.mark.parametrize("dup_key", [False, True])
     def test_matches_eager(self, dup_key):
         from pandas.lazy.physical.groupby import aggregate as gb_mod
-        from pandas.lazy.physical.planner import PhysicalPlanner
+        from pandas.lazy.planning.planner import PhysicalPlanner
 
         cust, nat, orders = self._frames(np.random.default_rng(9), dup_key)
         q = self._query(cust, nat, orders)
@@ -2311,7 +2324,7 @@ class TestSourceIndexRead:
     def test_scan_leaves_unread_index_out(self):
         from pandas.lazy.backends.types import INDEX_COL_NAME
         from pandas.lazy.physical.base import ExecutionContext
-        from pandas.lazy.physical.scans import PhysicalScan
+        from pandas.lazy.physical.scan.frame import PhysicalScan
         from pandas.lazy.types import Schema
 
         df = pd.DataFrame({"a": [1, 2, 3]}, index=[10, 20, 30])

@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
@@ -23,8 +23,6 @@ from pandas.lazy.plan import (
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
-    from pandas.lazy.expr import Expr
-    from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
 
 _SAME_COLUMNS = (Filter, Limit, Sort, TopK)
@@ -41,7 +39,9 @@ def is_unique(plan: LogicalPlan, names: AbstractSet[str]) -> bool:
             return True
         return is_unique(plan.input, names)
     if isinstance(plan, Project):
-        made_of = (_unaliased(e) for e in plan.exprs if extract_output_name(e) in names)
+        made_of = (
+            unaliased(e._ir) for e in plan.exprs if extract_output_name(e) in names
+        )
         return is_unique(
             plan.input, {ir.name for ir in made_of if isinstance(ir, FieldRef)}
         )
@@ -54,7 +54,7 @@ def is_a_count_or_sum(plan: LogicalPlan, name: str) -> bool:
         exprs = plan.agg_exprs if isinstance(plan, Aggregate) else plan.exprs
         for expr in exprs:
             if extract_output_name(expr) == name:
-                ir = _unaliased(expr)
+                ir = unaliased(expr._ir)
                 if isinstance(plan, Aggregate):
                     return isinstance(ir, Call) and ir.function in _ALWAYS_GIVEN
                 return isinstance(ir, FieldRef) and is_a_count_or_sum(
@@ -62,10 +62,3 @@ def is_a_count_or_sum(plan: LogicalPlan, name: str) -> bool:
                 )
         return False
     return isinstance(plan, _SAME_COLUMNS) and is_a_count_or_sum(plan.input, name)
-
-
-def _unaliased(expr: Expr) -> IRNode:
-    ir = expr._ir
-    while isinstance(ir, Alias):
-        ir = ir.arg
-    return ir

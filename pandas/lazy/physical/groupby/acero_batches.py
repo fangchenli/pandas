@@ -20,11 +20,14 @@ from pandas.lazy.backends.convert import (
     mask_nan_to_null,
     to_arrow,
 )
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    n_rows,
+    slice_rows,
+)
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import (
     fresh_name,
@@ -90,9 +93,7 @@ def takes_morsels(node: PhysicalHashAggregate) -> bool:
     if node.sorted_by:
         return False
     for expr in node.agg_exprs:
-        ir = expr._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(expr._ir)
         if not (
             isinstance(ir, Call)
             and ir.is_aggregate
@@ -239,17 +240,10 @@ def _in_blocks(batches: Iterable[ArrayDict], size: int) -> Iterator[ArrayDict]:
         n, start = n_rows(batch) if batch else 0, 0
         while n_held + n - start >= size:
             stop = start + size - n_held
-            yield concat_batches([*held, _rows(batch, start, stop)], None)
+            yield concat_batches([*held, slice_rows(batch, start, stop)], None)
             held, n_held, start = [], 0, stop
         if start < n:
-            held.append(_rows(batch, start, n))
+            held.append(slice_rows(batch, start, n))
             n_held += n - start
     if held:
         yield concat_batches(held, None)
-
-
-def _rows(batch: ArrayDict, start: int, stop: int) -> ArrayDict:
-    return {
-        n: a[start:stop] if isinstance(a, np.ndarray) else a.slice(start, stop - start)
-        for n, a in batch.items()
-    }

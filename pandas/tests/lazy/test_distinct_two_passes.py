@@ -1,6 +1,6 @@
 """
 Distincts of rows that hardly repeat, by reading their files twice
-(pandas/lazy/physical/distinct_two_passes.py).
+(pandas/lazy/physical/distinct/two_passes.py).
 """
 
 import os
@@ -21,13 +21,13 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.physical import (
-    batching,
-    distinct_stream,
-    distinct_two_passes,
-)
+from pandas.lazy.physical import batching
 from pandas.lazy.physical.base import Again
-from pandas.lazy.physical.seen_keys import KeyTable
+from pandas.lazy.physical.distinct import (
+    stream as distinct_stream,
+    two_passes as distinct_two_passes,
+)
+from pandas.lazy.physical.distinct.seen_keys import KeyTable
 
 N = 40_000
 

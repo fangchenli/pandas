@@ -44,6 +44,7 @@ from pandas.lazy.backends.convert import (
     selection_mask,
     valid_bits,
 )
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import split_operands
 from pandas.lazy.ir import (
     Call,
@@ -55,8 +56,7 @@ from pandas.lazy.physical.range_mask import (
     is_number,
 )
 from pandas.lazy.threads import (
-    elementwise_pool,
-    on_elementwise_thread,
+    in_parts,
 )
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ def _column(arr: object, n_rows: int) -> _Column | None:
         ):
             return None
         return _Column(arr.dtype, None, [(arr, None, 0)])
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)) or len(arr) != n_rows:
+    if not is_arrow(arr) or len(arr) != n_rows:
         return None
     kind = arr.type
     if pa.types.is_date32(kind):
@@ -238,13 +238,9 @@ def filter_mask(
             test = ColumnTest([(passes, None, 0)], "in", _YES.view(np.uint8))
         tests.append(test)
     out = np.empty(n, dtype=np.uint8)
-    pool = elementwise_pool()
-    step = max(n, 1)
-    if n * len(tests) >= _PARALLEL_MIN_TESTS and not on_elementwise_thread():
-        step = -(-n // pool._max_workers)
-
-    def run(start: int) -> None:
-        run_tests(tests, found.steps, start, min(start + step, n), out)
-
-    list((map if step >= n else pool.map)(run, range(0, n, step)))
+    in_parts(
+        n,
+        lambda start, end: run_tests(tests, found.steps, start, end, out),
+        -(-_PARALLEL_MIN_TESTS // len(tests)),
+    )
     return out.view(bool)

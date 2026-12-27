@@ -39,9 +39,9 @@ from pandas.lazy.eval import (
     in_zone,
 )
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import (
     extract_output_name,
@@ -294,148 +294,98 @@ _NODE_RULES: dict[type, Callable[[_PlanInterpreter, Any], DataFrame]] = {
 }
 
 
+# The aggregates by their names in pandas
+_PANDAS_AGGREGATES = {
+    **{
+        name: name
+        for name in (
+            "sum",
+            "mean",
+            "min",
+            "max",
+            "count",
+            "std",
+            "var",
+            "first",
+            "last",
+            "median",
+            "any",
+            "all",
+        )
+    },
+    "n_unique": "nunique",
+    "product": "prod",
+}
+
+
 def _evaluate_aggregate(
     df: DataFrame, plan: Aggregate, *, preserve_index: bool = False
 ) -> DataFrame:
-    """
-    Evaluate an Aggregate plan node.
-
-    Parameters
-    ----------
-    df : DataFrame
-        The input DataFrame.
-    plan : Aggregate
-        The aggregation plan.
-    preserve_index : bool, default False
-        If True, group keys become the result index instead of columns.
-
-    Returns
-    -------
-    DataFrame
-        The aggregated result.
-    """
-
-    # Get group-by column names
-    group_names = [extract_output_name(e) for e in plan.group_by]
-
-    if not group_names:
-        # Global aggregation (no group-by)
-        evaluator = Evaluator(df)
-        fields = plan.resolve_schema().fields
-        result: dict[str, Any] = {}
-        for expr in plan.agg_exprs:
-            name = extract_output_name(expr)
-            value = evaluator.evaluate(expr._ir)
-            # one row, in the planned masked or Arrow storage (a reduction
-            # hands back a scalar, which alone would make a NumPy column)
-            field = fields.get(name)
-            column = scalar_column(value, 1, field)
-            if column is None:
-                result[name] = [planned_numpy_scalar(value, field)]
-            else:
-                result[name] = column
-        import pandas as pd
-
-        return pd.DataFrame(result)
-
-    # Group-by aggregation using pandas native groupby for performance
-    # Build aggregation spec: {input_col: [(pandas_func, output_name), ...]}
-    agg_spec: dict[str, list[tuple[str | Callable[..., Any], str]]] = {}
-    result_names: list[tuple[str, str]] = []  # (input_col, output_name)
+    """The result of an ``Aggregate`` node over ``df``. With ``preserve_index`` the
+    group keys are its index instead of columns."""
+    if not plan.group_by:
+        return _evaluate_totals(df, plan)
+    keys = [extract_output_name(e) for e in plan.group_by]
+    aggregates: NamedAggregates = {}
     quantiles: Quantiles = {}
-
+    outputs = []
     for expr in plan.agg_exprs:
-        output_name = extract_output_name(expr)
-        ir = expr._ir
-
-        # Unwrap Alias if present
-        if isinstance(ir, Alias):
-            ir = ir.arg
-
-        if isinstance(ir, Call) and ir.is_aggregate:
-            # Get the column being aggregated
-            if ir.args and isinstance(ir.args[0], FieldRef):
-                col_name = ir.args[0].name
-            else:
-                raise ValueError(f"Aggregation must be on a column, got: {ir.args[0]}")
-
-            # Map function name to pandas agg function
-            func_map = {
-                "sum": "sum",
-                "mean": "mean",
-                "min": "min",
-                "max": "max",
-                "count": "count",
-                "std": "std",
-                "var": "var",
-                "first": "first",
-                "last": "last",
-                "n_unique": "nunique",
-                "median": "median",
-                "any": "any",
-                "all": "all",
-                "product": "prod",
-            }
-
-            if ir.function == "quantile":
-                quantiles[output_name] = (col_name, *quantile_arguments(ir))
-                result_names.append((col_name, output_name))
-                continue
-            if ir.function not in func_map:
-                raise NotImplementedError(
-                    f"Aggregation function not supported: {ir.function}"
-                )
-
-            pandas_func: str | Callable[..., Any] = func_map[ir.function]
-
-            # Handle ddof for std/var
-            if ir.function in ("std", "var") and ir.kwargs.get("ddof", 1) != 1:
-                ddof = ir.kwargs["ddof"]
-                # Use lambda to capture ddof
-                if ir.function == "std":
-                    pandas_func = lambda x, d=ddof: x.std(ddof=d)
-                else:
-                    pandas_func = lambda x, d=ddof: x.var(ddof=d)
-
-            if col_name not in agg_spec:
-                agg_spec[col_name] = []
-            agg_spec[col_name].append((pandas_func, output_name))
-            result_names.append((col_name, output_name))
+        name = extract_output_name(expr)
+        outputs.append(name)
+        call = unaliased(expr._ir)
+        if not (isinstance(call, Call) and call.is_aggregate):
+            raise ValueError(f"Expected aggregation expression, got: {call}")
+        if not (call.args and isinstance(call.args[0], FieldRef)):
+            raise ValueError(f"Aggregation must be on a column, got: {call}")
+        column = call.args[0].name
+        if call.function == "quantile":
+            quantiles[name] = (column, *quantile_arguments(call))
         else:
-            raise ValueError(f"Expected aggregation expression, got: {ir}")
+            aggregates[name] = (column, _pandas_aggregate(call))
 
-    # Use pandas named aggregation for clean output names
-    # Format: output_name=(col, func)
-    named_agg: NamedAggregates = {}
-    for col_name, aggs in agg_spec.items():
-        for pandas_func, output_name in aggs:
-            named_agg[output_name] = (col_name, pandas_func)
-
-    # Perform the aggregation with named output columns
-    planned = {
-        name: field.to_pandas_dtype()
-        for name, field in plan.resolve_schema().fields.items()
-    }
-    aggregated = grouped_in_pandas(df, group_names, named_agg, quantiles, planned)
-    for name, field in plan.resolve_schema().fields.items():
+    fields = plan.resolve_schema().fields
+    planned = {name: field.to_pandas_dtype() for name, field in fields.items()}
+    aggregated = grouped_in_pandas(df, keys, aggregates, quantiles, planned)
+    for name in aggregates:
         # any / all of an Arrow duration: pandas hands back a NumPy bool
-        if (
-            name in named_agg
-            and field.arrow_type is not None
-            and aggregated[name].dtype == bool
-        ):
-            aggregated[name] = aggregated[name].astype(field.to_pandas_dtype())
-
+        if fields[name].arrow_type is not None and aggregated[name].dtype == bool:
+            aggregated[name] = aggregated[name].astype(planned[name])
     if preserve_index:
-        # Group keys become the index (pandas-style, matches physical planner)
-        return aggregated[[name for _, name in result_names]]
+        return aggregated[outputs]
+    return aggregated.reset_index()[keys + outputs]
 
-    # Reset index to get group columns as regular columns
-    aggregated = aggregated.reset_index()
 
-    # Ensure correct column order
-    ordered_cols = group_names + [name for _, name in result_names]
-    return aggregated[ordered_cols]
+def _evaluate_totals(df: DataFrame, plan: Aggregate) -> DataFrame:
+    """The one row of an ``Aggregate`` without keys, in the planned storage (a
+    reduction gives a scalar, which alone would make a NumPy column)."""
+    evaluator = Evaluator(df)
+    fields = plan.resolve_schema().fields
+    result: dict[str, Any] = {}
+    for expr in plan.agg_exprs:
+        name = extract_output_name(expr)
+        value = evaluator.evaluate(expr._ir)
+        field = fields.get(name)
+        column = scalar_column(value, 1, field)
+        if column is None:
+            result[name] = [planned_numpy_scalar(value, field)]
+        else:
+            result[name] = column
+    import pandas as pd
+
+    return pd.DataFrame(result)
+
+
+def _pandas_aggregate(call: Call) -> str | Callable[..., Any]:
+    """What a pandas group-by takes for the aggregate ``call``."""
+    function = _PANDAS_AGGREGATES.get(call.function)
+    if function is None:
+        raise NotImplementedError(
+            f"Aggregation function not supported: {call.function}"
+        )
+    ddof = call.kwargs.get("ddof", 1)
+    if function in ("std", "var") and ddof != 1:
+        return lambda x: getattr(x, function)(ddof=ddof)
+    return function
 
 
 def _evaluate_sort(df: DataFrame, plan: Sort) -> DataFrame:

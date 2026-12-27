@@ -22,8 +22,8 @@ from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import broadcast_scalar
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
-    Alias,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
@@ -90,9 +90,7 @@ def _passed_through(maps: list[dict[str, Expr]], available: set[str]) -> dict[st
         expr = maps[k].get(name)
         if expr is None:
             return None
-        ir = expr._ir
-        while isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(expr._ir)
         if not isinstance(ir, FieldRef):
             return None
         if k == 0:

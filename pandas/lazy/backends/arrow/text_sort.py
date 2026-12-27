@@ -19,7 +19,8 @@ from pandas.lazy.backends.arrow.chunks import (
     _offsets,
     one_chunk,
 )
-from pandas.lazy.backends.numpy.core import stable_argsort
+from pandas.lazy.backends.numpy.sort import stable_argsort
+from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.threads import (
     elementwise_pool,
     on_engine_thread,
@@ -57,9 +58,7 @@ def _ordered(
     arr: PyArrowArray, descending: bool
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """The order, and whether a row in it has another text than the one before."""
-    if len(arr) < TEXT_SORT_MIN_ROWS or not (
-        pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)
-    ):
+    if len(arr) < TEXT_SORT_MIN_ROWS or not is_text_type(arr.type):
         return None
     texts = one_chunk(arr)
     if _has_few_texts(texts):

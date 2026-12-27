@@ -27,7 +27,6 @@ from pandas.lazy.distributed.placement import (
     ONE_WORKER,
     Placement,
     join_placement,
-    key_pairs,
     matching_keys,
     placed_alike,
     placed_within,
@@ -439,7 +438,7 @@ class Planner:
 
     def _join(self, node: Join) -> Step:
         left, right = self.step(node.left), self.step(node.right)
-        pairs = key_pairs(node)
+        pairs = node.key_pairs()
         if not pairs and node.how != "cross":
             return self._on_one(node, "a join without keys")
 

@@ -97,7 +97,6 @@ def benchmark_fusion_module(n_rows: int = 1_000_000):
         from pandas.lazy.backends.numexpr_fusion import (
             build_numexpr_string,
             can_fuse_expression,
-            count_fuseable_ops,
         )
         from pandas.lazy.ir import (
             Call,
@@ -131,7 +130,6 @@ def benchmark_fusion_module(n_rows: int = 1_000_000):
 
     # Check if expression can be fused
     print("\nExpression IR: (a + b) * c / d")
-    print(f"  Fuseable ops: {count_fuseable_ops(expr)}")
     print(f"  Can fuse: {can_fuse_expression(expr, arrays)}")
 
     # Build numexpr string

@@ -212,7 +212,7 @@ def test_ordered_pairs_keep_their_order():
 @pytest.mark.parametrize("selective", [True, False])
 def test_python_filter_beside_a_join(selective, cheap, monkeypatch):
     # an OR of ANDs is evaluated in Python, after a join that keeps few rows
-    from pandas.lazy.engine.morsel import jointree
+    from pandas.lazy.engine.morsel import table_pipeline
 
     n = 60_000
     rng = np.random.default_rng(8)
@@ -230,7 +230,7 @@ def test_python_filter_beside_a_join(selective, cheap, monkeypatch):
     if cheap:
         either = either & (col("z") != 5)
     wanted = col("y") == 3 if selective else col("y") != 3
-    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 4096)
+    monkeypatch.setattr(table_pipeline, "get_morsel_size", lambda: 4096)
     query = (
         fact.lazy()
         .filter(either)

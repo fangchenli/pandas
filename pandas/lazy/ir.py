@@ -59,6 +59,13 @@ class Alias(IRNode):
         return f"Alias({self.arg!r}, name={self.name!r})"
 
 
+def unaliased(node: IRNode) -> IRNode:
+    """``node`` without the names given to it."""
+    while isinstance(node, Alias):
+        node = node.arg
+    return node
+
+
 @dataclass(frozen=True)
 class Call(IRNode):
     """

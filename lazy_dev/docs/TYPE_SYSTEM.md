@@ -157,7 +157,7 @@ Most passes build nodes again over a new input that has the same schema.
 `Schema.derive` remembers what was made of a schema, by the ids of the
 expressions, so such a node gets the same `Schema` object and nothing is
 inferred twice. A pass that changes no expression must hand on the same tuple
-(`passes._rewritten`). What is remembered is never pickled.
+(`optimize/utils.rewritten`). What is remembered is never pickled.
 
 The schema is used for three things:
 

@@ -26,11 +26,7 @@ from pandas._libs.lazy_zones import (
     zone_periods,
 )
 
-from pandas.lazy.threads import (
-    elementwise_pool,
-    on_engine_thread,
-    thread_count,
-)
+from pandas.lazy.threads import in_parts
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -115,19 +111,12 @@ def _shifted(times: np.ndarray, table: _Table) -> tuple[np.ndarray, np.ndarray]:
     (which are NaT)."""
     ticks = np.ascontiguousarray(times).view(np.int64)
     out = np.empty_like(ticks)
-    n = len(ticks)
 
     def shift(lo: int, hi: int) -> int:
         return shift_by_period(ticks, *table, out, lo, hi)
 
-    if n >= _PARALLEL_MIN_ROWS and thread_count() > 1 and not on_engine_thread():
-        pool = elementwise_pool()
-        size = -(-n // pool._max_workers)
-        left = sum(pool.map(lambda lo: shift(lo, min(n, lo + size)), range(0, n, size)))
-    else:
-        left = shift(0, n)
     rows = np.empty(0, dtype=np.intp)
-    if left:
+    if any(in_parts(len(ticks), shift, _PARALLEL_MIN_ROWS)):
         rows = np.flatnonzero((out == _MISSING) & (ticks != _MISSING))
     return out.view(times.dtype), rows
 

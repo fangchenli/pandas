@@ -12,6 +12,12 @@ from pandas.lazy.plan import (
     Filter,
     LogicalPlan,
     Project,
+    with_fields,
+    with_inputs,
+)
+from pandas.lazy.walk import (
+    each_node,
+    reader_counts,
 )
 
 
@@ -241,14 +247,12 @@ class TestCardinalityEstimation:
         import numpy as np
 
         from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.engine.pipeline import (
+        from pandas.lazy.engine.graph import (
             NodeSink,
             PipelineCompiler,
         )
-        from pandas.lazy.physical import (
-            PhysicalHashJoin,
-            PhysicalPlanner,
-        )
+        from pandas.lazy.physical import PhysicalHashJoin
+        from pandas.lazy.planning import PhysicalPlanner
 
         # left 1M filtered by equality on an NDV=2 column -> keeps ~500K.
         # The constant model would size it at 0.1 -> 100K and build 'left';
@@ -481,3 +485,27 @@ class TestResetIndexSchema:
         ldf = df.lazy().set_index("a").reset_index(drop=True)
         assert ldf.schema.names == ["b"]
         self._check(ldf)
+
+
+def test_each_node_once():
+    base = pd.DataFrame({"a": [1, 2]}).lazy().filter(col("a") > 1)
+    plan = base.join(base, on="a")._plan
+    nodes = list(each_node(plan))
+    assert nodes[0] is plan
+    assert nodes[1:] == list(each_node(base._plan))
+    assert len(nodes) == len({id(node) for node in nodes})
+    assert reader_counts(plan)[id(base._plan)] == 2
+
+
+def test_changed_node_keeps_nothing_found_out_before():
+    base = pd.DataFrame({"a": [1], "b": [2]}).lazy()
+    plan = base.select("a", "b")._plan
+    assert list(plan.resolve_schema().fields) == ["a", "b"]
+    assert with_fields(plan, exprs=plan.exprs) is plan
+    assert with_inputs(plan, lambda below: below) is plan
+    new = with_fields(plan, exprs=plan.exprs[:1])
+    assert new.input is plan.input
+    assert list(new.resolve_schema().fields) == ["a"]
+    assert list(plan.resolve_schema().fields) == ["a", "b"]
+    other = base.filter(col("a") > 0)._plan
+    assert with_inputs(plan, lambda below: other).input is other

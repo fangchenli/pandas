@@ -33,9 +33,9 @@ from pandas.lazy.expr import (
     when,
 )
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
@@ -149,8 +149,7 @@ class _States:
 
     def final(self, ir: IRNode) -> Expr:
         """The value of the aggregate ``ir`` from the merged states."""
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(ir)
         if (
             not isinstance(ir, Call)
             or ir.function not in MERGEABLE_AGGREGATES

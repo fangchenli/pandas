@@ -21,10 +21,8 @@ from pandas.lazy.physical.by_row import (
     works_by_row,
 )
 from pandas.lazy.physical.range_parts import evenly
-from pandas.lazy.physical.scans import (
-    PhysicalCSVScan,
-    through_operators,
-)
+from pandas.lazy.physical.scan.arrays import through_operators
+from pandas.lazy.physical.scan.csv import PhysicalCSVScan
 
 if TYPE_CHECKING:
     from pandas.lazy.physical.base import PhysicalPlan

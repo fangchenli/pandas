@@ -1,6 +1,6 @@
 """
 Tables in parts by ranges of a key, for operators whose rows come in its order:
-outer joins (join/ranges.py) and sorts (sort_ranges.py).
+outer joins (join/ranges.py) and sorts (sort/ranges.py).
 
 A sample of the key gives ranges of about equal size (``key_bounds``). The parts
 are held in memory while they fit their share of the budget and on disk after
@@ -22,21 +22,28 @@ from pandas._libs.lazy_rows import (
     text_ranges,
 )
 
-from pandas.lazy.backends.arrow.chunks import one_chunk
-from pandas.lazy.backends.arrow.text_keys import is_text_type
-from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.arrow.chunks import (
+    in_one_piece,
+    one_chunk,
+)
+from pandas.lazy.backends.budget import (
+    HeldMemory,
+    arrays_nbytes,
+)
 from pandas.lazy.backends.join_keys import (
     as_i8,
     int_values,
 )
 from pandas.lazy.backends.numpy.join import by_slices
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_text_type,
+    n_rows,
+)
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.join.composite import materialized
 from pandas.lazy.physical.partitions import (
     InTurn,
     Partitions,
-    in_one_piece,
 )
 
 if TYPE_CHECKING:
@@ -79,7 +86,7 @@ class RangeParts:
         self.ranges = ranges
         self.budget = budget
         self.others = [self] if others is None else others
-        self.held = 0
+        self.memory = HeldMemory(budget, _HELD_SHARE)
         self.parts = Partitions([], 0, f"o{id(self):x}", n_parts=n_parts)
         self.placing = InTurn(self._append, budget.share(_PLACING_SHARE))
 
@@ -98,9 +105,7 @@ class RangeParts:
         budget = self.budget
         size = placed.stored
         if self.parts.in_memory:
-            if budget.used + size <= budget.share(_HELD_SHARE) and budget.reserve(size):
-                self.held += size
-            else:
+            if not self.memory.take(size):
                 for side in self.others:
                     side.to_disk()
         written = self.parts.append(placed)
@@ -110,11 +115,7 @@ class RangeParts:
     def to_disk(self) -> None:
         if self.parts.in_memory:
             self.budget.spilled_bytes += self.parts.to_disk(self.budget.spill_dir())
-            self._free()
-
-    def _free(self) -> None:
-        self.budget.release(self.held)
-        self.held = 0
+            self.memory.give()
 
     def taken(self, i: int, plan: PhysicalPlan) -> ArrayDict:
         """The rows of range ``i``, which are let go here."""
@@ -125,7 +126,7 @@ class RangeParts:
     def remove(self) -> None:
         for i in range(self.parts.n_parts):
             self.parts.remove(i)
-        self._free()
+        self.memory.give()
 
 
 # --------------------------------------------------------------------------

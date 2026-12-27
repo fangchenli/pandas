@@ -17,6 +17,7 @@ from pandas.lazy.backends.numpy.grouped_rank import (
     group_codes,
     order_keys,
 )
+from pandas.lazy.backends.types import is_arrow
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayLike
@@ -44,7 +45,7 @@ def first_of_groups(
     out = np.ones(n, dtype=np.bool_)
     if n < FIRST_MIN_ROWS or k < 1 or not keys:
         return out
-    if isinstance(values, (pa.Array, pa.ChunkedArray)) and _holds_nan(values):
+    if is_arrow(values) and _holds_nan(values):
         return out
     ordered = order_keys(values)
     grouped = None if ordered is None else group_codes(keys)

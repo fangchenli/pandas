@@ -19,6 +19,7 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     IRNode,
+    unaliased,
 )
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.utils import (
@@ -43,11 +44,8 @@ class OneRowJoinsLater(PlanVisitor):
     """Move a cross join with a table of one row above the group-by."""
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        visited = super().visit_aggregate(plan)
-        if not isinstance(visited, Aggregate):
-            return visited
-        rewritten = _joined_later(visited)
-        return visited if rewritten is None else rewritten
+        plan = self.over_visited(plan)
+        return _joined_later(plan) or plan
 
 
 def _joined_later(plan: Aggregate) -> LogicalPlan | None:
@@ -130,8 +128,7 @@ def _read_by(exprs: Iterable[Expr]) -> set[str]:
 
 def _extreme_of(node: IRNode) -> str | None:
     """The column of which ``node`` is the smallest or largest value."""
-    if isinstance(node, Alias):
-        node = node.arg
+    node = unaliased(node)
     if (
         isinstance(node, Call)
         and node.is_aggregate

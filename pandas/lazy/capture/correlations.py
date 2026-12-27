@@ -7,16 +7,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pandas.lazy.capture.rows import Unsupported
-from pandas.lazy.threads import (
-    elementwise_pool,
-    on_engine_thread,
-    thread_count,
-)
+from pandas.lazy.threads import on_threads
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
-        Iterable,
         Sequence,
     )
 
@@ -89,10 +83,3 @@ def _products(values: np.ndarray) -> tuple[np.ndarray, ...]:
     filled = np.where(has_value, values, 0.0)
     one = has_value.astype(np.float64)
     return one @ one.T, filled @ one.T, (filled * filled) @ one.T, filled @ filled.T
-
-
-def on_threads[T](func: Callable[[int], T], items: Iterable[int]) -> list[T]:
-    """``func`` of each item, several at a time."""
-    if on_engine_thread() or thread_count() < 2:
-        return list(map(func, items))
-    return list(elementwise_pool().map(func, items))

@@ -35,10 +35,7 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.capture.values import dtype_of
-from pandas.lazy.threads import (
-    elementwise_pool,
-    thread_count,
-)
+from pandas.lazy.threads import in_parts
 
 from pandas.tseries.offsets import (
     Day,
@@ -173,14 +170,12 @@ def _divides_a_day(offset: Any) -> bool:
 
 def search(ends: Index, numbers: np.ndarray, side: Any) -> np.ndarray:
     """``ends.searchsorted(numbers, side)``, by all cores."""
-    size = max(1, -(-len(numbers) // thread_count()))
     found = np.empty(len(numbers), dtype=np.int64)
 
-    def find(start: int) -> None:
-        part = slice(start, start + size)
-        found[part] = ends.searchsorted(numbers[part], side=side)
+    def find(lo: int, hi: int) -> None:
+        found[lo:hi] = ends.searchsorted(numbers[lo:hi], side=side)
 
-    list(elementwise_pool().map(find, range(0, len(numbers), size)))
+    in_parts(len(numbers), find, 0)
     return found
 
 

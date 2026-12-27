@@ -45,8 +45,12 @@ import pyarrow as pa
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.groupby import distinct_rows
-from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.backends.numpy.core import stable_argsort
+from pandas.lazy.backends.budget import (
+    STATE_SHARE,
+    HeldMemory,
+    arrays_nbytes,
+)
+from pandas.lazy.backends.numpy.sort import stable_argsort
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.base import (
@@ -62,6 +66,10 @@ from pandas.lazy.physical.batching import (
 from pandas.lazy.physical.by_parts import (
     INPUT_ROW,
     in_input_order,
+)
+from pandas.lazy.physical.distinct.seen_keys import (
+    key_words,
+    pack_plan,
 )
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.dense import (
@@ -92,15 +100,10 @@ from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,
     RESPLIT_ROWS,
-    STATE_SHARE,
     InTurn,
     Partitions,
     bounded_map,
     grouped,
-)
-from pandas.lazy.physical.seen_keys import (
-    key_words,
-    pack_plan,
 )
 from pandas.lazy.physical.text_codes import (
     rows_at,
@@ -221,7 +224,7 @@ class _Streamed:
             node, having=None, keys_only=False, top_groups=None
         )
         self.pending: list[_Piece] = []
-        self.held = 0
+        self.memory = HeldMemory(self.budget)
         self.parts: Partitions | None = None
         self.placing = InTurn(
             self._append,
@@ -427,22 +430,22 @@ class _Streamed:
             ):
                 self.may_be_dense = False
                 return False
-            if not dense.reach([arrays, *held], to_add, self.n_input, self._fits):
+            if not dense.reach([arrays, *held], to_add, self.n_input, self.memory.take):
                 self.dense_from = dense.pays_from
                 return False
             if not all(dense.takes(specs, rows) for rows in held):
                 # (floats in one batch, whole numbers in another)
-                self._free(dense.nbytes)
+                self.memory.give(dense.nbytes)
                 self.may_be_dense = False
                 return False
             for rows in held:
                 dense.add(rows, specs, None, merges=specs is plan.merge)
-            self._free(self.held - dense.nbytes)
+            self.memory.give(self.memory.nbytes - dense.nbytes)
             self.pending = []
             self.dense = dense
         elif not (
             dense.takes(to_add, arrays)
-            and dense.reach([arrays], to_add, self.n_input, self._fits)
+            and dense.reach([arrays], to_add, self.n_input, self.memory.take)
         ):
             return False
         dense.add(arrays, to_add, selection, merges=offset is None)
@@ -459,7 +462,7 @@ class _Streamed:
         self.plan = self.partial_plan or self.plan
         self.partial_plan = None
         self.n_partials = 1
-        self._free()
+        self.memory.give()
         for _, read in dense.pieces():
             self._hold_any(_Piece(read()))
 
@@ -500,18 +503,18 @@ class _Streamed:
                 first_row,
                 arrays,
                 self.like,
-                self._reserve,
-                self._release,
+                self.memory.reserve,
+                self.memory.release,
             )
             if self.n_input > MOST_ROWS or not all(
                 table.takes(specs, part) for part in held
             ):
                 return False
             # (what is held moves there; until then it counts twice at most)
-            size = self.held
-            self._free()
+            size = self.memory.nbytes
+            self.memory.give()
             if not table.start(arrays, self.n_input, self.groups):
-                self._fits(size)
+                self.memory.take(size)
                 return False
             self.may_be_table = True
             self.may_be_dense = False
@@ -586,7 +589,7 @@ class _Streamed:
         # as if it were made of the rows of each part (``_compact``)
         self.placing.finish()
         held, self.pending = self.pending, []
-        self._free()
+        self.memory.give()
         if self.parts is None:
             self.parts = Partitions(plan.group_cols, 0, f"g{id(self):x}")
         parts, compacted = self.parts, self.compacted
@@ -660,7 +663,7 @@ class _Streamed:
         if not n_rows(arrays) and self.pending:
             return
         if self.run_on_disk is None:
-            if self._fits(arrays_nbytes(arrays)):
+            if self.memory.take(arrays_nbytes(arrays)):
                 self.pending.append(_Piece(arrays))
                 return
             assert self.budget is not None
@@ -670,7 +673,7 @@ class _Streamed:
             held, self.pending = self.pending, []
             for p in held:
                 self.budget.spilled_bytes += self.run_on_disk.write_part(0, p.arrays)
-            self._free()
+            self.memory.give()
         assert self.budget is not None
         self.budget.spilled_bytes += self.run_on_disk.write_part(0, arrays)
 
@@ -681,7 +684,7 @@ class _Streamed:
         assert run is not None
         self.run = self.run_on_disk = None
         held, self.pending = [p.arrays for p in self.pending], []
-        self._free()
+        self.memory.give()
         on_disk_rows = () if on_disk is None else on_disk.batches(0, RESPLIT_ROWS)
         for arrays in chain(held, on_disk_rows):
             self._hold_any(_Piece(arrays))
@@ -703,16 +706,16 @@ class _Streamed:
             # held rows are joined and grouped at the end: that takes
             # about as much again twice over
             size *= _RAW_FINISH_FACTOR
-        if self._fits(size):
+        if self.memory.take(size):
             self.pending.append(piece)
             return
         if self.plan.merge is not None and self.pending:
             # merge what is held first: few groups shrink to one table
             held, self.pending = [*self.pending, piece], []
-            self._free()
+            self.memory.give()
             piece = _Piece(self._merge([p.arrays for p in held]))
             size = arrays_nbytes(piece.arrays)
-            if size * 2 <= (self.cap or size * 2) and self._fits(size):
+            if size * 2 <= (self.cap or size * 2) and self.memory.take(size):
                 self.pending.append(piece)
                 return
         if not self.plan.group_cols:
@@ -726,7 +729,7 @@ class _Streamed:
 
     def _split_held(self) -> None:
         held, self.pending = self.pending, []
-        self._free()
+        self.memory.give()
         self.parts = Partitions(self.plan.group_cols, 0, f"g{id(self):x}")
         for p in held:
             self._spill(p)
@@ -740,7 +743,7 @@ class _Streamed:
         parts = self.parts
         if plan is None or plan.partial is None or parts is None:
             return False
-        before = self.held
+        before = self.memory.nbytes
         if self.compacted is None:
             self.compacted = Partitions(parts.keys, 0, parts.tag + "c")
             self.compacted_plan = plan
@@ -751,9 +754,9 @@ class _Streamed:
         for i, partial in enumerate(partials):
             if partial is not None:
                 compacted.write_part(i, partial)
-        self._free()
+        self.memory.give()
         after = sum(compacted.stored)
-        self._fits(after)
+        self.memory.take(after)
         if after * _REGROUP_RATIO > before:
             self.partial_plan = None  # does not pay: next time to disk
         return after < before
@@ -788,30 +791,6 @@ class _Streamed:
         pool = shared_pool("lazy-group-parts")
         return list(pool.map(task, range(PARTS)))
 
-    def _fits(self, size: int) -> bool:
-        if not self._reserve(size):
-            return False
-        self.held += size
-        return True
-
-    def _reserve(self, size: int) -> bool:
-        if self.budget is None:
-            return True
-        assert self.cap is not None
-        # the cap is for the state of every group-by of the query together
-        # (two can stream side by side)
-        return self.budget.used + size <= self.cap and self.budget.reserve(size)
-
-    def _release(self, size: int) -> None:
-        if self.budget is not None:
-            self.budget.release(size)
-
-    def _free(self, size: int | None = None) -> None:
-        """Give back ``size`` bytes held, or all."""
-        size = self.held if size is None else size
-        self._release(size)
-        self.held -= size
-
     def _spill(self, piece: _Piece) -> None:
         """Add ``piece`` to the parts (after those before it)."""
         size = 2 * arrays_nbytes(piece.arrays)
@@ -828,7 +807,7 @@ class _Streamed:
         assert parts is not None
         if parts.in_memory:
             size = placed.stored
-            if self._fits(size) or (self._compact() and self._fits(size)):
+            if self.memory.take(size) or (self._compact() and self.memory.take(size)):
                 parts.append(placed)
                 return
             self._parts_to_disk()
@@ -842,7 +821,7 @@ class _Streamed:
         self.budget.spilled_bytes += self.parts.to_disk(folder)
         if self.compacted is not None:
             self.budget.spilled_bytes += self.compacted.to_disk(folder)
-        self._free()
+        self.memory.give()
 
     def _make_room(self) -> None:
         """Put what is held on disk, but for groups that have a place each: the
@@ -958,7 +937,7 @@ class _Streamed:
     def let_go(self) -> None:
         """Give back what is held: at the end, or after an error."""
         self.pending = []
-        self._free()
+        self.memory.give()
         for _, added, _ in self.adding:
             added.wait()
         self.adding.clear()
@@ -1398,8 +1377,8 @@ def _run_numbered(
         kinds,
         coded,
         most,
-        state._reserve,
-        state._release,
+        state.memory.reserve,
+        state.memory.release,
         state._make_room,
         functools.partial(_text_groups, others, kinds, coded),
     )

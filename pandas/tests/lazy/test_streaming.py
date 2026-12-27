@@ -48,7 +48,7 @@ class TestStreamingParquetScan:
             df.to_parquet(f.name, index=False)
 
             try:
-                from pandas.lazy.physical import PhysicalPlanner
+                from pandas.lazy.planning import PhysicalPlanner
 
                 ldf = scan(f.name)
                 planner = PhysicalPlanner()
@@ -168,7 +168,7 @@ class TestStreamingLimit:
             df.to_parquet(f.name, index=False)
 
             try:
-                from pandas.lazy.physical import PhysicalPlanner
+                from pandas.lazy.planning import PhysicalPlanner
 
                 ldf = scan(f.name).head(100)
                 planner = PhysicalPlanner()
@@ -187,7 +187,7 @@ class TestStreamingLimit:
             df.to_parquet(f.name, index=False)
 
             try:
-                from pandas.lazy.physical import PhysicalPlanner
+                from pandas.lazy.planning import PhysicalPlanner
 
                 ldf = scan(f.name).head(50)
                 planner = PhysicalPlanner()
@@ -211,7 +211,7 @@ class TestStreamingLimit:
             df.to_parquet(f.name, index=False)
 
             try:
-                from pandas.lazy.physical import PhysicalPlanner
+                from pandas.lazy.planning import PhysicalPlanner
 
                 ldf = scan(f.name).tail(10)
                 planner = PhysicalPlanner()
@@ -235,7 +235,7 @@ class TestStreamingLimit:
             df.to_parquet(f.name, index=False)
 
             try:
-                from pandas.lazy.physical import PhysicalPlanner
+                from pandas.lazy.planning import PhysicalPlanner
 
                 # Simple head test - skip + limit combination would need
                 # additional API support, so just test basic head works

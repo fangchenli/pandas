@@ -1034,7 +1034,7 @@ class TestConstantFolding:
     def test_kwargs_are_constant_helper(self):
         """Test _kwargs_are_constant helper function."""
         from pandas.lazy.ir import Literal
-        from pandas.lazy.optimize.passes import ConstantFolding
+        from pandas.lazy.optimize.constant_folding import ConstantFolding
 
         folder = ConstantFolding()
 
@@ -1210,7 +1210,7 @@ class TestSortLimitToTopK:
     def test_optimizer_recurses_through_set_index(self):
         # Constant folding below a SetIndex must be reached.
         from pandas.lazy import lit
-        from pandas.lazy.optimize.passes import ConstantFolding
+        from pandas.lazy.optimize.constant_folding import ConstantFolding
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         plan = df.lazy((col("a") + (lit(1) + lit(2))).alias("w")).set_index("w")._plan
@@ -1432,7 +1432,7 @@ class TestCommonSubexpressionElimination:
     def test_cse_does_not_cse_volatile_functions(self):
         """Volatile functions like row_number should not be CSE'd."""
         from pandas.lazy.ir import Call
-        from pandas.lazy.optimize.passes import (
+        from pandas.lazy.optimize.common_subexpressions import (
             VOLATILE_FUNCTIONS,
             _is_volatile,
         )
@@ -2117,7 +2117,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2127,7 +2127,7 @@ class TestExpressionSimplificationAdvanced:
         and_node = Call("and_", (a, b))
         not_and = Call("invert", (and_node,))
 
-        result = simplifier._simplify_ir(not_and)
+        result = simplifier.rewrite_ir(not_and)
 
         # Should become ~a | ~b
         assert isinstance(result, Call)
@@ -2144,7 +2144,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2154,7 +2154,7 @@ class TestExpressionSimplificationAdvanced:
         or_node = Call("or_", (a, b))
         not_or = Call("invert", (or_node,))
 
-        result = simplifier._simplify_ir(not_or)
+        result = simplifier.rewrite_ir(not_or)
 
         # Should become ~a & ~b
         assert isinstance(result, Call)
@@ -2171,7 +2171,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2179,7 +2179,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         subtract = Call("subtract", (a, a))
 
-        result = simplifier._simplify_ir(subtract)
+        result = simplifier.rewrite_ir(subtract)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2191,7 +2191,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2199,7 +2199,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         divide = Call("divide", (a, a))
 
-        result = simplifier._simplify_ir(divide)
+        result = simplifier.rewrite_ir(divide)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2211,7 +2211,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2219,7 +2219,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         equal = Call("equal", (a, a))
 
-        result = simplifier._simplify_ir(equal)
+        result = simplifier.rewrite_ir(equal)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2231,7 +2231,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2239,7 +2239,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         not_equal = Call("not_equal", (a, a))
 
-        result = simplifier._simplify_ir(not_equal)
+        result = simplifier.rewrite_ir(not_equal)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2251,7 +2251,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2259,7 +2259,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         less = Call("less", (a, a))
 
-        result = simplifier._simplify_ir(less)
+        result = simplifier.rewrite_ir(less)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2271,7 +2271,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2279,7 +2279,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         greater = Call("greater", (a, a))
 
-        result = simplifier._simplify_ir(greater)
+        result = simplifier.rewrite_ir(greater)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2291,7 +2291,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2299,7 +2299,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         le = Call("less_equal", (a, a))
 
-        result = simplifier._simplify_ir(le)
+        result = simplifier.rewrite_ir(le)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2311,7 +2311,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2319,7 +2319,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         ge = Call("greater_equal", (a, a))
 
-        result = simplifier._simplify_ir(ge)
+        result = simplifier.rewrite_ir(ge)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2331,7 +2331,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2339,7 +2339,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         and_node = Call("and_", (a, a))
 
-        result = simplifier._simplify_ir(and_node)
+        result = simplifier.rewrite_ir(and_node)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2351,7 +2351,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2359,7 +2359,7 @@ class TestExpressionSimplificationAdvanced:
         a = FieldRef("a")
         or_node = Call("or_", (a, a))
 
-        result = simplifier._simplify_ir(or_node)
+        result = simplifier.rewrite_ir(or_node)
 
         # Expression should NOT be simplified
         assert isinstance(result, Call)
@@ -2371,7 +2371,7 @@ class TestExpressionSimplificationAdvanced:
             Call,
             FieldRef,
         )
-        from pandas.lazy.optimize.passes import ExpressionSimplification
+        from pandas.lazy.optimize.simplify import ExpressionSimplification
 
         simplifier = ExpressionSimplification()
 
@@ -2383,7 +2383,7 @@ class TestExpressionSimplificationAdvanced:
         # (a + b) - (a + b)
         subtract = Call("subtract", (add_node, Call("add", (a, b))))
 
-        result = simplifier._simplify_ir(subtract)
+        result = simplifier.rewrite_ir(subtract)
 
         # Expression should NOT be simplified (NaN considerations)
         assert isinstance(result, Call)

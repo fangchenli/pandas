@@ -48,7 +48,6 @@ from pandas.lazy.optimize.early_groups import (
     _value,
 )
 from pandas.lazy.optimize.join_reorder import (
-    _readers,
     rows_of_joins,
 )
 from pandas.lazy.plan import (
@@ -57,6 +56,7 @@ from pandas.lazy.plan import (
     Project,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.walk import reader_counts
 
 if TYPE_CHECKING:
     from collections import Counter
@@ -82,10 +82,8 @@ class TotalsOfUnions(PlanVisitor):
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
         apart = not plan.group_by and self._reads_a_union_alone(plan)
-        visited = super().visit_aggregate(plan)
-        if not apart or not isinstance(visited, Aggregate):
-            return visited
-        return _by_input(visited) or visited
+        plan = self.over_visited(plan)
+        return (_by_input(plan) if apart else None) or plan
 
     def _reads_a_union_alone(self, plan: Aggregate) -> bool:
         """Whether a union is below ``plan`` that nothing else reads: its rows are not
@@ -94,7 +92,7 @@ class TotalsOfUnions(PlanVisitor):
         if not isinstance(path[-1], Concat):
             return False
         if self._readers is None:
-            self._readers = _readers(self._root)
+            self._readers = reader_counts(self._root)
         for node in path:
             if isinstance(node, Concat):
                 for part in node.inputs:

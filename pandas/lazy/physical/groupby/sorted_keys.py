@@ -13,8 +13,8 @@ from typing import (
 )
 
 import numpy as np
-import pyarrow as pa
 
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby import gates
 from pandas.lazy.physical.groupby.keys import (
     _is_sorted,
@@ -223,7 +223,7 @@ def _sorted_key_aggs_selected(
     arrays: ArrayDict = {group_cols[0]: key}
     for _, in_col, _ in agg_specs:
         v = input_arrays.get(in_col)
-        if isinstance(v, (pa.Array, pa.ChunkedArray)):
+        if is_arrow(v):
             v = _arrow_number_as_numpy(v)
         if not isinstance(v, np.ndarray):
             return None

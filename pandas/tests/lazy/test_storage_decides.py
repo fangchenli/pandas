@@ -204,14 +204,14 @@ class TestScanDtypes:
         )
 
     def test_scanned_masked_column_is_not_copied(self, tmp_path):
-        from pandas.lazy.physical.scans import _scanned_arrays
+        from pandas.lazy.physical.scan.arrays import scanned_arrays
 
         df = pd.DataFrame({"a": pd.array([1, None], dtype="Int64"), "f": [1.0, 2.0]})
         path = tmp_path / "t.parquet"
         df.to_parquet(path)
         lf = scan(path, dtype_backend="numpy_nullable")
         batch = pa.parquet.read_table(path).to_batches()[0]
-        arrays = _scanned_arrays(batch, "numpy_nullable", 0, schema=lf.schema)
+        arrays = scanned_arrays(batch, "numpy_nullable", 0, schema=lf.schema)
         for name in ("a", "f"):
             assert (
                 arrays[name].buffers()[1].address

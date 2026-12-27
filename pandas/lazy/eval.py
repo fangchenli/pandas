@@ -1148,7 +1148,7 @@ def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     if isinstance(source, np.dtype) and source.kind in "iu":
         # exact where pandas' int64 difference wraps (2**62 - -2**62)
         from pandas import Series
-        from pandas.lazy.backends.numpy.misc import numpy_diff
+        from pandas.lazy.backends.numpy.neighbors import numpy_diff
 
         values = args[0].to_numpy()
         return Series(numpy_diff(values, periods), index=args[0].index)
@@ -1207,123 +1207,43 @@ def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _cumulative_mean(_arrow_bool_as_int(args[0]))
 
 
-def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    args[0].dtype
-    result = args[0].rolling(window, min_periods=min_periods).sum()
-    return result
-
-
-def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    result = args[0].rolling(window, min_periods=min_periods).mean()
-    # mean always produces floats
-    return result
-
-
-def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    # float64 with NaN where the window is short, as eager returns it
-    return (
-        args[0]
-        .rolling(window, min_periods=min_periods)
-        .apply(node.kwargs["func"], raw=node.kwargs.get("raw", True))
-    )
-
-
-def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    args[0].dtype
-    result = args[0].rolling(window, min_periods=min_periods).min()
-    return result
-
-
-def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    args[0].dtype
-    result = args[0].rolling(window, min_periods=min_periods).max()
-    return result
-
-
-def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    ddof = node.kwargs.get("ddof", 1)
-    result = args[0].rolling(window, min_periods=min_periods).std(ddof=ddof)
-    # std always produces floats
-    return result
-
-
-def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    ddof = node.kwargs.get("ddof", 1)
-    result = args[0].rolling(window, min_periods=min_periods).var(ddof=ddof)
-    # var always produces floats
-    return result
-
-
-def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    result = args[0].rolling(window, min_periods=min_periods).median()
-    # median always produces floats
-    return result
-
-
-def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    window: Any = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-
-    def rolling_argmax_func(x: pd.Series) -> Any:
-        # counted from the window's start, missing values skipped
-        n_valid = x.count()
-        least = window if min_periods is None else min_periods
-        if n_valid == 0 or n_valid < least:
-            return np.nan
-        return np.nanargmax(x.to_numpy(dtype=np.float64, na_value=np.nan))
-
-    result = (
-        args[0]
-        .rolling(window, min_periods=min_periods)
-        .apply(rolling_argmax_func, raw=False)
-    )
-    return result
-
-
-def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    window: Any = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-
-    def rolling_argmin_func(x: Any) -> Any:
-        # counted from the window's start, missing values skipped
-        n_valid = x.count()
-        least = window if min_periods is None else min_periods
-        if n_valid == 0 or n_valid < least:
-            return np.nan
-        return np.nanargmin(x.to_numpy(dtype=np.float64, na_value=np.nan))
-
-    result = (
-        args[0]
-        .rolling(window, min_periods=min_periods)
-        .apply(rolling_argmin_func, raw=False)
-    )
-    return result
-
-
 def _rolling(node: Call, args: list[Any]) -> Any:
     return args[0].rolling(
         node.kwargs.get("window"), min_periods=node.kwargs.get("min_periods")
     )
 
 
-def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    return _rolling(node, args).rank(pct=node.kwargs.get("pct", False))
+def _rolled(name: str) -> Callable[..., Any]:
+    """The evaluation of ``rolling_<name>`` by the method ``name`` of eager's rolling
+    windows (floats, NaN where a window has too few values)."""
+
+    def evaluate(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+        options = {
+            key: value
+            for key, value in node.kwargs.items()
+            if key not in ("window", "min_periods")
+        }
+        return getattr(_rolling(node, args), name)(*args[1:], **options)
+
+    return evaluate
+
+
+def _rolled_place(place: Callable[..., Any]) -> Callable[..., Any]:
+    """The evaluation of ``rolling_argmin`` / ``rolling_argmax``: the place of the first
+    such value, counted from the window's start, missing values skipped."""
+
+    def evaluate(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+        least = node.kwargs.get("min_periods")
+        least = node.kwargs["window"] if least is None else max(least, 1)
+
+        def of_window(values: pd.Series) -> Any:
+            if values.count() < least:
+                return np.nan
+            return place(values.to_numpy(dtype=np.float64, na_value=np.nan))
+
+        return _rolling(node, args).apply(of_window, raw=False)
+
+    return evaluate
 
 
 def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
@@ -1520,19 +1440,14 @@ _CALLS: dict[str, Callable[..., Any]] = {
     # Rolling window operations - convert to nullable dtype if NaN introduced
     # Operations that preserve dtype: sum, min, max
     # Operations that produce floats: mean, std, var, median
-    "rolling_sum": _call_rolling_sum,
-    "rolling_mean": _call_rolling_mean,
-    "rolling_min": _call_rolling_min,
-    "rolling_max": _call_rolling_max,
-    "rolling_std": _call_rolling_std,
-    "rolling_var": _call_rolling_var,
-    "rolling_median": _call_rolling_median,
-    "rolling_apply": _call_rolling_apply,
-    "rolling_argmax": _call_rolling_argmax,
-    "rolling_argmin": _call_rolling_argmin,
-    "rolling_rank": _call_rolling_rank,
+    **{
+        f"rolling_{name}": _rolled(name)
+        for name in (
+            *("sum", "mean", "min", "max", "std", "var", "median", "rank", "count"),
+            *("skew", "kurt", "cov", "corr", "apply"),
+        )
+    },
     "rolling_quantile": _call_rolling_quantile,
-    "rolling_count": lambda ev, node, args: _rolling(node, args).count(),
-    "rolling_skew": lambda ev, node, args: _rolling(node, args).skew(),
-    "rolling_kurt": lambda ev, node, args: _rolling(node, args).kurt(),
+    "rolling_argmax": _rolled_place(np.nanargmax),
+    "rolling_argmin": _rolled_place(np.nanargmin),
 }

@@ -31,6 +31,7 @@ from pandas.lazy.ir import (
     FieldRef,
     IRNode,
     Literal,
+    unaliased,
 )
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.utils import (
@@ -127,11 +128,8 @@ class ShiftedSumRewrite(PlanVisitor):
     """``sum(x + c)`` for several constants ``c``: one sum and one count."""
 
     def visit_project(self, plan: Project) -> LogicalPlan:
-        visited = super().visit_project(plan)
-        if not isinstance(visited, Project):
-            return visited
-        rewritten = self._rewrite(visited)
-        return visited if rewritten is None else rewritten
+        plan = self.over_visited(plan)
+        return self._rewrite(plan) or plan
 
     def _rewrite(self, top: Project) -> LogicalPlan | None:
         aggregate = top.input
@@ -288,9 +286,7 @@ def _form(replacement: IRNode) -> tuple[str, ...]:
 def _passes_through(old: Expr, replacements: dict[str, IRNode]) -> bool:
     """Whether ``old`` only renames or reads a replaced sum, whose
     replacement was checked to keep the sum's type."""
-    ir = old._ir
-    if isinstance(ir, Alias):
-        ir = ir.arg
+    ir = unaliased(old._ir)
     return isinstance(ir, FieldRef) and ir.name in replacements
 
 

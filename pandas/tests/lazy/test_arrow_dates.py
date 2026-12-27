@@ -20,7 +20,7 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.convert import date_objects
 from pandas.lazy.optimize.arrow_dates import with_arrow_dates
-from pandas.lazy.physical import sort_limit
+from pandas.lazy.physical.sort import order
 
 DAY = datetime.date(1970, 2, 1)
 
@@ -355,8 +355,8 @@ def test_sort_of_arrow_numbers(monkeypatch, kind, descending, missing):
         df.lazy().sort("b", "a", descending=[False, descending]),
     ]
     expected = [query.collect() for query in queries]
-    monkeypatch.setattr(sort_limit, "RADIX_MIN_ROWS", 0)
-    keys = sort_limit._whole_number_key(array, descending)
+    monkeypatch.setattr(order, "RADIX_MIN_ROWS", 0)
+    keys = order._whole_numbers(array, descending)
     assert keys is not None
     for query, want in zip(queries, expected, strict=True):
         tm.assert_frame_equal(query.collect(), want)
@@ -365,8 +365,8 @@ def test_sort_of_arrow_numbers(monkeypatch, kind, descending, missing):
 def test_sort_key_without_room_for_missing_values():
     largest = np.iinfo(np.int64).max
     array = pa.array([largest, None, 0])
-    assert sort_limit._whole_number_key(array, False) is None
-    assert sort_limit._whole_number_key(pa.array([largest, 0]), False) is not None
+    assert order._whole_numbers(array, False) is None
+    assert order._whole_numbers(pa.array([largest, 0]), False) is not None
 
 
 def test_flags_on_a_missing_key(files):
@@ -447,7 +447,7 @@ def test_date_of_a_date(files):
 @pytest.mark.parametrize("name", ["year", "is_month_end", "text"])
 def test_groups_by_a_part_of_a_date(files, name, monkeypatch):
     # (a few groups by a computed key are put together while reading)
-    monkeypatch.setattr("pandas.lazy.engine.pipeline._COMPUTED_GROUPS_MIN_ROWS", 0)
+    monkeypatch.setattr("pandas.lazy.engine.group_batches._COMPUTED_GROUPS_MIN_ROWS", 0)
     paths, frames = files
     key = TIMES[name](col("d")).alias("r")
     query = [col("x").sum().alias("s"), col("e").dt.month.max().alias("m")]

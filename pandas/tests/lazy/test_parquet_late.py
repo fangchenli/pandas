@@ -1,5 +1,5 @@
 """A filtered Parquet scan that reads the predicate's columns first and the
-other columns late (physical/parquet_late.py) gives what reading every
+other columns late (physical/scan/parquet_late.py) gives what reading every
 column and then filtering gives."""
 
 import numpy as np
@@ -11,10 +11,8 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.physical import (
-    late,
-    parquet_late,
-)
+from pandas.lazy.physical import late
+from pandas.lazy.physical.scan import parquet_late
 
 PHYSICAL = [
     {"use_physical_planner": True},

@@ -24,7 +24,7 @@ from pandas.core.arrays import (
 from pandas.lazy.backends.parquet_files import arrow_schema as arrow_schema_of
 from pandas.lazy.expr import col
 from pandas.lazy.naming import renamed_column
-from pandas.lazy.optimize.passes import selects_whole_frame
+from pandas.lazy.optimize.constant_folding import selects_whole_frame
 from pandas.lazy.plan import (
     DataFrameSource,
     LogicalPlan,

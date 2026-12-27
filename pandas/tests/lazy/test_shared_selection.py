@@ -13,7 +13,6 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.physical import (
     fused,
-    planner,
     range_mask,
 )
 from pandas.lazy.physical.groupby import (
@@ -21,6 +20,10 @@ from pandas.lazy.physical.groupby import (
     gates as gb_gates,
 )
 from pandas.lazy.physical.join.composite import SelectedArrays
+from pandas.lazy.planning import (
+    group_filters,
+    join_chains,
+)
 
 OPS = {
     "less": np.less,
@@ -277,7 +280,7 @@ def _collect(query):
 
 
 def _shared_pipelines(query):
-    from pandas.lazy.physical.planner import PhysicalPlanner
+    from pandas.lazy.planning.planner import PhysicalPlanner
 
     p = PhysicalPlanner()
     p.plan(query._get_optimized_plan())
@@ -328,7 +331,7 @@ class TestSharedFilter:
 
     @pytest.mark.parametrize("enabled", [True, False])
     def test_join_and_aggregate_consumers(self, enabled, rng, small, monkeypatch):
-        monkeypatch.setattr(planner, "_SHARED_SELECTION", enabled)
+        monkeypatch.setattr(join_chains, "_SHARED_SELECTION", enabled)
         line, supplier = _frames(rng)
         got = _collect(self._query(line, supplier))
         assert len(got)
@@ -345,7 +348,7 @@ class TestSharedFilter:
 
         monkeypatch.setattr(gb, "_sorted_key_aggs", spy)
         # (the filter on the count stays above the aggregate)
-        monkeypatch.setattr(planner, "_GROUP_FILTERS", False)
+        monkeypatch.setattr(group_filters, "_GROUP_FILTERS", False)
         _collect(self._query(line, supplier))
         assert (SelectedArrays, True) in seen
 

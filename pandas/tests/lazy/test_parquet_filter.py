@@ -1,5 +1,5 @@
 """Row groups of a filtered Parquet scan read with the filter's columns
-first (physical/parquet_filter.py), and the categoricals and masked floats
+first (physical/scan/parquet_filter.py), and the categoricals and masked floats
 that such a scan reads."""
 
 import numpy as np
@@ -12,10 +12,10 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.convert import concat_parts
-from pandas.lazy.physical import (
-    fused,
+from pandas.lazy.physical import fused
+from pandas.lazy.physical.scan import (
+    parquet as scans,
     parquet_filter,
-    scans,
 )
 
 pa = pytest.importorskip("pyarrow")

@@ -1,5 +1,5 @@
 """``LazyFrame.sink_parquet``: the result written batch by batch, and the
-sort that merges spilled runs as a stream (pandas/lazy/physical/sort_stream.py)."""
+sort that merges spilled runs as a stream (pandas/lazy/physical/sort/stream.py)."""
 
 import numpy as np
 import pytest
@@ -15,7 +15,7 @@ from pandas.lazy.backends.budget import (
     parse_size,
 )
 from pandas.lazy.backends.spill import _spill_table
-from pandas.lazy.physical import sort_stream
+from pandas.lazy.physical.sort import stream as sort_stream
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")

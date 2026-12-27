@@ -23,7 +23,7 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.engine import pipeline
 from pandas.lazy.engine.morsel import jointree
-from pandas.lazy.physical import distinct_stream
+from pandas.lazy.physical.distinct import stream as distinct_stream
 from pandas.lazy.physical.groupby import stream as groupby_stream
 from pandas.lazy.physical.join import (
     memory as join_memory,
@@ -280,11 +280,11 @@ class TestTies:
         ],
     )
     def test_keys_tie(self, keys, tie):
-        from pandas.lazy.physical.sort_limit import _tied_rows
+        from pandas.lazy.physical.sort.ties import tied_rows
 
         arrays = {f"k{i}": k for i, k in enumerate(keys)}
         by = tuple(col(name) for name in arrays)
-        assert _tied_rows(arrays, by, None).any() == tie
+        assert tied_rows(arrays, by, None).any() == tie
 
 
 class TestGroupBy:
@@ -387,7 +387,9 @@ class TestDistinct:
             held.append(True)
             return distinct(*args)
 
-        monkeypatch.setattr(distinct_stream, "distinct_batches", spy)
+        monkeypatch.setattr(
+            "pandas.lazy.physical.distinct.distinct.distinct_batches", spy
+        )
 
         def query(fact, da, db, dc):
             return fact.filter(col("q") < 25).select("a", "b").distinct()
@@ -406,7 +408,7 @@ class TestDistinct:
 
 class TestScanIndex:
     def test_row_numbers_not_built_when_not_read(self, star, monkeypatch):
-        from pandas.lazy.engine.pipeline import NodeSink
+        from pandas.lazy.engine.graph import NodeSink
 
         seen = []
         consume = NodeSink.consume

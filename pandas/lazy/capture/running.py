@@ -46,6 +46,7 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize import (
@@ -170,15 +171,9 @@ class Beside(LogicalPlan):
     input: LogicalPlan
     schema: Schema  # of these columns alone
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         below = self.input.resolve_schema()
         return type(below)({**below.fields, **self.schema.fields}, below.index_fields)
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
 
     @classmethod
     def of(cls, ldf: LazyDataFrame, column: DataFrame) -> LazyDataFrame:
@@ -327,9 +322,7 @@ def stored_column(plan: LogicalPlan, name: str) -> Series | None:
             return plan.df[name]
         if isinstance(plan, Project):
             expr = next((e for e in plan.exprs if extract_output_name(e) == name), None)
-            node = None if expr is None else expr._ir
-            if isinstance(node, Alias):
-                node = node.arg
+            node = None if expr is None else unaliased(expr._ir)
             if not isinstance(node, FieldRef):
                 return None
             name = node.name

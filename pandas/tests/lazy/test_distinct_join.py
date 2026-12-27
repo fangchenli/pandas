@@ -503,7 +503,7 @@ class TestBuildProbeOptimization:
     def test_physical_hash_join_has_row_estimates(self):
         """PhysicalHashJoin should receive row count estimates from planner."""
         from pandas.lazy.optimize import Optimizer
-        from pandas.lazy.physical import PhysicalPlanner
+        from pandas.lazy.planning import PhysicalPlanner
 
         left = pd.DataFrame({"id": range(100), "a": range(100)})
         right = pd.DataFrame({"id": range(1000), "b": range(1000)})

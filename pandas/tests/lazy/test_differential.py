@@ -106,8 +106,8 @@ def _sequential(mp):
 def _tiny_morsels(mp, stack):
     """Force every row-wise pipeline morsel-parallel in 97-row morsels and
     stream aggregation inputs in small ragged blocks."""
+    from pandas.lazy.engine.graph import PrecomputedBatches
     import pandas.lazy.engine.parallel as par
-    from pandas.lazy.engine.pipeline import PrecomputedBatches
     from pandas.lazy.physical.groupby import acero_batches
 
     mp.setattr(par, "MIN_PARALLEL_ROWS", 64)
@@ -118,9 +118,9 @@ def _tiny_morsels(mp, stack):
 
 
 def _no_deferral(mp):
-    from pandas.lazy.physical import planner
+    from pandas.lazy.planning import planner
 
-    mp.setattr(planner, "_mark_deferred_selections", lambda plan: None)
+    mp.setattr(planner, "mark_deferred_selections", lambda plan: None)
 
 
 def _always_defer(mp):
@@ -131,11 +131,15 @@ def _always_defer(mp):
 
 def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
+    from pandas.lazy import threads
     from pandas.lazy.backends import zones
     from pandas.lazy.backends.arrow import codes
     import pandas.lazy.backends.arrow.core as acore
-    from pandas.lazy.backends.numpy import first_of_groups
-    import pandas.lazy.backends.numpy.core as ncore
+    from pandas.lazy.backends.numpy import (
+        core as ncore,
+        first_of_groups,
+        reductions,
+    )
     import pandas.lazy.backends.numpy.datetime as ndatetime
     import pandas.lazy.backends.numpy.join as njoin
     from pandas.lazy.physical import (
@@ -166,41 +170,48 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.backends.numpy.objects.REPEATED_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 0)
-    mp.setattr(ncore, "RADIX_MIN_ROWS", 0)
-    mp.setattr(ncore, "RANK_MIN_ROWS", 1)
+    mp.setattr("pandas.lazy.backends.numpy.sort.RADIX_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.backends.numpy.sort.RANK_MIN_ROWS", 1)
     mp.setattr("pandas.lazy.backends.arrow.text_sort.TEXT_SORT_MIN_ROWS", 1)
-    mp.setattr(ncore, "_SLICED_MIN_ROWS", 0)
-    mp.setattr(ncore, "_SLICE_ROWS", 7)
+    mp.setattr(threads, "SLICED_MIN_ROWS", 0)
+    mp.setattr(threads, "SLICE_ROWS", 7)
     mp.setattr(njoin, "_SLICED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._EARLY_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.early_groups._ROWS_PER_GROUP", 0)
     mp.setattr("pandas.lazy.optimize.totals_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._ROWS_PER_PIECE", 1)
-    mp.setattr("pandas.lazy.physical.sort_limit.RADIX_MIN_ROWS", 0)
-    mp.setattr(ncore, "RADIX_PARALLEL_MIN_ROWS", 0)
-    mp.setattr(acore, "_CHAIN_MIN_ROWS", 0)
-    from pandas.lazy.engine.morsel import jointree
+    mp.setattr("pandas.lazy.physical.sort.order.RADIX_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.backends.numpy.sort.RADIX_PARALLEL_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.backends.arrow.string._CHAIN_MIN_ROWS", 0)
+    from pandas.lazy.engine.morsel import (
+        jointree,
+        key_lookup,
+        row_order,
+        table_pipeline,
+    )
 
     mp.setattr(jointree, "_MIN_ROWS", 0)
-    mp.setattr(jointree, "get_morsel_size", lambda: 5)
+    mp.setattr(table_pipeline, "get_morsel_size", lambda: 5)
     mp.setattr(jointree, "_LONE_MAX_BUILD", 1e9)
-    mp.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
-    mp.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
-    mp.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
-    mp.setattr(jointree, "_LEAN_HASH_MIN_KEYS", 0)
-    mp.setattr(jointree, "_HASH_REGION_SLOTS", 16)
-    mp.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
-    mp.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+    mp.setattr(table_pipeline, "_PARALLEL_COLLECT_MIN_ROWS", 0)
+    mp.setattr(key_lookup, "_PARALLEL_SPARSE_MIN_KEYS", 0)
+    mp.setattr(key_lookup, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    mp.setattr(key_lookup, "_LEAN_HASH_MIN_KEYS", 0)
+    mp.setattr(key_lookup, "_HASH_REGION_SLOTS", 16)
+    mp.setattr(row_order, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+    mp.setattr(row_order, "_RANK_BUCKET_ROWS", 64)
     mp.setattr(gb_reduce, "_DENSE_COUNT_KERNEL_MAX_ROWS", 0)
-    mp.setattr("pandas.lazy.engine.pipeline._TABLE_MIN_ROWS", 0)
-    mp.setattr("pandas.lazy.engine.pipeline._COMPUTED_GROUPS_MIN_ROWS", 0)
-    mp.setattr("pandas.lazy.engine.pipeline._DISTINCT_MIN_ROWS", 0)
-    mp.setattr("pandas.lazy.engine.pipeline._TEXT_GROUPS_MIN_ROWS", 0)
-    mp.setattr("pandas.lazy.engine.pipeline._SOME_GROUPS_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.group_batches._TABLE_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.group_batches._COMPUTED_GROUPS_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.group_batches._DISTINCT_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.group_batches._TEXT_GROUPS_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.group_batches._SOME_GROUPS_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._SHARED_ROWS", 0)
-    mp.setattr("pandas.lazy.physical.scans._PLACED_MIN_ROWS", 0)
-    mp.setattr("pandas.lazy.physical.scans._PLACED_ROWS", 7)
+    mp.setattr("pandas.lazy.physical.scan.parquet._PLACED_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.physical.scan.tasks._PLACED_ROWS", 7)
     mp.setattr("pandas.lazy.backends.arrow.coded_text._ROWS", 7)
+    mp.setattr("pandas.lazy.backends.arrow.regex_compat._PARALLEL_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.backends.numpy.join._INCREASING_MIN_ROWS", 0)
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)
@@ -225,21 +236,14 @@ def _low_gates(mp):
     # every other size gate that picks a code path for long inputs
     from pandas.lazy.backends import array_eval
     from pandas.lazy.engine import pipeline
-    from pandas.lazy.physical import sort_limit
+    from pandas.lazy.physical.sort import order
 
     for mod, names in (
         (gb_reduce, ("_PARALLEL_NUNIQUE_MIN_ROWS",)),
         (gb_gates, ("PARALLEL_FACTORIZE_MIN_ROWS",)),
         (gb_keys, ("_SLICED_ENCODE_MIN_ROWS",)),
-        (
-            jointree,
-            (
-                "_PARALLEL_MEMBER_MIN_KEYS",
-                "_PARALLEL_BUILD_MIN_SLOTS",
-                "_FLUSH_MIN_ROWS",
-                "_EVAL_MIN_ROWS",
-            ),
-        ),
+        (key_lookup, ("_PARALLEL_MEMBER_MIN_KEYS", "_PARALLEL_BUILD_MIN_SLOTS")),
+        (table_pipeline, ("_FLUSH_MIN_ROWS", "_EVAL_MIN_ROWS")),
         (filter_tests, ("_PARALLEL_MIN_TESTS",)),
         (range_mask, ("_COMPARE_KEEP_PARALLEL_MIN_ROWS", "_PARALLEL_RANGE_MIN_ROWS")),
         (
@@ -256,11 +260,10 @@ def _low_gates(mp):
         ),
         (string_keys, ("CODE_KEYS_MIN_ROWS",)),
         (
-            sort_limit,
+            order,
             (
                 "_TOPK_PREFILTER_MIN_ROWS",
                 "_RANK_BY_VALUE_MIN_ROWS",
-                "ARROW_MULTIKEY_SORT_MIN_ROWS",
             ),
         ),
         (codes, ("_PARALLEL_MIN_ROWS",)),
@@ -279,10 +282,10 @@ def _low_gates(mp):
             ncore,
             (
                 "_ISIN_TABLE_MIN_ROWS",
-                "_SLICED_REDUCE_MIN_ROWS",
-                "_PARTED_N_UNIQUE_MIN_ROWS",
+                "_ISIN_PARALLEL_MIN_ROWS",
             ),
         ),
+        (reductions, ("_SLICED_REDUCE_MIN_ROWS", "_PARTED_N_UNIQUE_MIN_ROWS")),
         (ndatetime, ("_PARALLEL_FLOOR_MIN_ROWS",)),
         (zones, ("_PARALLEL_MIN_ROWS",)),
     ):
@@ -335,7 +338,6 @@ _GATES_NOT_LOWERED = {
     # the definitions; lowered in the modules that import them
     ("pandas.lazy.cost", "RADIX_MIN_ROWS"),
     ("pandas.lazy.cost", "PARALLEL_TAKE_MIN_ROWS"),
-    ("pandas.lazy.cost", "ARROW_MULTIKEY_SORT_MIN_ROWS"),
     # the numexpr evaluator has tests of its own (it is an optional install)
     ("pandas.lazy.backends.array_eval", "_NUMEXPR_MIN_ELEMENTS"),
 }

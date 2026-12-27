@@ -26,11 +26,11 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.cardinality import estimate_selectivity
-from pandas.lazy.optimize.passes import (
+from pandas.lazy.optimize.constant_folding import folded
+from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
+from pandas.lazy.optimize.predicates import (
     MOST_KEPT,
-    PredicatePushdown,
     all_of,
-    folded,
 )
 from pandas.lazy.optimize.utils import (
     get_referenced_columns,
@@ -137,7 +137,7 @@ class GroupFilters(PlanVisitor):
     def visit_filter(self, plan: Filter) -> LogicalPlan:
         stays = self._above.get(id(plan))
         if stays is None:
-            return super().visit_filter(plan)
+            return self.over_visited(plan)
         source = self.visit(plan.input)
         return Filter(source, all_of(stays)) if stays else source
 

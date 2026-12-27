@@ -54,8 +54,11 @@ from pandas.lazy.threads import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
-    from pandas.lazy.engine.pipeline import Pipeline
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
+    from pandas.lazy.engine.graph import Pipeline
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
 
@@ -67,11 +70,10 @@ if TYPE_CHECKING:
 # monkeypatch this module's globals, and identity with cost.* holds.
 from pandas.lazy import (
     cost as _cost,
-)
-from pandas.lazy import (
     expr_props as _expr_props,
 )
 from pandas.lazy.backends.convert import concat_parts
+from pandas.lazy.backends.types import slice_rows
 
 MIN_PARALLEL_ROWS = _cost.MIN_PARALLEL_ROWS
 MAX_WORKERS = _cost.MAX_WORKERS
@@ -226,10 +228,6 @@ def compile_chain(pipeline: Pipeline) -> list[Callable[..., Any]]:
     return appliers
 
 
-def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
-    return {name: arr[start:end] for name, arr in arrays.items()}
-
-
 def _concat_column(parts: list[ArrayLike]) -> ArrayLike:
     """Concatenate one column's morsel results, storage-preserving."""
 
@@ -307,7 +305,7 @@ def run_morsel_parallel(
             start = i * morsel_size
             end = min(start + morsel_size, n_rows)
             try:
-                out = _slice_arrays(arrays, start, end)
+                out = slice_rows(arrays, start, end)
                 for apply_op in appliers:
                     out = apply_op(out, ctx)
                 results[i] = out

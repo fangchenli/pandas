@@ -10,6 +10,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.lazy.backends import get_kernel
 
 
 class TestRollingSum:
@@ -17,7 +18,7 @@ class TestRollingSum:
 
     def test_basic_rolling_sum(self):
         """Test basic rolling sum."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_rolling_sum(arr, window=3)
@@ -31,7 +32,7 @@ class TestRollingSum:
 
     def test_rolling_sum_with_min_periods(self):
         """Test rolling sum with custom min_periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_rolling_sum(arr, window=3, min_periods=1)
@@ -45,7 +46,7 @@ class TestRollingSum:
 
     def test_rolling_sum_with_nan(self):
         """Test rolling sum with NaN values."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([1.0, np.nan, 3.0, 4.0, 5.0])
         result = numpy_rolling_sum(arr, window=3, min_periods=2)
@@ -55,7 +56,7 @@ class TestRollingSum:
 
     def test_rolling_sum_empty_array(self):
         """Test rolling sum on empty array."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([])
         result = numpy_rolling_sum(arr, window=3)
@@ -63,7 +64,7 @@ class TestRollingSum:
 
     def test_rolling_sum_window_zero(self):
         """Test rolling sum with zero window."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_rolling_sum(arr, window=0)
@@ -76,7 +77,7 @@ class TestRollingMean:
 
     def test_basic_rolling_mean(self):
         """Test basic rolling mean."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_mean
+        numpy_rolling_mean = get_kernel("rolling_mean", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_rolling_mean(arr, window=3)
@@ -89,7 +90,7 @@ class TestRollingMean:
 
     def test_rolling_mean_with_min_periods(self):
         """Test rolling mean with custom min_periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_mean
+        numpy_rolling_mean = get_kernel("rolling_mean", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_rolling_mean(arr, window=3, min_periods=1)
@@ -100,7 +101,7 @@ class TestRollingMean:
 
     def test_rolling_mean_with_nan(self):
         """Test rolling mean with NaN values."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_mean
+        numpy_rolling_mean = get_kernel("rolling_mean", "numpy")
 
         arr = np.array([1.0, np.nan, 3.0, 4.0])
         result = numpy_rolling_mean(arr, window=3, min_periods=2)
@@ -114,7 +115,7 @@ class TestRollingMin:
 
     def test_basic_rolling_min(self):
         """Test basic rolling min."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_min
+        numpy_rolling_min = get_kernel("rolling_min", "numpy")
 
         arr = np.array([3.0, 1.0, 4.0, 1.0, 5.0])
         result = numpy_rolling_min(arr, window=3)
@@ -127,7 +128,7 @@ class TestRollingMin:
 
     def test_rolling_min_with_min_periods(self):
         """Test rolling min with custom min_periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_min
+        numpy_rolling_min = get_kernel("rolling_min", "numpy")
 
         arr = np.array([3.0, 1.0, 4.0])
         result = numpy_rolling_min(arr, window=3, min_periods=1)
@@ -142,7 +143,7 @@ class TestRollingMax:
 
     def test_basic_rolling_max(self):
         """Test basic rolling max."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_max
+        numpy_rolling_max = get_kernel("rolling_max", "numpy")
 
         arr = np.array([3.0, 1.0, 4.0, 1.0, 5.0])
         result = numpy_rolling_max(arr, window=3)
@@ -159,7 +160,7 @@ class TestRollingStd:
 
     def test_basic_rolling_std(self):
         """Test basic rolling std."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_std
+        numpy_rolling_std = get_kernel("rolling_std", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_rolling_std(arr, window=3)
@@ -176,7 +177,7 @@ class TestRollingVar:
 
     def test_basic_rolling_var(self):
         """Test basic rolling var."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_var
+        numpy_rolling_var = get_kernel("rolling_var", "numpy")
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_rolling_var(arr, window=3)
@@ -192,7 +193,7 @@ class TestShiftLagLead:
 
     def test_shift_positive(self):
         """Test shift with positive periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_shift
+        from pandas.lazy.backends.numpy.neighbors import numpy_shift
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_shift(arr, periods=2)
@@ -205,7 +206,7 @@ class TestShiftLagLead:
 
     def test_shift_negative(self):
         """Test shift with negative periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_shift
+        from pandas.lazy.backends.numpy.neighbors import numpy_shift
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_shift(arr, periods=-2)
@@ -218,7 +219,7 @@ class TestShiftLagLead:
 
     def test_shift_zero(self):
         """Test shift with zero periods."""
-        from pandas.lazy.backends.numpy.misc import numpy_shift
+        from pandas.lazy.backends.numpy.neighbors import numpy_shift
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_shift(arr, periods=0)
@@ -226,7 +227,7 @@ class TestShiftLagLead:
 
     def test_shift_with_fill_value(self):
         """Test shift with custom fill value."""
-        from pandas.lazy.backends.numpy.misc import numpy_shift
+        from pandas.lazy.backends.numpy.neighbors import numpy_shift
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_shift(arr, periods=1, fill_value=0)
@@ -237,7 +238,7 @@ class TestShiftLagLead:
 
     def test_lag(self):
         """Test lag function."""
-        from pandas.lazy.backends.numpy.misc import numpy_lag
+        from pandas.lazy.backends.numpy.neighbors import numpy_lag
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_lag(arr, periods=2)
@@ -249,7 +250,7 @@ class TestShiftLagLead:
 
     def test_lead(self):
         """Test lead function."""
-        from pandas.lazy.backends.numpy.misc import numpy_lead
+        from pandas.lazy.backends.numpy.neighbors import numpy_lead
 
         arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         result = numpy_lead(arr, periods=2)
@@ -261,7 +262,7 @@ class TestShiftLagLead:
 
     def test_lag_with_fill_value(self):
         """Test lag with fill value."""
-        from pandas.lazy.backends.numpy.misc import numpy_lag
+        from pandas.lazy.backends.numpy.neighbors import numpy_lag
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_lag(arr, periods=1, fill_value=-1)
@@ -271,7 +272,7 @@ class TestShiftLagLead:
 
     def test_lead_with_fill_value(self):
         """Test lead with fill value."""
-        from pandas.lazy.backends.numpy.misc import numpy_lead
+        from pandas.lazy.backends.numpy.neighbors import numpy_lead
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_lead(arr, periods=1, fill_value=-1)
@@ -286,7 +287,7 @@ class TestFfill:
 
     def test_basic_ffill(self):
         """Test basic forward fill."""
-        from pandas.lazy.backends.numpy.misc import numpy_ffill
+        from pandas.lazy.backends.numpy.neighbors import numpy_ffill
 
         arr = np.array([1.0, np.nan, np.nan, 4.0, np.nan])
         result = numpy_ffill(arr)
@@ -299,7 +300,7 @@ class TestFfill:
 
     def test_ffill_with_limit(self):
         """Test forward fill with limit."""
-        from pandas.lazy.backends.numpy.misc import numpy_ffill
+        from pandas.lazy.backends.numpy.neighbors import numpy_ffill
 
         arr = np.array([1.0, np.nan, np.nan, np.nan, 5.0])
         result = numpy_ffill(arr, limit=1)
@@ -312,7 +313,7 @@ class TestFfill:
 
     def test_ffill_no_nan(self):
         """Test ffill when no NaN values."""
-        from pandas.lazy.backends.numpy.misc import numpy_ffill
+        from pandas.lazy.backends.numpy.neighbors import numpy_ffill
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_ffill(arr)
@@ -320,7 +321,7 @@ class TestFfill:
 
     def test_ffill_empty_array(self):
         """Test ffill on empty array."""
-        from pandas.lazy.backends.numpy.misc import numpy_ffill
+        from pandas.lazy.backends.numpy.neighbors import numpy_ffill
 
         arr = np.array([])
         result = numpy_ffill(arr)
@@ -328,7 +329,7 @@ class TestFfill:
 
     def test_ffill_int_array(self):
         """Test ffill converts int to float."""
-        from pandas.lazy.backends.numpy.misc import numpy_ffill
+        from pandas.lazy.backends.numpy.neighbors import numpy_ffill
 
         arr = np.array([1, 2, 3])  # int array
         result = numpy_ffill(arr)
@@ -340,7 +341,7 @@ class TestBfill:
 
     def test_basic_bfill(self):
         """Test basic backward fill."""
-        from pandas.lazy.backends.numpy.misc import numpy_bfill
+        from pandas.lazy.backends.numpy.neighbors import numpy_bfill
 
         arr = np.array([np.nan, 2.0, np.nan, np.nan, 5.0])
         result = numpy_bfill(arr)
@@ -353,7 +354,7 @@ class TestBfill:
 
     def test_bfill_with_limit(self):
         """Test backward fill with limit."""
-        from pandas.lazy.backends.numpy.misc import numpy_bfill
+        from pandas.lazy.backends.numpy.neighbors import numpy_bfill
 
         arr = np.array([np.nan, np.nan, np.nan, 4.0])
         result = numpy_bfill(arr, limit=1)
@@ -365,29 +366,11 @@ class TestBfill:
 
     def test_bfill_no_nan(self):
         """Test bfill when no NaN values."""
-        from pandas.lazy.backends.numpy.misc import numpy_bfill
+        from pandas.lazy.backends.numpy.neighbors import numpy_bfill
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_bfill(arr)
         tm.assert_numpy_array_equal(result, arr)
-
-
-class TestRollingCount:
-    """Tests for rolling count via helper function."""
-
-    def test_basic_rolling_count(self):
-        """Test rolling valid counts via helper."""
-        from pandas.lazy.backends.numpy.misc import _get_rolling_valid_counts
-
-        arr = np.array([1.0, 2.0, np.nan, 4.0, 5.0])
-        counts = _get_rolling_valid_counts(arr, window=3)
-
-        # Counts represent valid values in each window
-        assert counts[0] == 1  # [1]
-        assert counts[1] == 2  # [1, 2]
-        assert counts[2] == 2  # [1, 2, nan] -> 2 valid
-        assert counts[3] == 2  # [2, nan, 4] -> 2 valid
-        assert counts[4] == 2  # [nan, 4, 5] -> 2 valid
 
 
 class TestRollingAfterExtremeValues:
@@ -407,7 +390,7 @@ class TestEdgeCases:
 
     def test_window_larger_than_array(self):
         """Test when window is larger than array."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([1.0, 2.0])
         result = numpy_rolling_sum(arr, window=5)
@@ -417,7 +400,7 @@ class TestEdgeCases:
 
     def test_all_nan_array(self):
         """Test array of all NaN values."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_mean
+        numpy_rolling_mean = get_kernel("rolling_mean", "numpy")
 
         arr = np.array([np.nan, np.nan, np.nan])
         result = numpy_rolling_mean(arr, window=2)
@@ -426,7 +409,7 @@ class TestEdgeCases:
 
     def test_single_element_array(self):
         """Test single element array."""
-        from pandas.lazy.backends.numpy.misc import numpy_rolling_sum
+        numpy_rolling_sum = get_kernel("rolling_sum", "numpy")
 
         arr = np.array([5.0])
         result = numpy_rolling_sum(arr, window=1)
@@ -435,7 +418,7 @@ class TestEdgeCases:
 
     def test_shift_larger_than_array(self):
         """Test shift periods larger than array."""
-        from pandas.lazy.backends.numpy.misc import numpy_shift
+        from pandas.lazy.backends.numpy.neighbors import numpy_shift
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_shift(arr, periods=10)

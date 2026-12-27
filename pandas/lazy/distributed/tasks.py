@@ -67,7 +67,7 @@ from pandas.lazy.distributed.summary import (
 )
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.parquet_pieces import find_pieces
-from pandas.lazy.physical.scans import PhysicalParquetScan
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,

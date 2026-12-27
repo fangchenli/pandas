@@ -29,41 +29,6 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
-@register_kernel("factorize", "arrow")
-def factorize(
-    arr: pa.Array | pa.ChunkedArray,
-) -> tuple[pa.Array, pa.Array, int]:
-    """
-    Factorize an Arrow array using dictionary encoding.
-
-    Uses PyArrow's dictionary_encode which is implemented as a C++ hash table.
-    This is faster than converting to pandas and using pandas' factorize.
-
-    Parameters
-    ----------
-    arr : pa.Array or pa.ChunkedArray
-        Input array to factorize.
-
-    Returns
-    -------
-    tuple[pa.Array, pa.Array, int]
-        - codes: Integer codes as Arrow array
-        - uniques: Unique values as PyArrow array
-        - n_uniques: Number of unique values
-    """
-    # Use PyArrow's dictionary_encode (C++ hash table)
-    # Works directly on both Array and ChunkedArray
-    dict_arr = pc.dictionary_encode(arr)
-
-    # For ChunkedArray result, combine to get contiguous indices
-    if isinstance(dict_arr, pa.ChunkedArray):
-        dict_arr = dict_arr.combine_chunks()
-
-    codes = dict_arr.indices
-    uniques = dict_arr.dictionary
-    return codes, uniques, len(uniques)
-
-
 # GroupBy / Aggregation Operations
 # =============================================================================
 
@@ -169,51 +134,7 @@ def arrow_group_by(
     group_keys: list[str],
     aggregations: list[AggSpec],
 ) -> pa.Table:
-    """
-    Perform grouped aggregation on an Arrow table.
-
-    Parameters
-    ----------
-    table : pa.Table
-        Input table to aggregate.
-    group_keys : list[str]
-        Column names to group by.
-    aggregations : list[AggSpec]
-        List of (output_name, input_column, agg_function) tuples.
-        Supported agg_function values: "sum", "mean", "min", "max", "count",
-        "first", "last", "std", "var", "any", "all", "count_distinct".
-
-    Returns
-    -------
-    pa.Table
-        Aggregated table with group keys and aggregated values.
-    """
-    # Map pandas aggregation names to PyArrow hash aggregation functions
-    # Note: PyArrow strips "hash_" prefix in output column names
-    agg_map = {
-        "sum": ("hash_sum", "sum"),
-        "mean": ("hash_mean", "mean"),
-        "min": ("hash_min", "min"),
-        "max": ("hash_max", "max"),
-        "count": ("hash_count", "count"),
-        "first": ("hash_first", "first"),
-        "last": ("hash_last", "last"),
-        "std": ("hash_stddev", "stddev"),
-        "var": ("hash_variance", "variance"),
-        "any": ("hash_any", "any"),
-        "all": ("hash_all", "all"),
-        "count_distinct": ("hash_count_distinct", "count_distinct"),
-        "nunique": ("hash_count_distinct", "count_distinct"),
-        "n_unique": ("hash_count_distinct", "count_distinct"),
-        "prod": ("hash_product", "product"),
-        "list": ("hash_list", "list"),
-    }
-
-    # Check if we need single-threaded execution (for first/last)
-    needs_single_thread = any(
-        agg_func in ("first", "last") for _, _, agg_func in aggregations
-    )
-
+    """Perform grouped aggregation on an Arrow table."""
     table = _apply_pandas_nan_semantics(
         table, group_keys, [input_col for _, input_col, _ in aggregations]
     )
@@ -230,12 +151,8 @@ def arrow_group_by(
     aggregations = [(out, copies.get(col, col), f) for out, col, f in aggregations]
     table = floats_as_integers(table, group_keys)
 
-    # Large string keys: substitute the cached dictionary encoding when
-    # the keycache policy says it pays (acero hash-aggregates dictionary
-    # keys ~5x faster than raw strings; the encode is amortized across
-    # repeated queries on the same immutable source array). Encoded keys
-    # are decoded back after aggregation so output dtypes are unchanged.
-
+    # Large string keys as their cached dictionary codes where that pays
+    # (acero groups these ~5x faster than raw strings)
     encoded_keys: list[str] = []
     for key_name in group_keys:
         col = table.column(key_name)
@@ -246,66 +163,47 @@ def arrow_group_by(
             )
             encoded_keys.append(key_name)
 
-    # Build aggregation specs for pyarrow
-    agg_specs: list[tuple[Any, ...]] = []
-    for output_name, input_col, agg_func in aggregations:
-        pa_func, _ = agg_map.get(agg_func, (f"hash_{agg_func}", agg_func))
-        # Use appropriate options for each aggregation type
-        # Note: hash_count_distinct should not receive ScalarAggregateOptions
-        if agg_func == "count":
-            # Count non-null values (matches pandas behavior)
-            agg_specs.append((input_col, pa_func, pc.CountOptions(mode="only_valid")))
-        elif agg_func in ("count_distinct", "nunique", "n_unique"):
-            # count_distinct doesn't use ScalarAggregateOptions
-            if pa.types.is_null(table.schema.field(input_col).type):
-                # (of a column without a type it counts the missing value)
-                valid = pc.CountOptions(mode="only_valid")
-                agg_specs.append((input_col, "hash_count", valid))
-            else:
-                agg_specs.append((input_col, pa_func))
-        elif agg_func in ("std", "var"):
-            # the sample statistic, as pandas (ddof=1); acero defaults to
-            # ddof=0 and ignores an options object of another class
-            agg_specs.append((input_col, pa_func, pc.VarianceOptions(ddof=1)))
-        elif agg_func in ("any", "all"):
-            # a group of only nulls is False / True, as in eager (acero's
-            # default min_count of 1 makes it null)
-            agg_specs.append(
-                (input_col, pa_func, pc.ScalarAggregateOptions(min_count=0))
-            )
-        else:
-            agg_specs.append((input_col, pa_func, pc.ScalarAggregateOptions()))
-
-    # Use PyArrow's group_by functionality
-    threaded = not needs_single_thread and arrow_use_threads()
-    grouped = table.group_by(group_keys, use_threads=threaded)
-
-    # Apply aggregations
-    result = grouped.aggregate(agg_specs)
-
-    # Rename columns to match expected output names
-    new_names = list(group_keys)
-    for output_name, input_col, agg_func in aggregations:
-        new_names.append(output_name)
-
-    # Rename columns if needed
-    if list(result.column_names) != new_names:
-        result = result.rename_columns(new_names)
+    specs = [
+        _acero_aggregate(table.schema.field(col).type, col, function)
+        for _, col, function in aggregations
+    ]
+    in_order = any(function in ("first", "last") for _, _, function in aggregations)
+    threaded = not in_order and arrow_use_threads()
+    result = table.group_by(group_keys, use_threads=threaded).aggregate(specs)
+    result = result.rename_columns([*group_keys, *(out for out, _, _ in aggregations)])
 
     keys = integers_as_floats(result.select(range(len(group_keys))), given)
     for idx, name in enumerate(group_keys):
-        if keys.column(idx) is not result.column(idx):
-            result = result.set_column(idx, name, keys.column(idx))
-
-    # Decode keys we dictionary-encoded: string in, string out. The
-    # result has at most one row per group, so this cast is trivial.
-    for key_name in encoded_keys:
-        idx = result.schema.get_field_index(key_name)
-        col = result.column(key_name)
-        if pa.types.is_dictionary(col.type):
-            result = result.set_column(idx, key_name, col.cast(col.type.value_type))
-
+        col = keys.column(idx)
+        if name in encoded_keys and pa.types.is_dictionary(col.type):
+            # string in, string out (at most one row per group)
+            col = col.cast(col.type.value_type)
+        if col is not result.column(idx):
+            result = result.set_column(idx, name, col)
     return result
+
+
+def _acero_aggregate(typ: pa.DataType, column: str, function: str) -> tuple[Any, ...]:
+    """Acero's aggregate for the lazy ``function`` of ``column``, with the options
+    that give pandas' results."""
+    if function == "count":
+        return column, "hash_count", pc.CountOptions(mode="only_valid")
+    if function in ("count_distinct", "nunique", "n_unique"):
+        if pa.types.is_null(typ):
+            # (of a column without a type it counts the missing value)
+            return column, "hash_count", pc.CountOptions(mode="only_valid")
+        return column, "hash_count_distinct"
+    if function in ("std", "var"):
+        # the sample statistic, as pandas (ddof=1); acero defaults to
+        # ddof=0 and ignores an options object of another class
+        name = "hash_stddev" if function == "std" else "hash_variance"
+        return column, name, pc.VarianceOptions(ddof=1)
+    if function in ("any", "all"):
+        # a group of only nulls is False / True, as in eager (acero's
+        # default min_count of 1 makes it null)
+        return column, f"hash_{function}", pc.ScalarAggregateOptions(min_count=0)
+    name = "product" if function == "prod" else function
+    return column, f"hash_{name}", pc.ScalarAggregateOptions()
 
 
 # Single-column groupby aggregations (simpler API)

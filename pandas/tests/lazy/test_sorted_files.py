@@ -9,17 +9,14 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-
 from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.engine import pipeline
+from pandas.lazy.engine import batch_ops
 from pandas.lazy.parquet_sink import ParquetSink
-from pandas.lazy.physical import (
-    sort_stream,
-    text_codes,
-)
+from pandas.lazy.physical import text_codes
+from pandas.lazy.physical.sort import stream as sort_stream
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -31,7 +28,7 @@ BUDGET = 200_000
 def small_blocks(monkeypatch):
     monkeypatch.setattr(sort_stream, "_MIN_BLOCK_ROWS", 50)
     monkeypatch.setattr(sort_stream, "_TAKE_ROWS", 300)
-    monkeypatch.setattr(pipeline, "_CODES_SHARE", 0.1)
+    monkeypatch.setattr(batch_ops, "_CODES_SHARE", 0.1)
 
 
 @pytest.fixture(params=["ranges", "runs"])
@@ -205,7 +202,7 @@ class TestCarried:
     def test_large_dictionaries_are_not_carried(
         self, path, tmp_path, coded, monkeypatch
     ):
-        monkeypatch.setattr(pipeline, "_CODES_SHARE", 0)
+        monkeypatch.setattr(batch_ops, "_CODES_SHARE", 0)
         sink(scan(path).sort("k"), tmp_path)
         assert coded == []
 

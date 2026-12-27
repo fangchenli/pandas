@@ -12,7 +12,7 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.arrow import chunks
-from pandas.lazy.physical.scans import PhysicalParquetScan
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -233,7 +233,7 @@ class TestRegexRowsInPython:
     def test_replace(self, chunked):
         import re
 
-        from pandas.lazy.backends.arrow.core import arrow_str_replace
+        from pandas.lazy.backends.arrow.string import arrow_str_replace
 
         pattern = r"^https?://(?:www\.)?([^/]+)/.*$"
         values = [

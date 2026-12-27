@@ -7,10 +7,20 @@ This module defines the core types used throughout the backend system:
 - Index column naming conventions
 """
 
-from typing import TypeAlias
+from __future__ import annotations
+
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
 import numpy as np
 import pyarrow as pa
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
+
+    from typing_extensions import TypeIs
 
 # =============================================================================
 # Array Types
@@ -23,6 +33,24 @@ ArrayLike: TypeAlias = np.ndarray | pa.Array | pa.ChunkedArray
 
 # For type checking any PyArrow array type
 PyArrowArray: TypeAlias = pa.Array | pa.ChunkedArray
+
+
+def is_arrow(arr: object) -> TypeIs[PyArrowArray]:
+    """Whether ``arr`` is a column held in Arrow."""
+    return isinstance(arr, (pa.Array, pa.ChunkedArray))
+
+
+def is_text_type(typ: pa.DataType | None) -> bool:
+    """Whether ``typ`` is Arrow's type of plain text."""
+    return typ is not None and (
+        pa.types.is_string(typ) or pa.types.is_large_string(typ)
+    )
+
+
+def is_text(arr: object) -> TypeGuard[PyArrowArray]:
+    """Whether ``arr`` is a plain Arrow text column."""
+    return is_arrow(arr) and is_text_type(arr.type)
+
 
 # =============================================================================
 # Intermediate Data Structure
@@ -84,6 +112,11 @@ def n_rows(arrays: ArrayDict) -> int:
     for arr in dict.values(arrays):
         return len(arr)
     return 0
+
+
+def slice_rows(arrays: ArrayDict, start: int, stop: int) -> ArrayDict:
+    """The rows from ``start`` to ``stop`` of every column, in place."""
+    return {name: arr[start:stop] for name, arr in arrays.items()}
 
 
 def is_index_col(name: str) -> bool:

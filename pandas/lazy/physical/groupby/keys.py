@@ -18,9 +18,12 @@ import pyarrow.compute as pc
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
-from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.chunks import (
+    one_chunk,
+    unsliced,
+)
+from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.convert import (
-    in_one_piece,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.distinct import distinct_count
@@ -28,6 +31,10 @@ from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
 )
 from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -38,6 +45,7 @@ from pandas.lazy.physical.late import (
     LateColumn,
 )
 from pandas.lazy.threads import (
+    in_parts,
     on_engine_thread,
     shared_pool,
     thread_count,
@@ -71,7 +79,7 @@ def _partition_key_arrays(
     and bools."""
     arrays = []
     for c in group_cols:
-        key = in_one_piece(table.column(c))
+        key = unsliced(table.column(c))
         t = key.type
         if pa.types.is_boolean(t):
             key = key.cast(pa.int8())
@@ -176,11 +184,11 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
     for c in table.column_names:
         ch = table.column(c)
         if isinstance(ch, pa.ChunkedArray):
-            ch = in_one_piece(ch)
+            ch = unsliced(ch)
         if ch.null_count:
             return None
         t = ch.type
-        if pa.types.is_string(t) or pa.types.is_large_string(t):
+        if is_text_type(t):
             sb = _hash_str_buffers(ch)
             if sb is None:
                 return None
@@ -434,9 +442,7 @@ def coded_by_runs(sample: list[ArrayLike], n: int) -> bool:
             wide = wide or most - least + 1 > max(4 * n, 1 << 16)
             new |= key[1:] != key[:-1]
             continue
-        if key.null_count or not (
-            pa.types.is_string(key.type) or pa.types.is_large_string(key.type)
-        ):
+        if key.null_count or not is_text_type(key.type):
             return False
         arr = one_chunk(key)
         wide = wide or pc.sum(pc.binary_length(arr)).as_py() > len(arr)
@@ -499,11 +505,7 @@ def _string_hash_grouped_table(
 
     # Cheap pre-check: any string key at all? (schema only, no data touched.)
     schema = table.schema
-    if not any(
-        pa.types.is_string(schema.field(c).type)
-        or pa.types.is_large_string(schema.field(c).type)
-        for c in group_cols
-    ):
+    if not any(is_text_type(schema.field(c).type) for c in group_cols):
         return None
 
     sub = table.select(group_cols)
@@ -580,17 +582,11 @@ def min_max(keys: np.ndarray) -> tuple[int, int]:
     """Smallest and largest of a non-empty NumPy int column, per row chunk
     on the pool when long (NumPy's reductions give up the GIL; both of 2M
     int64 rows take 1.1 ms on one thread)."""
-    n = len(keys)
-    nt = thread_count()
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt < 2 or on_engine_thread():
-        return int(keys.min()), int(keys.max())
-    step = -(-n // nt)
 
-    def part(a: int) -> tuple[int, int]:
-        chunk = keys[a : a + step]
-        return int(chunk.min()), int(chunk.max())
+    def part(lo: int, hi: int) -> tuple[int, int]:
+        return int(keys[lo:hi].min()), int(keys[lo:hi].max())
 
-    parts = list(groupby_pool().map(part, range(0, n, step)))
+    parts = in_parts(len(keys), part, gates.PARALLEL_GROUPBY_MIN_ROWS, groupby_pool)
     return min(p[0] for p in parts), max(p[1] for p in parts)
 
 
@@ -604,22 +600,14 @@ def _is_sorted(arr: np.ndarray) -> bool:
     if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
         from pandas._libs.lazy_groupby import nondecreasing
 
-        n = len(arr)
-        nt = thread_count()
-        few = n < max(gates.PARALLEL_GROUPBY_MIN_ROWS, nt)
-        if few or nt == 1 or on_engine_thread():
-            return bool(nondecreasing(arr))
-        # a slice a thread, and the steps between slices (a sorted
-        # column read whole: 0.6 ms serial at 2M int32 rows, q28)
-        cuts = [i * n // nt for i in range(nt + 1)]
-        if any(arr[c - 1] > arr[c] for c in cuts[1:-1]):
-            return False
-        return all(
-            groupby_pool().map(
-                lambda j: bool(nondecreasing(arr[cuts[j] : cuts[j + 1]])),
-                range(nt),
-            )
+        # (each part reads the last row of the one before too)
+        parts = in_parts(
+            len(arr),
+            lambda lo, hi: bool(nondecreasing(arr[max(lo - 1, 0) : hi])),
+            gates.PARALLEL_GROUPBY_MIN_ROWS,
+            groupby_pool,
         )
+        return all(parts)
     return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
 
 
@@ -1067,7 +1055,7 @@ def _hashed_string_key_codes(
     ):
         return None
     if isinstance(arr, pa.ChunkedArray):
-        arr = in_one_piece(arr)
+        arr = unsliced(arr)
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
@@ -1089,7 +1077,7 @@ def hashed_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
     ):
         return None
     if isinstance(arr, pa.ChunkedArray):
-        arr = in_one_piece(arr)
+        arr = unsliced(arr)
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
@@ -1127,7 +1115,7 @@ def late_text_key_codes(
     ):
         return None
     if isinstance(source, pa.ChunkedArray):
-        source = in_one_piece(source)
+        source = unsliced(source)
     buffers = _hash_str_buffers(source)
     if buffers is None:
         return None
@@ -1199,7 +1187,7 @@ def few_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
     ):
         return None
     if isinstance(arr, pa.ChunkedArray):
-        arr = in_one_piece(arr)
+        arr = unsliced(arr)
     pool = groupby_pool()
     step = -(-n // pool._max_workers)
     parts = list(pool.map(lambda lo: pc.unique(arr.slice(lo, step)), range(0, n, step)))
@@ -1222,7 +1210,7 @@ def _sliced_dictionary_codes(
     if not few_text_values(arr):
         return None
     if isinstance(arr, pa.ChunkedArray):
-        arr = in_one_piece(arr)
+        arr = unsliced(arr)
     pool = groupby_pool()
     step = -(-n // pool._max_workers)
 
@@ -1303,14 +1291,14 @@ def _hashed_key_tuple_codes(
                 wide = most - least + 1 > max(4 * n, 1 << 16)
             int_like.append((name, np.ascontiguousarray(whole, dtype=np.int64)))
             continue
-        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+        if not is_arrow(key):
             return None
-        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+        if not is_text_type(key.type):
             return None
         if key.null_count:
             return None
         if isinstance(key, pa.ChunkedArray):
-            key = in_one_piece(key)
+            key = unsliced(key)
         buffers = _hash_str_buffers(key)
         if buffers is None:
             return None
@@ -1369,13 +1357,13 @@ def _selected_text_key_codes(
                 return None
             ints.append(key)
             continue
-        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+        if not is_arrow(key):
             return None
-        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+        if not is_text_type(key.type):
             return None
         if key.null_count:
             return None
-        texts.append(in_one_piece(key) if isinstance(key, pa.ChunkedArray) else key)
+        texts.append(unsliced(key))
     if not texts or sum(t.nbytes for t in texts) < _HASHED_STRING_KEY_MIN_BYTES * n:
         return None
     m = int(np.count_nonzero(selection))
@@ -1405,14 +1393,6 @@ def _selected_text_key_codes(
     return codes, n_groups, first, rows
 
 
-def dictionary_codes(indices: pa.Array) -> np.ndarray:
-    """A dictionary column's indices as int64 codes, -1 where missing
-    (indices may be unsigned, which cannot hold the -1)."""
-    if pa.types.is_unsigned_integer(indices.type):
-        indices = indices.cast(pa.int64())
-    return selection_to_numpy(indices.fill_null(-1)).astype(np.int64, copy=False)
-
-
 def _dictionary_key_codes(
     arr: PyArrowArray, ordered: bool
 ) -> tuple[np.ndarray, int] | None:
@@ -1427,7 +1407,7 @@ def _dictionary_key_codes(
     dictionary = combined.dictionary
     if dictionary.null_count or pa.types.is_floating(dictionary.type):
         return None
-    raw = dictionary_codes(combined.indices)
+    raw = index_codes(combined.indices)
     space = len(dictionary)
     if ordered:
         return _first_appearance_remap(raw, space)
@@ -1501,7 +1481,7 @@ def _first_appearance_key_codes(
                 return _parallel_factorize(wide, ordered)
         codes, uniques = factorized(arr)  # NaN/None/NaT -> -1
         return codes, len(uniques)
-    if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if not is_arrow(arr):
         return None
     t = arr.type
     if pa.types.is_dictionary(t):
@@ -1517,7 +1497,7 @@ def _first_appearance_key_codes(
         return _first_appearance_key_codes(numbers.to_numpy(), ordered)
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
-    if pa.types.is_string(t) or pa.types.is_large_string(t):
+    if is_text_type(t):
         flags = single_byte_string_codes(arr)
         if flags is not None:
             return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
@@ -1538,7 +1518,7 @@ def _first_appearance_key_codes(
     if not chunks:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
-    codes = np.concatenate([dictionary_codes(c.indices) for c in chunks])
+    codes = np.concatenate([index_codes(c.indices) for c in chunks])
     return codes, len(chunks[-1].dictionary)
 
 

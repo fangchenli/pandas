@@ -11,7 +11,7 @@ by the sort's keys, ties in the order of the input as in the sort, and each
 aggregate that depends on the order is the value at the smallest or largest
 rank of the group. The groups are sorted at the end by the keys of their
 first rows, where their order is seen. A distinct, which keeps the first row of
-each key, is a group-by of the same kind (physical/distinct_stream.py).
+each key, is a group-by of the same kind (physical/distinct/stream.py).
 
 Where the groups repeat, a batch is cut down first: only a row that is the
 first or last of its group for some aggregate can count later. The partial
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -32,6 +31,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import (
     Expr,
@@ -53,6 +53,7 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.physical.by_parts import KeyParts
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.distinct.distinct import PhysicalDistinct
 from pandas.lazy.physical.fused import projected_schema
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.partials import (
@@ -70,13 +71,13 @@ from pandas.lazy.physical.partitions import (
     storable,
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
-from pandas.lazy.physical.sort_limit import (
-    PhysicalDistinct,
+from pandas.lazy.physical.sort.order import order_by_columns
+from pandas.lazy.physical.sort.sort import (
     PhysicalSort,
-    multikey_sort_indices,
     sorts_in_parts,
 )
-from pandas.lazy.physical.sort_stream import sorted_stream
+from pandas.lazy.physical.sort.stream import sorted_by_columns
+from pandas.lazy.walk import reader_counts
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -115,14 +116,7 @@ def over_sorts(plan: PhysicalPlan, context: ExecutionContext) -> PhysicalPlan:
         or context.source_index_read
     ):
         return plan
-    parents: dict[int, int] = {}
-    stack = [plan]
-    while stack:
-        node = stack.pop()
-        for child in node.children():
-            parents[id(child)] = parents.get(id(child), 0) + 1
-            if parents[id(child)] == 1:
-                stack.append(child)
+    parents = reader_counts(plan)
     done: dict[int, PhysicalPlan] = {}
 
     def visit(node: PhysicalPlan) -> PhysicalPlan:
@@ -257,27 +251,12 @@ def sorted_group_batches(
     return _SortedGroups(node, plan, specs, positions, context).run(batches)
 
 
-def _missing(arr: ArrayLike) -> np.ndarray | None:
-    """Which values of ``arr`` are missing; None when none is."""
-    if isinstance(arr, np.ndarray):
-        if arr.dtype.kind == "f":
-            missing = np.isnan(arr)
-        elif arr.dtype.kind in "mM":
-            missing = np.isnat(arr)
-        else:
-            return None
-        return missing if missing.any() else None
-    if not arr.null_count:
-        return None
-    return np.asarray(pc.is_null(arr))
-
-
 def _added(arr: ArrayLike, func: str) -> ArrayLike:
     """``arr`` in the type its sum has, so that rows and partial sums mix. A
     missing value adds nothing: NaN is a partial sum of infinities of both signs
     (``merged``)."""
     if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
-        missing = _missing(arr)
+        missing = missing_values(arr)
         neutral = arr.dtype.type(func == "product")
         return arr if missing is None else np.where(missing, neutral, arr)
     if not isinstance(arr, np.ndarray) and pa.types.is_floating(arr.type):
@@ -369,7 +348,7 @@ class _SortedGroups:
             if func in ("sum", "product"):
                 arr = _added(arr, func)
             elif func == "count":
-                missing = _missing(arr)
+                missing = missing_values(arr)
                 n = len(arr)
                 arr = np.ones(n, np.int64) if missing is None else 1 - missing
             out[name] = arr
@@ -389,12 +368,7 @@ class _SortedGroups:
         order = None
         rank = np.arange(n, dtype=np.int64)
         if self.within:
-            order = np.asarray(
-                multikey_sort_indices(
-                    [rows[name] for name, _ in self.within],
-                    tuple(descending for _, descending in self.within),
-                )
-            )
+            order = order_by_columns(rows, self.within)
             rank = np.empty(n, dtype=np.int64)
             rank[order] = np.arange(n, dtype=np.int64)
         arrays: ArrayDict = {name: rows[name] for name in self.group_cols}
@@ -410,7 +384,7 @@ class _SortedGroups:
             if (col, func) in skipping:
                 continue
             if col not in ranks:
-                missing = _missing(rows[col])
+                missing = missing_values(rows[col])
                 ranks[col] = None
                 if missing is not None:
                     ranks[col] = name = fresh_name(f"{self.rank}{col}", set(arrays))
@@ -515,16 +489,9 @@ class _SortedGroups:
                 offset += n_rows(batch)
             results = split.results(self._finish, _WORK_FACTOR)
             if self.first_row is not None:
-                keys = [self._key(i) for i in range(len(self.by))] + [self.first_row]
-                descending = (*(d for _, d in self.by), False)
-
-                def order(arrays: ArrayDict) -> np.ndarray:
-                    return np.asarray(
-                        multikey_sort_indices([arrays[k] for k in keys], descending)
-                    )
-
-                lead = (operator.itemgetter(keys[0]), descending[0])
-                results = sorted_stream(results, order, budget, None, keys, lead)
+                by = tuple((self._key(i), down) for i, (_, down) in enumerate(self.by))
+                by = (*by, (self.first_row, False))
+                results = sorted_by_columns(results, by, budget)
             found = False
             for piece in results:
                 if n_rows(piece):

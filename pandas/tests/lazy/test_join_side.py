@@ -18,7 +18,7 @@ from pandas.lazy.backends.budget import (
     MemoryBudgetWarning,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
-from pandas.lazy.engine.morsel.jointree import KeyLookup
+from pandas.lazy.engine.morsel.key_lookup import KeyLookup
 from pandas.lazy.physical.join import (
     side as join_side,
     stream as join_stream,

@@ -13,9 +13,9 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.physical import footer_agg
-from pandas.lazy.physical.footer_agg import PhysicalFooterAggregate
-from pandas.lazy.physical.planner import PhysicalPlanner
+from pandas.lazy.physical.scan import footer_agg
+from pandas.lazy.physical.scan.footer_agg import PhysicalFooterAggregate
+from pandas.lazy.planning.planner import PhysicalPlanner
 
 MODES = [
     {"use_physical_planner": False},
@@ -114,7 +114,7 @@ def _answered(monkeypatch):
 def _ordinary(query, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(footer_agg, "footer_specs", lambda exprs: None)
-        patch.setattr("pandas.lazy.physical.planner.footer_specs", lambda exprs: None)
+        patch.setattr("pandas.lazy.planning.planner.footer_specs", lambda exprs: None)
         return query.collect(use_physical_planner=True)
 
 

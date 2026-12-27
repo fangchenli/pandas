@@ -29,15 +29,22 @@ from pandas._libs.lazy_rows import (
     halved,
 )
 
-from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.chunks import in_one_piece
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.backends.convert import concat_parts
+from pandas.lazy.backends.convert import (
+    concat_parts,
+    missing_values,
+)
 from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.backends.raw_file import (
     RawFile,
     as_bytes,
 )
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+    n_rows,
+)
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.threads import (
@@ -69,9 +76,6 @@ MAX_LEVEL = 64 // PART_BITS - 1
 RESPLIT_ROWS = 1 << 18
 # A batch of at least this many bytes is written by several threads
 _SHARED_WRITE = 1 << 21
-# share of the query's budget the state of an operator may hold; the rest is
-# for the batch being read and the operators around it
-STATE_SHARE = 0.5
 
 
 # --------------------------------------------------------------------------
@@ -144,7 +148,7 @@ def storable(arr: ArrayLike, key: bool) -> bool:
     """Whether a column can be held in spill files and keyed by hash."""
     if isinstance(arr, np.ndarray):
         return arr.dtype.kind in "iufbmM"
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+    if is_arrow(arr):
         t = arr.type
         if pa.types.is_dictionary(t) or pa.types.is_nested(t):
             return False
@@ -584,8 +588,8 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
     if isinstance(arr, pa.ChunkedArray):
         arr = arr.combine_chunks() if arr.num_chunks != 1 else arr.chunk(0)
     t = arr.type
-    nulls = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
-    if pa.types.is_string(t) or pa.types.is_large_string(t):
+    nulls = missing_values(arr)
+    if is_text_type(t):
         out = _text_hash(arr.fill_null("") if nulls is not None else arr, n)
     elif pa.types.is_integer(t) or pa.types.is_boolean(t) or pa.types.is_temporal(t):
         if pa.types.is_boolean(t):
@@ -605,15 +609,6 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
     if nulls is not None:
         out[nulls] = _NULL_HASH
     return out
-
-
-def in_one_piece(arrays: ArrayDict) -> ArrayDict:
-    """``arrays`` with every column in one chunk, before its rows are hashed
-    and put in another order (either would join the chunks by itself)."""
-    return {
-        k: one_chunk(a) if isinstance(a, pa.ChunkedArray) and a.num_chunks > 1 else a
-        for k, a in arrays.items()
-    }
 
 
 def _text_hash(arr: pa.Array, n: int) -> np.ndarray:

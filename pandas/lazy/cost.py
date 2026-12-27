@@ -8,10 +8,7 @@ provenance. Two tiers:
    ``compute.lazy.numexpr_min_elements`` and ``compute.lazy.join_reorder``
    (registered in ``pandas/core/config_init.py``); everything else the
    engine decides from storage and the constants below.
-2. **Engine constants** below — gathered from their original scattered
-   homes (parallel.py, physical.py, numpy/core.py, keycache.py), which
-   now import from here. Calibration tunes this module, not scattered
-   if-statements.
+2. **Engine constants** below, imported by the modules named with them.
 
 This module imports nothing from pandas.lazy (it is imported by kernel
 modules during registry construction), so it is cycle-free by design.
@@ -51,7 +48,7 @@ def get_morsel_size() -> int:
 
 
 # ---------------------------------------------------------------------------
-# Parallel kernels (backends/numpy/core.py, physical.py)
+# Parallel kernels (backends/numpy/, physical/gather.py)
 # ---------------------------------------------------------------------------
 # Below these, thread spawn + merge overhead exceeds the kernel win
 # (calibrated on 4P+4E Apple Silicon, June 2026).
@@ -60,9 +57,6 @@ PARALLEL_TAKE_MIN_ROWS = 500_000
 # From here on a radix argsort is faster than NumPy's stable one: 6-27 ns a row
 # at 4,000 rows, by the bits the keys take, against 50 (4 cores, December 2026).
 RADIX_MIN_ROWS = 4_000
-
-# Arrow's table-level multi-key sort beats lexsort only at scale.
-ARROW_MULTIKEY_SORT_MIN_ROWS = 1_000_000
 
 # ---------------------------------------------------------------------------
 # Key-encoding cache (backends/keycache.py)

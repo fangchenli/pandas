@@ -1,7 +1,6 @@
-"""
-Arrow Window/Cumulative kernel implementations.
+"""Kernels of running statistics of a column held in Arrow.
 
-This module contains cumulative and window operations.
+(Arrow has no rolling windows: eager pandas computes them.)
 """
 
 import pyarrow.compute as pc
@@ -9,108 +8,15 @@ import pyarrow.compute as pc
 from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.types import PyArrowArray
 
-# Cumulative / Window Functions
-# =============================================================================
+
+def _register_running(name: str) -> None:
+    kernel = getattr(pc, f"cumulative_{name}")
+
+    def skipping_nulls(arr: PyArrowArray) -> PyArrowArray:
+        return kernel(arr, skip_nulls=True)
+
+    register_kernel(f"cumulative_{name}", "arrow")(skipping_nulls)
 
 
-@register_kernel("cumulative_sum", "arrow")
-def arrow_cumulative_sum(arr: PyArrowArray, skip_nulls: bool = True) -> PyArrowArray:
-    """
-    Compute cumulative sum.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    skip_nulls : bool, default True
-        Whether to skip null values.
-
-    Returns
-    -------
-    PyArrowArray
-        Cumulative sum array.
-    """
-    return pc.cumulative_sum(arr, skip_nulls=skip_nulls)
-
-
-@register_kernel("cumulative_max", "arrow")
-def arrow_cumulative_max(arr: PyArrowArray, skip_nulls: bool = True) -> PyArrowArray:
-    """
-    Compute cumulative maximum.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    skip_nulls : bool, default True
-        Whether to skip null values.
-
-    Returns
-    -------
-    PyArrowArray
-        Cumulative max array.
-    """
-    return pc.cumulative_max(arr, skip_nulls=skip_nulls)
-
-
-@register_kernel("cumulative_min", "arrow")
-def arrow_cumulative_min(arr: PyArrowArray, skip_nulls: bool = True) -> PyArrowArray:
-    """
-    Compute cumulative minimum.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    skip_nulls : bool, default True
-        Whether to skip null values.
-
-    Returns
-    -------
-    PyArrowArray
-        Cumulative min array.
-    """
-    return pc.cumulative_min(arr, skip_nulls=skip_nulls)
-
-
-@register_kernel("cumulative_prod", "arrow")
-def arrow_cumulative_prod(arr: PyArrowArray, skip_nulls: bool = True) -> PyArrowArray:
-    """
-    Compute cumulative product.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    skip_nulls : bool, default True
-        Whether to skip null values.
-
-    Returns
-    -------
-    PyArrowArray
-        Cumulative product array.
-    """
-    return pc.cumulative_prod(arr, skip_nulls=skip_nulls)
-
-
-@register_kernel("cumulative_mean", "arrow")
-def arrow_cumulative_mean(arr: PyArrowArray, skip_nulls: bool = True) -> PyArrowArray:
-    """
-    Compute cumulative mean.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    skip_nulls : bool, default True
-        Whether to skip null values.
-
-    Returns
-    -------
-    PyArrowArray
-        Cumulative mean array.
-    """
-    return pc.cumulative_mean(arr, skip_nulls=skip_nulls)
-
-
-# =============================================================================
+for _name in ("sum", "prod", "max", "min", "mean"):
+    _register_running(_name)

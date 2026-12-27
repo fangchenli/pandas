@@ -225,7 +225,7 @@ class TestMaskedStringKernel:
     @pytest.mark.parametrize("dense", [True, False])
     @pytest.mark.parametrize("chunked", [False, True])
     def test_matches_arrow_under_a_mask(self, dense, chunked):
-        from pandas.lazy.backends.arrow import core
+        from pandas.lazy.backends.arrow import string
 
         rng = np.random.default_rng(4)
         words = np.array(
@@ -241,21 +241,21 @@ class TestMaskedStringKernel:
         mask = rng.random(n) < (0.9 if dense else 0.01)
         mask[-3:] = True
         literals = ["AIR", "123456789", "ééé", ""]
-        got = core.string_literals_mask(arr, literals, mask)
+        got = string.string_literals_mask(arr, literals, mask)
         want = np.array([v in literals for v in values]) & mask
         tm.assert_numpy_array_equal(got, want)
         assert mask.any()  # the input mask is not modified
         tm.assert_numpy_array_equal(
-            core.string_literals_mask(arr, literals, np.ones(n, dtype=bool)),
+            string.string_literals_mask(arr, literals, np.ones(n, dtype=bool)),
             np.array([v in literals for v in values]),
         )
 
     def test_not_a_plain_string_array(self):
-        from pandas.lazy.backends.arrow import core
+        from pandas.lazy.backends.arrow import string
 
         mask = np.ones(2, dtype=bool)
-        assert core.string_literals_mask(pa.array([1, 2]), ["a"], mask) is None
-        assert core.string_literals_mask(pa.array(["a", "b"]), ["a", 1], mask) is None
+        assert string.string_literals_mask(pa.array([1, 2]), ["a"], mask) is None
+        assert string.string_literals_mask(pa.array(["a", "b"]), ["a", 1], mask) is None
 
 
 def test_numpy_take_kernel_keeps_negative_and_bounds_semantics():
@@ -515,7 +515,7 @@ class TestSmallIntIsin:
 
 class TestPackedSortKey:
     def test_matches_lexsort(self):
-        from pandas.lazy.physical.sort_limit import _composite_key
+        from pandas.lazy.backends.numpy.sort import _keys_in_one_word
 
         rng = np.random.default_rng(10)
         n = 5_000
@@ -524,21 +524,20 @@ class TestPackedSortKey:
             rng.integers(-5, 7, n),
             rng.integers(10**9, 10**9 + 30, n).astype(np.int32),
         ]
-        key = _composite_key(codes)
+        key = _keys_in_one_word(codes, (False,) * len(codes))
         tm.assert_numpy_array_equal(
             np.argsort(key, kind="stable"), np.lexsort(codes[::-1])
         )
 
     def test_declines_what_does_not_pack(self):
-        from pandas.lazy.physical.sort_limit import _composite_key
+        from pandas.lazy.backends.numpy.sort import _keys_in_one_word
 
         a = np.arange(10)
-        assert _composite_key([a]) is None  # one key: nothing to pack
-        assert _composite_key([a, a.astype(float)]) is None
-        assert _composite_key([a, a.astype(np.uint64)]) is None
+        assert _keys_in_one_word([a], (False,)) is None  # one key: nothing to pack
+        assert _keys_in_one_word([a, a.astype(np.uint64)], (False, False)) is None
         wide = np.array([0, 2**40] * 5)
-        assert _composite_key([wide, wide]) is None
-        assert _composite_key([a[:0], a[:0]]) is None
+        assert _keys_in_one_word([wide, wide], (False, False)) is None
+        assert _keys_in_one_word([a[:0], a[:0]], (False, False)) is None
 
     def test_sort_by_count_then_string_keys_matches_eager(self):
         rng = np.random.default_rng(11)

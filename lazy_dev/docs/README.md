@@ -83,12 +83,15 @@ pandas/lazy/
 ├── eval.py           # Pandas-based evaluator (the reference the engine
 │                     # is tested against: collect(use_physical_planner=False))
 ├── scan.py           # Lazy file scanning (Parquet, CSV)
-├── physical/         # Physical planner and operators (package: base, scans,
-│                     # project_filter, reshape, fused, sort_limit, planner)
+├── planning/         # Physical planner: a plan's operators, their fusion, the run
+├── physical/         # Physical operators (base, project_filter, reshape, fused, ...)
+│   ├── scan/         # Reading frames, Parquet and CSV files
 │   ├── groupby/      # Group-bys: the operator and its ways, one per module
-│   └── join/         # Joins of two tables and chains of joins, likewise
+│   ├── join/         # Joins of two tables and chains of joins, likewise
+│   ├── sort/         # Sorts and top-k
+│   └── distinct/     # Distinct rows
 ├── cost.py           # Engine cost model: decision constants + provenance
-├── engine/           # Pipeline engine: graph compiler, executor,
+├── engine/           # Pipeline engine: graph compiler, runner,
 │                     # decision layer, morsel parallelism (ENGINE_DESIGN.md)
 ├── optimize/         # Query optimizer (passes, engine selection, config)
 ├── backends/         # Kernel registry, router, Arrow/NumPy kernels,

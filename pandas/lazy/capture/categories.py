@@ -44,6 +44,10 @@ from pandas.lazy.capture.values import (
     check_stored,
     is_label,
 )
+from pandas.lazy.threads import (
+    in_parts,
+    on_threads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -91,14 +95,11 @@ def as_text(values: Series) -> Series | None:
         return None
     named: Any = parse._text_of(Series(names))
     codes = values.cat.codes.to_numpy()
-    size = -(-len(codes) // parse.thread_count()) or 1
 
-    def named_ones(start: int) -> pa.Array:
-        part = codes[start : start + size]
-        return pc.take(named, pa.array(part, mask=part < 0))
+    def named_ones(lo: int, hi: int) -> pa.Array:
+        return pc.take(named, pa.array(codes[lo:hi], mask=codes[lo:hi] < 0))
 
-    parts = parse.elementwise_pool().map(named_ones, range(0, len(codes), size))
-    out = pa.chunked_array(list(parts), named.type)
+    out = pa.chunked_array(in_parts(len(codes), named_ones, 1), named.type)
     stored = type(names.array)(out.cast(pa.large_string()), dtype=names.dtype)
     return Series(stored, index=values.index, name=values.name, copy=False)
 
@@ -130,10 +131,7 @@ def _coded(text: pa.Array) -> tuple[np.ndarray, list[str]] | None:
             mine = mine.fill_null(len(named[i]))
         new.take(mine.to_numpy(), out=codes[starts[i] : starts[i + 1]], mode="clip")
 
-    if len(parts) > 1:
-        list(parse.elementwise_pool().map(fill, range(len(parts))))
-    else:
-        fill(0)
+    on_threads(fill, range(len(parts)))
     return codes, names
 
 
@@ -330,7 +328,7 @@ def _dummies(values: Any, columns: list[Hashable] | None, how: Any) -> DataFrame
             return there
         return Series(there, copy=False).astype(stored).array
 
-    made = parse.elementwise_pool().map(column, wanted)
+    made = on_threads(column, wanted)
     out = DataFrame(dict(enumerate(made)), index=values.index, copy=False)
     out.columns = labels
     return out

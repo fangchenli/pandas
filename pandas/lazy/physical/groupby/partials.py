@@ -16,11 +16,13 @@ import pyarrow.compute as pc
 from pandas.lazy.backends.convert import (
     get_array_backend,
     mask_nan_to_null,
+    missing_values,
 )
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.ir import (
-    Alias,
     Call,
     FieldRef,
+    unaliased,
 )
 from pandas.lazy.naming import (
     fresh_name,
@@ -71,9 +73,7 @@ def takes_batches(node: PhysicalHashAggregate) -> bool:
     if node.deferred_keys:
         return False
     for expr in node.agg_exprs:
-        ir = expr._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
+        ir = unaliased(expr._ir)
         if not (
             isinstance(ir, Call)
             and ir.is_aggregate
@@ -283,7 +283,7 @@ def shaped(
                 out[name] = pa.array(out[name], mask=np.isnan(out[name]))
         else:
             out[name] = result[plan.names.get(name, name)]
-            if isinstance(out[name], (pa.Array, pa.ChunkedArray)):
+            if is_arrow(out[name]):
                 # (such as the first value of a group without one)
                 out[name] = mask_nan_to_null(out[name])
     for name, arr in list(out.items()):
@@ -330,9 +330,5 @@ def merged(
 
 def _no_number(arr: ArrayLike) -> np.ndarray | None:
     """Which of the floats ``arr`` are NaN or missing; None when none is."""
-    nan: np.ndarray | None = None
-    if isinstance(arr, np.ndarray):
-        nan = np.isnan(arr) if arr.dtype.kind == "f" else None
-    elif pa.types.is_floating(arr.type):
-        nan = np.asarray(pc.is_null(arr, nan_is_null=True))
-    return nan if nan is not None and nan.any() else None
+    floats = isinstance(arr, np.ndarray) or pa.types.is_floating(arr.type)
+    return missing_values(arr, nan=True) if floats else None

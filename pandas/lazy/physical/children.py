@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
+from pandas.lazy.physical.base import PhysicalUnary
 from pandas.lazy.physical.fused import (
     PhysicalFusedFilterAgg,
     PhysicalFusedJoinAgg,
@@ -38,7 +39,8 @@ def with_inputs(node: PhysicalPlan, inputs: Sequence[PhysicalPlan]) -> PhysicalP
     if isinstance(node, PhysicalConcat):
         return dataclasses.replace(node, inputs=tuple(inputs))
     # every other node with a child has exactly one, named ``input``
-    return dataclasses.replace(node, input=inputs[0])  # type: ignore[call-arg]
+    assert isinstance(node, PhysicalUnary)
+    return dataclasses.replace(node, input=inputs[0])
 
 
 def with_rewritten_children(

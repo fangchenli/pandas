@@ -1,6 +1,6 @@
 """
 The table of the keys seen that leaves out the repeated rows of a distinct as
-its batches are read (pandas/lazy/physical/seen_keys.py).
+its batches are read (pandas/lazy/physical/distinct/seen_keys.py).
 """
 
 import numpy as np
@@ -21,13 +21,13 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.physical import (
-    batching,
-    distinct_stream,
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.distinct import (
     seen_keys,
+    stream as distinct_stream,
 )
-from pandas.lazy.physical.distinct_one_table import OneTable
-from pandas.lazy.physical.seen_keys import (
+from pandas.lazy.physical.distinct.one_table import OneTable
+from pandas.lazy.physical.distinct.seen_keys import (
     SeenKeys,
     pack_plan,
     packed,

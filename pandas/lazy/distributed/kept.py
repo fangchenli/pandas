@@ -23,6 +23,7 @@ from pandas.lazy.plan import (
     with_inputs,
 )
 from pandas.lazy.types import Schema
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -95,16 +96,10 @@ class KeptSource(LogicalPlan):
     kept: Kept
     columns: tuple[str, ...] | None = None
 
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
     def _resolve_schema_impl(self) -> Schema:
         if self.columns is None:
             return self.kept.schema
         return Schema({name: self.kept.schema[name] for name in self.columns})
-
-    def children(self) -> list[LogicalPlan]:
-        return []
 
     def _estimate_row_count_impl(self) -> int:
         return len(self.kept)
@@ -121,10 +116,9 @@ def kept_names(n: int) -> list[str]:
 
 def kept_in(root: LogicalPlan) -> Iterator[Kept]:
     """The kept rows that ``root`` reads."""
-    if isinstance(root, KeptSource):
-        yield root.kept
-    for child in root.children():
-        yield from kept_in(child)
+    for node in each_node(root):
+        if isinstance(node, KeptSource):
+            yield node.kept
 
 
 def with_rows_here(query: LazyDataFrame) -> LazyDataFrame:

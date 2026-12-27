@@ -340,18 +340,18 @@ class TestSortByExpression:
 
 
 class TestTopKCandidates:
-    """``topk_multikey_indices`` is the head of the full multi-key sort."""
+    """``first_in_order`` is the head of ``row_order``."""
 
     @pytest.mark.parametrize("seed", range(40))
     def test_is_the_head_of_the_full_sort(self, seed, monkeypatch):
         import pyarrow as pa
 
-        from pandas.lazy.physical import sort_limit as sl
+        from pandas.lazy.physical.sort import order
 
         rng = np.random.default_rng(seed)
         if seed % 2:
-            monkeypatch.setattr(sl, "_TOPK_PREFILTER_MIN_ROWS", 0)
-            monkeypatch.setattr(sl, "_TOPK_PREFILTER_CHUNK_ROWS", 64)
+            monkeypatch.setattr(order, "_TOPK_PREFILTER_MIN_ROWS", 0)
+            monkeypatch.setattr(order, "_TOPK_PREFILTER_CHUNK_ROWS", 64)
         n = int(rng.choice([40, 3_000, 70_000]))
         k = int(rng.choice([1, 3, 10, 100]))
         kind = seed % 4
@@ -368,26 +368,26 @@ class TestTopKCandidates:
         third = pa.array(rng.integers(0, 3, n)) if seed % 3 else rng.random(n)
         descending = tuple(bool(x) for x in rng.integers(0, 2, 3))
         keys = [first, second, third]
-        got = np.asarray(sl.topk_multikey_indices(keys, descending, k))
-        want = np.asarray(sl.multikey_sort_indices(keys, descending)[:k])
+        got = np.asarray(order.first_in_order(keys, descending, k))
+        want = np.asarray(order.row_order(keys, descending)[:k])
         tm.assert_numpy_array_equal(got, want)
 
     @pytest.mark.parametrize("threads", [1, 4])
     def test_strictly_increasing_chunks(self, threads, monkeypatch):
         import pandas as pd
-        from pandas.lazy.physical.groupby import reduce as gb_reduce
+        from pandas.lazy.backends.numpy import join as njoin
 
-        monkeypatch.setattr(gb_reduce, "_INCREASING_CHUNK_ROWS", 7)
+        monkeypatch.setattr(njoin, "_INCREASING_MIN_ROWS", 7)
         with pd.option_context("compute.lazy.threads", threads):
             for n in (2, 3, 29, 64, 1001):
                 arr = np.arange(n, dtype=np.int64) * 3
-                assert gb_reduce._strictly_increasing(arr)
-                assert gb_reduce._strictly_increasing(arr.astype(np.int32))
-                assert gb_reduce._strictly_increasing(arr[::-1][::-1][: n // 2 + 1])
+                assert njoin.strictly_increasing(arr)
+                assert njoin.strictly_increasing(arr.astype(np.int32))
+                assert njoin.strictly_increasing(arr[::-1][::-1][: n // 2 + 1])
                 for at in range(1, n, max(1, n // 13)):
                     bad = arr.copy()
                     bad[at] = bad[at - 1]
-                    assert not gb_reduce._strictly_increasing(bad)
+                    assert not njoin.strictly_increasing(bad)
 
 
 class TestTiedRows:
@@ -410,17 +410,17 @@ class TestTiedRows:
     def test_tied_rows_that_differ(self, values, same):
         pa = pytest.importorskip("pyarrow")
         from pandas.lazy.physical.base import TiesSeen
-        from pandas.lazy.physical.sort_limit import _check_tied
+        from pandas.lazy.physical.sort.ties import check_tied
 
         if isinstance(values, list):
             values = pa.array(values)
         columns = {"k": np.array([1, 2, 2, 3]), "v": values}
         tied = np.array([False, True, False])
         if same:
-            _check_tied(columns, tied)
+            check_tied(columns, tied)
         else:
             with pytest.raises(TiesSeen):
-                _check_tied(columns, tied)
+                check_tied(columns, tied)
 
     @pytest.mark.parametrize("ties", [3, 40, 5_000])
     def test_top_k_looks_at_all_rows_that_tie(self, ties):
