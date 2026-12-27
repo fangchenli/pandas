@@ -200,9 +200,7 @@ def main() -> None:
         if args.engines
         else ENGINES
     )
-    which = (
-        [int(q) for q in args.queries.split(",")] if args.queries else range(1, 100)
-    )
+    which = [int(q) for q in args.queries.split(",")] if args.queries else range(1, 100)
     pd.set_option("compute.lazy.threads", args.threads)
     con = duckdb.connect()
     con.execute(f"SET threads = {args.threads}")
