@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.series import CaptureSeries
     from pandas.lazy.capture.session import Capture
     from pandas.lazy.expr import Expr
+    from pandas.lazy.types import LazyDtype
 
 # aggregate -> the one that keeps the value of a cell, and that gives a bin
 # without cells what eager gives one without rows
@@ -71,6 +72,11 @@ _ORDERED = {"first", "last"}
 _OHLC = {"open": "first", "high": "max", "low": "min", "close": "last"}
 # rows put at the labels of the bins, which eager does at little cost
 _PLACED = {"asfreq", "bfill", "ffill", "nearest"}
+
+
+def _is_small_integer(dtype: LazyDtype) -> bool:
+    number = dtype.numpy_dtype
+    return number is not None and number.kind in "iu" and number.itemsize < 8
 
 
 @dataclass(frozen=True)
@@ -139,8 +145,15 @@ class CaptureBins:
         Eager then reads only the values, and is faster than a plan.
         """
         rows, columns = self.frame._plan()
-        ready = all(rows.has_ready(columns[name]) for name in self._values())
-        return ready and self.sorted and not self.by and self._is_sorted()
+        values = [columns[name] for name in self._values()]
+        return (
+            all(map(rows.has_ready, values))
+            and self.sorted
+            and not self.by
+            and self._is_sorted()
+            # eager keeps the type of a sum of small integers, a plan does not
+            and not any(_is_small_integer(dtype_of(rows, value)) for value in values)
+        )
 
     def _by_time(self) -> CaptureGroupBy:
         """``_grouped`` with the rows in the order of time; ties keep theirs."""

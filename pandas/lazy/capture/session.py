@@ -55,6 +55,7 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.small import is_small_call
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
@@ -81,7 +82,7 @@ class Capture:
 
     Values, row order and the index are eager's. Types follow the lazy rules
     where eager's depend on the data, and a sort keeps tied rows in order.
-    Steps on tables of fewer than 10,000 rows run in eager pandas at once, if they
+    Steps on tables of fewer than 30,000 rows run in eager pandas at once, if they
     give the same types and order there.
 
     Parameters
@@ -298,6 +299,9 @@ class CapturedPandas(_CapturedModule):
         """What ``plan`` gives for the arguments, or else pandas' own function."""
         session = self._session
         with session._lines:
+            if is_small_call(name, args, kwargs):
+                session._record("direct", f"pandas.{name}", "few rows")
+                return call_eager(session, getattr(pd, name), args, kwargs)
             try:
                 inspect.signature(plan).bind(session, *args, **kwargs)
             except TypeError as err:

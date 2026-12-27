@@ -43,12 +43,14 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.small import (
     all_small,
+    as_planned,
     gives_planned_type,
     groups_give_planned_type,
     has_only_scalars,
     is_of_pandas,
     is_small,
     same_rows,
+    windows_give_planned_type,
 )
 from pandas.lazy.capture.unrun import (
     UNRUN,
@@ -483,8 +485,8 @@ class EagerObject:
         return len(self._eager)
 
 
-class SmallGroups(EagerObject):
-    """The groups of a small table.
+class SmallView(EagerObject):
+    """Windows, bins of time, ``.str`` or ``.dt`` of a small table.
 
     Those of a plan take over for methods whose types follow from the values in eager
     pandas, and for functions of the caller.
@@ -494,29 +496,91 @@ class SmallGroups(EagerObject):
         self,
         owner: Proxy,
         eager: Any,
-        args: tuple[object, ...],
-        kwargs: dict[str, Any],
-        key: Any = None,
+        plan: Callable[[], Any],
+        fits: Callable[[Any, str, tuple[object, ...], dict[str, Any]], bool],
         table: tuple[Any, int] | None = None,
     ) -> None:
         super().__init__(owner._session, eager)
         self._owner = owner
-        self._given = args, kwargs
-        self._key = key  # the columns taken from the groups
-        # what was grouped, and how often it had been written to
+        self._plan = plan
+        self._fits = fits
+        # what this was made of, and how often it had been written to
         self._table = table or (owner._eager, owner._writes)
 
     def _planned(self) -> Any:
-        """The same groups in a plan; None if the table was written to since."""
+        """The same in a plan; None if there is none, or the table was written to."""
         owner, (table, writes) = self._owner, self._table
         if owner._eager is not table or owner._writes != writes:
             return None
-        args, kwargs = self._given
         try:
-            grouped = owner._grouped(*args, **kwargs)
-            return grouped if self._key is None else grouped[self._key]
+            return self._plan()
         except (MissingColumn, *REFUSALS):
             return None
+
+    def _view_of(self, eager: Any, plan: Callable[[Any], Any]) -> Any:
+        """What a step gave: the windows of groups, or of a column, among others."""
+        if not isinstance(eager, (BaseGroupBy, BaseWindow)):
+            return wrap(self._session, eager, [self._owner])
+        fits = windows_give_planned_type
+        return SmallView(
+            self._owner, eager, lambda: plan(self._planned()), fits, self._table
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        found = getattr(self._eager, name)
+        if name.startswith("_"):
+            return found
+        if isinstance(found, (BaseGroupBy, BaseWindow)):
+            return self[name]  # a column
+        if not callable(found):
+            if not self._fits(self._eager, name, (), {}):
+                planned = self._planned()
+                if planned is not None:
+                    return getattr(planned, name)
+            return wrap(self._session, found, [self._owner])
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            session = self._session
+            with session._lines:
+                if not self._fits(self._eager, name, args, kwargs) or not (
+                    all_small(args, kwargs)
+                    and same_rows(self._owner._eager, *args, *kwargs.values())
+                ):
+                    planned = self._planned()
+                    if planned is not None:
+                        return getattr(planned, name)(*args, **kwargs)
+                    return call_eager(session, found, args, kwargs)
+                session._record("direct", f"{self._what()}.{name}", "few rows")
+                return self._view_of(
+                    found(*unwrap(args), **unwrap(kwargs)),
+                    lambda view: getattr(view, name)(*args, **kwargs),
+                )
+
+        return call
+
+    def _what(self) -> str:
+        return type(self._eager).__name__
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._view_of(self._eager[unwrap(key)], lambda view: view[key])
+
+
+class SmallGroups(SmallView):
+    """The groups of a small table."""
+
+    def __init__(
+        self,
+        owner: Proxy,
+        eager: Any,
+        plan: Callable[[], Any],
+        key: Any = None,
+        table: tuple[Any, int] | None = None,
+    ) -> None:
+        super().__init__(owner, eager, plan, groups_give_planned_type, table)
+        self._key = key  # the columns taken from the groups
+
+    def _what(self) -> str:
+        return "GroupBy"
 
     def _see_writes(self) -> None:
         """Take over the table if a step put another in its place, as eager pandas
@@ -527,9 +591,7 @@ class SmallGroups(EagerObject):
         if owner._eager is None:
             owner.to_pandas()  # which keeps what it computes
         table = owner._eager
-        if table is old.obj:
-            return
-        if len(table) != len(old.obj):
+        if table is old.obj or len(table) != len(old.obj):
             return
         named = ("as_index", "sort", "group_keys", "observed", "dropna")
         options = {name: getattr(old, name) for name in named}
@@ -539,28 +601,16 @@ class SmallGroups(EagerObject):
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_"):
             self._see_writes()
-        found = super().__getattr__(name)
-        if isinstance(found, BaseGroupBy):
-            return self[name]  # a column
-        if name.startswith("_") or not callable(found):
-            return found
-
-        def call(*args: Any, **kwargs: Any) -> Any:
-            if not groups_give_planned_type(self._eager, name, args, kwargs):
-                planned = self._planned()
-                if planned is not None:
-                    return getattr(planned, name)(*args, **kwargs)
-            return found(*args, **kwargs)
-
-        return call
+        return super().__getattr__(name)
 
     def __getitem__(self, key: Any) -> Any:
         self._see_writes()
         taken = self._eager[unwrap(key)]
         if self._key is not None:
             return wrap(self._session, taken)
-        args, kwargs = self._given
-        return SmallGroups(self._owner, taken, args, kwargs, key, self._table)
+        return SmallGroups(
+            self._owner, taken, lambda: self._planned()[key], key, self._table
+        )
 
 
 def column_beside(value: Any, rows: Rows) -> Expr | None:
@@ -680,14 +730,29 @@ class Proxy:
         eager = self._at_hand()
         if name in ("eval", "query"):
             kwargs = with_names(args[0] if args else kwargs.get("expr"), kwargs)
-        result = getattr(eager, name)(*unwrap(args), **unwrap(kwargs))
+        given, options = unwrap(args), unwrap(kwargs)
+        if name in ("sort_values", "sort_index", "merge", "join"):
+            given, options, eager = as_planned(eager, name, given, options)
+        elif name in ("resample", "rolling"):
+            eager = eager.copy(deep=False)  # which no later write changes
+        result = getattr(eager, name)(*given, **options)
         if name in _CHANGES_ITSELF:
             self._become(eager)
             self._writes += 1
         if type(result) in (int, float) and name in _PLAIN_TOTALS:
             return _as_numpy(name, result, eager.dtype)
         if name == "groupby":
-            return SmallGroups(self, result, args, kwargs)
+            return SmallGroups(self, result, lambda: self._grouped(*args, **kwargs))
+        if isinstance(result, (BaseGroupBy, BaseWindow)):
+            plan = functools.partial(planned_method(type(self), name), self)
+            return SmallView(
+                self,
+                result,
+                lambda: plan(*args, **kwargs),
+                windows_give_planned_type,
+            )
+        if name == "map" and result.dtype.kind == "i":
+            result = result.astype("float64")  # what a value without a match needs
         if name in _GIVE_NEW and type(result) is Series:
             # nobody else has it: no need to copy it
             out = kinds.series(self._session, result.name)

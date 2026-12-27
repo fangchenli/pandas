@@ -60,21 +60,26 @@ group-by.
 
 ## Small tables
 
-To plan a step and to run a query cost 0.3 to 1 ms, whatever the number of rows. Eager
-pandas needs 0.02 to 0.1 ms for a step on few rows. So where all tables of a step are
-ready and have fewer than 10,000 rows (`small.SMALL_ROWS`; about where plans become
+To plan a step and to run a query take 1 to 3 ms, whatever the number of rows. Eager
+pandas needs 0.02 to 0.5 ms for a step on few rows. So where all tables of a step are
+ready and have fewer than 30,000 rows (`small.SMALL_ROWS`; about where plans become
 faster), eager pandas does it at once. The report counts it as `direct`, "few rows".
 
-`small.py` lists the steps for which that holds, and leaves out all whose type or order
-depends on the values in eager pandas:
+**The types and the order of a result do not depend on the number of rows.** `small.py`
+lists the steps for which eager pandas and a plan agree whatever the values are. A few
+agree only because eager pandas is asked in another way (`as_planned`):
 
-- joins that are not inner, and joins that could give over a million rows;
-- `sort_values` by one column, for the order of ties;
-- Series with another index, which are put in line first;
-- functions of the caller, but for `DataFrame.apply` by column;
-- group-bys of small integers, objects, categories or nullable types, and by times;
-- columns with both NaN and missing values, the accessors `.str` and `.dt`, and the
-  functions of the module, such as `pd.concat`.
+- `sort_values` and `sort_index` are asked for a stable sort, for the order of ties;
+- in left, right and outer joins the side that may miss gets floats for whole numbers
+  first, which else stay whole numbers if every row has a match;
+- `map` to whole numbers gives floats, for the same reason.
+
+What stays planned: functions of the caller (but for `DataFrame.apply` by column),
+Series with another index, shifts of booleans, sums of `int32` and all steps on smaller integers,
+objects, categories and nullable types in most steps, `pd.Grouper`, `resample` of
+groups, `.str.split` without `expand`, joins that could give over a million rows, and
+most steps on empty tables. `SmallView` holds windows, bins, groups, `.str` and `.dt` of
+a small table, and hands over to those of a plan for a method not in its list.
 
 A write to a small table changes the eager object in place, so that a group-by made
 before sees it, as in eager pandas. Plans have their own copy.
@@ -427,9 +432,19 @@ Many small steps, 2026-12-26, before and after small tables went to eager pandas
 | `w.apply(lambda x: x / w.apply("sum", axis=1))`, 200 columns | 32 | 334 | 50 |
 | `for _, g in d.groupby("k"): g.loc[g["s"].idxmax(), "k"]`, 100 groups | 7 | 125 | 16 |
 
-Scripts on small frames are slower than eager, up to about 20K rows: queries and
-capture itself cost a few milliseconds a script, about half each. `labels.py` has what made the most
-difference: an `Index` of names is cached, and columns are picked and put together
+The 32 typical scripts together, 2026-12-26, in ms, before and after most steps on small
+tables went to eager pandas:
+
+| Rows | Eager | Before | Now |
+|---:|---:|---:|---:|
+| 100 | 184 | 352 | 227 |
+| 1,000 | 197 | 347 | 223 |
+| 10,000 | 349 | 424 | 329 |
+| 20,000 | 493 | 476 | 403 |
+| 40,000 | 730 | 586 | 583 |
+
+What is left on small frames is 0.1 to 0.2 ms a step for capture itself. `labels.py`
+has what made the most difference: an `Index` of names is cached, and columns are picked and put together
 as blocks, not by way of Series. Totals that differ in the last digit put rows of
 nearly equal ones in another order (`customers` and `rfm` in the typical scripts). Code that is one pass over one column after the other
 gains little from a plan; the gain there is from kernels that use all cores.

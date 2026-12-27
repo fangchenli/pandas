@@ -225,6 +225,7 @@ def test_later_writes_change_no_earlier_result(df):
 
 
 def test_a_plan_reads_the_table_as_it_was(df):
+    df = df.astype({"k": "int16"})  # which eager pandas may give another type
     frame = Capture().frame(df)
     ordered = frame.sort_values("v")
     assert ordered._eager is None
@@ -259,3 +260,150 @@ class TestTypesDoNotDependOnTheNumberOfRows:
         assert type(got) is type(planned)
         if isinstance(planned, (pd.DataFrame, pd.Series)):
             tm.assert_equal(got, planned)
+
+
+def _frames():
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame(
+        {
+            "k": [2, 1, 1, 0, 2, 2, 0, 1, 1, 0, 2, 0],
+            "i": rng.integers(0, 9, 12),
+            "f": rng.random(12).round(2),
+            "s": list("abcabcabcabc"),
+            "b": rng.random(12) > 0.5,
+            "d": pd.date_range("2024-01-30 05:00", periods=12, freq="7h"),
+        }
+    )
+    missing = df.copy()
+    missing.loc[[1, 5], "f"] = np.nan
+    missing.loc[[2, 3], "s"] = np.nan
+    missing.loc[4, "d"] = pd.NaT
+    return {
+        "plain": df,
+        "missing": missing,
+        "labels": df.set_axis([f"r{(i * 5) % 12}" for i in range(12)]),
+        "twice": df.set_axis([1, 1, 2, 3, 2, 5, 0, 4, 4, 8, 9, 9]),
+        "small integers": df.astype({"k": "int32", "i": "int32"}),
+        "empty": df.iloc[:0],
+        "one": df.iloc[:1],
+    }
+
+
+def _of_group(name, *args):
+    return lambda pd, d, c: getattr(d.groupby("k")[c], name)(*args)
+
+
+def _of_column(name, *args, **kwargs):
+    return lambda pd, d, c: getattr(d[c], name)(*args, **kwargs)
+
+
+def _merge(how, first=0):
+    return lambda pd, d, c: d[["k", c]].merge(
+        d.iloc[first:].drop_duplicates("k")[["k", c]], on="k", how=how
+    )
+
+
+# steps of a column that a small table and a plan could give different types or order
+_STEPS = {
+    "sort": lambda pd, d, c: d.sort_values(c),
+    "sort down": lambda pd, d, c: d[c].sort_values(ascending=False),
+    "sort index": lambda pd, d, c: d.set_index(c)[["k"]].sort_index(),
+    **{f"{how} merge": _merge(how) for how in ("inner", "left", "right", "outer")},
+    "left merge of some": _merge("left", 6),
+    "join": lambda pd, d, c: d[["k"]].join(
+        d.drop_duplicates("k").set_index("k")[[c]], on="k"
+    ),
+    "map numbers": lambda pd, d, c: d[c].map(dict.fromkeys(range(9), 1)),
+    "map text": lambda pd, d, c: d[c].map({"a": 1, "b": 2, "c": 3}),
+    "map both": lambda pd, d, c: d[c].map({"a": 1, "b": 2, "c": 3, 1: 4}),
+    "map to some": lambda pd, d, c: d["s"].map({"a": True, "b": False}),
+    "map by a column": lambda pd, d, c: d["k"].map(
+        d.drop_duplicates("k").set_index("k")[c]
+    ),
+    "map mixed": lambda pd, d, c: d["s"].map({"a": 1, "b": 2.5, "c": "x"}),
+    "nunique": _of_column("nunique"),
+    "shift": _of_column("shift"),
+    "shift by none": _of_column("shift", 0),
+    "diff": _of_column("diff"),
+    "fillna": _of_column("fillna", 0),
+    "where": lambda pd, d, c: d[c].where(d["k"] > 0),
+    "mask": lambda pd, d, c: d[c].mask(d["k"] > 0, 0),
+    "rank": _of_column("rank"),
+    "cumsum": _of_column("cumsum"),
+    "value_counts": _of_column("value_counts"),
+    "describe": _of_column("describe"),
+    "agg": _of_column("agg", ["min", "max"]),
+    "mean by row": lambda pd, d, c: d[["k", c]].mean(axis=1),
+    "groups shift": _of_group("shift"),
+    "groups shift by none": _of_group("shift", 0),
+    "groups sum": _of_group("sum"),
+    "groups prod": _of_group("prod"),
+    "groups cumsum": _of_group("cumsum"),
+    "groups nlargest": _of_group("nlargest", 2),
+    "groups describe": _of_group("describe"),
+    "groups transform": _of_group("transform", "sum"),
+    "groups agg": _of_group("agg", ["sum", "first"]),
+    "rolling": lambda pd, d, c: d[c].rolling(3).mean(),
+    "bins": lambda pd, d, c: d.resample("D", on="d")[c].sum(),
+    "bins max": lambda pd, d, c: d.resample("D", on="d")[c].max(),
+    "bins of groups": lambda pd, d, c: d.groupby("k").resample("D", on="d")[c].max(),
+    "pivot_table": lambda pd, d, c: d.pivot_table(
+        index="k", columns="s", values=c, aggfunc="sum"
+    ),
+    "unstack": lambda pd, d, c: d.groupby(["k", "s"])[c].sum().unstack(fill_value=0),
+    "melt": lambda pd, d, c: d.melt(id_vars="k", value_vars=[c]),
+    "concat": lambda pd, d, c: pd.concat([d[["k", c]], d[[c]]], ignore_index=True),
+    "crosstab": lambda pd, d, c: pd.crosstab(d["k"], d[c]),
+    "get_dummies": lambda pd, d, c: pd.get_dummies(d[c]),
+    "text": lambda pd, d, c: d[c].str.upper(),
+    "part of text": lambda pd, d, c: d[c].str.split("b").str[0],
+    "length of text": lambda pd, d, c: d[c].str.len(),
+    "day": lambda pd, d, c: d[c].dt.day,
+    "groups by month": lambda pd, d, c: d.groupby(d["d"].dt.month)[c].max(),
+}
+
+
+@pytest.mark.parametrize("name", _STEPS)
+@pytest.mark.parametrize("kind", _frames())
+def test_as_with_many_rows(name, kind, monkeypatch):
+    # a plan and eager pandas on few rows give the same types, order and errors
+    df = _frames()[kind]
+
+    def result(column, rows):
+        monkeypatch.setattr(small, "SMALL_ROWS", rows)
+        session = Capture()
+        try:
+            return unwrap(_STEPS[name](session.pandas, session.frame(df), column))
+        except Exception as err:
+            return type(err)
+
+    for column in ("i", "f", "s", "b", "d"):
+        got, planned = result(column, 10_000), result(column, 0)
+        assert type(got) is type(planned), column
+        if isinstance(planned, (pd.DataFrame, pd.Series)):
+            tm.assert_equal(got, planned, check_freq=False)
+        elif isinstance(planned, type):
+            assert issubclass(planned, got)
+        else:
+            tm.assert_almost_equal(got, planned)
+
+
+def test_windows_and_bins_keep_the_rows_they_were_made_of():
+    df = _frames()["plain"]
+    frame = Capture().frame(df)
+    bins, windows = frame.resample("D", on="d"), frame["f"].rolling(2)
+    frame["f"] = 1.0
+    frame.loc[0, "f"] = 5.0
+    assert_same = tm.assert_series_equal
+    assert_same(unwrap(bins["f"].sum()), df.resample("D", on="d")["f"].sum())
+    assert_same(unwrap(windows.sum()), df["f"].rolling(2).sum())
+
+
+def test_functions_of_the_caller_are_planned_for_small_tables():
+    df = _frames()["plain"]
+    frame = Capture().frame(df)
+    got = frame.resample("D", on="d")["f"].agg(lambda s: s.max() - s.min())
+    expected = df.resample("D", on="d")["f"].agg(lambda s: s.max() - s.min())
+    tm.assert_series_equal(unwrap(got), expected)
+    got = frame["s"].str.split("b").str[0]
+    assert unwrap(got).dtype == df["s"].dtype

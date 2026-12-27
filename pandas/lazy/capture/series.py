@@ -44,6 +44,7 @@ from pandas.lazy.capture.base import (
     EagerObject,
     Now,
     Proxy,
+    SmallView,
     call_eager,
     captured,
     pipe_to,
@@ -81,7 +82,9 @@ from pandas.lazy.capture.rows import (
     with_new_numbers,
 )
 from pandas.lazy.capture.small import (
+    accessor_gives_planned_type,
     gives_planned_type,
+    has_plain_types,
     is_small,
     same_rows,
 )
@@ -899,11 +902,24 @@ class CaptureSeries(Proxy):
 
     @property
     def str(self) -> Accessor:
-        return Accessor(self, "str")
+        return self._accessor("str")
 
     @property
     def dt(self) -> Accessor:
-        return Accessor(self, "dt")
+        return self._accessor("dt")
+
+    def _accessor(self, name: builtins.str) -> Any:
+        """``.str`` or ``.dt``: of eager pandas if there are few rows."""
+        planned = Accessor(self, name)
+        if (
+            self._periods is None
+            and is_small(self)
+            and len(self._eager)
+            and has_plain_types(self._eager)
+        ):
+            eager = getattr(self._at_hand(), name)
+            return SmallView(self, eager, lambda: planned, accessor_gives_planned_type)
+        return planned
 
     @property
     def cat(self) -> categories.CategoryAccessor:

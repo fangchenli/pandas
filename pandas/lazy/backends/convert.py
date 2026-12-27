@@ -1511,6 +1511,9 @@ def _empty_as_planned(
     have = getattr(result, "dtype", None)
     if have == target:
         return result
+    if isinstance(have, pd.StringDtype) and isinstance(target, pd.StringDtype):
+        if (have.na_value is pd.NA) == (target.na_value is pd.NA):
+            return result  # stored as it would be with rows
     if isinstance(have, pd.CategoricalDtype) and dt.categorical is None:
         # (planned as object: a file's categories are not known then)
         return result
