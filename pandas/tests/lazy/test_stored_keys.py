@@ -18,12 +18,17 @@ pa = pytest.importorskip("pyarrow")
 
 # (needs pyarrow)
 from pandas._libs.lazy_fused_agg import float_total
-from pandas._libs.lazy_morsel import StoredKeys
+from pandas._libs.lazy_morsel import (
+    StoredKeys,
+    StoredWords,
+)
 
 from pandas.lazy.backends.join_keys import (
     has_match,
     stored_keys,
+    stored_words,
 )
+from pandas.lazy.engine.morsel.key_lookup import Lookup
 
 MISSING, NOWHERE = 900, 901
 
@@ -129,6 +134,64 @@ def test_has_match(seed, sliced, monkeypatch):
     found = has_match(left, right)
     if found is not None:
         assert found.tolist() == [value in set(there) for value in asked]
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_several_keys_as_one_number(seed):
+    rng = np.random.default_rng(seed)
+    n, m = rng.integers(1, 1500, 2)
+    left, right = ([_keys(rng, rows) for _ in range(3)] for rows in (n, m))
+    if seed % 2:  # (tables that have keys in common)
+        right = [
+            (arr[:m], values[:m]) if len(arr) >= m else (arr, values)
+            for arr, values in left
+        ]
+    found = stored_words([arr for arr, _ in right], [arr for arr, _ in left], {})
+    if found is None:
+        return
+    held, probed = (_loaded(words) for words in found)
+    asked = list(zip(*(values for _, values in left), strict=True))
+    there = list(zip(*(values for _, values in right), strict=True))
+    shorter, longer = (probed, asked), (held, there)
+    if len(there) <= len(asked):
+        shorter, longer = longer, shorter
+    # rows of the shorter table all have a number, equal ones for equal keys only
+    number = dict(zip(shorter[1], shorter[0], strict=True))
+    assert min(shorter[0]) >= 0
+    assert len(set(number.values())) == len(number)
+    assert [number[keys] for keys in shorter[1]] == shorter[0]
+    for keys, word in zip(longer[1], longer[0], strict=True):
+        assert word == number.get(keys, word)
+        assert (word in number.values()) == (keys in number)
+
+
+def test_numbers_that_do_not_fit():
+    wide = np.array([0, 2**40])
+    assert stored_words([wide, wide], [wide, wide], {}) is None
+    half = np.array([0.5, 1.0])
+    assert stored_words([half, half], [half, half], {}) is None
+    words = StoredWords([], 0, 0)
+    words.add(stored_keys(np.arange(4.0), 9, 10), 0, 4)
+    with pytest.raises(ValueError, match="different lengths"):
+        words.add(stored_keys(np.arange(3.0), 9, 10), 0, 3)
+    with pytest.raises(ValueError, match="no values"):
+        words.add(stored_keys(np.arange(4.0), 9, 10), 0, 0)
+    for _ in range(7):
+        words.add(stored_keys(np.arange(4.0), 9, 10), 0, 4)
+    with pytest.raises(ValueError, match="too many"):
+        words.add(stored_keys(np.arange(4.0), 9, 10), 0, 4)
+    with pytest.raises(IndexError, match="no such row"):
+        _loaded(words, None, 1, 4)
+
+
+@pytest.mark.parametrize("factor", [1, 2**45 + 1])
+def test_lookup_of_keys_that_repeat(factor):
+    rng = np.random.default_rng(0)
+    keys = rng.integers(0, 40, 500) * factor
+    asked = rng.integers(0, 90, 300) * factor
+    for held in (keys, keys[:0]):
+        found = Lookup.any_of(held).matches(asked)[0]
+        assert found.tolist() == np.flatnonzero(np.isin(asked, held)).tolist()
 
 
 @pytest.mark.parametrize("offset", [0, 3, 8, 13])
@@ -294,6 +357,50 @@ def test_arrow_integers_of_several_tables(types, missing, compiled, ran, monkeyp
     )
     assert ran
     assert all(ran)
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("special", [None, 0.5, 1e300])
+@pytest.mark.parametrize("seed", range(6))
+def test_several_number_keys(storage, special, seed, low_gates, ran, monkeypatch):
+    # sales, those returned, and those bought again by the customer of a return
+    monkeypatch.setattr(jointree, "_KEYS_ABOVE_MIN_ROWS", 1)
+    monkeypatch.setattr(jointree, "_KEYS_ABOVE_TIMES", 0.2)
+    rng = np.random.default_rng(seed)
+
+    def table(prefix, n):
+        keys = {k: rng.integers(-2, 9, n) + 0.0 for k in ("item", "ticket", "who")}
+        for name in ("ticket", "who"):
+            keys[name][rng.random(n) < 0.1] = np.nan
+        if special is not None:
+            keys["who"][rng.random(n) < 0.05] = special
+        out = pd.DataFrame(keys).astype({"item": "int64"})
+        out["n"] = rng.integers(0, 50, n)
+        if storage != "numpy":
+            backend = "pyarrow" if storage == "pyarrow" else "numpy_nullable"
+            out = out.convert_dtypes(dtype_backend=backend)
+        return out.add_prefix(prefix)
+
+    rows = rng.permutation([400, 90, 60])
+    sales, back, again = (
+        table(prefix, n) for prefix, n in zip("sba", rows, strict=True)
+    )
+    keys = ["item", "ticket", "who"]
+    joined = (
+        sales.lazy()
+        .join(
+            back.lazy().filter(col("bn") < 35),
+            left_on=[f"s{k}" for k in keys],
+            right_on=[f"b{k}" for k in keys],
+        )
+        .join(again.lazy(), left_on=["bwho", "bitem"], right_on=["awho", "aitem"])
+        .filter(col("sticket").is_not_null())
+    )
+    _check(joined.select("sn", "bn", "an"))
+    _check(
+        joined.group_by("sitem").agg(col("an").sum().alias("n")).sort("sitem"),
+    )
+    assert ran if special is not None else all(ran)
 
 
 def test_keys_that_are_no_whole_numbers(low_gates):

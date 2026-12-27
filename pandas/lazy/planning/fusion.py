@@ -40,7 +40,10 @@ from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,
 )
+from pandas.lazy.physical.scan.csv import PhysicalCSVScan
 from pandas.lazy.physical.scan.frame import PhysicalScan
+from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.budget import MemoryBudget
@@ -248,16 +251,26 @@ def collapse_join_chains(
     node, which degrades per step to the original join semantics.
     """
 
+    reads_files = any(
+        isinstance(node, (PhysicalParquetScan, PhysicalCSVScan))
+        for node in each_node(plan)
+    )
+
     def is_step(node: PhysicalPlan) -> TypeGuard[PhysicalHashJoin]:
         if not (isinstance(node, PhysicalHashJoin) and node.how == "inner"):
             return False
         pairs = node.key_pairs()
         if not pairs:
             return False
-        # Steps on several keys collapse only when these are integers or
-        # text (one number at run time). Other composite keys keep the
-        # nested joins (a chain has no pd.merge inside).
-        return len(pairs) == 1 or join_memory.lookup_keys(node)
+        # Steps on several keys collapse only when these are numbers or text (one
+        # number at run time). Not floats where a file is read: that is done after
+        # the joins below, at the keys that they leave (``engine/key_filters.py``),
+        # or in batches. Other composite keys keep the nested joins.
+        return (
+            len(pairs) == 1
+            or join_memory.lookup_keys(node)
+            or (join_memory.number_keys(node) and not reads_files)
+        )
 
     def taken_alone(join: PhysicalHashJoin) -> bool:
         if join_memory.fits_whole(join, memory_budget):

@@ -43,6 +43,7 @@ from pandas.lazy.backends.numpy.join import (
     by_slices,
 )
 from pandas.lazy.backends.numpy.objects import shared_codes
+from pandas.lazy.backends.numpy.words import whole_range
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text,
@@ -51,7 +52,10 @@ from pandas.lazy.backends.types import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pandas._libs.lazy_morsel import StoredKeys
+    from pandas._libs.lazy_morsel import (
+        StoredKeys,
+        StoredWords,
+    )
 
     from pandas.lazy.backends.types import (
         ArrayLike,
@@ -405,6 +409,51 @@ def stored_keys(arr: ArrayLike, missing: int, nowhere: int) -> StoredKeys | None
             valid = np.frombuffer(chunk.buffers()[0], np.uint8)
         pieces.append((arrow_values(chunk), valid, chunk.offset))
     return StoredKeys(pieces, missing, nowhere)
+
+
+def stored_words(
+    held: Sequence[ArrayLike],
+    probed: Sequence[ArrayLike],
+    known: dict[int, tuple[int, int] | None],
+) -> tuple[StoredWords, StoredWords] | None:
+    """The number keys of two tables as one number for each row, made as the rows are
+    read; missing keys match each other. A row with a key that the shorter table cannot
+    have gets -1, and matches nothing. None if the numbers do not fit an int64, or a key
+    of that table is no whole number. ``known``: the ranges of columns by their id."""
+    from pandas._libs.lazy_morsel import StoredWords
+
+    sides = StoredWords([], 0, 0), StoredWords([], 0, 0)
+    shorter = probed if len(probed[0]) < len(held[0]) else held
+    space = 1
+    for own, other, column in zip(held, probed, shorter, strict=True):
+        if id(column) not in known:
+            known[id(column)] = _whole_ends(column)
+        ends = known[id(column)]
+        if ends is None:
+            return None
+        low, high = ends
+        # (one more for a missing key)
+        width = high - low + 2
+        space *= width
+        if space > 2**62 or high > _INT64.max - 2:
+            return None
+        for side, arr in zip(sides, (own, other), strict=True):
+            keys = stored_keys(arr, high + 1, high + 2)
+            if keys is None:
+                return None
+            side.add(keys, low, width)
+    return sides
+
+
+def _whole_ends(arr: ArrayLike) -> tuple[int, int] | None:
+    """The least and the greatest of a column of whole numbers; None for others."""
+    if isinstance(arr, np.ndarray):
+        return whole_range(arr)
+    if not is_arrow_i64_key(arr):
+        return None
+    ends = pc.min_max(arr)
+    low, high = ends["min"].as_py(), ends["max"].as_py()
+    return None if low is None else (low, high)
 
 
 _STORED = (np.dtype(np.float64), np.dtype(np.int64), np.dtype(np.int32))

@@ -205,6 +205,9 @@ class StoredKeys:
         self, lo: int, hi: int, low: int, table: np.ndarray, out: np.ndarray
     ) -> None: ...
 
+class StoredWords(StoredKeys):
+    def add(self, column: StoredKeys, least: int, width: int) -> None: ...
+
 class MorselScratch:
     def __init__(self, n_probes: int, rows: int = ...) -> None: ...
 

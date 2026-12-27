@@ -79,10 +79,6 @@ _LARGEST_NOT_FIRST = 2.0
 # more than this share of the rows is taken to keep them all.
 _KEEPS_ALL = 0.8
 
-# A table that keeps less than this share of the rows of another one is joined to that
-# one first, if that saves looking up most of them by several keys.
-_DROPS_MOST = 0.25
-
 # An anti join keeps at least this share: that all keys match cannot be told from a
 # sample, and the best place for a join depends on it.
 _ANTI_KEEPS = 0.2
@@ -212,7 +208,17 @@ class _Estimates:
         out = []
         for name, there in found.items():
             # (a column of the same name, if there is one, becomes one with it)
-            i, other = min(there, key=lambda m: (m[1] != name, -shared[m[0]], m))
+            i, other = min(
+                there,
+                key=lambda m: (
+                    m[1] != name,
+                    -shared[m[0]],
+                    # (of two tables with several keys the shorter: this one is then
+                    # filtered by the keys that it has)
+                    self.rows(m[0]) if len(found) > 1 else 0,
+                    m,
+                ),
+            )
             out.append((i, other, name))
         return out
 
@@ -329,47 +335,6 @@ class _Estimates:
             left.remove(table)
         return order, cost
 
-    def joined_first(self, order: list[int]) -> dict[int, list[int]]:
-        """The large tables of ``order`` that are joined by several keys, each with
-        those after it that are better joined to it alone, before: by one key of it, and
-        dropping most of its rows (the days of a quarter, of the returns that are joined
-        to sales by customer, item and ticket). Not files, of which only the rows with
-        the keys of the other side are read anyway (engine/key_filters.py)."""
-        found: dict[int, list[int]] = {}
-        taken: set[int] = set()
-        for n, table in enumerate(order[1:], 1):
-            if (
-                table in taken
-                or isinstance(_table_of(self.block.tables[table]), _FILES)
-                or len(self._keys[table]) < 2
-                or self.rows(table) < _MIN_REORDER_ROWS
-                or len(self.pairs(order[:n], table)) < 2
-            ):
-                continue
-            for other in order[n + 1 :]:
-                column = None if other in taken else self.only_key(table, other)
-                # (at most: each row of ``other`` has a key that ``table`` has)
-                if column is not None and self.rows(
-                    other
-                ) < _DROPS_MOST * self._distinct(table, column):
-                    found.setdefault(table, []).append(other)
-                    taken.add(other)
-        return found
-
-    def only_key(self, table: int, other: int) -> str | None:
-        """The column of ``table`` that ``other`` is joined by, if that is its only key
-        and the two can be joined to each other before they are to the rest."""
-        if len(self._keys[other]) != 1:
-            return None
-        pairs = self.pairs([table], other)
-        names = self.block.names
-        added = names[other] - names[table]
-        if not pairs or any(
-            added & names[i] for i in range(len(names)) if i not in (table, other)
-        ):
-            return None  # (a column of the rest would get a suffix)
-        return pairs[0][1]
-
     def of_tree(self, tree: _Tree) -> tuple[set[int], float, float]:
         """The tables, rows and cost of the joins as they were written."""
         if isinstance(tree, int):
@@ -439,8 +404,6 @@ class JoinReorder(PlanVisitor):
             if tree is not None and len(block.tables) > 2 and block.is_free():
                 estimates = _Estimates(block)
                 order = _best_order(estimates, tree)
-                if order is None and estimates.joined_first(_written_order(tree)):
-                    order = _written_order(tree)
                 if order is not None:
                     return _with_columns_of(plan, _joined(estimates, order))
         return self.over_visited(plan)
@@ -611,17 +574,6 @@ def _renamed(plan: Join) -> set[str]:
     return {name + suffix for name in both for suffix in plan.suffix if suffix}
 
 
-def _written_order(tree: _Tree) -> list[int]:
-    """The order of ``tree`` if each join has one table on its right, or none."""
-    order: list[int] = []
-    while not isinstance(tree, int):
-        tree, right = tree
-        if not isinstance(right, int):
-            return []
-        order.append(right)
-    return [tree, *reversed(order)]
-
-
 def _best_order(estimates: _Estimates, tree: _Tree) -> list[int] | None:
     """The order of the tables that costs clearly less than ``tree``, if any does."""
     block = estimates.block
@@ -668,19 +620,11 @@ def _joined(estimates: _Estimates, order: list[int]) -> LogicalPlan:
     names = set(block.names[order[0]])
     filters = [(get_referenced_columns(test), test) for test in block.filters]
     plan = block.tables[order[0]]
-    first = estimates.joined_first(order)
     done = order[:1]
     for table in order[1:]:
-        if table in done:
-            continue
-        right, others = block.tables[table], [table]
-        for other in first.get(table, ()):
-            keys = estimates.pairs(others, other)
-            right = _inner_join(right, block.tables[other], keys)
-            others.append(other)
-        plan = _inner_join(plan, right, estimates.pairs(done, table))
-        done += others
-        names |= set().union(*(block.names[i] for i in others))
+        plan = _inner_join(plan, block.tables[table], estimates.pairs(done, table))
+        done.append(table)
+        names |= block.names[table]
         for read, test in filters:
             if read <= names:
                 plan = Filter(plan, test)

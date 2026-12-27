@@ -295,57 +295,35 @@ def test_anti_join_keeps_some_rows():
     assert SALES * 0.1 < rows_of_joins(frame._plan) < SALES * 0.5
 
 
-def returns_of_days(sales, days, same_name=False):
-    """Sales of a month, and those returned in one, by three keys; the days of the
-    returns last."""
-    returned = sales.iloc[::2].set_axis(["r_item", "r_shop", "r_day", "back"], axis=1)
-    first = days.lazy().filter(col("month") == 3)
-    # (one of the columns has the name of one of the sales)
-    names = {"d_day": "day" if same_name else "e_day", "month": "e_month"}
-    second = days.rename(columns=names).lazy().filter(col("e_month") < 6)
+def returns_and_orders(sales, days, same_name=False):
+    """Sales, those returned, and orders of the item and shop of a return, which are
+    those of the sale as well; of a month, as the last join says."""
+    returned = sales.iloc[::4].set_axis(["r_item", "r_shop", "r_day", "back"], axis=1)
+    names = ["o_item", "o_shop", "price" if same_name else "o_day", "paid"]
+    orders = sales.iloc[::2].set_axis(names, axis=1)
+    month = days.lazy().filter(col("month") == 3)
     frame = (
         sales.lazy()
-        .join(first, left_on="day", right_on="d_day")
         .join(returned.lazy(), left_on=["item", "shop"], right_on=["r_item", "r_shop"])
+        .join(orders.lazy(), left_on=["item", "shop"], right_on=["o_item", "o_shop"])
+        .join(month, left_on="day", right_on="d_day")
     )
-    if same_name:
-        frame = frame.select("item", "month", "r_day", "price", "back")
-    frame = frame.join(second, left_on="r_day", right_on=names["d_day"])
     return with_joins(frame, any_order=True)
 
 
-def test_large_table_is_joined_to_its_days_first():
-    # (TPC-DS q17) looked up by one number, not by several keys
+def test_table_is_joined_to_the_shorter_of_two():
+    # (TPC-DS q17) orders are then filtered by the items of the returns
     sales, _, _, days = frames()
-    frame = returns_of_days(sales, days)
+    frame = returns_and_orders(sales, days)
     (last, *_) = nodes(frame._get_optimized_plan(), Join)
-    assert [n for n, _ in last.key_pairs()] == ["item", "shop"]
-    assert isinstance(last.right, Join) and last.right.key_pairs() == [
-        ("r_day", "e_day")
-    ]
-    check(frame, by=["item", "shop", "price", "back"])
+    assert last.key_pairs() == [("r_item", "o_item"), ("r_shop", "o_shop")]
+    check(frame, by=["item", "shop", "price", "back", "paid"])
 
 
-def test_large_table_is_not_joined_first_if_names_change():
+def test_table_that_changes_names():
     sales, _, _, days = frames()
-    frame = returns_of_days(sales, days, same_name=True)
-    check(frame, by=["item", "month", "price", "back"])
-
-
-@pytest.mark.parametrize("months", [6, 25])
-def test_days_that_drop_few_rows_come_last(months):
-    sales, _, _, days = frames()
-    returned = sales.set_axis(["r_item", "r_shop", "r_day", "back"], axis=1)
-    second = days.rename(columns={"d_day": "e_day", "month": "e_month"}).lazy()
-    frame = (
-        sales.lazy()
-        .join(days.lazy().filter(col("month") == 3), left_on="day", right_on="d_day")
-        .join(returned.lazy(), left_on=["item", "shop"], right_on=["r_item", "r_shop"])
-        .join(second.filter(col("e_month") < months), left_on="r_day", right_on="e_day")
-    )
-    frame = with_joins(frame, any_order=True)
-    first = nodes(frame._get_optimized_plan(), Join)[0]
-    assert isinstance(first.right, Join) == (months == 6)
+    frame = returns_and_orders(sales, days, same_name=True)
+    check(frame, by=["item", "shop", "price_x", "back", "paid", "price_y"])
 
 
 def test_selective_semi_join_stays_first():

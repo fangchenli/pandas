@@ -22,6 +22,10 @@ from pandas.lazy.expr_props import (
     is_row_wise,
     split_conjuncts,
 )
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+)
 from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.range_mask import (
     datetime_value,
@@ -92,6 +96,24 @@ def _bound_test(source: ArrayDict, part: IRNode) -> tuple[Any, ...] | None:
     return None
 
 
+def _present_test(source: ArrayDict, part: IRNode) -> tuple[object, ...] | None:
+    """``is_not_null`` of a NumPy column of numbers or times, as a range test."""
+    if not (
+        isinstance(part, Call)
+        and part.function == "is_not_null"
+        and isinstance(part.args[0], FieldRef)
+    ):
+        return None
+    arr = source.get(part.args[0].name)
+    if not (isinstance(arr, np.ndarray) and arr.ndim == 1 and arr.flags.c_contiguous):
+        return None
+    if arr.dtype == np.float64:
+        return ("f8", arr, -np.inf, np.inf, False, False)
+    if arr.dtype.kind in "mM":
+        return ("i8", arr.view(np.int64), _I64_MIN + 1, _I64_MAX)
+    return None
+
+
 _RANK = {"empty": 0, "i8": 1, "f8": 1, "code": 2, "expr": 3}
 
 
@@ -109,7 +131,7 @@ def compile_tests(
         if spec is not None:
             tests.append(("empty",) if spec[0] == "empty" else spec)
             continue
-        spec = _bound_test(source, part)
+        spec = _bound_test(source, part) or _present_test(source, part)
         if spec is not None:
             tests.append(spec)
             continue

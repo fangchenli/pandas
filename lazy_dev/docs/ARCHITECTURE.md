@@ -298,8 +298,13 @@ ones (`engine/morsel/table_pipeline.py`, `_libs/lazy_morsel.pyx`):
   rows each keeps, for what it costs, as measured on the morsels before.
 - **Rows without a partner further up.** Where a table joins one at least 4 times
   longer (`_KEYS_ABOVE_TIMES`), the longer one is first cut to the keys that the shorter
-  one has after its filters (`KeysAbove`). A sample of 2,000 keys decides whether
-  that pays.
+  one has after its filters and its joins with shorter tables (`KeysAbove`). A sample of
+  2,000 keys decides whether that pays.
+- **Copies of keys.** Several number keys, also floats with missing values, are read in
+  their columns and made one number for the rows of a morsel (`StoredWords`). So such a
+  join is a step of the chain, and no filtered table is copied before it (TPC-DS q25 at
+  scale 10: 183 to 90 ms). Not where files are read: there the joins below come first,
+  and a large file is then read at the keys that they leave (`engine/key_filters.py`).
 - **Chains in two.** A join whose keys come from several earlier tables cannot be looked
   up from the largest table alone. The joins before it run as a chain of their own, and
   the rest starts from their result (`physical/join/chain.py`, q72).

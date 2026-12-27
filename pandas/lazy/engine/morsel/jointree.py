@@ -25,7 +25,6 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
-    cast,
 )
 
 import numpy as np
@@ -43,9 +42,9 @@ from pandas.lazy.backends.join_keys import (
     is_i64_key,
     is_number_key,
     joinable,
+    stored_words,
     whole_keys,
 )
-from pandas.lazy.backends.numpy.words import shared_words
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.engine.morsel.key_lookup import (
     KeyLookup,
@@ -143,10 +142,9 @@ def plan_chain(
     """The join tree of a chain as ``(datas, col_map, links, root)``;
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
-    columns)``, integers or text, or floats where there is one key
-    (``_numbered_links``). The root is the largest base unless ``root`` names
-    one. Keys that are floats are made integers by what they hold, so not with
-    ``batches`` of the root."""
+    columns)``, integers, floats or text (``_numbered_links``). The root is the
+    largest base unless ``root`` names one. Keys that are floats are made integers
+    by what they hold, so not with ``batches`` of the root."""
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -175,22 +173,22 @@ def plan_chain(
             owner = col_map.get(ln)
             if owner is None:
                 return None
-            numbers = None
+            ranks = None
             if not batches:
-                numbers = shared_ranks(dict.get(datas[owner], ln), dict.get(right, rn))
-            if numbers is not None:
+                ranks = shared_ranks(dict.get(datas[owner], ln), dict.get(right, rn))
+            if ranks is not None:
                 owners.add(owner)
-                left_keys.append(numbers[0])
-                right_keys.append(numbers[1])
+                left_keys.append(ranks[0])
+                right_keys.append(ranks[1])
                 continue
             la: Any = datas[owner].get(ln)
             ra: Any = right.get(rn)
             if la is None or ra is None or (ln == rn and not same_type(la, ra)):
                 return None
-            alone = len(pairs) == 1 and is_number_key(la) and is_number_key(ra)
-            if not (batches or alone):
+            numbers = is_number_key(la) and is_number_key(ra)
+            if not (batches or numbers):
                 la, ra = comparable(la, ra)
-            if not joinable(la, ra) and (batches or not alone):
+            if not joinable(la, ra) and (batches or not numbers):
                 return None
             owners.add(owner)
             left_keys.append(la)
@@ -275,6 +273,7 @@ def _numbered_links(
     batches = numbers is not None
     numbers = numbers or NumberedLinks()
     out: list[Link] = list(links)
+    ranges: dict[int, tuple[int, int] | None] = {}
     seen = {root}
     todo = [root]
     for here in todo:
@@ -286,17 +285,32 @@ def _numbered_links(
             todo.append(child)
             if len(left_keys) <= 2 and all(map(is_i64_key, left_keys + right_keys)):
                 continue
-            words = None
-            if len(left_keys) > 2 and not batches:
-                words = shared_words(left_keys, right_keys)
-            if words is not None:
-                out[i] = (owner, [words[0]], [words[1]])
-                continue
+            if len(left_keys) > 1 and not batches:
+                words = None
+                if all(map(is_number_key, left_keys + right_keys)):
+                    words = (
+                        stored_words(right_keys, left_keys, ranges)
+                        if here == owner
+                        else stored_words(left_keys, right_keys, ranges)
+                    )
+                if words is not None:
+                    own_words, others = words
+                    out[i] = (
+                        (owner, [others], [own_words])
+                        if here == owner
+                        else (owner, [own_words], [others])
+                    )
+                    continue
+                pairs = list(map(comparable, left_keys, right_keys))
+                left_keys = [a for a, _ in pairs]
+                right_keys = [b for _, b in pairs]
+                if not all(map(joinable, left_keys, right_keys)):
+                    return None
             if not all(map(joinable, left_keys, right_keys)):
                 # floats on one side or both
                 pair = left_keys[0], right_keys[0]
                 own = whole_keys(pair[here == owner])
-                if own is None or here != root:
+                if own is None:
                     pair = comparable(*pair)
                     if not joinable(*pair):
                         return None
@@ -555,7 +569,7 @@ def _link_pipelines(
                 continue
             seen.add(child)
             stack.append(child)
-            pipelines[child].build_keys = [as_i8(k) for k in child_keys]
+            pipelines[child].build_keys = [_probing(k) for k in child_keys]
             pipelines[parent].edges.append(
                 Edge(pipelines[child], [_probing(k) for k in parent_keys])
             )
@@ -586,12 +600,16 @@ def _filter_by_keys_above(parent: TablePipeline) -> None:
         above = KeysAbove(
             parent.base, parent.data, parent.table_rows, parent.rows, parent.tests
         )
-        above.build_keys = [cast("np.ndarray", key) for key in edge.keys]
+        above.build_keys = edge.keys
         above.edges = [
             Edge(_filter_of(other.child), other.keys)
             for other in below
-            if other.child.n_rows * _KEYS_ABOVE_TIMES <= child.n_rows
-            and _has_filter(other.child)
+            if other.child is not child
+            and other.child.n_rows * _KEYS_ABOVE_TIMES <= child.n_rows
+            and (
+                _has_filter(other.child)
+                or other.child.n_rows * _KEYS_ABOVE_TIMES <= parent.n_rows
+            )
         ]
         child.edges.append(Edge(above, list(child.build_keys)))
 

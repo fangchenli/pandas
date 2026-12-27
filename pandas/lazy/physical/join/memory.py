@@ -315,6 +315,16 @@ def reads_keys_in_place(join: PhysicalHashJoin) -> bool:
     )
 
 
+def number_keys(join: PhysicalHashJoin) -> bool:
+    """Whether each of the join's keys is a number on both sides, also a float (a whole
+    number in a column with missing values, as only the tables tell)."""
+    left, right = join.left.output_schema, join.right.output_schema
+    return all(
+        left.fields[a].is_numeric() and right.fields[b].is_numeric()
+        for a, b in join.key_pairs()
+    )
+
+
 def _joinable(left: LazyDtype, right: LazyDtype) -> bool:
     if (_is_integer(left) and _is_integer(right)) or (
         is_text_type(left.arrow_type) and is_text_type(right.arrow_type)

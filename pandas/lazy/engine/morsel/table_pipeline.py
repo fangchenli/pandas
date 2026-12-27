@@ -305,7 +305,7 @@ class TablePipeline(MorselPipeline):
         if any(test[0] == "expr" for test in tests):
             self.morsel_size = with_python_tests(self.morsel_size)
         self.edges: list[Edge] = []
-        self.build_keys: list[np.ndarray] | None = None  # set on a child
+        self.build_keys: list[Keys] | None = None  # set on a child
         self.pack: tuple[int, int, int, int] | None = None
         self.lookup: Lookup | None = None
         # nothing above reads this table's columns (or those below it):
@@ -346,15 +346,13 @@ class TablePipeline(MorselPipeline):
         return tuple(e.child for e in self.edges)
 
     def prepare(self) -> None:
+        # (what only filters is left out if it keeps most rows)
         edges = []
         for edge in self.edges:
-            above = edge.child
             if (
-                isinstance(above, KeysAbove)
-                and above.share_of(cast("list[np.ndarray]", edge.keys))
-                > _KEYS_ABOVE_SHARE
-            ):
-                above.release()
+                isinstance(self, KeysAbove) or isinstance(edge.child, KeysAbove)
+            ) and edge.child.share_of(edge.keys) > _KEYS_ABOVE_SHARE:
+                edge.child.release()
             else:
                 edges.append(edge)
         self.edges = edges
@@ -696,16 +694,32 @@ class TablePipeline(MorselPipeline):
                 refs = [(e, r.take(keep)) for e, r in refs]
         if n == 0:
             return 0
+        made = None
+        if self.build_keys and isinstance(self.build_keys[0], lm.StoredWords):
+            made = keys_of_rows(self.build_keys[0], sel, lo, n)
+            live = np.flatnonzero(made >= 0)
+            if len(live) < n:
+                # (rows that match nothing)
+                n = len(live)
+                if n == 0:
+                    return 0
+                made = made.take(live)
+                sel = live + lo if sel is None else sel.take(live)
+                buf = None
+                refs = [(e, r.take(live)) for e, r in refs]
         if sel is None:
             kept = None
-            st.pieces.append((lo, hi, None, refs, None))
+            keys = None if made is None else [made]
+            st.pieces.append((lo, hi, None, refs, keys))
         else:
             kept = sel[:n]
             # a child's build keys are gathered here, while the morsel's
             # rows are in the cache, not by one thread at the end
             keys = None
-            if self.build_keys is not None:
-                keys = [k.take(kept) for k in self.build_keys]
+            if made is not None:
+                keys = [made]
+            elif self.build_keys is not None:
+                keys = [keys_of_rows(k, kept, 0, n) for k in self.build_keys]
             if buf is not None:
                 kept = kept.copy()  # out of the worker's scratch buffer
             st.pieces.append((lo, hi, kept, refs, keys))
@@ -721,6 +735,10 @@ class TablePipeline(MorselPipeline):
                 st.pending = []
                 st.pending_rows = 0
         return n
+
+    def _makes_keys(self) -> bool:
+        """Whether the build keys are made as the rows are read."""
+        return any(isinstance(k, lm.StoredKeys) for k in self.build_keys or ())
 
     def _local_columns(
         self,
@@ -826,17 +844,24 @@ class TablePipeline(MorselPipeline):
         if self.member_only and self.build_keys is not None and pieces and not whole:
             if len(self.build_keys) == 1:
                 key = self.build_keys[0]
-                member = [key[p[0] : p[1]] if p[4] is None else p[4][0] for p in pieces]
+                member = [
+                    keys_of_rows(key, None, p[0], p[1] - p[0])
+                    if p[4] is None
+                    else p[4][0]
+                    for p in pieces
+                ]
         if member is not None and not all(
             m.dtype == np.int64 and m.flags.c_contiguous for m in member
         ):
             member = None
+        if self._makes_keys():
+            whole = False
         if self.build_keys is not None and not whole and pieces and member is None:
             cols = [
                 _collect(
                     [(p[0], p[1]) if p[4] is None else p[4][i] for p in pieces],
                     tasks,
-                    source=k,
+                    source=None if isinstance(k, lm.StoredKeys) else k,
                 )
                 for i, k in enumerate(self.build_keys)
             ]
@@ -976,9 +1001,9 @@ class TablePipeline(MorselPipeline):
     ) -> None:
         assert self.build_keys is not None
         if whole:
-            cols = self.build_keys
+            cols = cast("list[np.ndarray]", self.build_keys)
         elif not pieces:
-            cols = [k[:0] for k in self.build_keys]
+            cols = [np.empty(0, dtype=np.int64) for _ in self.build_keys]
         assert cols is not None
         if len(cols) == 1:
             self.lookup = Lookup(
@@ -990,6 +1015,17 @@ class TablePipeline(MorselPipeline):
             raise Ineligible
         self.pack = packing
         self.lookup = Lookup(packed_keys(cols, packing), self.member_only)
+
+    def share_of(self, keys: list[Keys]) -> float:
+        """About which share of ``keys``, those of a table that probes this one, are
+        among its own."""
+        if self.lookup is None:
+            return 1.0
+        n = len(keys[0])
+        rows = np.arange(0, n, max(n // _SHARE_SAMPLE, 1), dtype=np.intp)
+        some = [keys_of_rows(key, rows, 0, len(rows)) for key in keys]
+        found = as_i8(some[0]) if self.pack is None else packed_keys(some, self.pack)
+        return len(np.unique(self.lookup.matches(found)[0])) / len(found)
 
     def release(self) -> None:
         if self.lookup is not None:
@@ -1011,7 +1047,15 @@ class KeysAbove(TablePipeline):
         pieces = [p for st in states for p in st.pieces]
         cols = [
             np.concatenate(
-                [k[:0], *(k[p[0] : p[1]] if p[4] is None else p[4][i] for p in pieces)]
+                [
+                    np.empty(0, dtype=np.int64),
+                    *(
+                        keys_of_rows(k, None, p[0], p[1] - p[0])
+                        if p[4] is None
+                        else p[4][i]
+                        for p in pieces
+                    ),
+                ]
             )
             for i, k in enumerate(self.build_keys)
         ]
@@ -1025,16 +1069,6 @@ class KeysAbove(TablePipeline):
             keys = packed_keys(cols, packing)
         self.lookup = Lookup.any_of(as_i8(keys))
 
-    def share_of(self, keys: list[np.ndarray]) -> float:
-        """About which share of ``keys``, the columns of the longer table, are among
-        these."""
-        if self.lookup is None:
-            return 1.0
-        step = max(len(keys[0]) // _SHARE_SAMPLE, 1)
-        some = [np.ascontiguousarray(key[::step]) for key in keys]
-        found = some[0] if self.pack is None else packed_keys(some, self.pack)
-        return len(self.lookup.matches(found)[0]) / len(found)
-
 
 # So many keys tell whether ``KeysAbove`` keep few enough rows to be worth a probe
 _SHARE_SAMPLE = 2_000
@@ -1043,6 +1077,15 @@ _KEYS_ABOVE_SHARE = 0.5
 
 # A column of join keys: int64, or made for the rows of a morsel
 Keys: TypeAlias = "np.ndarray | lm.StoredKeys"
+
+
+def keys_of_rows(keys: Keys, rows: np.ndarray | None, lo: int, n: int) -> np.ndarray:
+    """The keys of ``rows``, or of the ``n`` rows from ``lo`` on."""
+    if isinstance(keys, lm.StoredKeys):
+        out = np.empty(n, dtype=np.int64)
+        keys.load(rows, lo, n, out)
+        return out
+    return keys[lo : lo + n] if rows is None else keys.take(rows)
 
 
 # The reduced rows' rank column (not a name a frame's column can have).

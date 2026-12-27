@@ -412,7 +412,13 @@ class Lookup:
                 self.table = table
                 self.kmin = kmin
                 return self
-        return cls(np.unique(keys), member=True)
+        # (a key that repeats has one slot, like the others)
+        self = cls(keys[:0])
+        self.n = len(keys)
+        if self.n:
+            self.kind = "unique"
+            self.slots = hash_build(keys)[0]
+        return self
 
     @classmethod
     def member_of(cls, pieces: list[np.ndarray]) -> Lookup | None:

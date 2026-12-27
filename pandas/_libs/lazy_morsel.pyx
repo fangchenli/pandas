@@ -1440,6 +1440,10 @@ cdef enum:
     KEYS_AT_ONCE = 1024
 
 
+# A float holds each whole number up to this one
+cdef int64_t MOST_WHOLE = (<int64_t>1) << 53
+
+
 cdef class StoredKeys:
     """The integer keys of a column of floats or of Arrow, made for the rows of a
     morsel when a probe asks for them.
@@ -1548,6 +1552,17 @@ cdef class StoredKeys:
                 )
             done = stop
 
+    cdef const double* _floats(self, int64_t least, int64_t most) noexcept nogil:
+        """The column if its floats can be compared with the keys ``least`` to
+        ``most``: in one piece, and none of these the key of a missing one."""
+        if self.n_pieces != 1 or self.pieces[0].kind != _S_F8:
+            return NULL
+        if self.pieces[0].bits != NULL or least <= self.missing <= most:
+            return NULL
+        if least <= -MOST_WHOLE or most >= MOST_WHOLE:
+            return NULL
+        return <const double*>self.pieces[0].data
+
     def load(
         self, const Py_ssize_t[::1] sel, Py_ssize_t lo, Py_ssize_t n,
         int64_t[::1] out,
@@ -1612,6 +1627,68 @@ cdef class StoredKeys:
                     at = <uint64_t>keys[i] - <uint64_t>low
                     out[lo + i] = table[at] if at < width else 0
                 lo += m
+
+
+cdef enum:
+    # Columns that make one number, and rows made at a time
+    _MAX_WORD_KEYS = 8
+    WORDS_AT_ONCE = 512
+
+
+cdef class StoredWords(StoredKeys):
+    """Several ``StoredKeys`` as one number, made for the rows of a morsel: each key's
+    distance from its ``least`` is a digit in a number system of ``width`` digits. -1
+    if a key is outside its digits."""
+
+    cdef void* columns[_MAX_WORD_KEYS]
+    cdef int64_t least[_MAX_WORD_KEYS]
+    cdef int64_t width[_MAX_WORD_KEYS]
+    cdef int n_columns
+
+    def add(self, StoredKeys column not None, int64_t least, int64_t width):
+        """One more key; the caller sees to it that the number fits an int64."""
+        if self.n_columns == _MAX_WORD_KEYS:
+            raise ValueError("too many keys")
+        if width < 1:
+            raise ValueError("a key has no values")
+        if self.n_columns and column.size != self.size:
+            raise ValueError("columns of different lengths")
+        self.size = column.size
+        self.keep.append(column)
+        self.columns[self.n_columns] = <void*>column
+        self.least[self.n_columns] = least
+        self.width[self.n_columns] = width
+        self.n_columns += 1
+
+    cdef void _load(
+        self, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n, int64_t* out
+    ) noexcept nogil:
+        cdef:
+            int64_t keys[WORDS_AT_ONCE]
+            uint8_t outside[WORDS_AT_ONCE]
+            Py_ssize_t done = 0, m, i
+            uint64_t digit, least, width
+            int64_t* words
+            int c
+        while done < n:
+            m = min(n - done, WORDS_AT_ONCE)
+            words = out + done
+            memset(words, 0, m * sizeof(int64_t))
+            memset(outside, 0, m)
+            for c in range(self.n_columns):
+                (<StoredKeys>self.columns[c])._load(
+                    sel + done if sel != NULL else NULL, lo + done, m, keys
+                )
+                least = <uint64_t>self.least[c]
+                width = <uint64_t>self.width[c]
+                for i in range(m):
+                    digit = <uint64_t>keys[i] - least
+                    outside[i] |= digit >= width
+                    words[i] = <int64_t>(<uint64_t>words[i] * width + digit)
+            for i in range(m):
+                if outside[i]:
+                    words[i] = -1
+            done += m
 
 
 cdef struct _Test:
@@ -1697,13 +1774,19 @@ cdef Py_ssize_t _in_range(
     Py_ssize_t n, int64_t* keys, Py_ssize_t* out,
 ) noexcept nogil:
     """The rows whose keys are ``least`` or one of the ``span - 1`` numbers after it,
-    in ``out``; gives their number."""
+    in ``out``; gives their number. (Floats that are no whole number may be there.)"""
     cdef Py_ssize_t i, m
     cdef int64_t most = <int64_t>(<uint64_t>least + span - 1)
+    cdef const double* floats
     if span == 0:
         return 0
     if stored == NULL:
         return _range_i8(vals, NULL, lo, n, least, most, out)
+    floats = (<StoredKeys>stored)._floats(least, most)
+    if floats != NULL:
+        return _range_f8(
+            floats, NULL, lo, n, <double>least, <double>most, False, False, out
+        )
     (<StoredKeys>stored)._load(NULL, lo, n, keys)
     m = _range_i8(keys, NULL, 0, n, least, most, out)
     for i in range(m):

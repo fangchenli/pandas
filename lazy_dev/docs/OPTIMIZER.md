@@ -249,10 +249,10 @@ less than 0.9 of it, and always if no table has 50,000 rows. The numbers were fo
 timing all orders of the joins of TPC-H and TPC-DS: the orders taken are within 3% of the
 best ones.
 
-A table that keeps at most a quarter of the rows of another one, such as the dates of
-returns, is joined to that one first where the two are then joined by several keys:
-looking up most rows by three keys costs more (TPC-DS q17 at scale 10: 490 to 290 ms, q25,
-q29, q78). Not for files, which are read by the keys of the other side anyway.
+A table joined by several keys that two earlier tables both have, such as catalog sales
+by the customer and item of store sales or of their returns, takes them from the shorter
+one. A chain of joins then cuts it to the keys of that one before it builds a lookup
+(ARCHITECTURE.md, "What a Chain of Joins Skips"; TPC-DS q17, q25, q29).
 
 What the estimates must get right, each found by a query that became slow:
 
