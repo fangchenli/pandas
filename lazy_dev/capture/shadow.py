@@ -9,6 +9,10 @@ A test sees only eager pandas: each call to a DataFrame, Series or group-by
 method made by test code runs as always, then once more through capture, and
 the two results are compared. A call that capture would hand to eager pandas
 is counted with the reason instead of being run.
+
+Small tables go to eager pandas too, which must not show in the types or the order.
+So each call is a plan first, then left to capture as users get it, and "depends on
+the size" counts the calls whose two results differ.
 """
 
 from __future__ import annotations
@@ -29,7 +33,10 @@ from pandas.core.groupby import (
     SeriesGroupBy,
 )
 from pandas.core.resample import Resampler
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import (
+    Capture,
+    small,
+)
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.series import CaptureSeries
@@ -40,6 +47,7 @@ counts: collections.Counter = collections.Counter()
 examples: dict = {}
 depth = 0
 current_test = ""
+SMALL_ROWS, small.SMALL_ROWS = small.SMALL_ROWS, 0
 
 
 class Fallback(BaseException):
@@ -111,6 +119,28 @@ def captured_args(value):
     return value
 
 
+def as_planned(self, name, args, kwargs, planned):
+    """Whether a call on small tables gives what its plan gave, to the type; and what
+    it gave, if that is groups."""
+    small.SMALL_ROWS = SMALL_ROWS
+    try:
+        source = getattr(self, "_small", None)
+        if source is None:
+            source = shadow_of(self)
+        args = [captured_args(arg) for arg in args]
+        kwargs = {k: captured_args(v) for k, v in kwargs.items()}
+        got = getattr(source, name)(*args, **kwargs)
+        if isinstance(planned, (pd.DataFrame, pd.Series)):
+            return compare(got, planned), None
+        return ("same", ""), got
+    except Fallback:
+        return ("same", ""), None
+    except Exception as err:
+        return ("error", f"{type(err).__name__}: {err}"), None
+    finally:
+        small.SMALL_ROWS = 0
+
+
 def patch(cls, name, label):
     original = cls.__dict__.get(name) or getattr(cls, name)
     if not isinstance(original, types.FunctionType):
@@ -135,6 +165,9 @@ def patch(cls, name, label):
                 if isinstance(shadow, (CaptureFrame, CaptureSeries)):
                     # before the eager call, which may change its input
                     shadow = shadow.to_pandas()
+                sizes, groups = as_planned(self, name, args, kwargs, shadow)
+                if sizes[0] != "same":
+                    note(label, "depends on the size", ": ".join(sizes))
             except Fallback as err:
                 failure = ("fallback", str(err))
             except Exception as err:
@@ -149,6 +182,7 @@ def patch(cls, name, label):
                 note(label, *failure)
             elif isinstance(result, GROUPED):
                 object.__setattr__(result, "_shadow", shadow)
+                object.__setattr__(result, "_small", groups)
             else:
                 outcome = compare(shadow, result)
                 if outcome[0] == "wrong" and name in ("sort_values", "sort_index"):
@@ -208,7 +242,7 @@ def pytest_configure(config):
             if hasattr(cls, name):
                 patch(cls, name, f"{label}.{name}")
     for cls in GROUPED:
-        cls._shadow = None
+        cls._shadow = cls._small = None
 
 
 def pytest_runtest_setup(item):
@@ -243,7 +277,13 @@ def report(folder):
     print(
         fallback.groupby(["method", "detail"])["calls"].sum().nlargest(70).to_string()
     )
-    for outcome in ("wrong", "error", "eager raises", "other type"):
+    for outcome in (
+        "depends on the size",
+        "wrong",
+        "error",
+        "eager raises",
+        "other type",
+    ):
         part = df[df["outcome"] == outcome]
         print(f"\n{outcome}")
         firsts = part.groupby(["method", "detail"]).agg(

@@ -1,8 +1,9 @@
 """Shared fixtures and setup for lazy pandas tests."""
 
-import contextlib
-import warnings
 from collections import Counter
+import contextlib
+import os
+import warnings
 
 import pytest
 
@@ -60,6 +61,17 @@ def _threaded_inputs(monkeypatch):
     from pandas.lazy.engine import pipeline
 
     monkeypatch.setattr(pipeline, "_CONCURRENT_INPUT_MIN_ROWS", 0)
+
+
+@pytest.fixture(autouse=True)
+def _plans_of_small_tables(monkeypatch):
+    """Captured code leaves small tables to eager pandas, which would be all of the
+    tests. ``CAPTURE_SMALL_ROWS=10000`` runs them as users get it."""
+    from pandas.lazy.capture import small
+
+    monkeypatch.setattr(
+        small, "SMALL_ROWS", int(os.environ.get("CAPTURE_SMALL_ROWS", "0"))
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -41,6 +41,15 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     reason,
 )
+from pandas.lazy.capture.small import (
+    all_small,
+    gives_planned_type,
+    groups_give_planned_type,
+    has_only_scalars,
+    is_of_pandas,
+    is_small,
+    same_rows,
+)
 from pandas.lazy.capture.unrun import (
     UNRUN,
     RowOfTotals,
@@ -191,6 +200,10 @@ def captured[F: Callable[..., object]](func: F) -> F:
             if kwargs.pop("inplace"):
                 self._take_over(tried(self, *args, **kwargs))
                 return self if gives_itself else None
+        if is_small(self, args, kwargs) and gives_planned_type(
+            self, name, args, kwargs
+        ):
+            return self._at_once(name, args, kwargs)
         try:
             signature.bind(self, *args, **kwargs)
         except TypeError as err:
@@ -214,20 +227,12 @@ def planned_method(kind: type, name: str) -> Callable[..., Any]:
     return getattr(kind, name).__wrapped__
 
 
-_SCALARS = {int, float, str, bool, bytes, complex, type(None), np.float64, np.int64}
-
-
-def _has_only_scalars(values: Iterable[object]) -> bool:
-    """Whether nothing in a list can be a proxy, at the cost of one look."""
-    return _SCALARS.issuperset(map(type, values))
-
-
 def unwrap(value: Any) -> Any:
     """``value`` with every proxy in it replaced by what it stands for."""
     if isinstance(value, (kinds.frame, kinds.series)):
         return value.to_pandas()
     if type(value) in (list, tuple, set):
-        if _has_only_scalars(value):
+        if has_only_scalars(value):
             return type(value)(value)
         return type(value)(unwrap(item) for item in value)
     if type(value) is dict:
@@ -247,9 +252,8 @@ def unwrap(value: Any) -> Any:
 
 def _returning_pandas(func: Callable[..., object]) -> Callable[..., object]:
     """``func`` for eager pandas to call: what it makes may be captured."""
-    module = func.__module__ or ""
-    if module.split(".")[0] in ("pandas", "numpy") and ".tests." not in module:
-        return func  # makes nothing captured, and pandas knows some by identity
+    if is_of_pandas(func):
+        return func  # makes nothing captured
 
     @functools.wraps(func)
     def call(*args: object, **kwargs: object) -> object:
@@ -296,7 +300,7 @@ def _proxies_in(value: object) -> Iterator[Proxy]:
         yield value
     elif type(value) in (list, tuple):
         items = cast("list[object]", value)
-        if not _has_only_scalars(items):
+        if not has_only_scalars(items):
             for item in items:
                 yield from _proxies_in(item)
     elif type(value) is dict:
@@ -397,16 +401,12 @@ def wrap(session: Capture, value: Any, given: Iterable[Proxy] = ()) -> Any:
         out = kinds.series(session, value.name, eager=value)
         for proxy in given:
             # the very index of the rows: each value belongs to one of them
-            if (
-                proxy._eager is not None
-                and proxy._rows is not None
-                and value.index.is_(proxy._eager.index)
-            ):
-                out._made_of = proxy._rows
+            if proxy._eager is not None and (rows := proxy._rows_of(value)) is not None:
+                out._made_of = rows
                 break
         return out
     if issubclass(type(value), (BaseGroupBy, BaseWindow)):
-        return EagerGroups(session, value)
+        return EagerObject(session, value)
     return value
 
 
@@ -448,8 +448,8 @@ def columns_beside(proxy: Proxy, out: DataFrame) -> CaptureFrame:
     return frame
 
 
-class EagerGroups:
-    """A group-by or window that eager pandas computes.
+class EagerObject:
+    """A group-by or a window that eager pandas computes, or its ``.str``.
 
     Its results are captured again, so that they combine with captured frames.
     """
@@ -481,6 +481,86 @@ class EagerGroups:
 
     def __len__(self) -> int:
         return len(self._eager)
+
+
+class SmallGroups(EagerObject):
+    """The groups of a small table.
+
+    Those of a plan take over for methods whose types follow from the values in eager
+    pandas, and for functions of the caller.
+    """
+
+    def __init__(
+        self,
+        owner: Proxy,
+        eager: Any,
+        args: tuple[object, ...],
+        kwargs: dict[str, Any],
+        key: Any = None,
+        table: tuple[Any, int] | None = None,
+    ) -> None:
+        super().__init__(owner._session, eager)
+        self._owner = owner
+        self._given = args, kwargs
+        self._key = key  # the columns taken from the groups
+        # what was grouped, and how often it had been written to
+        self._table = table or (owner._eager, owner._writes)
+
+    def _planned(self) -> Any:
+        """The same groups in a plan; None if the table was written to since."""
+        owner, (table, writes) = self._owner, self._table
+        if owner._eager is not table or owner._writes != writes:
+            return None
+        args, kwargs = self._given
+        try:
+            grouped = owner._grouped(*args, **kwargs)
+            return grouped if self._key is None else grouped[self._key]
+        except (MissingColumn, *REFUSALS):
+            return None
+
+    def _see_writes(self) -> None:
+        """Take over the table if a step put another in its place, as eager pandas
+        writes to the one it has: the groups stay, the columns are the new ones."""
+        owner, old = self._owner, self._eager
+        if self._key is not None or type(owner) is not kinds.frame:
+            return
+        if owner._eager is None:
+            owner.to_pandas()  # which keeps what it computes
+        table = owner._eager
+        if table is old.obj:
+            return
+        if len(table) != len(old.obj):
+            return
+        named = ("as_index", "sort", "group_keys", "observed", "dropna")
+        options = {name: getattr(old, name) for name in named}
+        self._eager = table.groupby(old._grouper, **options)
+        self._eager.exclusions = old.exclusions
+
+    def __getattr__(self, name: str) -> Any:
+        if not name.startswith("_"):
+            self._see_writes()
+        found = super().__getattr__(name)
+        if isinstance(found, BaseGroupBy):
+            return self[name]  # a column
+        if name.startswith("_") or not callable(found):
+            return found
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if not groups_give_planned_type(self._eager, name, args, kwargs):
+                planned = self._planned()
+                if planned is not None:
+                    return getattr(planned, name)(*args, **kwargs)
+            return found(*args, **kwargs)
+
+        return call
+
+    def __getitem__(self, key: Any) -> Any:
+        self._see_writes()
+        taken = self._eager[unwrap(key)]
+        if self._key is not None:
+            return wrap(self._session, taken)
+        args, kwargs = self._given
+        return SmallGroups(self._owner, taken, args, kwargs, key, self._table)
 
 
 def column_beside(value: Any, rows: Rows) -> Expr | None:
@@ -519,8 +599,30 @@ class _Plot:
         return lambda *args, **kwargs: method(*unwrap(args), **unwrap(kwargs))
 
 
+# totals of a Series that eager pandas gives as numbers of Python
+_PLAIN_TOTALS = {"max", "median", "min", "nunique", "std", "var"}
+
+
+def _as_numpy(name: str, total: float, dtype: object) -> object:
+    """A total with the type that sums and means have, and all totals of a plan."""
+    if name == "nunique":
+        return np.int64(total)
+    if not isinstance(dtype, np.dtype) or dtype.kind == "O":
+        return total
+    return np.float32(total) if dtype == np.float32 else np.array(total)[()]
+
+
+# steps whose result is a new object, not one that somebody holds
+_GIVE_NEW = frozenset(
+    """
+    __getitem__ __add__ __sub__ __mul__ __truediv__ __floordiv__ __mod__ __pow__
+    __radd__ __rsub__ __rmul__ __rtruediv__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__
+    __and__ __or__ __invert__ __neg__
+    """.split()
+)
+
 # the methods that write to the frame or Series they are called on
-_CHANGES_ITSELF = {"__delitem__", "insert", "isetitem", "pop", "update"}
+_CHANGES_ITSELF = {"__delitem__", "__setitem__", "insert", "isetitem", "pop", "update"}
 
 
 class Proxy:
@@ -533,6 +635,7 @@ class Proxy:
     copy: Callable[..., Any]
     # labels given to the caller, and the names they had then
     _lent: dict[str, tuple[Index, list[Hashable]]]
+    _writes: int = 0  # how often a step wrote to ``_eager`` in place
     _picked: bool = False  # whether single rows of it were computed alone
 
     _held: Rows | None = None
@@ -568,6 +671,46 @@ class Proxy:
         if name in _CHANGES_ITSELF or kwargs.get("inplace") is True:
             self._become(eager)
         return result
+
+    def _at_once(
+        self, name: str, args: tuple[object, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        """A step on few rows, by eager pandas (see ``small``)."""
+        self._session._record("direct", f"{self._kind}.{name}", "few rows")
+        eager = self._at_hand()
+        if name in ("eval", "query"):
+            kwargs = with_names(args[0] if args else kwargs.get("expr"), kwargs)
+        result = getattr(eager, name)(*unwrap(args), **unwrap(kwargs))
+        if name in _CHANGES_ITSELF:
+            self._become(eager)
+            self._writes += 1
+        if type(result) in (int, float) and name in _PLAIN_TOTALS:
+            return _as_numpy(name, result, eager.dtype)
+        if name == "groupby":
+            return SmallGroups(self, result, args, kwargs)
+        if name in _GIVE_NEW and type(result) is Series:
+            # nobody else has it: no need to copy it
+            out = kinds.series(self._session, result.name)
+            out._eager = result
+            out._made_of = self._rows_of(result)
+            return out
+        return wrap(self._session, result, [self])
+
+    def _rows_of(self, made: Series) -> Rows | None:
+        """The rows of this, if ``made`` has the very index of them: each value
+        belongs to one."""
+        same = self._rows is not None and made.index.is_(self._eager.index)
+        return self._rows if same else None
+
+    def _grouped(self, *args: Any, **kwargs: Any) -> Any:
+        """``groupby`` as a plan."""
+        raise NotImplementedError
+
+    def _at_hand(self) -> Any:
+        """The eager object itself, not a copy: a group-by made of it before sees
+        what a step writes to it. Plans do not, as their rows have a copy."""
+        self._settle()
+        return self._eager
 
     def _become(self, eager: Any) -> None:
         raise NotImplementedError
@@ -737,6 +880,11 @@ class Proxy:
             from pandas.lazy.capture.unrun_numpy import planned_ufunc
 
             return planned_ufunc(ufunc, method, inputs, kwargs)
+        given = [value for value in inputs if isinstance(value, Proxy)]
+        if all_small(inputs, kwargs) and same_rows(given[0]._eager, *inputs):
+            self._session._record("direct", f"numpy.{ufunc.__name__}", "few rows")
+            made = getattr(ufunc, method)(*unwrap(inputs), **unwrap(kwargs))
+            return wrap(self._session, made, given)
         kind, why = "fallback", "not captured"
         series = [value for value in inputs if isinstance(value, Proxy)]
         for value in series:

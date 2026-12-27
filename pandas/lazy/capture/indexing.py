@@ -27,6 +27,10 @@ from pandas.lazy.capture.rows import (
     REFUSALS,
     Unsupported,
 )
+from pandas.lazy.capture.small import (
+    is_small,
+    same_rows,
+)
 from pandas.lazy.capture.unrun import (
     UNRUN,
     ListOfUnknowns,
@@ -83,6 +87,8 @@ class Indexer:
             key = key(owner)
         elif type(key) is tuple:
             key = tuple(part(owner) if callable(part) else part for part in key)
+        if is_small(owner, key) and same_rows(owner._eager, key):
+            return self._at_once(key)
         naming = Naming.of("loc", owner)
         with naming:
             return naming.named(self._item(owner, key))
@@ -150,6 +156,27 @@ class Indexer:
             out._eager = getattr(owner._eager, whole)[:, unwrap(key[1])]
         return out, key[0]
 
+    def _writes_columns_there(self, key: Any, value: Any) -> bool:
+        """Whether to write to a small table changes no type: a new column of some
+        rows has missing values if there are other rows."""
+        table = self._owner._eager
+        parts = key if type(key) is tuple else (key,)
+        if not same_rows(table, *parts, value):
+            return False
+        if self._name != "loc" or table.ndim == 1 or len(parts) < 2:
+            return True
+        names = parts[1] if isinstance(parts[1], list) else [parts[1]]
+        return all(isinstance(n, slice) or n in table.columns for n in names)
+
+    @timed
+    def _at_once(self, key: Any) -> Any:
+        """What ``key`` picks of few rows."""
+        owner = self._owner
+        what = f"{owner._kind}.{self._name.strip('[]')}[]"
+        owner._session._record("direct", what, "few rows")
+        found = self._of(owner._at_hand())[unwrap(key)]
+        return wrap(owner._session, found, [owner])
+
     @timed
     def _read(self, key: Any) -> Any:
         """Rows that are few, or picked from a frame that is ready."""
@@ -204,6 +231,15 @@ class Indexer:
     @timed
     def __setitem__(self, key: Any, value: Any) -> None:
         owner = self._owner
+        if is_small(owner, key, value) and self._writes_columns_there(key, value):
+            owner._session._record(
+                "direct", f"{owner._kind}.{self._name}[] =", "few rows"
+            )
+            eager = owner._at_hand()
+            self._of(eager)[unwrap(key)] = unwrap(value)
+            owner._become(eager)
+            owner._writes += 1
+            return
         if (
             self._name == "loc"
             and self._axis is None

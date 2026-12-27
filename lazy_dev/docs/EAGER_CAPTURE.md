@@ -38,8 +38,9 @@ compared and the numbers of each round are in its git history (until
   an accident of the algorithm.
 - Where eager is inconsistent, capture does the consistent thing. Each case is in
   [the list of eager's gaps](upstream/P-pandas-eager-gaps.md) (P26 to P37).
-- There is no size below which code runs in eager pandas, because the type of a
-  result would then depend on the number of rows.
+- The type of a result does not depend on the number of rows. Eager pandas does steps
+  on small tables, but only those whose types and order are the same in a plan (see
+  "Small tables").
 - Grouped float sums make up for rounding as eager's do. They may still differ in the
   last digit where the engine adds up parts: files larger than a memory budget,
   CSV files of many rows, several workers, a key of 500,000 or more Arrow floats.
@@ -57,6 +58,27 @@ levels and an index with a name stay. `to_pandas(ignore_index=True)` does the sa
 for one frame. It pays where labels are costly to find, which is the top rows of a
 group-by.
 
+## Small tables
+
+To plan a step and to run a query cost 0.3 to 1 ms, whatever the number of rows. Eager
+pandas needs 0.02 to 0.1 ms for a step on few rows. So where all tables of a step are
+ready and have fewer than 10,000 rows (`small.SMALL_ROWS`; about where plans become
+faster), eager pandas does it at once. The report counts it as `direct`, "few rows".
+
+`small.py` lists the steps for which that holds, and leaves out all whose type or order
+depends on the values in eager pandas:
+
+- joins that are not inner, and joins that could give over a million rows;
+- `sort_values` by one column, for the order of ties;
+- Series with another index, which are put in line first;
+- functions of the caller, but for `DataFrame.apply` by column;
+- group-bys of small integers, objects, categories or nullable types, and by times;
+- columns with both NaN and missing values, the accessors `.str` and `.dt`, and the
+  functions of the module, such as `pd.concat`.
+
+A write to a small table changes the eager object in place, so that a group-by made
+before sees it, as in eager pandas. Plans have their own copy.
+
 ## Where things are
 
 | Module | What it has |
@@ -69,6 +91,7 @@ group-by.
 | `rowwise.py` | functions of a value or a row, traced |
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `categories.py` | `.cat`, text made into categories, `get_dummies` |
+| `small.py` | which steps on small tables eager pandas does at once |
 | `labels.py` | column labels, and columns picked and put together, at little cost |
 | `numbered.py` | the numbers that stand for intervals and other categories in a plan |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
@@ -308,6 +331,7 @@ is a DataFrame at the other end.
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
+| Steps on small tables: same types as a plan, writes after a group-by | `test_capture_small.py` |
 | Random programs, 77 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
@@ -319,7 +343,10 @@ is a DataFrame at the other end.
 55,927 are planned with eager's answer, 232 with lazy's type and 9 with ties in
 another order; 41,997 go to eager. Of 126 other answers most are from missing-value
 options that capture does not read, index types of keys that are all missing, and
-the order of equal shares. It counts what pandas tests, not what users write, and
+the order of equal shares. It makes each call twice, planned and as users get it, and
+"depends on the size" must stay empty but for errors that only eager pandas raises, names
+that are NaN and complex labels. `CAPTURE_SMALL_ROWS=10000` runs the capture tests as
+users get them; what fails then are assertions about plans. It counts what pandas tests, not what users write, and
 about 230 tests fail under the plugin itself. Over pandas' tests of `resample` (about
 2,800 calls on bins, planned or run at the call) no answer differs.
 
@@ -390,11 +417,18 @@ over a day, so compare within a row.
 | `resample("ME")` mean, or `"W"`, times in no order | 2M | 920 | 70 |
 | `groupby(["k", pd.Grouper(freq="ME")])` mean | 2M | 1,278 | 109 |
 
-A loop over a tiny frame is the worst case: 14 rows, three queries and a new column
-a pass take 12 ms and 1.5 in eager.
+Many small steps, 2026-12-26, before and after small tables went to eager pandas:
 
-Small frames are slower, up to about 20K rows: queries and capture itself cost a
-few milliseconds a script, about half each. `labels.py` has what made the most
+| In a loop or a function | Eager | Before | Now |
+|---|---:|---:|---:|
+| 100 times `(column * array).sum()`, 200 rows | 8 | 35 | 16 |
+| A function of a row that looks a value up, 1,000 rows | 300 | 3,800 | 455 |
+| The same with a filter | 290 | 2,580 | 530 |
+| `w.apply(lambda x: x / w.apply("sum", axis=1))`, 200 columns | 32 | 334 | 50 |
+| `for _, g in d.groupby("k"): g.loc[g["s"].idxmax(), "k"]`, 100 groups | 7 | 125 | 16 |
+
+Scripts on small frames are slower than eager, up to about 20K rows: queries and
+capture itself cost a few milliseconds a script, about half each. `labels.py` has what made the most
 difference: an `Index` of names is cached, and columns are picked and put together
 as blocks, not by way of Series. Totals that differ in the last digit put rows of
 nearly equal ones in another order (`customers` and `rfm` in the typical scripts). Code that is one pass over one column after the other

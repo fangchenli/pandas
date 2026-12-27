@@ -41,7 +41,7 @@ from pandas.lazy.capture import (
 )
 from pandas.lazy.capture.accessors import Accessor
 from pandas.lazy.capture.base import (
-    EagerGroups,
+    EagerObject,
     Now,
     Proxy,
     call_eager,
@@ -79,6 +79,11 @@ from pandas.lazy.capture.rows import (
     free_names,
     reason,
     with_new_numbers,
+)
+from pandas.lazy.capture.small import (
+    gives_planned_type,
+    is_small,
+    same_rows,
 )
 from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.unique import is_unique
@@ -258,6 +263,12 @@ class CaptureSeries(Proxy):
         self._picks = None
         self.name = eager.name
 
+    def _at_hand(self) -> Series:
+        eager = super()._at_hand()
+        if eager.name is not self.name:
+            eager = self._eager = eager.rename(self.name)
+        return eager
+
     def _take_over(self, result: CaptureSeries) -> None:
         self._lent = {}
         self._rows, self._expr = result._rows, result._expr
@@ -338,7 +349,7 @@ class CaptureSeries(Proxy):
         return stored_type(self._dtype())
 
     def __iter__(self) -> Iterator[object]:
-        return iter(self.to_pandas())
+        return iter(self.to_pandas() if self._eager is None else self._eager)
 
     def __contains__(self, key: object) -> bool:
         return key in self.to_pandas()
@@ -423,6 +434,9 @@ class CaptureSeries(Proxy):
 
     @timed
     def __setitem__(self, key: Any, value: Any) -> None:
+        if is_small(self, key, value) and same_rows(self._eager, key, value):
+            self._at_once("__setitem__", (key, value), {})
+            return
         self._direct("Series[] =")
         eager = self.to_pandas()
         eager[unwrap(key)] = unwrap(value)
@@ -958,6 +972,8 @@ class CaptureSeries(Proxy):
 
     def to_frame(self, name: Any = no_default) -> Any:
         label = self.name if name is no_default else name
+        if is_small(self):
+            return self._at_once("to_frame", (), {"name": label})
         try:
             if not is_label(label):
                 raise Unsupported("arguments")
@@ -1180,7 +1196,15 @@ class CaptureSeries(Proxy):
         frame = kinds.frame(self._session, rows, {name: expr})
         return bins.resample(self, frame, rule, kwargs)[name]
 
+    @timed
     def groupby(self, by: Any = None, **kwargs: Any) -> Any:
+        if is_small(self, by, kwargs) and gives_planned_type(
+            self, "groupby", (by,), kwargs
+        ):
+            return self._at_once("groupby", (by,), kwargs)
+        return self._grouped(by, **kwargs)
+
+    def _grouped(self, by: Any = None, **kwargs: Any) -> Any:
         items = by if isinstance(by, list) else [by]
         if self.name is None and (by is not None or "level" in kwargs):
             index = self._eager.index if self._rows is None else self._rows.index
@@ -1222,7 +1246,7 @@ class Unnamed:
         if isinstance(out, CaptureSeries):
             return out.rename(None) if out.name == self._name else out
         if isinstance(
-            out, (kinds.groupby, CaptureRolling, bins.CaptureBins, EagerGroups)
+            out, (kinds.groupby, CaptureRolling, bins.CaptureBins, EagerObject)
         ):
             return Unnamed(out, self._name)
         return out

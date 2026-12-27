@@ -17,12 +17,12 @@ import numpy as np
 import pandas as pd
 
 # These two are not called from here, but the stand-ins need them.
-from pandas.lazy.capture import groupby  # noqa: F401
-from pandas.lazy.capture import (
+from pandas.lazy.capture import (  # noqa: F401
+    groupby,
     kinds,
+    operators,
     reshape,
 )
-from pandas.lazy.capture import operators  # noqa: F401
 from pandas.lazy.capture.base import (
     CapturedClass,
     Now,
@@ -55,13 +55,13 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
-from pandas.lazy.capture.unrun_cut import (
-    cut_unrun,
-    qcut_unrun,
-)
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
+)
+from pandas.lazy.capture.unrun_cut import (
+    cut_unrun,
+    qcut_unrun,
 )
 from pandas.lazy.capture.values import check_stored
 
@@ -81,6 +81,8 @@ class Capture:
 
     Values, row order and the index are eager's. Types follow the lazy rules
     where eager's depend on the data, and a sort keeps tied rows in order.
+    Steps on tables of fewer than 10,000 rows run in eager pandas at once, if they
+    give the same types and order there.
 
     Parameters
     ----------

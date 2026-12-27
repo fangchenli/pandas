@@ -79,6 +79,10 @@ from pandas.lazy.capture.series import (
     CaptureSeries,
     Strict,
 )
+from pandas.lazy.capture.small import (
+    is_small,
+    same_rows,
+)
 from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.unrun import (
     UNRUN,
@@ -466,6 +470,9 @@ class CaptureFrame(Proxy):
 
     @timed
     def __setitem__(self, key: Any, value: Any) -> None:
+        if is_small(self, key, value) and same_rows(self._eager, key, value):
+            self._at_once("__setitem__", (key, value), {})
+            return
         try:
             with Naming.of("__setitem__", self):
                 rows, columns = self._plan()
@@ -1354,6 +1361,9 @@ class CaptureFrame(Proxy):
             excluded=keys.of_columns,
             planned=keys.planned,
         )
+
+    def _grouped(self, *args: Any, **kwargs: Any) -> Any:
+        return planned_method(CaptureFrame, "groupby")(self, *args, **kwargs)
 
     @captured
     def resample(self, rule: Any, *, on: Any = None, **kwargs: Any) -> Any:

@@ -117,7 +117,10 @@ def _binary(name: str) -> Callable[..., Any]:
             self._dtype().is_boolean() and dtype_of(self._plan()[0], rhs).is_boolean()
         ):
             raise Unsupported("a logical operator on values that are not boolean")
-        _refuse_categories(name, self._dtype(), dtype_of(self._plan()[0], rhs))
+        given = self._dtype(), dtype_of(self._plan()[0], rhs)
+        if name in _NOT_OF_BOOLEANS and all(kind.is_boolean() for kind in given):
+            raise Unsupported("a division or power of booleans, an error in eager")
+        _refuse_categories(name, *given)
         expr = op(rhs, lhs) if name in _REFLECTED else op(lhs, rhs)
         return self._with(expr, label)
 
@@ -132,6 +135,13 @@ _REFLECTED = {
 
 
 _LOGICAL = {"__and__", "__or__", "__rand__", "__ror__"}
+
+
+_NOT_OF_BOOLEANS = {
+    f"__{reflected}{name}__"
+    for name in ("truediv", "floordiv", "pow")
+    for reflected in ("", "r")
+}
 
 
 _ARITHMETIC = (

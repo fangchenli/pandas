@@ -7,6 +7,7 @@ from collections import (
     defaultdict,
 )
 import contextlib
+import functools
 import linecache
 from pathlib import Path
 import sys
@@ -26,6 +27,7 @@ _TESTS = str(Path(_PANDAS) / "tests")
 _SHOWN = 72  # characters of a line in the report
 
 
+@functools.cache
 def in_pandas(file: str) -> bool:
     return file.startswith(_PANDAS) and not file.startswith(_TESTS)
 

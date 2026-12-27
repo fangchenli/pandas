@@ -28,7 +28,7 @@ from pandas.lazy.capture import (
     kinds,
 )
 from pandas.lazy.capture.base import (
-    EagerGroups,
+    EagerObject,
     call_eager,
     captured,
     planned_method,
@@ -237,17 +237,24 @@ class CaptureGroupBy:
         by = given["by"]
         items = by if isinstance(by, list) else [by]
         columns = eager._columns
+        replaced = eager._rows is not self._rows
         if self._selection is not None and all(
             is_label(k) and k in columns for k in items
         ):
             # only what the group-by reads
             eager = eager[list(dict.fromkeys([*items, *as_list(self._selection)]))]
         if any(isinstance(item, Grouper) for item in items):
-            if any(columns.get(k) is not self._columns.get(k) for k in self._keys):
+            if replaced or any(
+                columns.get(k) is not self._columns.get(k) for k in self._keys
+            ):
                 # keys as they were when the group-by was made
                 eager = CaptureFrame(session, self._rows, self._columns)
-        elif self._planned is None and any(
-            k in columns and columns[k] is not expr for k, expr in self._keys.items()
+        elif self._planned is None and (
+            replaced
+            or any(
+                k in columns and columns[k] is not expr
+                for k, expr in self._keys.items()
+            )
         ):
             given["level"] = None
             given["by"] = [
@@ -900,7 +907,7 @@ class CaptureGroupBy:
     def __iter__(self) -> Iterator[Any]:
         session = self._session
         session._record("fallback", "GroupBy.__iter__", "not captured")
-        return iter(EagerGroups(session, self._eager_grouped()))
+        return iter(EagerObject(session, self._eager_grouped()))
 
 
 def _names_of(funcs: list[object]) -> list[str]:
