@@ -46,7 +46,7 @@ import pyarrow as pa
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.backends.numpy.core import _argsort
+from pandas.lazy.backends.numpy.core import stable_argsort
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical import batching
 from pandas.lazy.physical.base import (
@@ -884,7 +884,7 @@ class _Streamed:
         result = _joined(list(self._results()))
         first_row = self.plan.first_row
         if not self.in_order and first_row in result and n_rows(result):
-            order = _argsort(np.asarray(result[first_row]))
+            order = stable_argsort(np.asarray(result[first_row]))
             if not (order[1:] > order[:-1]).all():
                 result = dict(take_all_columns(result, order, late=False))
         return self._shape(result, context)
@@ -1195,7 +1195,7 @@ def _by_first_row(piece: ArrayDict, first_row: str) -> ArrayDict:
     """``piece`` in the order of its groups' first rows, as ``INPUT_ROW``."""
     rows = np.asarray(piece[first_row])
     if not (rows[1:] > rows[:-1]).all():
-        piece = dict(take_all_columns(piece, _argsort(rows), late=False))
+        piece = dict(take_all_columns(piece, stable_argsort(rows), late=False))
     return {INPUT_ROW if k == first_row else k: arr for k, arr in piece.items()}
 
 

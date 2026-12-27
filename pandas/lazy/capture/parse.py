@@ -18,12 +18,16 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._config import using_string_dtype
+
 from pandas import (
     DataFrame,
     DatetimeIndex,
+    NaT,
     PeriodIndex,
     Series,
     StringDtype,
+    Timedelta,
     factorize,
     to_datetime,
 )
@@ -169,16 +173,51 @@ def any_numbers(values: Series) -> Series | None:
 def times_as_text(
     values: Series, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Series | None:
-    """``values.dt.strftime(...)`` and the like: of each time once."""
+    """``values.dt.strftime(...)`` and the like: of each time once, or of each day if
+    the text does not tell the hour."""
     if not isinstance(values.dtype, np.dtype) or values.dtype.kind != "M":
         return None
-    return _of_each(
-        values,
-        values.to_numpy().view("int64"),
-        lambda found: getattr(Series(DatetimeIndex(found.view(values.dtype))).dt, name)(
-            *args, **kwargs
-        ),
-    )
+
+    def read(found: np.ndarray) -> Series:
+        got = getattr(Series(DatetimeIndex(found.view(values.dtype))).dt, name)
+        return got(*args, **kwargs) if callable(got) else got
+
+    times = values.to_numpy()
+    step = _step_of(*args, **kwargs) if name == "strftime" else "D"
+    if step is None:
+        return _of_each(values, times.view("int64"), read)
+    first, last = values.min(), values.max()
+    most = (last - first) // Timedelta(1, step) + 2 if first is not NaT else 1
+    return _of_each(values, _floored(times, step), read, most)
+
+
+_OF_DAYS = frozenset("YymdbBaAjUWGVuwF%")
+_OF_HOURS = _OF_DAYS | set("HIp")
+
+
+def _step_of(date_format: object = None) -> str | None:
+    """How far times may differ and still have one text; None if by any step."""
+    if not isinstance(date_format, str):
+        return None
+    codes = set(re.findall("%(.?)", date_format, flags=re.DOTALL))
+    for step, known in (("D", _OF_DAYS), ("h", _OF_HOURS), ("m", _OF_HOURS | {"M"})):
+        if codes <= known:
+            return step
+    return None
+
+
+def _floored(times: np.ndarray, step: str) -> np.ndarray:
+    """The start of the day, hour or minute of each time, as integers."""
+    numbers = times.view("int64")
+    unit = np.datetime_data(times.dtype)[0]
+    length = np.array([1], dtype=f"m8[{step}]").astype(f"m8[{unit}]").view("int64")[0]
+    if length == 0:  # the times are days
+        return numbers
+    out = numbers // length * length
+    missing = np.isnat(times)
+    if missing.any():
+        out[missing] = numbers[missing]
+    return out
 
 
 def periods_as_text(values: Series) -> Series | None:
@@ -195,18 +234,68 @@ def periods_as_text(values: Series) -> Series | None:
 
 
 def _of_each(
-    values: Series, numbers: np.ndarray, func: Callable[[np.ndarray], Series]
+    values: Series,
+    numbers: np.ndarray,
+    func: Callable[[np.ndarray], Series],
+    most: int | None = None,
 ) -> Series | None:
     """``func`` of the values, called on each different one; they are given as
-    integers. None if most of them are different."""
+    integers. None if most of them are different; there are not over ``most``."""
     if len(numbers) == 0:
         return None
-    sample = numbers[:: max(1, len(numbers) // 1000)]
-    if len(numbers) > 5_000 and len(np.unique(sample)) > len(sample) // 2:
-        return None
+    if len(numbers) > 5_000 and (most is None or most > len(numbers) // 4):
+        sample = numbers[:: max(1, len(numbers) // 1000)]
+        if len(np.unique(sample)) > len(sample) // 2:
+            return None
     codes, found = factorize(numbers)
     out = func(np.asarray(found)).array.take(codes)
     return Series(out, index=values.index, name=values.name, copy=False)
+
+
+def text_of_array(values: Any) -> Any:
+    """A long array of NumPy text, as ``np.select`` gives, as an array of pandas; other
+    values as they are. Eager pandas reads each text as an object (2M: 130 ms, 20)."""
+    if (
+        not isinstance(values, np.ndarray)
+        or values.dtype.kind != "U"
+        or values.ndim != 1
+        or len(values) < 5_000
+        or not 0 < values.dtype.itemsize <= 4 * 64
+        or not values.dtype.isnative
+        or not using_string_dtype()
+    ):
+        return values
+    n, width = len(values), values.dtype.itemsize // 4
+    letters = np.ascontiguousarray(values).view(np.uint32).reshape(n, width)
+    parts = 1 if on_engine_thread() else thread_count()
+    cuts = [i * n // parts for i in range(parts + 1)]
+    pieces = list(
+        elementwise_pool().map(
+            lambda i: _ascii_text(letters[cuts[i] : cuts[i + 1]]), range(parts)
+        )
+    )
+    if any(piece is None for piece in pieces):
+        return values
+    dtype = StringDtype(na_value=np.nan)
+    if dtype.storage != "pyarrow":
+        return values
+    return dtype.__from_arrow__(pa.chunked_array(pieces))
+
+
+def _ascii_text(letters: np.ndarray) -> pa.Array | None:
+    """Rows of code points as text; None if some are not ASCII."""
+    if letters.size and letters.max() >= 128:
+        return None
+    is_letter = letters != 0
+    lengths = is_letter.sum(axis=1)
+    if letters.shape[1] > 1 and (is_letter[:, 1:] > is_letter[:, :-1]).any():
+        return None  # a zero within a text
+    offsets = np.zeros(len(letters) + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    data = letters.astype(np.uint8)[is_letter]
+    return pa.LargeStringArray.from_buffers(
+        len(letters), pa.py_buffer(offsets), pa.py_buffer(data)
+    )
 
 
 class Pieces:

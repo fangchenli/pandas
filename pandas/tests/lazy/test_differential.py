@@ -167,6 +167,8 @@ def _low_gates(mp):
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_MIN_ROWS", 0)
+    mp.setattr(ncore, "RANK_MIN_ROWS", 1)
+    mp.setattr("pandas.lazy.backends.arrow.text_sort.TEXT_SORT_MIN_ROWS", 1)
     mp.setattr(ncore, "_SLICED_MIN_ROWS", 0)
     mp.setattr(ncore, "_SLICE_ROWS", 7)
     mp.setattr(njoin, "_SLICED_MIN_ROWS", 0)

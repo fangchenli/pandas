@@ -97,6 +97,7 @@ before sees it, as in eager pandas. Plans have their own copy.
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `categories.py` | `.cat`, text made into categories, `get_dummies` |
 | `small.py` | which steps on small tables eager pandas does at once |
+| `correlations.py` | `corr` and `cov`, by one product of matrices on all cores |
 | `labels.py` | column labels, and columns picked and put together, at little cost |
 | `numbered.py` | the numbers that stand for intervals and other categories in a plan |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
@@ -207,8 +208,10 @@ come from the line that made it. So they run at the call, on Arrow's casts
 (`parse.py`), where Arrow and pandas are sure to agree: ISO dates written in one
 way, and numbers without `"+1"`, `"nan"` or values past int64. `str.split`,
 `str.extract` and `str.cat` use Arrow's kernels, and Python's `re` for the rows
-where the two differ. `strftime`, `day_name` and periods as text format each
-different value once.
+where the two differ. `day_name` and periods as text format each different value
+once; `strftime` and `.dt.date` each different day, hour or minute, whichever the format
+needs. NumPy arrays of text, as `np.select` gives, become Arrow text without a Python
+object for each value.
 
 ### Tables and bins of values
 
@@ -371,7 +374,7 @@ again and again in a loop made each pass slower.
 ### What still goes to eager in the typical scripts
 
 At 2M rows 27 lines in 19 of the 32 scripts do, and their own work in eager pandas is
-1,350 of 9,600 ms (300K rows: 245 of 2,280). By how many scripts have them:
+1,200 of 9,600 ms (300K rows: 245 of 2,280). By how many scripts have them:
 
 | Call | Scripts | Eager's own time, 2M rows |
 |---|---:|---:|
@@ -382,7 +385,6 @@ At 2M rows 27 lines in 19 of the 32 scripts do, and their own work in eager pand
 | `drop` of rows by label | 2 | 139 |
 | `dt.to_period("M").astype(str)` | 1 | 372 |
 | `rolling("2h")` in groups | 1 | 208 |
-| `describe` of a frame with times | 1 | 149 |
 | `interpolate` in groups | 1 | 145 |
 | `quantile` of times, `merge_asof`, others | 1 each | 32 or less |
 
@@ -421,6 +423,26 @@ over a day, so compare within a row.
 | `groupby.ffill` | 2M | 42 | 46 |
 | `resample("ME")` mean, or `"W"`, times in no order | 2M | 920 | 70 |
 | `groupby(["k", pd.Grouper(freq="ME")])` mean | 2M | 1,278 | 109 |
+
+Single steps on 2M rows, 2026-12-26, before and after a round on steps that were no
+faster than eager:
+
+| Step | Eager | Before | Now |
+|---|---:|---:|---:|
+| `groupby("u").nunique` of text | 232 | 2,754 | 80 |
+| `nunique` of the whole frame | 854 | 422 | 371 |
+| `duplicated` of two columns | 1,550 | 1,361 | 173 |
+| `sort_values` by text | 922 | 871 | 297 |
+| `rank` | 281 | 283 | 98 |
+| `dt.strftime("%Y-%m-%d")` | 374 | 387 | 30 |
+| `dt.date` | 276 | 271 | 61 |
+| a column from `np.select` of texts | 195 | 202 | 83 |
+| `corr` of four columns, one with missing values | 95 | 197 | 64 |
+| `describe` with a column of dates | 311 | 316 | 166 |
+
+The typical scripts have few of these: 3.4 to 3.5 s at 1M rows before and after (eager
+11.2). Still no faster than eager: windows of a duration (the engine's own are not
+either), outer joins, and `where`, `mask` and `stack`, which are single copies.
 
 Many small steps, 2026-12-26, before and after small tables went to eager pandas:
 

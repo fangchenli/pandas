@@ -1254,6 +1254,23 @@ def _chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
     return list(arr.chunks) if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
+def _as_whole_numbers(key: np.ndarray) -> np.ndarray | None:
+    """A key as whole numbers that are equal where its values are; None if some are
+    missing, or the type has none."""
+    if key.dtype.kind in "iu":
+        return None if key.dtype == np.dtype("uint64") else key
+    if key.dtype.kind == "b":
+        return key.view(np.uint8)
+    if key.dtype.kind == "f" and key.dtype.itemsize == 8:
+        if np.isnan(key.sum()) and np.isnan(key).any():
+            return None
+        return (key + 0.0).view(np.int64)  # with -0.0 as 0.0
+    if key.dtype.kind in "mM":
+        numbers = np.ascontiguousarray(key).view(np.int64)
+        return None if numbers.min() == np.iinfo(np.int64).min else numbers
+    return None
+
+
 def _hashed_key_tuple_codes(
     keys: list[ArrayLike], n: int, ordered: bool = True
 ) -> tuple[np.ndarray, int] | None:
@@ -1279,12 +1296,13 @@ def _hashed_key_tuple_codes(
     for i, key in enumerate(keys):
         name = str(i)
         if isinstance(key, np.ndarray):
-            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+            whole = _as_whole_numbers(key)
+            if whole is None:
                 return None
             if not wide:
-                least, most = min_max(key)
+                least, most = min_max(whole)
                 wide = most - least + 1 > max(4 * n, 1 << 16)
-            int_like.append((name, np.ascontiguousarray(key, dtype=np.int64)))
+            int_like.append((name, np.ascontiguousarray(whole, dtype=np.int64)))
             continue
         if not isinstance(key, (pa.Array, pa.ChunkedArray)):
             return None
@@ -1648,4 +1666,6 @@ def _first_rows_of_ordered_codes(
 
 
 # the window kernels code their partition keys as the group-by does
-_register_window_key_coding(_first_appearance_key_codes, _combine_key_codes)
+_register_window_key_coding(
+    _first_appearance_key_codes, _combine_key_codes, _hashed_key_tuple_codes
+)

@@ -63,12 +63,12 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
 | AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
-| AG5' | Arrow: distinct counts are 4 to 5x slower than Polars | speed |
+| AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
 | AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
 | P1, P23, P29, P41, P42, P43, P46 | pandas: errors where another type or order works | errors |
 | P4, P6 to P10, P12, P13, P30, P35, P39, P44 | pandas: types that depend on the storage or the data | inconsistency |
-| P14, P50, P31 to P33 | pandas: float32 sums; float sums and means of sorted groups are less exact (since pandas #65103 (merged)); speed of `corr`, text to dates, `strftime` | precision, speed |
+| P14, P50, P31 to P33, P51 | pandas: float32 sums; float sums and means of sorted groups are less exact (since pandas #65103 (merged)); speed of `corr`, text to dates, `strftime`, `str` columns from NumPy text | precision, speed |
 | FT1 | CPython without the GIL: `utcoffset` of a `ZoneInfo` and shared `re.Pattern` objects get slower with threads (0.4x and 0.5x with 4) | speed |
 
 P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the note.

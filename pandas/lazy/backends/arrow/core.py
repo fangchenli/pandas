@@ -39,6 +39,7 @@ from pandas.lazy.backends.arrow.regex_compat import (
     python_semantics,
 )
 from pandas.lazy.backends.arrow.regex_tail import cached_split_tail
+from pandas.lazy.backends.arrow.text_sort import text_order
 from pandas.lazy.backends.convert import (
     in_one_piece,
     mask_nan_to_null,
@@ -1222,6 +1223,10 @@ def arrow_sort_indices(
     PyArrowArray
         Indices that would sort the array.
     """
+    if null_placement == "at_end":
+        rows = text_order(arr, descending)
+        if rows is not None:
+            return pa.array(rows)
     return pc.sort_indices(
         arr,
         sort_keys=[("", "descending" if descending else "ascending")],
@@ -1253,6 +1258,10 @@ def arrow_array_sort_indices(
     PyArrowArray
         Indices that would sort the array.
     """
+    if null_placement == "at_end":
+        rows = text_order(arr, order == "descending")
+        if rows is not None:
+            return pa.array(rows)
     return pc.array_sort_indices(arr, order=order, null_placement=null_placement)
 
 

@@ -445,6 +445,17 @@ def _codes_as_categories(
     return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=dtype.ordered)
 
 
+def _text_as_numbers(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
+    """A number for each distinct text, NaN where missing: Arrow's grouped count of
+    distinct texts is slow (2M rows of 400,000 names: 2.9 s, by numbers 0.15)."""
+    coded = _first_appearance_key_codes(v, False)
+    if coded is None:
+        return None
+    codes = coded[0]
+    missing = codes < 0
+    return np.where(missing, np.nan, codes) if missing.any() else codes
+
+
 def _value_columns(
     input_arrays: ArrayDict,
     agg_specs: list[AggSpec],
@@ -483,6 +494,13 @@ def _value_columns(
             if func in _CODED_MINMAX_AGGS and _is_text(v):
                 cols.text_extremes[(in_col, func)] = v
                 continue
+            if func in _CODED_DISTINCT_AGGS and _is_text(v):
+                if in_col in cols.distinct:
+                    continue
+                numbers = _text_as_numbers(v)
+                if numbers is not None:
+                    cols.distinct[in_col] = numbers
+                    continue
             plain = (
                 _arrow_number_for_sum(v)
                 if func in ("sum", "mean")

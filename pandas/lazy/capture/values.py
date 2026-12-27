@@ -44,12 +44,12 @@ from pandas.lazy.capture.numbered import (
     holds_numbers,
     is_numbered,
     needs_numbers,
+    real_dtype,
 )
 from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
 )
-from pandas.lazy.capture.numbered import real_dtype
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
@@ -394,28 +394,6 @@ def numbers_of(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr
             raise Unsupported("a column that is not numbers")
         out[label] = expr
     return out
-
-
-def correlations(values: np.ndarray) -> np.ndarray:
-    """What eager gives for columns without a missing value."""
-    if len(values) == 0:
-        raise Unsupported("no rows")
-    with np.errstate(all="ignore"):
-        # a column of one value has no correlation, whatever its mean rounds to
-        one_value = values.max(axis=0) == values.min(axis=0)
-        around = values - values.mean(axis=0)
-        products = around.T @ around
-        size = np.sqrt(np.diag(products))
-        spread = size / np.sqrt(len(values))
-        exact = spread > 1e-6 * np.abs(values).max(axis=0)
-        size[one_value] = np.nan
-        out = products / size / size[:, None]
-    # missing or infinite values, squares too small or large for a float, or
-    # values so close that the rounded mean matters
-    exact &= size > 1e-100
-    if not (np.isfinite(products).all() and exact[~one_value].all()):
-        raise Unsupported("values that are missing, or very small, large or close")
-    return np.clip(out, -1.0, 1.0)
 
 
 def as_list(value: Any) -> list[Any]:

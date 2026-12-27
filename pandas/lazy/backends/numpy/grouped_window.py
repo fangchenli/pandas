@@ -79,6 +79,9 @@ if TYPE_CHECKING:
     CodeCombiner = Callable[
         [list[np.ndarray], list[int], int], tuple[np.ndarray, int] | None
     ]
+    TupleCoder = Callable[
+        [list[np.ndarray | PyArrowArray], int], tuple[np.ndarray, int] | None
+    ]
     PartitionAggregate = Callable[
         [
             str,
@@ -93,13 +96,17 @@ if TYPE_CHECKING:
 class _KeyCoding:
     first_appearance: KeyCoder | None = None
     combine: CodeCombiner | None = None
+    whole_tuple: TupleCoder | None = None
     aggregate: PartitionAggregate | None = None
 
 
-def register_key_coding(first_appearance: KeyCoder, combine: CodeCombiner) -> None:
-    """Called by physical/groupby/aggregate.py at import."""
+def register_key_coding(
+    first_appearance: KeyCoder, combine: CodeCombiner, whole_tuple: TupleCoder
+) -> None:
+    """Called by physical/groupby/keys.py at import."""
     _KeyCoding.first_appearance = first_appearance
     _KeyCoding.combine = combine
+    _KeyCoding.whole_tuple = whole_tuple
 
 
 def register_partition_aggregate(aggregate: PartitionAggregate) -> None:
@@ -120,6 +127,10 @@ def partition_codes(
     if not keys or combine is None:
         return None
     n = len(keys[0])
+    if _KeyCoding.whole_tuple is not None:
+        hashed = _KeyCoding.whole_tuple(keys, n)
+        if hashed is not None:
+            return hashed
     code_list, n_list = [], []
     for key in keys:
         found = _key_codes(key)

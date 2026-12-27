@@ -22,7 +22,7 @@ from pandas.lazy.backends.join_keys import (
     packed_keys,
     paired_keys,
 )
-from pandas.lazy.backends.numpy.core import _argsort
+from pandas.lazy.backends.numpy.core import stable_argsort
 from pandas.lazy.backends.numpy.join import (
     dense_unique_join,
     inner_join_indexers_i8,
@@ -239,9 +239,9 @@ def _order_by(keys: list[np.ndarray]) -> np.ndarray:
             keys[-1] = packed_keys([keys[-1], key], packing)
             continue
         if order is None:
-            order = _argsort(key)
+            order = stable_argsort(key)
         else:
-            order = parallel_index(order, _argsort(parallel_index(key, order)))
+            order = parallel_index(order, stable_argsort(parallel_index(key, order)))
     assert order is not None
     return order
 

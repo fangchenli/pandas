@@ -93,6 +93,13 @@ class Accessor:
                 return functools.partial(_periods_unrun, series)
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
+            if name == "date" and dtype.is_datetime() and not UNRUN.get():
+                dates = self._series._parsed(
+                    "Series.dt.date",
+                    lambda times: parse.times_as_text(times, name, (), {}),
+                    "objects",
+                )
+                return self._eager(name) if dates is None else dates
             if name == "to_period" and dtype.is_datetime():
                 return functools.partial(self._to_period, series)
             if UNRUN.get() and self._kind == "str" and name in _PARTS:

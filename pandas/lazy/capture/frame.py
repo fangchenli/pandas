@@ -22,11 +22,13 @@ from pandas import (
     Index,
     Series,
     StringDtype,
+    concat,
 )
 from pandas.api.types import (
     is_integer,
     is_list_like,
 )
+from pandas.core.methods.describe import reorder_columns
 from pandas.lazy.capture import (
     bins,
     joins,
@@ -51,12 +53,17 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.columns import col
+from pandas.lazy.capture.correlations import (
+    correlations,
+    on_threads,
+)
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.numbered import (
     holds_numbers,
 )
+from pandas.lazy.capture.parse import text_of_array
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -97,7 +104,6 @@ from pandas.lazy.capture.values import (
     as_names,
     check_sort_kind,
     check_stored,
-    correlations,
     dtype_of,
     first_and_length,
     is_a_name,
@@ -501,7 +507,7 @@ class CaptureFrame(Proxy):
             else:
                 self._direct("DataFrame[] =")
             eager = self.to_pandas()
-            eager[unwrap(key)] = unwrap(value)
+            eager[unwrap(key)] = text_of_array(unwrap(value))
             self._become(eager)
             return
         self._columns = {**columns, key: expr}
@@ -526,7 +532,7 @@ class CaptureFrame(Proxy):
         if len(labels) == 0:
             raise Unsupported("no rows, which take the labels of the column")
         column = DataFrame(index=labels)
-        column[key] = unwrap(value)
+        column[key] = text_of_array(unwrap(value))
         check_stored(column)
         return rows.attach(str(key), column[key])
 
@@ -999,6 +1005,15 @@ class CaptureFrame(Proxy):
         """By one product of matrices, where eager goes over each two columns."""
         if method != "pearson":
             raise Unsupported("a correlation of ranks, or by a function")
+        return self._correlated("corr", numeric_only)
+
+    @captured
+    def cov(self, *, numeric_only: bool = False) -> Any:
+        if UNRUN.get():
+            raise Unsupported("covariances")
+        return self._correlated("cov", numeric_only)
+
+    def _correlated(self, name: str, numeric_only: bool) -> Any:
         rows, columns = self._plan()
         if numeric_only:
             columns = numbers_only(rows, columns)
@@ -1006,14 +1021,18 @@ class CaptureFrame(Proxy):
             raise Unsupported("no columns")
         if UNRUN.get():
             return unrun_tables.correlations(self, columns)
-        numbers = {
-            label: expr.cast(np.dtype("float64"))
-            for label, expr in numbers_of(rows, columns).items()
-        }
-        self._session._record("run", "DataFrame.corr", "result needed")
-        values = rows.collect(numbers).to_numpy(np.float64, na_value=np.nan)
+        numbers = numbers_of(rows, columns)
+        self._session._record("run", f"DataFrame.{name}", "result needed")
+        table = rows.collect(numbers)
+        values = [
+            column.to_numpy()
+            if isinstance(column.dtype, np.dtype)
+            else column.to_numpy(np.float64, na_value=np.nan)
+            for _, column in table.items()
+        ]
         labels = index_of(columns, self._columns_name)
-        out = DataFrame(correlations(values), index=labels, columns=labels)
+        found = correlations(values, name == "cov")
+        out = DataFrame(found, index=labels, columns=labels)
         return CaptureFrame(self._session, eager=out)
 
     @captured
@@ -1026,7 +1045,7 @@ class CaptureFrame(Proxy):
             for label, expr in columns.items()
         }
         if any(
-            not isinstance(dtype, np.dtype) or dtype.kind in "mMO"
+            not isinstance(dtype, np.dtype) or dtype.kind == "O"
             for dtype in dtypes.values()
             if not isinstance(dtype, (StringDtype, CategoricalDtype))
         ):
@@ -1040,7 +1059,32 @@ class CaptureFrame(Proxy):
         if not numbers or len(numbers) != sum(kind in "iuf" for kind in kinds):
             raise Unsupported("no numbers, or numbers of other widths")
         frame = CaptureFrame(self._session, rows, numbers)
-        return frame._summary(DESCRIBED, np.dtype("float64"))
+        out = frame._summary(DESCRIBED, np.dtype("float64"))
+        times = {
+            label: expr
+            for (label, expr), kind in zip(columns.items(), kinds, strict=True)
+            if kind in "mM"
+        }
+        if not times:
+            return out
+        # each column by eager pandas, side by side
+        table = rows.collect(times)
+        found: dict[Hashable, Series] = dict(out.to_pandas().items())
+        found.update(
+            zip(
+                times,
+                on_threads(
+                    lambda at: table.iloc[:, at].describe(), range(table.shape[1])
+                ),
+                strict=True,
+            )
+        )
+        parts = [found[label] for label in columns if label in found]
+        whole = concat(parts, axis=1, ignore_index=True, sort=False)
+        whole = whole.reindex(reorder_columns(parts))
+        labels = [label for label in columns if label in found]
+        whole.columns = index_of(labels, self._columns_name)
+        return CaptureFrame(self._session, eager=whole)
 
     @captured
     def fillna(self, value: Any) -> Any:

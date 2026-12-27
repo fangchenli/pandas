@@ -20,6 +20,7 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.text_sort import text_ranks
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
@@ -252,6 +253,9 @@ def _arrow_rank_key(arr: PyArrowArray, desc: bool) -> np.ndarray:
     by_value = _string_rank_by_distinct_value(arr, order)
     if by_value is not None:
         return by_value
+    by_words = text_ranks(arr, desc)
+    if by_words is not None:
+        return by_words
     ranks = pc.rank(arr, sort_keys=order, tiebreaker="dense")
     return selection_to_numpy(ranks).astype(np.int64, copy=False)
 

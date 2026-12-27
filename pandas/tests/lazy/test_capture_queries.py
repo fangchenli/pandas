@@ -123,7 +123,7 @@ def test_groups_in_use_are_computed_once(monkeypatch):
 )
 def test_corr(change):
     df = example("plain")[["v", "w", "k"]].fillna(1.0)
-    left = change in ("missing", "infinite", "tiny", "close")
+    left = change in ("infinite", "tiny", "close")
     if change == "missing":
         df.loc[3, "v"] = np.nan
     elif change == "infinite":

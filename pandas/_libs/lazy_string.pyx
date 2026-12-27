@@ -900,3 +900,42 @@ def texts_of_codes(
             at += length
     if at != stop:
         raise ValueError("the texts do not fill the room")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def words_of_texts(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int64_t[::1] rows,
+    Py_ssize_t depth,
+    uint64_t[::1] out,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+):
+    """Write to ``out[lo:hi]`` the eight bytes from ``depth`` of the texts of
+    ``rows[lo:hi]`` (of the rows ``lo`` to ``hi`` if ``rows`` is empty) as numbers that
+    are in the order of the bytes, with zeros past the end. Returns the length of the
+    longest of these texts."""
+    cdef:
+        Py_ssize_t i, j, row, left, longest = 0
+        bint every = rows.shape[0] == 0
+        uint64_t key
+        const uint8_t* at
+        const uint8_t* base = NULL
+    if data.shape[0]:
+        base = &data[0]
+    with nogil:
+        for i in range(lo, hi):
+            row = i if every else rows[i]
+            left = offsets[row + 1] - offsets[row]
+            if left > longest:
+                longest = left
+            left -= depth
+            key = 0
+            if left > 0:
+                at = base + offsets[row] + depth
+                for j in range(min(left, 8)):
+                    key |= (<uint64_t>at[j]) << (56 - 8 * j)
+            out[i] = key
+    return longest

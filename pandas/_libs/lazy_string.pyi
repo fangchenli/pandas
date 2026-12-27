@@ -105,3 +105,12 @@ def texts_of_codes(
     start: int,
     stop: int,
 ) -> None: ...
+def words_of_texts(
+    offsets: np.ndarray,  # const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    rows: np.ndarray,  # const int64_t[::1]
+    depth: int,
+    out: np.ndarray,  # uint64_t[::1]
+    lo: int,
+    hi: int,
+) -> int: ...
