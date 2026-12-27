@@ -330,6 +330,16 @@ def test_texts_with_few_rows_each(orders, customers, monkeypatch):
     _check(_named(orders, customers).group_by("k").agg(*sums), n_groupbys=1)
 
 
+def test_table_that_may_drop_most_rows(orders, customers):
+    # how many a filter leaves is a guess
+    named = orders.lazy().join(
+        customers.lazy().filter(col("c_number") > 5),
+        left_on="number",
+        right_on="c_number",
+    )
+    _check(named.group_by("name").agg(col("price").sum().alias("s")), n_groupbys=1)
+
+
 @pytest.mark.parametrize("from_file", [False, True])
 def test_share_of_different_rows(orders, customers, from_file, tmp_path):
     rows = orders.lazy()

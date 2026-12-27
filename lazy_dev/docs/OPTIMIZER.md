@@ -194,7 +194,9 @@ each customer and year, not for each sale. `EarlyGroups` does so from 300,000 ro
 first group. The numbers of customers and of days do not tell that: a customer buys
 twelve things at a time. So `optimize/repeats.py` looks at 8 blocks of 512 rows of the
 large table, or the first rows of a file, and counts the rows that differ from all
-before them in their block. That takes 1.5 to 3 ms once for each table.
+before them in their block. That takes 1.5 to 3 ms once for each table. The joins after the first
+group-by have to be with whole tables: how many rows a filtered one drops is a guess
+(TPC-H q18 took 55 ms instead of 35).
 
 TPC-DS at scale 10 in memory, 4 threads, ms:
 

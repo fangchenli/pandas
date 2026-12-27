@@ -384,7 +384,9 @@ def _best_place(
     best, least = None, math.inf
     fewest = _ROWS_PER_TEXT if for_texts else _ROWS_PER_GROUP
     for place in _places(below, keys, aggregates):
-        if for_texts and _joins_texts(place.node, _still(place, keys)):
+        if for_texts and not (
+            _keep_all_rows(place) and not _joins_texts(place.node, _still(place, keys))
+        ):
             continue
         rows = rows_of_joins(place.node)
         if rows is None:
@@ -402,6 +404,19 @@ def _best_place(
         if cost < least:
             best, least = place, cost
     return best
+
+
+def _keep_all_rows(place: _Place) -> bool:
+    """Whether the joins after a place are with whole tables. (Another may drop most
+    rows, more than an estimate tells, and then the rows are not to be grouped before
+    it: TPC-H q18 asks for the 57 orders of 1,500,000 with a sum above 300.)"""
+    for join, is_left in place.joins:
+        other = join.right if is_left else join.left
+        while isinstance(other, Project):
+            other = other.input
+        if other.children() or getattr(other, "predicate", None) is not None:
+            return False
+    return True
 
 
 def _still(place: _Place, keys: dict[str, IRNode]) -> dict[str, IRNode]:
