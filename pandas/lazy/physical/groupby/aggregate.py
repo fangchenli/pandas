@@ -116,11 +116,15 @@ from pandas.lazy.physical.join.composite import SelectedArrays
 from pandas.lazy.physical.late import (
     BlankedText,
     LateColumn,
+    LateColumns,
     late_source,
     raw_items,
     with_late,
 )
-from pandas.lazy.physical.string_keys import decode_group_keys
+from pandas.lazy.physical.numbered_texts import (
+    decode_group_keys,
+    keys_as_numbers,
+)
 from pandas.lazy.threads import (
     on_engine_thread,
     thread_count,
@@ -141,7 +145,6 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.groupby.top_groups import TopGroups
     from pandas.lazy.physical.groupby.totals import MorselTotals
     from pandas.lazy.physical.join.table_keys import TableKeys
-    from pandas.lazy.physical.late import LateColumns
 
 
 # =============================================================================
@@ -313,10 +316,11 @@ class PhysicalHashAggregate(PhysicalUnary):
         return relevant_storage({schema[c].storage_backend for c in names})
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        result = self._execute(context)
+        texts: dict[str, pa.Array] = {}
+        result = self._execute(context, texts)
         if self.having is not None:
             result = self._apply_having(result, context)
-        dictionaries = self._taken_dictionaries(context)
+        dictionaries = {**self._taken_dictionaries(context), **texts}
         return decode_group_keys(result, dictionaries) if dictionaries else result
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
@@ -432,7 +436,11 @@ class PhysicalHashAggregate(PhysicalUnary):
                     agg_specs.append((output_name, col_name, agg_func))
         return group_cols, agg_specs
 
-    def _execute(self, context: ExecutionContext) -> ArrayDict:
+    def _execute(
+        self, context: ExecutionContext, texts: dict[str, pa.Array] | None = None
+    ) -> ArrayDict:
+        """The groups. Keys that come as numbers of texts are left so if ``texts`` is
+        given, which these texts are then added to."""
         group_cols, agg_specs = self._keys_and_specs()
 
         if isinstance(self.input, StreamedBatches):
@@ -496,6 +504,11 @@ class PhysicalHashAggregate(PhysicalUnary):
         if not group_cols:
             return self._execute_global_aggregation(input_arrays, agg_specs)
 
+        if texts is not None and self._takes_numbers(input_arrays, context):
+            read = {column for _, column, _ in agg_specs}
+            input_arrays, numbered = keys_as_numbers(input_arrays, group_cols, read)
+            texts.update(numbered)
+
         # Storage decides: the relevant columns' own format picks the path.
         present = [
             c
@@ -522,6 +535,22 @@ class PhysicalHashAggregate(PhysicalUnary):
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
+        )
+
+    def _takes_numbers(self, arrays: ArrayDict, context: ExecutionContext) -> bool:
+        """Whether keys may be numbers of texts for now: nothing reads the texts, and
+        the keys stay columns."""
+        return (
+            isinstance(arrays, LateColumns)
+            and self.top_groups is None
+            and not context.preserve_index
+            and not self._agg_arguments()
+            and (
+                self.having is None
+                or get_referenced_columns(self.having).isdisjoint(
+                    extract_output_name(key) for key in self.group_by
+                )
+            )
         )
 
     def _execute_sorted(self, context: ExecutionContext) -> ArrayDict:

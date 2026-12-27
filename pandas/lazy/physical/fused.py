@@ -90,9 +90,13 @@ from pandas.lazy.physical.join.composite import (
 from pandas.lazy.physical.late import (
     BlankedText,
     LateColumns,
-    passed_late,
     raw_items,
     with_late,
+)
+from pandas.lazy.physical.numbered_texts import (
+    decode_group_keys,
+    groups_as_numbers,
+    late_values,
 )
 from pandas.lazy.physical.range_mask import (
     as_range,
@@ -103,10 +107,7 @@ from pandas.lazy.physical.range_mask import (
     range_mask,
     range_rows,
 )
-from pandas.lazy.physical.string_keys import (
-    decode_group_keys,
-    gathered_string_codes,
-)
+from pandas.lazy.physical.string_keys import gathered_string_codes
 from pandas.lazy.threads import thread_count
 from pandas.lazy.type_inference import is_value_dependent
 from pandas.lazy.types import Schema
@@ -987,6 +988,8 @@ class PhysicalFusedPipeline(PhysicalUnary):
     ) -> np.ndarray:
         """One filter's result over ``arrays``: a boolean mask, or (only
         when ``rows_ok``) the positions of the kept rows."""
+        if isinstance(arrays, LateColumns):
+            arrays = groups_as_numbers(op.filter_ir, arrays)
         new_mask = None
         if rows_ok:
             # a lone range predicate. A pipeline that may hand its
@@ -1068,7 +1071,7 @@ class PhysicalFusedPipeline(PhysicalUnary):
         out_schema = projected_schema(op.projection, schema)
         passed = {}
         if isinstance(current_arrays, LateColumns) and current_mask is None:
-            passed = passed_late(op.projection, current_arrays)
+            passed = late_values(op.projection, current_arrays, schema)
         blanking = current_mask is not None and bool(self.blanked_text)
         for expr in op.projection:
             name = extract_output_name(expr)

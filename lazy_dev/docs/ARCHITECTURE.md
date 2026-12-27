@@ -164,6 +164,20 @@ Design decisions:
 | DataFrame construction | Once, at the end of `collect()` |
 | Output dtypes | A schema-driven contract (`convert.arrays_to_dataframe`) returns the dtypes the eager path would, regardless of which kernels ran: numeric/bool → NumPy, strings → default `str` (zero-copy Arrow-buffer reinterpret), genuine `pd.ArrowDtype` and Categorical preserved. Pipeline-breaker outputs assemble `copy=False` (no consolidation copy); projections keep the copy that isolates passthrough views |
 
+### Columns Gathered Late
+
+A text costs about 30 times as much to gather as a number, so a join and a
+group-by leave texts where they are: a `LateColumn` (`physical/late.py`) is
+the source column and a row number for each row. It is gathered when
+something reads it.
+
+After a group-by of texts the column is a `NumberedText`
+(`physical/numbered_texts.py`): a number for each row into the distinct
+texts. The next group-by takes the numbers as its keys, an expression of the
+column is computed once for each text, and a union puts the numbers of its
+inputs together. TPC-DS q67, nine group-bys of the same texts one above the
+other, takes 1.8 s for 3.2 at scale 10.
+
 ### ChunkedArray Strategy
 
 pandas Arrow-backed columns are `pa.ChunkedArray`. Most `pyarrow.compute`

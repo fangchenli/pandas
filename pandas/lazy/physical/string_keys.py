@@ -14,14 +14,12 @@ import pyarrow as pa
 from pandas.lazy.backends.arrow.codes import column_codes
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.types import is_text_type
-from pandas.lazy.physical.gather import take_all_columns
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
     from pandas.lazy.backends.types import (
-        ArrayDict,
         ArrayLike,
     )
 
@@ -86,20 +84,3 @@ def _cached_string_codes(arr: ArrayLike) -> tuple[np.ndarray, pa.Array] | None:
     if coded.has_null:
         codes[coded.codes == 255] = -1
     return codes, coded.dictionary
-
-
-def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
-    """Replace coded group keys by their strings. A group whose code is -1
-    had a null key, which a group-by drops."""
-    keep = None
-    for name in dictionaries:
-        valid = np.asarray(result[name]) >= 0
-        if not valid.all():
-            keep = valid if keep is None else keep & valid
-    if keep is not None:
-        result = take_all_columns(result, np.flatnonzero(keep))
-    out = dict(result)
-    for name, dictionary in dictionaries.items():
-        codes = np.asarray(out[name]).astype(np.int64, copy=False)
-        out[name] = dictionary.take(pa.array(codes))
-    return out

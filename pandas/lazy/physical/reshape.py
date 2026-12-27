@@ -42,6 +42,12 @@ from pandas.lazy.physical.join.composite import (
     SelectedArrays,
     materialized,
 )
+from pandas.lazy.physical.late import (
+    LateColumn,
+    raw_items,
+    with_late,
+)
+from pandas.lazy.physical.numbered_texts import union_of_texts
 from pandas.lazy.threads import (
     LazyPool,
     thread_count,
@@ -305,7 +311,7 @@ class PhysicalConcat(PhysicalPlan):
 
         all_arrays: dict[str, list[ArrayLike]] = {}
         for batch in input_results:
-            for name, arr in batch.items():
+            for name, arr in raw_items(batch):
                 if name not in all_arrays:
                     all_arrays[name] = []
                 all_arrays[name].append(arr)
@@ -327,10 +333,16 @@ class PhysicalConcat(PhysicalPlan):
                 continue
             if len(arrays) == 1:
                 result[name] = arrays[0]
-            else:
-                result[name] = concat_parts(arrays, "concat")
-
-        return result
+                continue
+            texts = union_of_texts(arrays)
+            result[name] = texts or concat_parts(
+                [
+                    arr.gather() if isinstance(arr, LateColumn) else arr
+                    for arr in arrays
+                ],
+                "concat",
+            )
+        return with_late(result)
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.inputs)

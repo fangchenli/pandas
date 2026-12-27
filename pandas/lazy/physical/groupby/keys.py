@@ -1631,6 +1631,8 @@ def _first_appearance_key_codes(
     if isinstance(arr, np.ndarray):
         if arr.dtype.kind not in "iubfOUSMm":
             return None
+        if arr.dtype == np.bool_:
+            return _bool_codes(arr, ordered or alone)
         if arr.dtype.kind in "iuM" and _is_sorted(arr):
             # sorted keys (NaT sorts first in datetime64, so a NaT-free
             # sorted column is checked by its first value)
@@ -1695,6 +1697,8 @@ def _first_appearance_key_codes(
         return _first_appearance_key_codes(numbers.to_numpy(), ordered, alone)
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
+    if pa.types.is_boolean(t) and not arr.null_count:
+        return _bool_codes(arr.to_numpy(zero_copy_only=False), ordered or alone)
     if is_text_type(t):
         found = text_codes(arr, ordered)
         if found is not None:
@@ -1706,6 +1710,13 @@ def _first_appearance_key_codes(
     # chunk dictionaries extend one memo table: indices are global codes
     codes = joined([index_codes(c.indices) for c in chunks])
     return codes, len(chunks[-1].dictionary)
+
+
+def _bool_codes(arr: np.ndarray, ordered: bool) -> tuple[np.ndarray, int]:
+    codes = arr.view(np.uint8)
+    if ordered:
+        return _first_appearance_remap(codes, 2)
+    return codes, 2 if any_row(len(arr), lambda lo, hi: arr[lo:hi]) else 1
 
 
 def text_codes(
@@ -1738,6 +1749,18 @@ def _combine_key_codes(
         return code_list[0].astype(np.int64, copy=False), n_list[0]
     import pandas as pd
 
+    if any(
+        k == 1 and c.dtype.kind == "u" for c, k in zip(code_list, n_list, strict=True)
+    ):
+        # (a key with one value, never missing, tells no rows apart)
+        terms = [
+            (c, k)
+            for c, k in zip(code_list, n_list, strict=True)
+            if k > 1 or c.dtype.kind != "u"
+        ] or [(code_list[0], 1)]
+        if len(terms) == 1:
+            return _first_appearance_remap(*terms[0])
+        code_list, n_list = [c for c, _ in terms], [k for _, k in terms]
     space = 1
     for k in n_list:
         space *= max(k, 1)
@@ -1752,7 +1775,7 @@ def _combine_key_codes(
             small += codes
         return _first_appearance_remap(small, space)
 
-    terms: list[tuple[np.ndarray, int]] = []
+    terms = []
     space = 1
     for codes, k in zip(code_list, n_list, strict=True):
         k = max(k, 1)

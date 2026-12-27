@@ -36,9 +36,9 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.physical.late import (
     LateColumns,
-    passed_late,
     raw_items,
 )
+from pandas.lazy.physical.numbered_texts import late_values
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -115,7 +115,7 @@ class PhysicalProject(PhysicalUnary):
         """Evaluate projection expressions on a single batch."""
 
         if isinstance(input_arrays, LateColumns):
-            passed = passed_late(self.exprs, input_arrays)
+            passed = late_values(self.exprs, input_arrays, self.input.output_schema)
             if passed:
                 # late columns passed through unchanged stay late; the
                 # other expressions are evaluated as usual (one that reads
