@@ -17,6 +17,7 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.engine import (
+    batches,
     group_batches,
     run,
 )
@@ -321,3 +322,35 @@ def test_long_gather(monkeypatch, dtype):
     assert gather.take_all_columns({}, rows, late=False) == {}
     with pytest.raises(IndexError, match="out of bounds"):
         gather.take_all_columns(arrays, rows + 1, late=False)
+
+    @pytest.mark.parametrize("stores, whole", [(20, True), (2_000, False)])
+    def test_few_combinations_are_read_whole(
+        self, tmp_path, monkeypatch, stores, whole
+    ):
+        n = 40_000
+        rng = np.random.default_rng(0)
+        frame = pd.DataFrame(
+            {
+                "day": rng.integers(0, 50, n),
+                "store": rng.integers(0, stores, n).astype("float64"),
+                "price": rng.normal(size=n),
+            }
+        )
+        frame.loc[::7, "store"] = np.nan
+        frame.to_parquet(tmp_path / "sales.parquet", index=False, row_group_size=2_000)
+        answers = []
+        many_rows = batches.many_rows
+
+        def noted(*args):
+            answers.append(many_rows(*args))
+            return answers[-1]
+
+        monkeypatch.setattr(batches, "many_rows", noted)
+
+        def query(sales):
+            sums = sales.group_by("day", "store").agg(col("price").sum().alias("total"))
+            return sums.sort("day", "store")
+
+        result = query(scan(tmp_path / "sales.parquet")).collect()
+        tm.assert_frame_equal(result, query(frame.lazy()).collect())
+        assert answers == [not whole]

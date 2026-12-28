@@ -291,6 +291,7 @@ class Optimizer:
         )
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
         from pandas.lazy.optimize.simplify import ExpressionSimplification
+        from pandas.lazy.optimize.skipped_parts import SkippedPartsFirst
         from pandas.lazy.optimize.totals_of_unions import TotalsOfUnions
         from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 
@@ -358,6 +359,8 @@ class Optimizer:
             ConstantKeyRemoval(),
             # rows without a match in any of several left joins, before these
             MatchedFirst(),
+            # a file that a join reads in part, before its other joins
+            SkippedPartsFirst(),
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),

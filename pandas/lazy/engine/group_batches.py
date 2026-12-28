@@ -3,6 +3,7 @@ by rows of the file."""
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -140,6 +141,11 @@ _COMPUTED_GROUPS_MIN_ROWS = 1 << 21
 _SOME_VALUES = 1 << 17
 
 
+# So many rows for each combination of the keys are faster read whole, where the values
+# serve as places. (TPC-DS q59, 77 for each day, store and flag: 580 against 960 ms)
+_ROWS_PER_PLACE = 16
+
+
 # (over fewer rows a distinct is done at once, in batches or not)
 _DISTINCT_MIN_ROWS = 1 << 21
 
@@ -160,7 +166,7 @@ def many_rows(
     One whole-number key is faster read whole, where its values serve as places,
     and text sooner in batches, as the codes that the file stores, unless nearly
     every row has its own. Keys that come several times in a row are faster read
-    whole too.
+    whole too, and several numbers with few combinations (days and stores).
     """
     if (
         _one_key(node)
@@ -201,12 +207,32 @@ def many_rows(
         coded_by_runs([sample[k] for k in keys], rows) for sample in samples
     ):
         return False
+    if (
+        isinstance(node, PhysicalHashAggregate)
+        and _combinations(samples, keys) * _ROWS_PER_PLACE <= share * rows
+    ):
+        return False
     if words == 1:
         return True
     return len(samples) == 2 and (
         batches_per_key(samples[0], samples[1], keys, share * rows)
         >= _LEAST_BATCHES_PER_KEY
     )
+
+
+def _combinations(samples: list[ArrayDict], keys: list[str]) -> float:
+    """The places that a table by the values of all ``keys`` has, by the ranges of these
+    in ``samples``; infinite if one is no number."""
+    places = 1.0
+    for key in keys:
+        columns = [np.asarray(sample[key]) for sample in samples]
+        if any(column.dtype.kind not in "iufb" for column in columns):
+            return math.inf
+        found = np.concatenate(columns).astype("float64")
+        found = found[np.isfinite(found)]
+        # (and one for missing values)
+        places *= found.max() - found.min() + 2 if len(found) else 1
+    return places
 
 
 def _sampled(

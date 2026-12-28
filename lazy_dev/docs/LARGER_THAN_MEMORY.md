@@ -436,7 +436,9 @@ q21 840 / 140 / 70, q22 1,130 / 530 / 540. All 99: 62.5 to 48.0 s, DuckDB 44.5. 
 that comes from the number of different texts (OPTIMIZER.md, "Estimates").
 
 Not done: Arrow cannot skip rows within a row group, so all rows of a column are decoded
-if one is kept. A shared read, or rows with their labels, are read as before.
+if one is kept. That is what is left of TPC-DS q17 and q25: 370 of 560 ms decode seven
+columns of 28.8 million sales, of which 2 in 100 are kept. DuckDB takes 500 ms to decode
+them all, but 175 for the whole query. A shared read, or rows with their labels, are read as before.
 
 The same day, for all scans: numbers with missing values, texts and booleans go to the
 engine's arrays without a DataFrame in between. A filter that keeps nearly all rows

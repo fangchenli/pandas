@@ -200,6 +200,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.optimize.totals_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.joins_of_unions._UNION_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.one_row_groups._GROUPED_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.optimize.skipped_parts._FILE_MIN_ROWS", 1)
     mp.setattr("pandas.lazy.optimize.matched_first._CUT_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.optimize.matched_first._MOST_MATCHED", 1e9)
     mp.setattr("pandas.lazy.physical.groupby.places._ROWS_PER_PIECE", 1)
