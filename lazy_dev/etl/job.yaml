@@ -1,0 +1,75 @@
+# A run of the pipeline as a RayJob. ``job.sh`` fills in @...@.
+#
+# The workers' pods wait for machines, which the pool then starts. All pods go when the
+# job ends, and the machines after them.
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: @NAME@
+spec:
+  entrypoint: @COMMAND@
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 60
+  # of the whole job, with the start of the machines
+  activeDeadlineSeconds: @SECONDS@
+  backoffLimit: 0
+  submitterPodTemplate:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: submitter
+          image: @IMAGE@
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 1Gi}
+  rayClusterSpec:
+    rayVersion: "2.61.0"
+    headGroupSpec:
+      rayStartParams:
+        # no tasks here: it runs the job itself, which plans the queries
+        num-cpus: "0"
+        object-spilling-directory: /spill/ray
+      template:
+        metadata:
+          labels: {azure.workload.identity/use: "true"}
+        spec:
+          serviceAccountName: pipeline
+          containers:
+            - name: ray-head
+              image: @IMAGE@
+              env: &environment
+                - {name: TMPDIR, value: /spill}
+                - {name: MALLOC_ARENA_MAX, value: "4"}
+              resources:
+                requests: {cpu: "4", memory: 16Gi}
+                limits: {memory: 16Gi}
+              volumeMounts: [{name: spill, mountPath: /spill}]
+          volumes: [{name: spill, emptyDir: {}}]
+          securityContext: &user {fsGroup: 1000}
+    workerGroupSpecs:
+      - groupName: workers
+        replicas: @WORKERS@
+        minReplicas: @WORKERS@
+        maxReplicas: @WORKERS@
+        rayStartParams:
+          num-cpus: "16"
+          object-store-memory: "32000000000"
+          object-spilling-directory: /spill/ray
+        template:
+          metadata:
+            labels: {azure.workload.identity/use: "true"}
+          spec:
+            serviceAccountName: pipeline
+            nodeSelector: {pool: workers}
+            tolerations: [{key: pool, value: workers, effect: NoSchedule}]
+            containers:
+              - name: ray-worker
+                image: @IMAGE@
+                env: *environment
+                # one pod a machine
+                resources:
+                  requests: {cpu: "14", memory: 108Gi}
+                  limits: {memory: 108Gi}
+                volumeMounts: [{name: spill, mountPath: /spill}]
+            volumes: [{name: spill, emptyDir: {}}]
+            securityContext: *user

@@ -8,6 +8,8 @@ and written to a folder or a URL. Files that exist are kept, so this can run aga
 a failure.
 
     python make_raw.py --scale 100 --raw abfss://raw@ACCOUNT.dfs.core.windows.net/tpch-100
+
+``--clean`` writes the tables for ``queries.py``: all as Parquet, with every row once.
 """
 
 from __future__ import annotations
@@ -39,10 +41,10 @@ TWICE, NO_QUANTITY = 500, 1_000
 
 
 def make_file(
-    raw: str, scale: float, table: str, part: int, parts: int
+    raw: str, scale: float, table: str, part: int, parts: int, clean: bool = False
 ) -> tuple[int, bool]:
     """Write one file. Returns its size and whether it was made now."""
-    ending = "csv" if table in CSV_TABLES else "parquet"
+    ending = "csv" if table in CSV_TABLES and not clean else "parquet"
     folder = files.joined(raw, table)
     out = files.joined(folder, f"{part:05d}.{ending}")
     if files.is_file(out):
@@ -57,10 +59,10 @@ def make_file(
             command += ["--parts", str(parts), "--part", str(part)]
         subprocess.run(command, check=True)
         (path,) = Path(made).rglob(f"*.{ending}")
-        if table == "lineitem":
-            path = _as_delivered(path)
-        elif ending == "parquet":
+        if ending == "parquet":
             path = _plain(path)
+        elif table == "lineitem":
+            path = _as_delivered(path)
         with open(path, "rb") as source, files.create(out) as target:
             while chunk := source.read(1 << 23):
                 target.write(chunk)
@@ -86,12 +88,14 @@ def _as_delivered(path: Path) -> Path:
 
 
 def _plain(path: Path) -> Path:
-    """Decimals as floats, and text as strings."""
+    """Decimals as floats, dates as times, and text as strings."""
     table = pq.read_table(path)
     fields = []
     for field in table.schema:
         if pa.types.is_decimal(field.type):
             field = field.with_type(pa.float64())
+        elif pa.types.is_date(field.type):
+            field = field.with_type(pa.timestamp("ms"))
         elif pa.types.is_string_view(field.type):
             field = field.with_type(pa.string())
         fields.append(field)
@@ -100,11 +104,11 @@ def _plain(path: Path) -> Path:
     return out
 
 
-def jobs(raw: str, scale: float) -> list[tuple[str, float, str, int, int]]:
+def jobs(raw: str, scale: float, clean: bool) -> list[tuple]:
     found = []
     for table, n in {**CSV_TABLES, **PARQUET_TABLES}.items():
         parts = max(1, round(n * scale))
-        found += [(raw, scale, table, i + 1, parts) for i in range(parts)]
+        found += [(raw, scale, table, i + 1, parts, clean) for i in range(parts)]
     return found
 
 
@@ -112,18 +116,22 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scale", type=float, required=True)
     parser.add_argument("--raw", required=True, help="a folder or a URL")
+    parser.add_argument("--clean", action="store_true", help="for the queries")
     parser.add_argument("--here", action="store_true", help="without a Ray cluster")
+    parser.add_argument("--machines", type=int, default=3, help="to wait for")
     args = parser.parse_args()
 
     start = time.perf_counter()
-    todo = jobs(args.raw, args.scale)
+    todo = jobs(args.raw, args.scale, args.clean)
     if args.here:
         with ThreadPoolExecutor(4) as pool:
             made = [f.result() for f in [pool.submit(make_file, *job) for job in todo]]
     else:
+        import on_machines
         import ray
 
         ray.init(address="auto", log_to_driver=False)
+        on_machines.machines(args.machines)
         task = ray.remote(num_cpus=1)(make_file)
         made = ray.get([task.remote(*job) for job in todo])
     print(

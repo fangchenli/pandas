@@ -19,12 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import time
 from typing import TYPE_CHECKING
 
 import make_raw
-
 
 from pandas.lazy import (
     col,
@@ -248,11 +246,8 @@ def workers_of(args: argparse.Namespace) -> Workers | None:
     import on_machines
     import ray
 
-    from pandas.lazy.distributed.on_ray import RayWorkers
-
     ray.init(address="auto", log_to_driver=False)
-    on_machines.workers(args.machines, args.threads)
-    return RayWorkers(args.threads or 4, args.partitions)
+    return on_machines.workers(args.machines, args.threads, args.partitions)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -262,7 +257,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--machines", type=int, default=3, help="to wait for")
     parser.add_argument("--threads", type=int, help="of each task")
     parser.add_argument("--partitions", type=int, help="by default one per task")
-    parser.add_argument("--report", type=Path, help="a JSON file for the times")
+    parser.add_argument("--report", help="a JSON file for the times, here or at a URL")
 
 
 def main() -> None:
@@ -278,7 +273,8 @@ def main() -> None:
     seconds = round(time.perf_counter() - start, 2)
     print(f"all: {seconds:.1f} s")
     if args.report:
-        args.report.write_text(json.dumps({"seconds": seconds, "steps": steps}))
+        with files.create(args.report) as out:
+            out.write(json.dumps({"seconds": seconds, "steps": steps}).encode())
 
 
 if __name__ == "__main__":

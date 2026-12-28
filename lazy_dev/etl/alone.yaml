@@ -1,0 +1,31 @@
+# A command on one of the workers' machines, without Ray. ``job.sh --alone`` fills in
+# @...@.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: @NAME@
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: @SECONDS@
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: {azure.workload.identity/use: "true"}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: pipeline
+      nodeSelector: {pool: workers}
+      tolerations: [{key: pool, value: workers, effect: NoSchedule}]
+      containers:
+        - name: engine
+          image: @IMAGE@
+          command: [bash, -c, @COMMAND@]
+          env:
+            - {name: TMPDIR, value: /spill}
+            - {name: MALLOC_ARENA_MAX, value: "4"}
+          resources:
+            requests: {cpu: "14", memory: 108Gi}
+            limits: {memory: 108Gi}
+          volumeMounts: [{name: spill, mountPath: /spill}]
+      volumes: [{name: spill, emptyDir: {}}]
+      securityContext: {fsGroup: 1000}
