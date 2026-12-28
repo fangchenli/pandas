@@ -358,10 +358,11 @@ to: 0.23 of 0.79 s before, 0.09 of 0.61 s now. `sqlglot[c]` saves another 0.12 s
 
 The first run of all 99 (scale 10, in memory, 4 threads, one run on new tables each) took
 18.7 s, DuckDB 17.2 s; the best of three runs 14.9 and 16.5 s. Of our 3.9 s between the
-two, 1.5 are planning, half a millisecond for each column looked at. Most of the rest is
-the system handing out memory for the first time, which no other allocator or setting of
-Arrow's changed. Filters on texts were the one part to save: columns are coded faster now
-(`codes_of_texts`), and seven queries take 15 to 30% less the first time.
+two, 1.5 are planning, half a millisecond for each column looked at. In the
+queries looked at, most of the rest was the system handing out memory for the first time,
+which no other allocator or setting of Arrow's changed. Filters on texts were the one part
+to save: columns are coded faster now (`codes_of_texts`), and six queries (q7, q26, q27,
+q48, q85, q91) take 15 to 32% less the first time. The total stays within the noise.
 
 ### Backends
 
