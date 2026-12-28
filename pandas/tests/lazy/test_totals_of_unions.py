@@ -1,4 +1,4 @@
-"""Aggregates without keys of a union (optimize/totals_of_unions.py)."""
+"""Aggregates of a union (optimize/totals_of_unions.py)."""
 
 import numpy as np
 import pytest
@@ -137,7 +137,6 @@ def test_a_union_with_two_readers_is_made_once():
 
 def test_other_shapes_stay():
     both = concat([_sales(0).lazy(), _sales(1).lazy()])
-    _check(both.group_by("shop").agg(col("price").sum().alias("s")), False)
     _check(
         both.select((col("price").cum_sum()).alias("c")).agg(col("c").sum().alias("s")),
         False,
@@ -147,6 +146,47 @@ def test_other_shapes_stay():
         False,
     )
     _check(_sales(0).lazy().agg(*SUMS), False)
+
+
+@pytest.mark.parametrize("storage", ["numpy", "pyarrow"])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_few_groups(storage, threads):
+    first, second, third = (_sales(i, 300, storage) for i in range(3))
+    first.loc[::7, "shop"] = None
+    second["shop"] = second["shop"].replace("a", "c")
+    third.loc[third["shop"] == "a", "price"] = None  # (a group without values)
+    parts = [
+        frame.lazy().with_columns(lit(name).alias("channel"))
+        for name, frame in zip("xyz", (first, second, third), strict=True)
+    ]
+    with pd.option_context("compute.lazy.threads", threads):
+        for keys in (["shop"], ["shop", "channel"], ["channel"]):
+            plan = _check(concat(parts).group_by(*keys).agg(*SUMS))
+            assert plan.count("Aggregate(") == 4
+        flags = concat(parts).with_columns(
+            col("shop").fill_null("").alias("key"), col("shop").is_null().alias("none")
+        )
+        _check(flags.group_by("none", "channel", "key").agg(*SUMS))
+
+
+def test_many_groups_stay():
+    parts = [_sales(i).lazy() for i in range(3)]
+    _check(concat(parts).group_by("count").agg(*SUMS), False)
+
+
+@pytest.mark.parametrize("computed", ["key", "value"])
+def test_computed_of_different_types_stay(computed):
+    # the text of 3 is not that of 3.0
+    ints = _sales(0).assign(price=3)
+    both = concat([ints.lazy(), _sales(1).assign(price=3.0).lazy()])
+    text = col("price").cast("str").alias("text")
+    if computed == "key":
+        query = (
+            both.with_columns(text).group_by("text").agg(col("count").sum().alias("s"))
+        )
+    else:
+        query = both.select(text).agg(col("text").count().alias("n"))
+    _check(query, False)
 
 
 def test_inputs_of_different_types():

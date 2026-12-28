@@ -14,7 +14,9 @@ row of it is left for the union::
                                                Join(web_sales, dates)
 
 Sums of floats are added in another order, as they are by several threads (TPC-DS q14).
-Aggregates with keys are left to ``EarlyGroups``, which knows if the groups are few.
+The same is done for each group of a group-by if the groups are few: the keys, often
+texts, are then not put together for all rows (q76). The groups come in the same order,
+that of their first rows.
 """
 
 from __future__ import annotations
@@ -40,9 +42,12 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import (
     extract_output_name,
     fresh_name,
+    renamed_column,
 )
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.early_groups import (
+    _columns_of,
+    _combinations,
     _computed_below,
     _is_number,
     _of_types,
@@ -66,17 +71,24 @@ if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
         Mapping,
+        Sequence,
     )
 
     from pandas.lazy.plan import LogicalPlan
-    from pandas.lazy.types import LazyDtype
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 # Rows of a union that make an aggregate for each input worth it
 _UNION_MIN_ROWS = 100_000
+# Rows for each group of an input, or more, and the most groups
+_ROWS_PER_GROUP = 20
+_MOST_GROUPS = 150_000
 
 
 class TotalsOfUnions(PlanVisitor):
-    """An aggregate without keys for each input of a union."""
+    """An aggregate of few groups, or of all rows, for each input of a union."""
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
         self._readers: Counter[int] | None = None
@@ -84,7 +96,7 @@ class TotalsOfUnions(PlanVisitor):
         return super().optimize(plan)
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        apart = not plan.group_by and self._reads_a_union_alone(plan)
+        apart = self._reads_a_union_alone(plan)
         plan = self.over_visited(plan)
         return (_by_input(plan) if apart else None) or plan
 
@@ -127,18 +139,28 @@ def _inputs(union: Concat) -> Iterator[LogicalPlan]:
 
 def _by_input(plan: Aggregate) -> LogicalPlan | None:
     """``plan``, an aggregate of a union, from aggregates of its inputs; None if there
-    are few rows, or one does not follow from those."""
+    are few rows or many groups, or one does not follow from those."""
     computed = _computed_below(plan.input)
     if computed is None or not isinstance(computed[0], Concat):
         return None
     union, columns = computed
     assert isinstance(union, Concat)
+    schema = union.resolve_schema()
     inputs = tuple(_inputs(union))
     rows = [rows_of_joins(part) or part.estimate_row_count() for part in inputs]
     if len(rows) < 2 or sum(n or 0 for n in rows) < _UNION_MIN_ROWS:
         return None
-    parts = _Parts(set(plan.resolve_schema().names) | set(union.resolve_schema().names))
-    schema = union.resolve_schema()
+    keys = _keys(plan, columns)
+    if keys is None or not _of_one_type(inputs, _columns_of(keys.values()), schema):
+        return None
+    names = tuple(map(col, keys))
+    parts_of_keys = [
+        Project(part, tuple(Expr(node).alias(name) for name, node in keys.items()))
+        for part in inputs
+    ]
+    if keys and not _few_groups(parts_of_keys, sum(n or 0 for n in rows)):
+        return None
+    parts = _Parts({*plan.resolve_schema().names, *schema.names})
     wanted = []
     for expr in plan.agg_exprs:
         call = _value(expr._ir)
@@ -153,6 +175,9 @@ def _by_input(plan: Aggregate) -> LogicalPlan | None:
         value = FieldRef(name) if columns is None else columns[name]
         if isinstance(value, Literal) or not is_row_wise(value):
             return None
+        if not isinstance(value, FieldRef):
+            if not _of_one_type(inputs, _columns_of([value]), schema):
+                return None
         found = parts.merged(call.function, value, infer_expr_dtype(value, schema))
         if found is None:
             return None
@@ -160,12 +185,55 @@ def _by_input(plan: Aggregate) -> LogicalPlan | None:
     if not wanted:
         return None
     of_inputs = tuple(
-        Aggregate(Project(part, parts.values()), (), parts.first()) for part in inputs
+        Aggregate(
+            Project(part.input, (*part.exprs, *parts.values())), names, parts.first()
+        )
+        for part in parts_of_keys
     )
     whole = Aggregate(
-        Project(Concat(of_inputs), parts.read_again()), (), parts.second()
+        Project(Concat(of_inputs), (*names, *parts.read_again())),
+        names,
+        parts.second(),
     )
-    return _of_types(Project(whole, tuple(wanted)), plan.resolve_schema())
+    return _of_types(Project(whole, (*names, *wanted)), plan.resolve_schema())
+
+
+def _keys(
+    plan: Aggregate, columns: Mapping[str, IRNode] | None
+) -> dict[str, IRNode] | None:
+    """What the keys of ``plan`` are of the ``columns`` of a union (None: these)."""
+    keys: dict[str, IRNode] = {}
+    for expr in plan.group_by:
+        pair = renamed_column(expr)
+        if pair is None or pair[0] != pair[1]:
+            return None
+        name = pair[0]
+        keys[name] = FieldRef(name) if columns is None else columns[name]
+        if not is_row_wise(keys[name]):
+            return None
+    return keys
+
+
+def _of_one_type(
+    inputs: Sequence[LogicalPlan], names: set[str], schema: Schema
+) -> bool:
+    """Whether all ``inputs`` of a union have columns in its own types: what is computed
+    of them is then the same before it. (The text of 3 is not that of 3.0.)"""
+    return all(schema[name].categorical is None for name in names) and all(
+        part.resolve_schema()[name].to_pandas_dtype() == schema[name].to_pandas_dtype()
+        for part in inputs
+        for name in names
+    )
+
+
+def _few_groups(parts: Sequence[Project], rows: float) -> bool:
+    groups = 0.0
+    for part in parts:
+        found = _combinations(part, set(part.resolve_schema().names))
+        if found is None:
+            return False
+        groups += found
+    return groups <= min(rows / _ROWS_PER_GROUP, _MOST_GROUPS)
 
 
 class _Parts:
