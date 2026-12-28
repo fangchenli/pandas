@@ -35,10 +35,15 @@ import pyarrow.compute as pc
 import pandas as pd
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import coded_test_column
-from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.convert import (
+    arrow_booleans,
+    selection_to_numpy,
+)
 from pandas.lazy.backends.numpy.objects import codes_of_objects
 from pandas.lazy.backends.numpy.slices import (
     any_missing,
+    any_row,
+    by_slices,
     joined,
     row_numbers,
     taken,
@@ -91,6 +96,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
+        PyArrowArray,
     )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
@@ -145,6 +151,10 @@ def _distinct(values: ArrayLike) -> tuple[np.ndarray, ArrayLike] | None:
             numbers = np.where(missing, len(distinct), numbers)
             distinct = np.append(distinct, none[:1])
         return numbers.astype(np.int64, copy=False), distinct
+    return _distinct_texts(values)
+
+
+def _distinct_texts(values: PyArrowArray) -> tuple[np.ndarray, pa.Array]:
     if isinstance(values, pa.ChunkedArray):
         values = values.combine_chunks()
     coded = pc.dictionary_encode(values, null_encoding="encode")
@@ -204,7 +214,10 @@ def _in_one(columns: list[NumberedText]) -> list[NumberedText] | None:
             for array in arrays
         ):
             return None
-        found = _distinct(pa.concat_arrays(arrays))
+        texts = [array for array in arrays if not isinstance(array, np.ndarray)]
+        if max(texts, key=len).null_count <= 1:
+            return _in_the_longest(columns, sources, texts)
+        found = _distinct_texts(pa.concat_arrays(texts))
     if found is None:
         return None
     numbers, distinct = found
@@ -212,6 +225,41 @@ def _in_one(columns: list[NumberedText]) -> list[NumberedText] | None:
     of_source = dict(zip(sources, np.split(numbers, ends[:-1]), strict=True))
     return [
         NumberedText(distinct, taken(of_source[id(column.source)], column.rows))
+        for column in columns
+    ]
+
+
+def _in_the_longest(
+    columns: list[NumberedText], sources: dict[int, ArrayLike], texts: list[pa.Array]
+) -> list[NumberedText]:
+    """The columns with the numbers that the longest of their ``sources`` (which are
+    the ``texts``) gives its values, and new ones for those that it does not have."""
+    at = max(range(len(texts)), key=lambda i: len(texts[i]))
+    longest = texts[at]
+    others = [i for i in range(len(texts)) if i != at]
+    numbers, distinct = _distinct_texts(pa.concat_arrays([texts[i] for i in others]))
+    # (the shorter one is the table to look in)
+    found = selection_to_numpy(pc.index_in(longest, value_set=distinct).fill_null(-1))
+    places = np.flatnonzero(found >= 0)
+    place = np.full(len(distinct), -1, dtype=np.int64)
+    place[found[places]] = places
+    new = np.flatnonzero(place < 0)
+    place[new] = np.arange(len(longest), len(longest) + len(new))
+    source = longest
+    if len(new):
+        source = pa.concat_arrays([longest, distinct.take(pa.array(new))])
+    ends = np.cumsum([len(texts[i]) for i in others])
+    of_source = dict(
+        zip(
+            [list(sources)[i] for i in others],
+            np.split(place.take(numbers), ends[:-1]),
+            strict=True,
+        )
+    )
+    return [
+        NumberedText(source, taken(of_source[id(column.source)], column.rows))
+        if id(column.source) in of_source
+        else NumberedText(source, column.rows)
         for column in columns
     ]
 
@@ -257,7 +305,7 @@ def as_ranks(column: object) -> ArrayLike | None:
     """Numbers in the order of a late column's values, missing where these are. None if
     it has many."""
     numbered = _as_numbered(column)
-    if numbered is None:
+    if numbered is None or len(numbered.source) > max(len(numbered), 1000):
         return None
     ranks = _numbers(numbered, _ranks(numbered.source))
     if not any_missing(ranks):
@@ -426,6 +474,11 @@ def _casts(node: IRNode) -> bool:
     return isinstance(node, Cast) or any(map(_casts, child_nodes(node) or ()))
 
 
+# A text is looked for in the source of a numbered column with at most so many values
+# for each row
+_LOOKED_AT = 2
+
+
 def _of_texts(
     expr: Expr, arrays: LateColumns, schema: Schema | None
 ) -> LateColumn | ArrayLike | None:
@@ -436,10 +489,10 @@ def _of_texts(
         return None
     (name,) = read
     column = _numbered_column(arrays, name)
-    if column is None or not 0 < 2 * len(column.source) < len(column.rows):
+    if column is None or not 0 < len(column.source) <= _LOOKED_AT * len(column.rows):
         return None
     filled = _filled(column, unaliased(expr._ir))
-    if filled is not None:
+    if filled is not None or 2 * len(column.source) >= len(column.rows):
         return filled
     values = ArrayEvaluator({name: column.source}, schema=schema).evaluate(expr._ir)
     if is_text(values) or getattr(values, "dtype", None) == object:
@@ -450,7 +503,7 @@ def _of_texts(
         if values.null_count:
             return None
         found = taken(selection_to_numpy(values), column.rows)
-        return pa.array(found)
+        return arrow_booleans(found)
     if len(values) != len(column.source):
         return None
     return taken(values, column.rows)
@@ -477,7 +530,14 @@ def _filled(column: NumberedText, node: IRNode) -> NumberedText | None:
         return NumberedText(pc.fill_null(texts, value.value), column.rows)
     missing = pc.index(pc.is_null(texts), True).as_py()
     rows = column.rows
-    return NumberedText(texts, where(rows == missing, same, rows))
+    if not any_row(len(rows), lambda lo, hi: rows[lo:hi] == missing):
+        return column
+
+    def values(lo: int, hi: int) -> np.ndarray:
+        part = rows[lo:hi]
+        return np.where(part == missing, same, part)
+
+    return NumberedText(texts, by_slices(len(rows), rows.dtype, values))
 
 
 def _chosen(
@@ -559,13 +619,14 @@ def union_of_texts(parts: Iterable[object]) -> NumberedText | None:
 
 
 def _short(values: object) -> NumberedText | None:
-    """A column as it is for ``_in_one``, which sees to equal texts."""
+    """A column of few rows with its values numbered."""
     if is_text(values):
         if len(values) and values.null_count == len(values):
             return NumberedText(
                 pa.nulls(1, values.type), np.zeros(len(values), np.int64)
             )
-        return NumberedText(values, np.arange(len(values)))
+        numbers, distinct = _distinct_texts(values)
+        return NumberedText(distinct, numbers)
     if isinstance(values, np.ndarray):
         found = codes_of_objects(values)
         if found is not None:

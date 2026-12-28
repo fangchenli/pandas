@@ -130,7 +130,7 @@ def _starts(sizes: list[int]) -> list[int]:
 
 
 def _run(tasks: list[tuple[int, ...]], fn: object) -> None:
-    pool = shared_pool("lazy-chunks")
+    pool = shared_pool("lazy-chunks", takes_turns=True)
     for _ in pool.map(fn, tasks):  # type: ignore[arg-type]
         pass
 

@@ -133,7 +133,7 @@ def test_filter_and_top_rows_of_the_groups(numbered):
     _check(totals.filter(col("total") > 600))
     _check(totals.sort("city", "name").head(5))
     _check(totals.sort("total", "name", "city", descending=True).head(5))
-    _check(totals.select("total"))
+    _check(totals.select("total", "n"))
     assert len(numbered) == 4
 
 
@@ -320,7 +320,7 @@ def test_key_computed_when_read(numbered, compared, monkeypatch):
 
     monkeypatch.setattr(table_keys, "_computed_at_rows", noted)
     totals = _filled_totals(_tables())
-    _check(totals.filter(col("shop") == 1).select("id", "none", "total"))
+    _check(totals.filter(col("shop") == 1).select("id", "none", "total", "first"))
     assert computed == [("none", 300)]
 
 

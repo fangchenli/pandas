@@ -14,6 +14,7 @@ from pandas.lazy import threads
 from pandas.lazy.threads import (
     in_parts,
     in_slices,
+    slice_rows,
 )
 
 if TYPE_CHECKING:
@@ -41,7 +42,7 @@ def any_row(n: int, test: Callable[[int, int], np.ndarray]) -> bool:
     """Whether ``test(lo, hi)`` has a true row for some slice of ``n`` rows."""
 
     def part(lo: int, hi: int) -> bool:
-        step = threads.SLICE_ROWS
+        step = slice_rows()
         return any(
             bool(test(at, min(at + step, hi)).any()) for at in range(lo, hi, step)
         )
@@ -51,15 +52,13 @@ def any_row(n: int, test: Callable[[int, int], np.ndarray]) -> bool:
 
 def min_max(values: np.ndarray) -> tuple[int, int]:
     """The smallest and the largest of integers or booleans, at least one."""
-    if len(values) <= threads.SLICE_ROWS:
+    step = slice_rows()
+    if len(values) <= step:
         return int(values.min()), int(values.max())
 
     def ends(lo: int, hi: int) -> tuple[int, int]:
         # (both of a slice while the processor's cache has it)
-        slices = [
-            values[a : min(a + threads.SLICE_ROWS, hi)]
-            for a in range(lo, hi, threads.SLICE_ROWS)
-        ]
+        slices = [values[a : min(a + step, hi)] for a in range(lo, hi, step)]
         found = [(some.min(), some.max()) for some in slices]
         return int(min(low for low, _ in found)), int(max(high for _, high in found))
 
@@ -107,15 +106,18 @@ def put(out: np.ndarray, places: np.ndarray, values: np.ndarray) -> None:
 
 
 def joined(parts: list[np.ndarray]) -> np.ndarray:
-    """``np.concatenate`` of columns of one type."""
+    """``np.concatenate`` of columns of one type, or of numbers."""
     if len(parts) == 1:
         return parts[0]
-    if any(part.dtype != parts[0].dtype for part in parts):
-        return np.concatenate(parts)
+    dtype = parts[0].dtype
+    if any(part.dtype != dtype for part in parts):
+        if any(part.dtype.kind not in "iuf" for part in parts):
+            return np.concatenate(parts)
+        dtype = np.result_type(*(part.dtype for part in parts))
     lengths = np.array([len(part) for part in parts])
     ends = np.cumsum(lengths)
     begins, n = ends - lengths, int(ends[-1])
-    out = np.empty(n, dtype=parts[0].dtype)
+    out = np.empty(n, dtype=dtype)
 
     def fill(lo: int, hi: int) -> None:
         first = int(np.searchsorted(ends, lo, side="right"))

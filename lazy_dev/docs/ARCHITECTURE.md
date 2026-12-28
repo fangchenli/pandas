@@ -431,6 +431,13 @@ from happening:
   (`backends/numpy/slices.py`): row numbers, gathers, checks for missing values,
   the order in which groups first appear, anti joins by a hash table, variances
   (each thread has a range of the groups), and totals found by several threads.
+- **No more running threads than the option allows** (`threads.core_turn`). The inputs
+  of a join run side by side and each hands work to the pools, so four threads were
+  often eight. Then the one that holds the interpreter lock is often not on a core, and
+  all others wait for it. A task of a pool and a morsel first take one of as many turns
+  as there are threads; after 50 ms they go ahead without one, so nothing can hang.
+- **The caller works too** (`LazyPool.map`). It takes tasks like the pool's threads, and
+  no more of these are woken than there are tasks.
 - **Turns instead of equal parts.** The threads of a group-by by place take the next
   65,536 rows when they are done with theirs, as some cores are slower than others
   (not for variances, whose last digits depend on which rows are added together).
@@ -440,6 +447,11 @@ profile with `lazy_dev/benchmarks/idle_cores.py`: it tells for how long so many 
 were on a core, and what ran while there were fewer. On 16 threads TPC-DS at scale 10
 had one thread running for 4.3 of 11.5 s (28 Dec 2026): 1.2 s of this read SQL and
 planned, and the rest are hundreds of steps of a few milliseconds each.
+
+Tried on 8 and 16 threads and not kept: several steps that share a key (group-by, join,
+window) run in parts by the hash of the key, one part a thread. Cutting the rows by key
+cost more than the steps on one thread did: q97 took 243 instead of 169 ms, and q51 532
+instead of 439.
 
 TPC-DS at scale 10 in memory on 4 cores took 28.2 s in December 2026, DuckDB 22.2 s. The
 processor time was less than DuckDB's (74 s against 79 s): 2.6 cores were busy on

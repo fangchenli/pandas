@@ -203,7 +203,11 @@ class DenseGroups:
         if n == 1:
             add(0, self.size)
         else:
-            list(shared_pool("lazy-group-places").map(add, cuts[:-1], cuts[1:]))
+            list(
+                shared_pool("lazy-group-places", takes_turns=True).map(
+                    add, cuts[:-1], cuts[1:]
+                )
+            )
 
     def pieces(self) -> list[tuple[int, Callable[[], ArrayDict]]]:
         """The groups by ranges of their key: about the bytes of each piece,

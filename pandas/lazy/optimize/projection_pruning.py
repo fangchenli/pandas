@@ -46,6 +46,12 @@ def _columns_to_read(
     return tuple(c for c in plan.resolve_schema().names if c in needed)
 
 
+def _aggregates_read(plan: Aggregate, needed: set[str]) -> tuple[Expr, ...]:
+    """The aggregates of ``plan`` that ``needed`` has; one if it has none."""
+    read = [expr for expr in plan.agg_exprs if extract_output_name(expr) in needed]
+    return tuple(read or plan.agg_exprs[:1])
+
+
 def _input_needs(
     plan: Filter | Aggregate | Sort | TopK | Limit | Distinct, needed: set[str]
 ) -> set[str]:
@@ -56,7 +62,7 @@ def _input_needs(
     if isinstance(plan, Aggregate):
         # an aggregate's output is its own: it reads what it groups and sums
         read: set[str] = set()
-        for expr in (*plan.group_by, *plan.agg_exprs):
+        for expr in (*plan.group_by, *_aggregates_read(plan, needed)):
             read |= get_referenced_columns(expr)
         return read
     if isinstance(plan, (Sort, TopK)):
@@ -269,6 +275,10 @@ class ProjectionPruning(PlanVisitor):
 
         elif isinstance(plan, (Filter, Aggregate, Sort, TopK, Limit, Distinct)):
             child_needed = _input_needs(plan, needed)
+            if isinstance(plan, Aggregate):
+                aggs = _aggregates_read(plan, needed)
+                if len(aggs) < len(plan.agg_exprs):
+                    plan = dataclasses.replace(plan, agg_exprs=aggs)
             return with_inputs(plan, lambda child: self._prune(child, child_needed))
 
         elif isinstance(plan, Join):

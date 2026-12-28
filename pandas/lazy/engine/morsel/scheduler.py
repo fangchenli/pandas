@@ -24,6 +24,7 @@ from typing import (
 
 from pandas.lazy import cost
 from pandas.lazy.threads import (
+    core_turn,
     pool_name,
     shared_pool,
     standing_in_for,
@@ -335,7 +336,8 @@ class _Run:
                 state = node.states.get(ident)
                 if state is None:
                     state = node.states[ident] = pipeline.new_state()
-                self._run_morsel(node, state, lo, hi)
+                with core_turn():
+                    self._run_morsel(node, state, lo, hi)
                 if not node.has_rows():
                     # no morsel left to claim: this state is complete
                     pipeline.flush(state)

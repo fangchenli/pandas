@@ -18,6 +18,7 @@ from dataclasses import (
 )
 import datetime
 import decimal
+from functools import partial
 import json
 import sys
 from typing import (
@@ -53,7 +54,10 @@ from pandas.lazy.backends.types import (
     is_index_col,
     is_text_type,
 )
-from pandas.lazy.threads import thread_count
+from pandas.lazy.threads import (
+    in_slices,
+    thread_count,
+)
 from pandas.lazy.types import arrow_zone_type
 
 if TYPE_CHECKING:
@@ -415,12 +419,10 @@ def _in_memory_of_others(
 
 
 def _numpy_joined(parts: list[np.ndarray]) -> np.ndarray:
-    """``np.concatenate``, large parts of one type on several threads."""
-    dtype = parts[0].dtype
+    """``np.concatenate``, large parts on several threads."""
     if (
         len(parts) < 2
-        or dtype.hasobject
-        or any(p.dtype != dtype or p.ndim != 1 for p in parts)
+        or any(p.dtype.hasobject or p.ndim != 1 for p in parts)
         or sum(p.nbytes for p in parts) < _PARALLEL_JOIN_MIN_BYTES
     ):
         return np.concatenate(parts)
@@ -927,11 +929,37 @@ def _true_rows(mask: PyArrowArray) -> np.ndarray:
             part[:] = 0
             continue
         values = np.frombuffer(chunk.buffers()[1], np.uint8)
-        part[:] = unpacked_bits(values, chunk.offset, n)
         valid, offset = valid_bits(chunk)
-        if valid is not None:
-            part &= unpacked_bits(valid, offset, n)
+        in_slices(n, partial(_unpack, part, values, chunk.offset, valid, offset))
     return out.view(bool)
+
+
+def _unpack(
+    out: np.ndarray,
+    values: np.ndarray,
+    start: int,
+    valid: np.ndarray | None,
+    valid_start: int,
+    lo: int,
+    hi: int,
+) -> None:
+    """The rows ``lo:hi`` of ``_true_rows`` for a chunk."""
+    found = unpacked_bits(values, start + lo, hi - lo)
+    if valid is not None:
+        found &= unpacked_bits(valid, valid_start + lo, hi - lo)
+    out[lo:hi] = found
+
+
+def arrow_booleans(values: np.ndarray) -> pa.BooleanArray:
+    """``pa.array`` of a boolean column, on several threads if it is long."""
+    bits = by_slices(
+        (len(values) + 7) >> 3,
+        np.uint8,
+        lambda lo, hi: np.packbits(values[8 * lo : 8 * hi], bitorder="little"),
+    )
+    return pa.Array.from_buffers(
+        pa.bool_(), len(values), [None, pa.py_buffer(bits)], null_count=0
+    )
 
 
 def selection_to_numpy(sel: ArrayLike) -> np.ndarray:

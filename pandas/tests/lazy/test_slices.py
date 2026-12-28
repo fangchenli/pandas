@@ -13,6 +13,7 @@ from pandas.lazy import (
     col,
     threads,
 )
+from pandas.lazy.backends import convert
 from pandas.lazy.backends.numpy import (
     grouped_window,
     slices,
@@ -88,6 +89,24 @@ def test_joined(lengths, rng):
     tm.assert_numpy_array_equal(slices.joined(parts), np.concatenate(parts))
     mixed = [*parts, np.arange(4)]
     tm.assert_numpy_array_equal(slices.joined(mixed), np.concatenate(mixed))
+    others = [np.arange(5, dtype=np.int32), np.arange(9, dtype=np.uint8)]
+    tm.assert_numpy_array_equal(slices.joined(others), np.concatenate(others))
+    others = [np.array(["2020-01-01"], "M8[D]"), np.array(["2020-01-02"], "M8[s]")]
+    tm.assert_numpy_array_equal(slices.joined(others), np.concatenate(others))
+
+
+@pytest.mark.parametrize("with_missing", [True, False])
+@pytest.mark.parametrize("start", [0, 3])
+def test_arrow_booleans(n, rng, start, with_missing):
+    values = rng.random(n) < 0.4
+    out = convert.arrow_booleans(values)
+    out.validate(full=True)
+    assert out.equals(pa.array(values))
+    arr = pa.array(values, mask=rng.random(n) < 0.2 if with_missing else None)
+    expected = np.array([value is True for value in arr.to_pylist()], dtype=bool)
+    tm.assert_numpy_array_equal(
+        convert.selection_to_numpy(arr.slice(start)), expected[start:]
+    )
 
 
 @pytest.mark.parametrize(

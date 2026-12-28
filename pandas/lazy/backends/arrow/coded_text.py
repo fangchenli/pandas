@@ -90,7 +90,7 @@ def texts_of(chunks: list[pa.DictionaryArray]) -> pa.Array:
     n = sum(map(len, chunks))
     run = map
     if n > _ROWS and thread_count() > 1 and not on_engine_thread():
-        run = shared_pool("lazy-chunks").map  # type: ignore[assignment]
+        run = shared_pool("lazy-chunks", takes_turns=True).map  # type: ignore[assignment]
     sizes = list(run(lambda p: size_of_codes(p.offsets, p.codes, p.valid), pieces))
     ends = np.cumsum([0, *sizes]).tolist()
     offsets = np.empty(n + 1, dtype=np.int64)

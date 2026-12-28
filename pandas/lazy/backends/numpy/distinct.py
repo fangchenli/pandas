@@ -94,7 +94,7 @@ def first_rows(columns: list[np.ndarray]) -> np.ndarray:
     if not on_engine_thread():
         n_tasks = threads_for(n, _PARALLEL_MIN_ROWS)
     list(
-        shared_pool("lazy-distinct").map(
+        shared_pool("lazy-distinct", takes_turns=True).map(
             lambda part: mark_first_rows(columns, hashes, part, n_tasks, first),
             range(n_tasks),
         )

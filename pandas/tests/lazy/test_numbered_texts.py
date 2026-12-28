@@ -20,7 +20,12 @@ from pandas.lazy.backends.numpy.sort import (
     stable_argsort,
 )
 from pandas.lazy.physical import late
-from pandas.lazy.physical.numbered_texts import late_values
+from pandas.lazy.physical.numbered_texts import (
+    NumberedText,
+    as_ranks,
+    late_values,
+    union_of_texts,
+)
 
 pa = pytest.importorskip("pyarrow")
 import pyarrow.compute as pc
@@ -152,6 +157,38 @@ def test_union(groups):
         both = concat([one, other])
         check(both)
         check(both.group_by("kind").agg(col("all").count().alias("n")))
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [["a", "b", "c", None], ["c", "a"]],
+        [["a", "b", "c"], ["c", None, "x"]],
+        [["a", None], ["y", None, "x"], ["x", "a", "z"]],
+        [["a", "b"], ["c", "d"]],
+        [["a", "b", None], [None]],
+    ],
+)
+def test_union_keeps_the_numbers_of_the_longest(parts):
+    sources = [pa.array(part, type=pa.large_string()) for part in parts]
+    longest = max(sources, key=len)
+    # (the first source twice)
+    columns = [
+        NumberedText(source, np.arange(len(source)).repeat(9))
+        for source in [*sources, sources[0]]
+    ]
+    out = union_of_texts(columns)
+    expected = [value for column in columns for value in column.gather().to_pylist()]
+    assert out.gather().to_pylist() == expected
+    assert out.source.slice(0, len(longest)).equals(longest)
+    values = out.source.to_pylist()
+    assert len(set(values)) == len(values)
+
+
+def test_ranks_of_more_texts_than_rows():
+    source = pa.array([f"t{i}" for i in range(2_000)], type=pa.large_string())
+    assert as_ranks(NumberedText(source, np.arange(5))) is None
+    assert as_ranks(NumberedText(source, np.arange(4_000) % 2_000)) is not None
 
 
 def test_rollup(frames):

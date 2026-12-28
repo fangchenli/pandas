@@ -9,6 +9,7 @@ import pandas._testing as tm
 from pandas.lazy import (
     col,
     sql,
+    threads,
 )
 from pandas.lazy.backends.numpy import first_of_groups as module
 
@@ -107,7 +108,10 @@ def test_dense_rank_counts_values(frame):
 @pytest.mark.parametrize("descending", [True, False])
 @pytest.mark.parametrize("missing_first", [True, False])
 @pytest.mark.parametrize("k", [1, 7])
-def test_kernel_keeps_the_first(descending, missing_first, k):
+@pytest.mark.parametrize("in_parts", [True, False])
+def test_kernel_keeps_the_first(descending, missing_first, k, in_parts, monkeypatch):
+    if in_parts:
+        monkeypatch.setattr(threads, "SLICED_MIN_ROWS", 100)
     rng = np.random.default_rng(3)
     values = np.where(rng.random(4_000) < 0.1, np.nan, rng.integers(-50, 50, 4_000))
     keys = rng.integers(0, 9, 4_000)

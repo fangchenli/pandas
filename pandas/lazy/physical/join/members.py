@@ -142,9 +142,10 @@ def _bits_of(keys: np.ndarray) -> np.ndarray:
     words = _as_words(keys)
 
     def mark(lo: int, hi: int) -> None:
-        unread = np.empty(threads.SLICE_ROWS, dtype=np.int64)
-        for at in range(lo, hi, threads.SLICE_ROWS):
-            set_key_bits(words[at : min(at + threads.SLICE_ROWS, hi)], bits, unread)
+        step = threads.slice_rows()
+        unread = np.empty(step, dtype=np.int64)
+        for at in range(lo, hi, step):
+            set_key_bits(words[at : min(at + step, hi)], bits, unread)
 
     in_parts(len(keys), mark, _ON_THREADS_MIN_ROWS)
     return bits
@@ -154,10 +155,11 @@ def _with_bits_of(keys: _Keys, bits: np.ndarray) -> tuple[np.ndarray, np.ndarray
     """The rows of ``keys`` that may be among those with ``bits``, and their keys."""
 
     def part(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
-        found = np.empty(threads.SLICE_ROWS, dtype=np.int64)
+        step = threads.slice_rows()
+        found = np.empty(step, dtype=np.int64)
         rows, there = [found[:0]], [_part(keys, 0, 0)]
-        for at in range(lo, hi, threads.SLICE_ROWS):
-            some = _part(keys, at, min(at + threads.SLICE_ROWS, hi))
+        for at in range(lo, hi, step):
+            some = _part(keys, at, min(at + step, hi))
             kept = found[: rows_with_bits(_as_words(some), bits, found)]
             rows.append(kept + at)
             there.append(some.take(kept))
@@ -185,9 +187,10 @@ def _found(left: _Keys, right: np.ndarray) -> np.ndarray:
 
     def part(lo: int, hi: int) -> np.ndarray:
         out = []
-        rows, *unread = np.empty((3, threads.SLICE_ROWS), dtype=np.intp)
-        for at in range(lo, hi, threads.SLICE_ROWS):
-            some = _part(left, at, min(at + threads.SLICE_ROWS, hi))
+        step = threads.slice_rows()
+        rows, *unread = np.empty((3, step), dtype=np.intp)
+        for at in range(lo, hi, step):
+            some = _part(left, at, min(at + step, hi))
             n = probe_unique(some, None, 0, len(some), slots, rows, *unread)
             out.append(rows[:n] + at)
         return joined(out)

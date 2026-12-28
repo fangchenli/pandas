@@ -960,3 +960,21 @@ def test_group_by_above_a_join_through_picked_columns():
             query.collect(use_physical_planner=False),
             check_dtype=False,
         )
+
+
+@pytest.mark.parametrize("n", [6, 60_000])
+@pytest.mark.parametrize("groups", [3, 6])
+def test_whole_numbers_beside_floats_add_up_exactly(n, groups, monkeypatch):
+    # (their total was rounded to a float from 2**53 on)
+    monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 1_000)
+    rows = np.arange(n)
+    df = pd.DataFrame({"g": rows % groups, "i": 2**56 // n + rows, "x": 0.5})
+    for by in ("g", [col("g"), (col("g") + 1).alias("h")]):
+        by = [by] if isinstance(by, str) else by
+        found = (
+            df.lazy()
+            .group_by(*by)
+            .agg(col("i").sum().alias("i"), col("x").sum().alias("x"))
+        )
+        expected = [sum(df["i"][df["g"] == g].tolist()) for g in range(groups)]
+        assert found.collect().sort_values("g")["i"].tolist() == expected

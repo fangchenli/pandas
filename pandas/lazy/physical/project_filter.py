@@ -233,7 +233,7 @@ class PhysicalProject(PhysicalUnary):
             # the engine's pool for expressions (leaf tasks: an expression
             # waits on no other expression); a pool per call cost 0.45 ms
             # of thread starts
-            shared = shared_pool("lazy-project")
+            shared = shared_pool("lazy-project", takes_turns=True)
             futures = [shared.submit(evaluate_expr, expr) for expr in self.exprs]
             for future in futures:
                 name, value = future.result()

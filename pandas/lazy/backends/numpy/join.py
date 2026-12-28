@@ -56,7 +56,7 @@ def join_pool() -> LazyPool:
     """One persistent pool for the join kernels' chunk tasks (all leaf
     tasks: nothing waits on this pool from inside it). A pool per call
     cost ~1 ms of thread start-up for each build and probe."""
-    return shared_pool("lazy-join")
+    return shared_pool("lazy-join", takes_turns=True)
 
 
 # Position arrays are scratch: built, probed and dropped inside one join.

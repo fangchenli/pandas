@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 def groupby_pool() -> LazyPool:
     """Shared thread pool for per-bucket Arrow group_by (created once)."""
-    return shared_pool("lazy-groupby", gates.PARALLEL_GROUPBY_BUCKETS)
+    return shared_pool("lazy-groupby", gates.PARALLEL_GROUPBY_BUCKETS, takes_turns=True)
 
 
 def _partition_key_arrays(
@@ -271,7 +271,7 @@ def _combined_key_hash(
         if strings and nt == usable_cores():
             # hashing text keeps a core busy, so its second thread is of use
             nt = thread_count()
-            pool = shared_pool("lazy-groupby-text", workers=nt)
+            pool = shared_pool("lazy-groupby-text", workers=nt, takes_turns=True)
         cuts = np.linspace(0, n, nt + 1).astype(np.int64).tolist()
         list(pool.map(lambda span: hash_range(*span), itertools.pairwise(cuts)))
     else:

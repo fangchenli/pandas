@@ -744,6 +744,8 @@ def factorize_small_keys(
         uint64_t* slots = NULL
         int64_t* firsts = NULL
         int64_t* sizes = NULL
+        void* to_rows
+        void* to_counts
         cnp.ndarray[int64_t, ndim=1] rows, counts
     if m >= 2**31 or (coded and codes.shape[0] < records.shape[0]):
         raise ValueError("codes do not fit the records")
@@ -798,10 +800,13 @@ def factorize_small_keys(
         raise MemoryError
     rows = np.empty(n_groups, dtype=np.int64)
     counts = np.empty(n_groups, dtype=np.int64)
-    memcpy(cnp.PyArray_DATA(rows), firsts, n_groups * sizeof(int64_t))
-    memcpy(cnp.PyArray_DATA(counts), sizes, n_groups * sizeof(int64_t))
-    free(firsts)
-    free(sizes)
+    to_rows = cnp.PyArray_DATA(rows)
+    to_counts = cnp.PyArray_DATA(counts)
+    with nogil:
+        memcpy(to_rows, firsts, n_groups * sizeof(int64_t))
+        memcpy(to_counts, sizes, n_groups * sizeof(int64_t))
+        free(firsts)
+        free(sizes)
     return rows, counts
 
 
@@ -2744,19 +2749,31 @@ def window_running(
     is (the caller marks it)."""
     cdef:
         Py_ssize_t i, n = codes.shape[0]
-        uint64_t m = <uint64_t>n_groups
-        int64_t c
+        # (a part of the rows may have few of the groups)
+        int64_t c, least = n_groups, most = -1
         win_t v
         double y, t
         win_t* acc
         double* comp
         uint8_t* started
-        bint bad = False
+        uint64_t m
     if values.shape[0] < n or out.shape[0] < n:
         raise ValueError("arrays do not fit")
-    acc = <win_t*>calloc(m + 1, sizeof(win_t))
-    comp = <double*>calloc(m + 1, sizeof(double))
-    started = <uint8_t*>calloc(m + 1, sizeof(uint8_t))
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c >= 0:
+                least = min(least, c)
+                most = max(most, c)
+    if most >= n_groups:
+        raise IndexError("code outside the groups")
+    if most < 0:
+        return
+    m = <uint64_t>(most - least)
+    with nogil:
+        acc = <win_t*>calloc(m + 1, sizeof(win_t))
+        comp = <double*>calloc(m + 1, sizeof(double))
+        started = <uint8_t*>calloc(m + 1, sizeof(uint8_t))
     if acc == NULL or comp == NULL or started == NULL:
         free(acc)
         free(comp)
@@ -2767,9 +2784,7 @@ def window_running(
             c = codes[i]
             if c < 0:
                 continue
-            if <uint64_t>c >= m:
-                bad = True
-                break
+            c -= least
             v = values[i]
             if win_t is double:
                 if v != v:
@@ -2795,8 +2810,6 @@ def window_running(
     free(acc)
     free(comp)
     free(started)
-    if bad:
-        raise IndexError("code outside the groups")
 
 
 @cython.boundscheck(False)
