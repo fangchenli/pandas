@@ -308,7 +308,7 @@ class _Estimates:
         """The rows of ``table`` before any filter."""
         stats = self._statistics(table, name)
         if stats is not None and stats.row_count:
-            # (fewer than ``_rows_of_table`` found for the groups of a chain of joins;
+            # (fewer than ``rows_of_table`` found for the groups of a chain of joins;
             # not ``rows``, which would count each join below over and over)
             return max(stats.row_count, int(self._rows.get(table, 0)))
         return all_rows(self.block.tables[table])
@@ -455,7 +455,7 @@ class JoinReorder(PlanVisitor):
         block.selected.update(plan.resolve_schema().names)
         if tree is None or len(block.tables) < 3 or not block.is_free():
             return None
-        rows = {i: _rows_of_table(table) for i, table in enumerate(block.tables)}
+        rows = {i: rows_of_table(table) for i, table in enumerate(block.tables)}
         estimates = _Estimates(block, rows)
         order = _best_order(estimates, tree)
         if order is None:
@@ -645,10 +645,10 @@ def rows_of_joins(plan: LogicalPlan, counted: bool = False) -> float | None:
     return max(1.0, rows * growth)
 
 
-def _rows_of_table(plan: LogicalPlan) -> float:
+def rows_of_table(plan: LogicalPlan) -> float:
     """The rows of a table of a block, which may be the groups of a chain of joins."""
     if isinstance(plan, (Filter, Project)):
-        return _rows_of_table(plan.input) * _rows(plan) / _rows(plan.input)
+        return rows_of_table(plan.input) * _rows(plan) / _rows(plan.input)
     if isinstance(plan, Aggregate) and plan.group_by:
         rows = rows_of_joins(plan.input) or _rows(plan.input)
         return float(plan.groups_among(int(rows)))

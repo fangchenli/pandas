@@ -398,11 +398,11 @@ def _always_there(node: IRNode, plan: LogicalPlan) -> bool:
         return False
     if node.function in ("is_null", "is_not_null"):
         return True
-    if node.function not in ("coalesce", "add", "subtract", "multiply"):
+    if node.function not in ("coalesce", "fill_null", "add", "subtract", "multiply"):
         return False
     dtype = infer_expr_dtype(node, plan.resolve_schema())
     there = [_always_there(arg, plan) for arg in node.args]
-    if node.function == "coalesce":
+    if node.function in ("coalesce", "fill_null"):
         # (NaN is a value for Arrow)
         return any(there) and (dtype.arrow_type is None or not _is_floating(dtype))
     # (a float may be the NaN of inf - inf)

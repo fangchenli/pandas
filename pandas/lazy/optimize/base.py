@@ -281,6 +281,7 @@ class Optimizer:
             SortLimitToTopK,
         )
         from pandas.lazy.optimize.matched_first import MatchedFirst
+        from pandas.lazy.optimize.one_row_groups import OneRowGroups
         from pandas.lazy.optimize.one_row_joins import OneRowJoinsLater
         from pandas.lazy.optimize.project_lift import ProjectAboveJoin
         from pandas.lazy.optimize.projection_pruning import ProjectionPruning
@@ -351,6 +352,8 @@ class Optimizer:
             EarlyGroups(),
             # an aggregate without keys for each input of a union
             TotalsOfUnions(),
+            # a group-by that puts no rows together
+            OneRowGroups(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
             # rows without a match in any of several left joins, before these

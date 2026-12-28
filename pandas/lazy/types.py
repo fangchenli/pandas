@@ -562,9 +562,26 @@ class Schema:
         if known is None:
             if len(self._derived) >= _DERIVED_MAX:
                 self._derived.clear()
+            made = make()
+            # (other expressions often give the same columns: what is known about
+            # the first schema of these is then known for all)
+            for _, other in self._derived.values():
+                if made.same_as(other):
+                    made = other
+                    break
             # (with the parts, so that no other object gets their ids)
-            known = self._derived[key] = parts, make()
+            known = self._derived[key] = parts, made
         return known[1]
+
+    def same_as(self, other: Schema) -> bool:
+        """Whether ``other`` has the same columns in the same order."""
+        return (
+            len(self.fields) == len(other.fields)
+            and self.fields == other.fields
+            and [*self.fields] == [*other.fields]
+            and self.index_fields == other.index_fields
+            and [*self.index_fields] == [*other.index_fields]
+        )
 
     @property
     def names(self) -> list[str]:
