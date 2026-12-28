@@ -534,6 +534,13 @@ class TestDataFrameAnalytics:
             result = nanops.nanvar(arr, axis=0)
             assert not (result < 0).any()
 
+    @pytest.mark.parametrize("meth", ["sem", "var", "std"])
+    def test_var_axis1_inf_does_not_depend_on_order(self, meth):
+        df = pd.DataFrame([[np.inf, 0.0, 1.0], [0.0, np.inf, 1.0], [0.0, 1.0, np.inf]])
+        result = getattr(df, meth)(axis=1)
+        expected = pd.Series([np.nan, np.nan, np.nan])
+        tm.assert_series_equal(result, expected)
+
     @pytest.mark.parametrize("meth", ["sem", "var", "std", "mean", "median", "skew"])
     def test_numeric_only_flag(self, meth):
         # GH 9201

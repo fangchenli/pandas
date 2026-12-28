@@ -37,7 +37,9 @@ cdef inline void moments_add_value(
     nobs[0] += 1
     n = <float64_t>nobs[0]
     delta_n = delta / n
-    term1 = delta * delta_n * (n - 1.0)
+    # Not delta * delta_n * (n - 1): that is NaN if the first value is inf or its
+    # square overflows, but inf if a later value is inf.
+    term1 = delta * (delta - delta_n)
 
     if max_moment >= 4:
         m4[0] += delta_n * (

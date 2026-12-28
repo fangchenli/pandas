@@ -1930,3 +1930,21 @@ def test_groupby_skipna_false_propagates_na_when_distinguish_nan_and_na(method):
         )
         result = getattr(gb, method)(skipna=False)
         tm.assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize("method", ["var", "std", "sem"])
+@pytest.mark.parametrize(
+    "values", [[np.inf, 0.0, 1.0], [0.0, np.inf, 1.0], [0.0, 1.0, np.inf]]
+)
+def test_groupby_var_inf_does_not_depend_on_order(method, values, any_float_dtype):
+    ser = pd.Series(values, dtype=any_float_dtype)
+    result = getattr(ser.groupby([0, 0, 0]), method)()
+    expected = pd.Series([np.nan], index=[0], dtype=any_float_dtype)
+    tm.assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize("values", [[1e200, 0.0], [0.0, 1e200]])
+def test_groupby_var_overflow_does_not_depend_on_order(values):
+    result = pd.Series(values).groupby([0, 0]).var()
+    expected = pd.Series([np.inf], index=[0])
+    tm.assert_series_equal(result, expected)
