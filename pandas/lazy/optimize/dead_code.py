@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TypeGuard
+
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     Alias,
@@ -9,6 +11,7 @@ from pandas.lazy.ir import (
     Literal,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.unseen_sort import unique_on
 from pandas.lazy.optimize.utils import (
     extract_output_name,
     reads_no_star,
@@ -16,7 +19,9 @@ from pandas.lazy.optimize.utils import (
     substitute_columns,
 )
 from pandas.lazy.plan import (
+    Distinct,
     Filter,
+    Join,
     LogicalPlan,
     Project,
     Sort,
@@ -32,6 +37,23 @@ def _read_from(expr: Expr, sources: dict[str, str]) -> Expr:
     return Expr(node)
 
 
+def _is_distinct_again(plan: LogicalPlan) -> TypeGuard[Distinct]:
+    """Whether ``plan`` takes the distinct rows of joins with a plan of distinct rows,
+    as ``EarlyGroups`` makes them: most rows differ already."""
+    if not isinstance(plan, Distinct) or plan.subset is not None:
+        return False
+    todo = [plan.input]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, Distinct):
+            return True
+        if isinstance(node, Project):
+            todo.append(node.input)
+        elif isinstance(node, Join):
+            todo += [node.left, *([node.right] if node.how == "inner" else [])]
+    return False
+
+
 class DeadCodeElimination(PlanVisitor):
     """
     Remove unreachable or useless code from the plan.
@@ -40,6 +62,7 @@ class DeadCodeElimination(PlanVisitor):
     1. Filter nodes with constant True predicate (no filtering needed)
     2. Project nodes that don't change anything (identity projections)
     3. Sort nodes with zero columns (no-op)
+    4. Distinct nodes over rows that are known to differ
     """
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
@@ -72,6 +95,25 @@ class DeadCodeElimination(PlanVisitor):
             return merged.input if self._is_identity_projection(merged) else merged
 
         return with_fields(plan, input=new_input)
+
+    def visit_distinct(self, plan: Distinct) -> LogicalPlan:
+        new_input = self.visit(plan.input)
+        names = plan.subset or new_input.resolve_schema().names
+        if unique_on(new_input, frozenset(names)):
+            return new_input
+        return with_fields(plan, input=new_input)
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        left, right = self.visit(plan.left), self.visit(plan.right)
+        if plan.how not in ("semi", "anti"):
+            return with_fields(plan, left=left, right=right)
+        if _is_distinct_again(right):
+            right = right.input
+        if _is_distinct_again(left):
+            return with_fields(
+                left, input=with_fields(plan, left=left.input, right=right)
+            )
+        return with_fields(plan, left=left, right=right)
 
     def visit_sort(self, plan: Sort) -> LogicalPlan:
         new_input = self.visit(plan.input)

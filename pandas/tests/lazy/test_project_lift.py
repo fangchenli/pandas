@@ -273,6 +273,12 @@ def test_unique_on():
     assert unique_on(plan, frozenset({"b", "ks"}))
     assert not unique_on(plan, frozenset({"ks"}))
     assert not unique_on(B.lazy()._plan, frozenset({"b"}))
+    other = B.lazy().select("b")
+    for how in ("semi", "anti"):
+        assert unique_on(GROUPED.join(other, on="b", how=how)._plan, frozenset({"b"}))
+        none = B.lazy().join(GROUPED, on="b", how=how)
+        assert not unique_on(none._plan, frozenset({"b"}))
+    assert unique_on(GROUPED.head(2)._plan, frozenset({"b"}))
 
 
 def test_stacked_selection_merged_after_lift(mode):

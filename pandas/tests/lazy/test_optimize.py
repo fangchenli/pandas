@@ -6,6 +6,8 @@ These tests verify that optimization passes:
 2. Actually transform the plan as expected (structural correctness)
 """
 
+import pytest
+
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
@@ -30,7 +32,9 @@ from pandas.lazy.optimize import (
 )
 from pandas.lazy.plan import (
     Aggregate,
+    Distinct,
     Filter,
+    Join,
     Project,
     Sort,
     TopK,
@@ -1565,6 +1569,37 @@ class TestDeadCodeElimination:
 
         # Sort should be eliminated
         assert isinstance(optimized, DataFrameSource)
+
+    @pytest.mark.parametrize("distinct_first", [True, False])
+    def test_dce_removes_distinct_of_distinct_rows(self, distinct_first):
+        df = pd.DataFrame({"a": [3, 1, 3, 2], "b": [1, 2, 1, 4]})
+        other = pd.DataFrame({"a": [1, 3]}).lazy()
+        rows = df.lazy().distinct() if distinct_first else df.lazy()
+        query = rows.join(other, on="a", how="semi").distinct()
+        optimized = DeadCodeElimination().optimize(query._plan)
+        assert isinstance(optimized, Join if distinct_first else Distinct)
+        tm.assert_frame_equal(query.collect(), pd.DataFrame({"a": [3, 1], "b": [1, 2]}))
+
+    @pytest.mark.parametrize("how", ["semi", "anti"])
+    def test_dce_joins_before_the_second_distinct(self, how):
+        """Rows are compared with others before the last distinct, not after two."""
+        names = pd.DataFrame({"k": [0, 1, 2, 3], "name": ["x", "y", "x", "z"]})
+
+        def side(keys):
+            rows = pd.DataFrame({"k": keys}).lazy().distinct()
+            joined = rows.join(names.lazy(), on="k", how="inner")
+            return joined.select("name").distinct()
+
+        query = side([3, 0, 2, 1, 0]).join(side([1, 2, 1]), on="name", how=how)
+        optimized = DeadCodeElimination().optimize(query._plan)
+        assert isinstance(optimized, Distinct)
+        assert isinstance(optimized.input, Join)
+        assert isinstance(optimized.input.left, Project)
+        assert isinstance(optimized.input.right, Project)
+        names_left = {"semi": ["x", "y"], "anti": ["z"]}[how]
+        expected = pd.DataFrame({"name": names_left})
+        for optimize in (True, False):
+            tm.assert_frame_equal(query.collect(optimize=optimize), expected)
 
     def test_dce_keeps_sort_with_columns(self):
         """Sort with columns should be kept."""

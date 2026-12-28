@@ -206,8 +206,8 @@ class TestSmallKeys:
         monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
 
     @pytest.mark.parametrize("n", [1, 2, 700, 40_000])
-    @pytest.mark.parametrize("least", [-(2**63), -7, 0, 2**63 - 2**32])
-    @pytest.mark.parametrize("n_keys", [1, 50, 2**32])
+    @pytest.mark.parametrize("least", [-(2**63), -7, 0, 2**63 - 2**36])
+    @pytest.mark.parametrize("n_keys", [1, 50, 2**32, 2**36])
     def test_matches_factorize(self, n, least, n_keys):
         rng = np.random.default_rng(n)
         offsets = rng.integers(0, n_keys, n, dtype=np.uint64)
@@ -232,18 +232,21 @@ class TestSmallKeys:
         least = gb_keys._least_of_many_small
         keys = rng.permutation(50_000) * 80_000 - 3
         assert least(keys) == -3
-        assert least(keys * 2) is None  # wider than 32 bits
+        assert least(keys * 16 - 3) == -51  # (32 bits, and the 16 buckets)
+        assert least(keys * 32) is None
         assert least(keys % 1000) is None  # few groups
         assert least(keys[:0]) is None
         assert not gb_keys._is_sorted(keys[:0])  # (as one row: no order seen)
 
     def test_kernels_refuse_keys_and_arrays_that_do_not_fit(self):
-        keys = np.array([0, 2**32], dtype=np.int64)
+        keys = np.array([0, 2**36], dtype=np.int64)
         counts = np.zeros(16, dtype=np.int64)
-        with pytest.raises(ValueError, match="32 bits"):
+        with pytest.raises(ValueError, match="too many bits"):
             lg.count_small_keys(keys, 0, 0, 2, 60, counts)
         with pytest.raises(ValueError, match="fewer counts"):
             lg.count_small_keys(keys, 0, 0, 2, 59, counts)
+        with pytest.raises(ValueError, match="fewer counts"):
+            lg.count_small_keys(keys, 0, 0, 2, 64, counts)
         records = np.zeros(1, dtype=np.uint64)
         with pytest.raises(ValueError, match="fewer records"):
             lg.scatter_small_keys(keys, 0, 0, 2, 60, counts, records)
@@ -299,6 +302,53 @@ def test_repeated_objects_as_factorize(rng, monkeypatch):
     assert objects.codes_of_objects(alone) is None
     with pytest.raises(ValueError, match="not a column of objects"):
         object_addresses(np.arange(3))
+
+
+class TestMinMaxOnThreads:
+    """The smallest and largest of each group, by ranges of groups or of rows."""
+
+    @pytest.mark.parametrize("by_groups", [True, False])
+    @pytest.mark.parametrize("func", ["min", "max"])
+    @pytest.mark.parametrize(
+        "dtype",
+        ["f8", "f4", "i8", "i4", "u4", "i1", "M8[ns]", "M8[s]", "m8[us]"],
+    )
+    def test_matches_eager(self, rng, monkeypatch, by_groups, func, dtype):
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+        most = 0 if by_groups else 10**9
+        monkeypatch.setattr(gb_reduce, "_GROUP_RANGES_MIN_GROUPS", most)
+        monkeypatch.setattr(gb_reduce, "threads_for", lambda n, least: 3)
+        n, n_groups = 4000, 900
+        gid = rng.integers(-1, n_groups, n)
+        gid[gid == 5] = -1  # a group without rows
+        values = rng.integers(-100, 100, n)
+        if dtype[0] == "f":
+            values = values.astype(dtype)
+            values[rng.random(n) < 0.5] = np.nan
+        elif dtype[0] in "mM":
+            values = values.astype(dtype)
+            values[rng.random(n) < 0.5] = "NaT"
+        else:
+            values = values.astype(dtype)
+        got = gb_reduce._min_max_on_threads(gid, values, n_groups, func)
+        assert got.dtype == values.dtype
+        frame = pd.DataFrame({"g": gid, "v": values})[gid >= 0]
+        expected = frame.groupby("g")["v"].agg(func)
+        present = np.flatnonzero(np.arange(n_groups) != 5)
+        present = present[np.isin(present, gid)]
+        tm.assert_index_equal(expected.index, pd.Index(present), check_names=False)
+        tm.assert_numpy_array_equal(got[present], expected.to_numpy())
+
+    def test_left_to_the_kernel_of_pandas(self, monkeypatch):
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+        gid = np.array([0, 1, 0])
+        large = np.array([2**64 - 1, 2, 3], dtype=np.uint64)
+        assert gb_reduce._min_max_on_threads(gid, large, 2, "max") is None
+        got = gb_reduce._grouped_min_max(gid, large, 2, "max")
+        tm.assert_numpy_array_equal(got, large[:2])
+        monkeypatch.setattr(gb_reduce, "threads_for", lambda n, least: 1)
+        one = np.array([1, 2, 3])
+        assert gb_reduce._min_max_on_threads(gid, one, 2, "max") is None
 
 
 class TestMemberTableAcrossWorkers:

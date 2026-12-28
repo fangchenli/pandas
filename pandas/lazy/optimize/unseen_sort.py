@@ -24,8 +24,10 @@ from pandas.lazy.plan import (
     Distinct,
     Filter,
     Join,
+    Limit,
     Project,
     Sort,
+    TopK,
     with_fields,
 )
 
@@ -44,8 +46,10 @@ def unique_on(plan: LogicalPlan, keys: frozenset[str]) -> bool:
         if subset is None:
             subset = tuple(plan.input.resolve_schema().names)
         return set(subset) <= keys
-    if isinstance(plan, (Filter, Sort)):
+    if isinstance(plan, (Filter, Sort, Limit, TopK)):
         return unique_on(plan.input, keys)
+    if isinstance(plan, Join) and plan.how in ("semi", "anti"):
+        return unique_on(plan.left, keys)
     if isinstance(plan, Project):
         renamed: dict[str, str] = {}
         for expr in plan.exprs:

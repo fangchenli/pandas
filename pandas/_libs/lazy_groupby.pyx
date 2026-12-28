@@ -651,6 +651,13 @@ def scatter_hashes(
             cur[b] += 1
 
 
+cdef inline uint64_t _mixed_small(uint64_t key, int shift) noexcept nogil:
+    """A key of ``32 + 64 - shift`` bits as another one, in the bits from ``shift - 32``
+    on: the first 32 of these are the rest of it, those above the bucket. (Times an odd
+    number, so no two keys become the same.)"""
+    return key * GOLDEN << (shift - 32)
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def count_small_keys(
@@ -661,19 +668,20 @@ def count_small_keys(
     int shift,
     int64_t[::1] counts,
 ):
-    """``partition_counts`` of ``keys - least``, each of which must fit 32 bits."""
+    """``partition_counts`` of ``keys - least``, each of which must fit 32 bits and
+    those that tell the buckets apart."""
     cdef:
         Py_ssize_t i
         uint64_t key, seen = 0
-    if shift < 64 - 20 or counts.shape[0] < (<Py_ssize_t>1 << (64 - shift)):
+    if not 64 - 20 <= shift < 64 or counts.shape[0] < (<Py_ssize_t>1 << (64 - shift)):
         raise ValueError("fewer counts than buckets")
     with nogil:
         for i in range(lo, hi):
             key = <uint64_t>keys[i] - <uint64_t>least
             seen |= key
-            counts[<Py_ssize_t>((key * GOLDEN) >> 1 >> (shift - 1))] += 1
-    if seen >> 32:
-        raise ValueError("a key does not fit 32 bits")
+            counts[<Py_ssize_t>(_mixed_small(key, shift) >> shift)] += 1
+    if seen >> 32 >> (64 - shift):
+        raise ValueError("a key has too many bits")
 
 
 @cython.boundscheck(False)
@@ -687,8 +695,8 @@ def scatter_small_keys(
     int64_t[::1] cur,
     uint64_t[::1] records,
 ):
-    """``scatter_hashes`` for keys counted by ``count_small_keys``: a record is
-    ``(key - least) << 32 | row``."""
+    """``scatter_hashes`` for keys counted by ``count_small_keys``: a record is what
+    the bucket does not say of ``key - least``, times 2 ** 32, and the row."""
     cdef:
         Py_ssize_t i, b
         uint64_t key
@@ -697,8 +705,9 @@ def scatter_small_keys(
     with nogil:
         for i in range(lo, hi):
             key = <uint64_t>keys[i] - <uint64_t>least
-            b = <Py_ssize_t>((key * GOLDEN) >> 1 >> (shift - 1))
-            records[cur[b]] = key << 32 | <uint64_t>i
+            key = _mixed_small(key, shift)
+            b = <Py_ssize_t>(key >> shift)
+            records[cur[b]] = key >> (shift - 32) << 32 | <uint64_t>i
             cur[b] += 1
 
 

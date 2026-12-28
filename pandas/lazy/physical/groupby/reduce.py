@@ -16,6 +16,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._libs.lazy_rows import add_at_keys
+
 from pandas.lazy import threads
 from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.convert import missing_values
@@ -23,6 +25,7 @@ from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.join import strictly_increasing
 from pandas.lazy.backends.numpy.slices import (
     as_int64,
+    by_slices,
     nonzero_rows,
     where,
 )
@@ -348,6 +351,10 @@ def _grouped_min_max(
     None to fall back."""
     from pandas._libs import groupby as libgroupby
 
+    if len(gid) >= gates.PARALLEL_GROUPBY_MIN_ROWS and not on_engine_thread():
+        found = _min_max_on_threads(gid, v, n_groups, func)
+        if found is not None:
+            return found
     kernel = libgroupby.group_max if func == "max" else libgroupby.group_min
     temporal = v.dtype.kind in "mM"
     values = v.view(np.int64) if temporal else v
@@ -365,6 +372,67 @@ def _grouped_min_max(
     except (TypeError, ValueError):  # a dtype the kernel has no fused type for
         return None
     return out[:, 0].view(v.dtype) if temporal else out[:, 0]
+
+
+# ``add_at_keys`` (lazy_rows.pyx)
+_MIN_MAX_STEPS = {
+    ("min", True): 4,
+    ("max", True): 5,
+    ("min", False): 6,
+    ("max", False): 7,
+}
+_INT64 = np.iinfo(np.int64)
+
+
+def _min_max_on_threads(
+    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
+) -> np.ndarray | None:
+    """``_grouped_min_max`` with some of the groups for each thread if there are many,
+    else some of the rows. None for one thread, or numbers that neither int64 nor
+    float64 holds."""
+    n, kind = len(gid), v.dtype.kind
+    nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
+    if nt < 2 or kind not in "iufmM" or v.dtype == np.uint64 or v.dtype.itemsize > 8:
+        return None
+    floats, largest = kind == "f", func == "max"
+    read = v.view(np.int64) if kind in "mM" else v
+    nat_last = kind in "mM" and not largest  # (NaT is the smallest int64)
+
+    def numbers(lo: int, hi: int) -> np.ndarray:
+        some = read[lo:hi]
+        return np.where(some == _INT64.min, _INT64.max, some) if nat_last else some
+
+    wide = np.dtype(np.float64 if floats else np.int64)
+    values = np.ascontiguousarray(read)
+    if nat_last or read.dtype != wide:
+        values = by_slices(n, wide, numbers)
+    start = np.nan if floats else (_INT64.min if largest else _INT64.max)
+    step = _MIN_MAX_STEPS[func, floats]
+    gid = np.ascontiguousarray(gid, dtype=np.int64)
+
+    if n_groups >= _GROUP_RANGES_MIN_GROUPS:
+        out = by_slices(n_groups, wide, lambda lo, hi: start)
+        cuts = [n_groups * i // nt for i in range(nt + 1)]
+        list(
+            groupby_pool().map(
+                lambda lo, hi: add_at_keys(gid, 0, lo, hi, None, [(step, out, values)]),
+                cuts[:-1],
+                cuts[1:],
+            )
+        )
+    else:
+
+        def of_rows(lo: int, hi: int) -> np.ndarray:
+            into: np.ndarray = np.full(n_groups, start, dtype=wide)
+            add_at_keys(gid[lo:hi], 0, 0, n_groups, None, [(step, into, values[lo:hi])])
+            return into
+
+        cuts = [n * i // nt for i in range(nt + 1)]
+        parts = groupby_pool().map(of_rows, cuts[:-1], cuts[1:])
+        out = (np.fmax if largest else np.fmin).reduce(list(parts))
+    if nat_last:
+        out[out == _INT64.max] = _INT64.min
+    return out.view(v.dtype) if kind in "mM" else out.astype(v.dtype, copy=False)
 
 
 def grouped_codes(

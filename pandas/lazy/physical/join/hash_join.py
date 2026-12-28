@@ -700,8 +700,7 @@ class PhysicalHashJoin(PhysicalPlan):
         ]
         left_keys, right_keys = [a for a, _ in both], [b for _, b in both]
         if not (
-            len(left_keys[0])
-            and len(right_keys[0])
+            len(left_keys[0]) + len(right_keys[0])
             and all(map(joinable, left_keys, right_keys))
         ):
             return None

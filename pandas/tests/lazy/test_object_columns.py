@@ -72,6 +72,7 @@ class TestRepeatedObjects:
     @pytest.fixture(autouse=True)
     def low_gate(self, monkeypatch):
         monkeypatch.setattr(objects, "REPEATED_MIN_ROWS", 1)
+        monkeypatch.setattr(objects, "_SHARED_MIN_ROWS", 1)
 
     @staticmethod
     def _column(seed, days=6, rows=400, missing=(None, float("nan"), pd.NaT)):

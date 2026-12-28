@@ -20,15 +20,20 @@ from pandas.lazy.threads import (
 # Rows from which objects are told apart by their addresses, and those looked at first
 REPEATED_MIN_ROWS = 200_000
 _SAMPLE = 8192
+# The same for the keys of a join, which eager pandas compares as Python objects
+_SHARED_MIN_ROWS = 10_000
 
 
-def codes_of_objects(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+def codes_of_objects(
+    arr: np.ndarray, min_rows: int | None = None
+) -> tuple[np.ndarray, np.ndarray] | None:
     """The number of each row's object, by first appearance, and the objects. None
     unless many rows share few objects."""
     import pandas as pd
 
     n = len(arr)
-    if arr.dtype != object or n < REPEATED_MIN_ROWS:
+    least = REPEATED_MIN_ROWS if min_rows is None else min_rows
+    if arr.dtype != object or n < least:
         return None
     addresses = object_addresses(arr)
     some = addresses[:: max(n // _SAMPLE, 1)]
@@ -79,7 +84,7 @@ def shared_codes(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray] 
     ones last. None where they have no order, or many objects."""
     import pandas as pd
 
-    left, right = codes_of_objects(a), codes_of_objects(b)
+    left, right = (codes_of_objects(arr, _SHARED_MIN_ROWS) for arr in (a, b))
     if left is None and right is None:
         return None
     parts = [

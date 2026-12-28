@@ -1052,26 +1052,33 @@ _MOST_SMALL_KEY_BUCKETS = 512
 _SMALL_KEY_TASKS = 16
 
 
+def _small_key_bucket_bits(n: int) -> int:
+    fitting = 1 << (n // _SMALL_KEY_ROWS).bit_length()
+    n_buckets = min(max(fitting, _SMALL_KEY_TASKS), _MOST_SMALL_KEY_BUCKETS)
+    return n_buckets.bit_length() - 1
+
+
 def _least_of_many_small(keys: np.ndarray) -> int | None:
     """The smallest of ``keys`` if ``_factorize_small`` takes them and is faster:
-    many rows, very many groups, and a range that fits 32 bits."""
+    many rows, very many groups, and a range that fits 32 bits and those that tell the
+    buckets apart."""
     n = len(keys)
     if not max(gates.SMALL_KEYS_MIN_ROWS, 1) <= n < 1 << 32:
         return None
     sample = keys[:: max(n // _ALONE_SAMPLE, 1)]
     if len(np.unique(sample)) < _MOST_ALONE * len(sample):
         return None
-    ends = min_max_within(keys, 1 << 32)
+    ends = min_max_within(keys, 1 << 32 + _small_key_bucket_bits(n))
     return None if ends is None else ends[0]
 
 
 def _factorize_small(
     keys: np.ndarray, least: int, ordered: bool, coded: bool = True
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``_factorize_from_classified`` for int64 ``keys`` less than 2**32 above
-    ``least``: a key and its row are one number, so a row is moved to its bucket and
-    compared there without reading ``keys`` again. The codes are empty if not
-    ``coded``."""
+    """``_factorize_from_classified`` for int64 ``keys`` in the range of
+    ``_least_of_many_small``: what the bucket leaves open of a key is one number with
+    its row, so a row is moved to its bucket and compared there without reading
+    ``keys`` again. The codes are empty if not ``coded``."""
     from pandas._libs.lazy_groupby import (
         codes_of_small_keys,
         count_small_keys,
@@ -1081,8 +1088,7 @@ def _factorize_small(
     )
 
     n = len(keys)
-    fitting = 1 << (n // _SMALL_KEY_ROWS).bit_length()
-    n_buckets = min(max(fitting, _SMALL_KEY_TASKS), _MOST_SMALL_KEY_BUCKETS)
+    n_buckets = 1 << _small_key_bucket_bits(n)
     records = np.empty(n, dtype=np.uint64)
 
     def count(lo: int, hi: int, shift: int, counts: np.ndarray) -> None:

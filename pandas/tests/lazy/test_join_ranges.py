@@ -35,6 +35,8 @@ KINDS = [
     "int32[pyarrow]",
     "str",
     "text[pyarrow]",
+    "date32[pyarrow]",
+    "datetime64[ms]",
 ]
 
 
@@ -51,6 +53,9 @@ def as_kind(values, kind):
         return pd.array(np.where(missing, None, values), dtype="Int64")
     if kind == "int32[pyarrow]":
         return pd.array(np.where(missing, None, values), dtype=kind)
+    if kind.startswith("date"):
+        days = pd.Timestamp("2020-01-01") + pd.to_timedelta(values, unit="D")
+        return pd.Series(days).mask(missing).astype(kind).array
     texts = np.array([f"key {v}" if v % 13 else "" for v in values], dtype=object)
     dtype = "str" if kind == "str" else pd.ArrowDtype(pa.string())
     return pd.array(np.where(missing, None, texts), dtype=dtype)

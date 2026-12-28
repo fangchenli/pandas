@@ -32,7 +32,9 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.backends.join_keys import (
     as_i8,
+    as_ticks,
     int_values,
+    time_kind,
 )
 from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.backends.types import (
@@ -141,11 +143,17 @@ def evenly(values: ArrayLike, n: int) -> ArrayLike:
     return values.take(pa.array(np.arange(0, len(values), step)))
 
 
+def _numbers_or_texts(keys: ArrayLike) -> ArrayLike:
+    return keys if time_kind(keys) is None else as_ticks(keys)
+
+
 def key_bounds(samples: Iterable[KeySample], n: int) -> ArrayLike:
     """At most ``n - 1`` rising values between which the sampled rows are about
-    the same number of bytes: integers, or text as one Arrow array."""
+    the same number of bytes: integers (those of times too), or text as one Arrow
+    array."""
     columns, weights = [], []
-    for values, weight in samples:
+    for keys, weight in samples:
+        values = _numbers_or_texts(keys)
         if not isinstance(values, np.ndarray):
             values = values.drop_null()
             text = is_text_type(values.type)
@@ -182,6 +190,7 @@ def key_ranges(keys: ArrayLike, bounds: ArrayLike) -> np.ndarray:
     if not last:
         return np.zeros(len(keys), dtype=np.intp)
     out = np.empty(len(keys), dtype=np.intp)
+    keys = _numbers_or_texts(keys)
     if isinstance(bounds, np.ndarray):
         values = as_i8(int_values(keys, np.iinfo(np.int64).max))
         cuts = as_i8(bounds)
