@@ -73,6 +73,7 @@ from pandas.lazy.physical.join.composite import _selected
 from pandas.lazy.physical.join.members import (
     rows_among,
     rows_among_several,
+    rows_for_few,
 )
 from pandas.lazy.physical.join.pairs import (
     _dense_membership_keep,
@@ -413,6 +414,27 @@ class PhysicalHashJoin(PhysicalPlan):
         one = _one_key(larrs, rarrs)
         return None if one is None else (*one, pairs)
 
+    def _keys_for_few(
+        self, left: ArrayDict, right: ArrayDict
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """``rows_for_few`` where the left table is much the shorter one."""
+        pairs = self.key_pairs()
+        if len(pairs) < 2:
+            return None
+        few, many = [], []
+        for a, b in pairs:
+            # (a late column would be gathered to be looked at)
+            own, other = dict.get(left, a), dict.get(right, b)
+            if own is None or other is None or isinstance(own, LateColumn):
+                return None
+            if isinstance(other, LateColumn):
+                return None
+            if a == b and not same_type(own, other):
+                return None
+            few.append(own)
+            many.append(other)
+        return rows_for_few(few, many)
+
     def _join_keys(
         self, left: ArrayDict, right: ArrayDict
     ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, str]]] | None:
@@ -562,10 +584,12 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         left_cols = without_index(left_arrays)
         right_cols = without_index(right_arrays)
-        resolved = self._join_keys(left_cols, right_cols)
+        few = self._keys_for_few(left_cols, right_cols)
+        resolved = few or self._join_keys(left_cols, right_cols)
         if resolved is None:
             return None
-        lk64, rk64, key_pairs = resolved
+        lk64, rk64, _ = resolved
+        key_pairs = self.key_pairs()
         shared = {rn for ln, rn in key_pairs if ln == rn}
         renamed = self._suffixed_columns(left_cols, right_cols, shared)
         if renamed is None:
@@ -579,6 +603,8 @@ class PhysicalHashJoin(PhysicalPlan):
         # hitting, to pd.merge, whose key factorization then took 85 of
         # TPC-H q14's 143 ms at SF-10.
         left_idx, right_idx = inner_pairs(lk64, rk64)
+        if few is not None:
+            right_idx = few[2][right_idx]
 
         out: ArrayDict = {}
         raw_update(out, take_all_columns(self._read(left_cols), left_idx))
@@ -606,10 +632,12 @@ class PhysicalHashJoin(PhysicalPlan):
         """
         left_cols = _payload(left_arrays)
         right_cols = _payload(right_arrays)
-        resolved = self._join_keys(left_cols, right_cols)
+        few = self._keys_for_few(left_cols, right_cols)
+        resolved = few or self._join_keys(left_cols, right_cols)
         if resolved is None:
             return None
-        lk64, rk64, key_pairs = resolved
+        lk64, rk64, _ = resolved
+        key_pairs = self.key_pairs()
         shared = {rn for ln, rn in key_pairs if ln == rn}
         renamed = self._suffixed_columns(left_cols, right_cols, shared)
         if renamed is None:
@@ -635,6 +663,8 @@ class PhysicalHashJoin(PhysicalPlan):
             li = np.repeat(np.arange(n_left, dtype=np.int64), counts[1:])
         else:
             li, ri = inner_join_indexers_i8(lk64, rk64)
+        if few is not None:
+            ri = few[2][ri]
         left_rows, right_rows = with_unmatched(li, ri, n_left)
         out: ArrayDict = {}
         raw_update(out, take_all_columns(left_cols, left_rows))

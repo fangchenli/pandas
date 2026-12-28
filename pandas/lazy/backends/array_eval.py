@@ -121,6 +121,9 @@ _NUMEXPR_MIN_ELEMENTS = 100_000
 # NumPy ufuncs release the GIL: at this size a pooled elementwise call is
 # split across threads (column-at-a-time pipelines otherwise run it on one).
 _PARALLEL_UFUNC_MIN_ROWS = 1_000_000
+# From this many rows a result is written into an array that is not read again (to find
+# out that it is no column takes longer than a new short array).
+_REUSED_ARRAY_MIN_ROWS = 4096
 # A filter that ands / ors comparisons of plain NumPy columns with literals
 # runs slice by slice, every test of a slice while it is in cache, the
 # slices side by side (``_chunked_predicate``): from this many rows.
@@ -2426,9 +2429,11 @@ class ArrayEvaluator:
             )
 
         out = None
+        long = size >= _REUSED_ARRAY_MIN_ROWS
         for arg, node in zip(args, nodes, strict=True):
             if (
-                self._is_ephemeral(node)
+                long
+                and self._is_ephemeral(node)
                 and isinstance(arg, np.ndarray)
                 and arg.dtype == out_dtype
                 and arg.shape == (size,)

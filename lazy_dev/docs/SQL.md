@@ -128,6 +128,8 @@ but these differ:
 - `TRY_CAST` finds the texts that can be converted with regular expressions. It gives
   NULL for some forms that DuckDB reads: hexadecimal numbers, years that do not have
   four digits, `epoch` and `infinity` as times. The time `24:00` is an error.
+- `ROUND` and a cast to `DECIMAL` round halves away from zero, by the value times 10, 100,
+  ... as DuckDB does for a `DOUBLE`: `Expr.round(digits, "half_away_from_zero")`.
 - The parts of a recursive query must give columns of one kind. DuckDB rounds the
   fractions of the second part where the first one gives whole numbers.
 - A recursive query runs to its end before the rest of the statement: one that

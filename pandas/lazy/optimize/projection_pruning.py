@@ -95,7 +95,8 @@ def columns_read(plan: LogicalPlan) -> dict[int, set[str]]:
             read[id(node.right)] |= right
         elif isinstance(node, Project):
             for expr in node.exprs:
-                read[id(node.input)] |= get_referenced_columns(expr)
+                if extract_output_name(expr) in needed:
+                    read[id(node.input)] |= get_referenced_columns(expr)
         elif isinstance(node, (Filter, Aggregate, Sort, TopK, Limit, Distinct)):
             read[id(node.input)] |= _input_needs(node, needed)
         elif isinstance(node, Concat):

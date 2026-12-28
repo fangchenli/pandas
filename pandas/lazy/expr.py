@@ -683,14 +683,21 @@ class Expr:
     # General transforms
     # -------------------------------------------------------------------------
 
-    def round(self, decimals: int = 0) -> Expr:
+    def round(
+        self,
+        decimals: int = 0,
+        mode: OneOf["half_to_even", "half_away_from_zero"] = "half_to_even",
+    ) -> Expr:
         """
-        Round to a number of decimals; a value halfway goes to the even digit.
+        Round to a number of decimals.
 
         Parameters
         ----------
         decimals : int, default 0
             Number of decimals. A negative number rounds to tens, hundreds, ...
+        mode : {"half_to_even", "half_away_from_zero"}, default "half_to_even"
+            Where a value halfway goes: to the even digit as in pandas, or away
+            from zero as in SQL.
 
         Returns
         -------
@@ -701,6 +708,10 @@ class Expr:
         --------
         >>> col("price").round(2)
         """
+        if mode == "half_away_from_zero":
+            return Expr(Call("round_away", (self._ir,), {"decimals": decimals}))
+        if mode != "half_to_even":
+            raise ValueError(f"mode is half_to_even or half_away_from_zero, not {mode}")
         return Expr(Call("round", (self._ir,), {"decimals": decimals}))
 
     def sqrt(self) -> Expr:

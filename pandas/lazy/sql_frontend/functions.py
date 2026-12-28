@@ -671,14 +671,7 @@ def rounded(values: Values, value: Value, digits: int) -> Value:
             return Const(exact.quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
     if values.kind(value) == "int" and digits >= 0:
         return value
-    scale = 10.0 ** abs(digits)
-    x = value.expr
-    size = abs(x) * scale if digits > 0 else abs(x) / scale if digits else abs(x)
-    whole = (size + 0.5) // 1
-    # (0.49999999999999994 + 0.5 is 1.0)
-    whole = when(whole - size > 0.5).then(whole - 1).otherwise(whole)
-    size = whole / scale if digits > 0 else whole * scale if digits else whole
-    return Val(when(x < 0).then(-size).otherwise(size), value.may_miss)
+    return Val(value.expr.round(digits, "half_away_from_zero"), value.may_miss)
 
 
 def _trunc(values: Values, node: exp.Trunc) -> Value:
@@ -1272,14 +1265,9 @@ def to_nearest(values: Values, value: Val) -> Val:
     """The nearest whole number, as a cast finds it: half of a float goes to the
     even one, half of a decimal away from zero."""
     arrow = values.dtype(value.expr).arrow_type
-    whole = rounded(values, value, 0)
-    assert isinstance(whole, Val)
     if arrow is not None and pa.types.is_decimal(arrow):
-        return whole
-    x, up = value.expr, whole.expr
-    half = (abs(up - x) == 0.5) & (abs(up) % 2 == 1)
-    towards_zero = when(x < 0).then(up + 1).otherwise(up - 1)
-    return Val(when(half).then(towards_zero).otherwise(up), value.may_miss)
+        return Val(value.expr.round(0, "half_away_from_zero"), value.may_miss)
+    return Val(value.expr.round(0), value.may_miss)
 
 
 def to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:

@@ -556,6 +556,30 @@ class Values:
             out.set("safe", False)
         return Column(out, c.missing)
 
+    def _round_away(self, ir: Call) -> Column:
+        """Halves go away from zero, also where ``ROUND`` of a DOUBLE does not."""
+        (c,), _ = self._numbers(ir)
+        decimals = ir.kwargs["decimals"]
+        shift = cast(number(f"{10 ** abs(decimals)}.0"), "DOUBLE")
+        times, over = (exp.Mul, exp.Div) if decimals > 0 else (exp.Div, exp.Mul)
+        x = cast(c.sql, "DOUBLE")
+        x = both(times, x, shift) if decimals else x
+        if self.dialect == "duckdb":
+            out: exp.Expr = exp.Anonymous(this="ROUND", expressions=[x])
+        else:
+            whole = exp.Anonymous(this="TRUNC", expressions=[x])
+            rest = exp.Abs(this=both(exp.Sub, x.copy(), whole))
+            further = both(exp.Add, whole.copy(), exp.Sign(this=x.copy()))
+            is_half = both(exp.GTE, rest, number(0.5))
+            out = exp.Case(
+                ifs=[exp.If(this=is_half, true=further)], default=whole.copy()
+            )
+        out = both(over, out, shift.copy()) if decimals else out
+        for part in out.find_all(exp.Div):
+            part.set("typed", False)
+            part.set("safe", False)
+        return Column(out, c.missing)
+
     def _case_when(self, ir: Call) -> Column:
         ifs, missing = [], False
         for test, value in ir.kwargs["cases"]:
@@ -1157,6 +1181,7 @@ _RULES: dict[str, Callable[[Values, Call], Column]] = {
     "between": Values._between,
     "clip": Values._clip,
     "round": Values._round,
+    "round_away": Values._round_away,
     **dict.fromkeys(
         ("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil"),
         Values._number_function,

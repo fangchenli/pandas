@@ -60,6 +60,7 @@ ROW_WISE_FUNCTIONS = frozenset(
         "abs",
         "clip",
         "round",
+        "round_away",
         *("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil"),
         # comparison / logic
         "equal",

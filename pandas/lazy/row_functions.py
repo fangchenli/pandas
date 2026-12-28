@@ -59,6 +59,20 @@ def number_function(name: str, values: Series) -> Series:
         return getattr(np, name)(values)
 
 
+def round_away(values: Series, decimals: int) -> Series:
+    """To a number of decimals, halves away from zero."""
+    if values.dtype.kind != "f":
+        arrow, plain = isinstance(values.dtype, ArrowDtype), values.dtype
+        masked = "Float64" if not isinstance(plain, np.dtype) else "float64"
+        values = values.astype("double[pyarrow]" if arrow else masked)
+    scale = 10.0 ** abs(decimals)
+    size = values.abs() * scale if decimals > 0 else values.abs() / scale
+    whole = number_function("floor", size)
+    whole = whole.mask((size - whole >= 0.5).fillna(False).astype(bool), whole + 1)
+    size = whole / scale if decimals > 0 else whole * scale
+    return size.mask((values < 0).fillna(False).astype(bool), -size)
+
+
 def truncate(values: Series, unit: str) -> Series:
     """The start of the month, quarter or year of each time."""
     if isinstance(values.dtype, ArrowDtype):

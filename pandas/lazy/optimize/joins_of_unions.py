@@ -19,18 +19,29 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from pandas.lazy.ir import (
+    Cast,
+    FieldRef,
+    unaliased,
+)
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.left_joins import (
+    LeftJoinsLater,
+    under_projection,
+)
 from pandas.lazy.optimize.semijoin import (
     _is_selection,
     _kept_fraction,
     _key_sources,
 )
+from pandas.lazy.optimize.utils import extract_output_name
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
     DataFrameSource,
     Join,
     LogicalPlan,
+    Project,
     with_fields,
 )
 from pandas.lazy.walk import (
@@ -62,7 +73,11 @@ class JoinsOfUnions(PlanVisitor):
         self._readers = reader_counts(plan)
         # (the rows of a union keep the row labels of its inputs)
         self._labels_seen = {id(node) for node in each_node(plan, _with_row_labels)}
-        return super().optimize(plan)
+        found = super().optimize(plan)
+        if found is plan:
+            return plan
+        # (an input may be a left join, as the returns of TPC-DS q5 with their sales)
+        return LeftJoinsLater().optimize(found)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
         apart = id(plan) not in self._labels_seen and self._reads_a_union_alone(plan)
@@ -120,10 +135,16 @@ def _in_each_input(plan: Join) -> LogicalPlan | None:
                 and _exact_as_floats(plan.right, other)
             ):
                 return None
-        joins.append(with_fields(plan, left=part))
+        joins.append(_early(with_fields(plan, left=part)))
     joined = Concat(tuple(joins))
     fields = plan.resolve_schema().fields
     return joined if joined.resolve_schema().fields == fields else None
+
+
+def _early(join: Join) -> LogicalPlan:
+    """The join before the columns that are computed for the union, such as zeros for
+    those that only another input has: they are made for the rows that are kept."""
+    return under_projection(join, _early) or join
 
 
 def _is_whole_number(dtype: LazyDtype) -> bool:
@@ -138,12 +159,22 @@ def _is_float(dtype: LazyDtype) -> bool:
 def _exact_as_floats(plan: LogicalPlan, name: str) -> bool:
     """Whether column ``name`` holds whole numbers that floats tell apart: they match
     the same rows of an input of whole numbers as of the union, which has floats."""
-    if not _is_whole_number(plan.resolve_schema()[name]):
-        return False
     found: list[tuple[LogicalPlan, str]] = []
     _key_sources(plan, name, found)
     table, column = found[-1]
+    if isinstance(table, Project):
+        # (whole numbers made floats to be joined to those of the union)
+        given = {extract_output_name(expr): unaliased(expr._ir) for expr in table.exprs}
+        node = given[column]
+        return (
+            isinstance(node, Cast)
+            and node.target_dtype == "float64"
+            and isinstance(node.arg, FieldRef)
+            and _exact_as_floats(table.input, node.arg.name)
+        )
     if not isinstance(table, DataFrameSource):
         return False
     values = table.df[column].to_numpy()
-    return not len(values) or (-_EXACT <= values.min() and values.max() <= _EXACT)
+    if values.dtype.kind not in "iu":
+        return False
+    return not len(values) or bool(-_EXACT < values.min() and values.max() < _EXACT)

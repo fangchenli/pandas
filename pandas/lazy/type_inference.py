@@ -1459,6 +1459,7 @@ _CALL_DTYPE_RULES = {
     ),
     **_by_function(_dtype_rounded_time, "dt_truncate", "dt_month_end"),
     **_by_function(_dtype_of_logarithm, "sqrt", "exp", "log", "log2", "log10", "log1p"),
+    "round_away": _dtype_of_logarithm,
     **_by_function(_dtype_from_first_argument, "floor", "ceil"),
     **_by_function(_dtype_zone_changed, "dt_tz_convert", "dt_tz_localize"),
     **_by_function(_dtype_fill, "fill_null", "coalesce"),

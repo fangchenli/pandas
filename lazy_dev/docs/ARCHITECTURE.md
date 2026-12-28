@@ -320,6 +320,11 @@ without a match, and only the rest is looked up in a hash table. On all cores, f
 100,000 rows: 5.5 million rows against 4.3 million keys took 210 ms before and 80 after,
 where few match.
 
+An inner or left join on several numbers, whose left table is much the shorter one, reads
+the keys of the long one in the same way (`rows_for_few`): only the rows that may have a
+match, about one in a hundred more than do, are kept and joined. 5,000 returns to 7.2
+million sales: 72 to 27 ms with 4 threads, 315 to 72 with one.
+
 ### Windows and Distinct Out of Core
 
 Over a Parquet scan too large for the memory budget, windows and rankings run

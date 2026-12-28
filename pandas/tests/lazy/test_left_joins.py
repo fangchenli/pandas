@@ -8,9 +8,16 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    lit,
+)
 from pandas.lazy.optimize import Optimizer
-from pandas.lazy.plan import Join
+from pandas.lazy.optimize.left_joins import InnerForLeft
+from pandas.lazy.plan import (
+    Join,
+    Project,
+)
 from pandas.lazy.walk import each_node
 
 
@@ -110,6 +117,30 @@ def test_join_by_a_left_column_goes_first(sales, returns, days, how):
     _check(query, ["left", how])
 
 
+@pytest.mark.parametrize("how", ["inner", "semi", "anti"])
+def test_join_by_a_renamed_column_goes_first(sales, returns, days, how):
+    days = days.group_by("d_day").agg(col("week").max().alias("week"))
+    rows = sales.join(returns, left_on="order", right_on="r_order", how="left")
+    rows = rows.select("n", "whole", col("day").alias("at"), "order")
+    rows = rows.select("at", (col("whole") + col("n")).alias("more"), lit(0).alias("z"))
+    query = rows.join(days, left_on="at", right_on="d_day", how=how)
+    _check(query, ["left", how])
+
+
+def test_join_by_a_computed_column(sales, returns, days):
+    days = days.group_by("d_day").agg(col("week").max().alias("week"))
+    rows = sales.join(returns, left_on="order", right_on="r_order", how="left")
+    computed = rows.select("whole", (col("day") + 1).alias("at"))
+    _check(computed.join(days, left_on="at", right_on="d_day"), ["inner", "left"])
+    # nor below a number of rows, which has all of them
+    counted = rows.select(col("day"), col("n").cum_sum().alias("so far"))
+    _check(counted.join(days, left_on="day", right_on="d_day"), ["inner", "left"])
+    # a name that the join would give twice
+    named = rows.select(col("day"), col("amount").alias("a"))
+    twice = named.join(days.rename({"week": "amount"}), left_on="day", right_on="d_day")
+    _check(twice, ["inner", "left"])
+
+
 def test_two_left_joins(sales, returns, days):
     more = returns.rename({"amount": "a2", "whole": "w2", "r_order": "r2"})
     rows = sales.join(returns, left_on="order", right_on="r_order", how="left")
@@ -141,3 +172,23 @@ def test_left_join_that_is_read_twice(sales, returns, days):
     query = rows.join(some, on="order", how="semi")
     expected = query.collect(optimize=False, use_physical_planner=False)
     tm.assert_frame_equal(query.collect(), expected)
+
+
+def test_no_casts_of_columns_that_nobody_reads():
+    # whole numbers are floats after a left join: a cast of them between the joins would
+    # keep these from being put in another order (TPC-DS q49)
+    sales = pd.DataFrame({"order": range(9), "day": 1, "n": 1})
+    returns = pd.DataFrame({"r_order": range(9), "amount": 2.0})
+    rows = sales.lazy().join(
+        returns.lazy(), left_on="order", right_on="r_order", how="left"
+    )
+    rows = rows.filter(col("amount") > 1).select(*sales, "r_order", "amount")
+    query = rows.group_by("day").agg(col("amount").sum().alias("amount"))
+    plan = InnerForLeft().optimize(query._plan)
+    casts = [
+        node
+        for node in each_node(plan)
+        if isinstance(node, Project) and "Cast" in str(node)
+    ]
+    assert not casts
+    _check(query, ["inner"])

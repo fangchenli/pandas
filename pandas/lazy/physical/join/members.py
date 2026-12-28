@@ -46,6 +46,8 @@ _Keys: TypeAlias = "np.ndarray | StoredKeys"
 _BITS_PER_KEY = 16
 # Tables of keys that are worth it
 _BITS_MIN_ROWS = 100_000
+# How many times the rows of the other table make a table long (``rows_for_few``)
+_MANY_TIMES = 8
 # Rows looked up by several threads, from so many on
 _ON_THREADS_MIN_ROWS = 100_000
 
@@ -91,6 +93,24 @@ def rows_among(
     alone = np.ones(n, dtype=bool)
     alone[found] = False
     return np.flatnonzero(alone)
+
+
+def rows_for_few(
+    few: list[ArrayLike], many: list[ArrayLike]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """For a join on several columns of numbers of a short table and a much longer one:
+    its keys, those of the other table that may be among them, and the rows of these.
+    None for other tables."""
+    if len(many[0]) < max(_BITS_MIN_ROWS, _MANY_TIMES * len(few[0])):
+        return None
+    if not all(map(is_number_key, [*few, *many])):
+        return None
+    words = stored_words(few, many, {})
+    if words is None:
+        return None
+    keys = _all(words[0])
+    rows, others = _with_bits_of(words[1], _bits_of(keys))
+    return keys, others, rows
 
 
 def _part(keys: _Keys, lo: int, hi: int) -> np.ndarray:

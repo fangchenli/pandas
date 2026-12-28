@@ -380,6 +380,32 @@ def numpy_take(
 register_kernel("unique", "numpy")(sorted_distinct)
 
 
+@register_kernel("round_away", "numpy")
+def numpy_round_away(arr: np.ndarray, decimals: int) -> np.ndarray:
+    """Numbers to a number of decimals, halves away from zero."""
+    dtype = arr.dtype if arr.dtype.kind == "f" else np.dtype("float64")
+    scale = 10.0 ** abs(decimals)
+    larger: tuple[np.ufunc, np.ufunc] = (np.multiply, np.divide)
+    grow, shrink = larger if decimals > 0 else larger[::-1]
+    out = np.empty(len(arr), dtype=dtype)
+
+    def run(lo: int, hi: int) -> None:
+        values, whole = arr[lo:hi].astype(dtype, copy=False), out[lo:hi]
+        with np.errstate(all="ignore"):
+            size = np.abs(values)
+            if decimals:
+                grow(size, scale, out=size)
+            np.floor(size, out=whole)
+            np.subtract(size, whole, out=size)
+            whole += size >= 0.5
+            if decimals:
+                shrink(whole, scale, out=whole)
+            np.copysign(whole, values, out=whole)
+
+    in_slices(len(arr), run)
+    return out
+
+
 # Ranking Operations (for TopK)
 
 

@@ -17,7 +17,10 @@ import operator
 from typing import TYPE_CHECKING
 
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import split_conjuncts
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -25,6 +28,7 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.equal_keys import compares_one_of
 from pandas.lazy.optimize.filter_pushdown import PredicatePushdown
@@ -48,6 +52,8 @@ from pandas.lazy.walk import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
 
@@ -180,7 +186,10 @@ class LeftJoinsLater(PlanVisitor):
         visited = self.over_visited(plan)
         if visited.how not in ("inner", "semi", "anti"):
             return visited
-        if self._readers[id(plan.left)] > 1:
+        node = plan.left
+        while isinstance(node, Project) and self._readers[id(node)] == 1:
+            node = node.input
+        if self._readers[id(node)] > 1:
             # (the left join is made once for all who read it)
             return visited
         any_order = visited.how != "inner" or id(plan) in self._in_any_order
@@ -191,6 +200,32 @@ class LeftJoinsLater(PlanVisitor):
         return (_before_left_join(visited) if any_order else None) or visited
 
 
+def under_projection(
+    plan: Join, changed: Callable[[Join], LogicalPlan | None]
+) -> LogicalPlan | None:
+    """``plan`` with its join, as ``changed`` gives it, under the columns that are
+    computed or renamed on its left side; None if its keys are computed."""
+    left, how = plan.left, plan.how
+    if not isinstance(left, Project) or not plan.left_on or join_merged_keys(plan):
+        return None
+    if not all(is_row_wise(expr._ir) for expr in left.exprs):
+        return None
+    columns = [renamed_column(expr) for expr in left.exprs]
+    sources = dict(column for column in columns if column is not None)
+    if any(name not in sources for name in plan.left_on):
+        return None
+    added = [] if how in ("semi", "anti") else plan.right.resolve_schema().names
+    below = {*left.input.resolve_schema().names, *left.resolve_schema().names}
+    if below & set(added):
+        return None
+    keys = tuple(sources[name] for name in plan.left_on)
+    joined = changed(with_fields(plan, left=left.input, left_on=keys))
+    if joined is None:
+        return None
+    out = Project(joined, (*left.exprs, *(Expr(FieldRef(name)) for name in added)))
+    return out if out.resolve_schema().fields == plan.resolve_schema().fields else None
+
+
 def _before_left_join(plan: Join) -> LogicalPlan | None:
     """``plan`` with its join below the left joins on its left side, if its keys are
     columns of their left tables and it does not add rows."""
@@ -198,8 +233,8 @@ def _before_left_join(plan: Join) -> LogicalPlan | None:
     selected = None
     if isinstance(left, Project):
         selected = selected_names(left)
-        if selected is None:
-            return None
+        if selected is None or isinstance(left.input, Project):
+            return under_projection(plan, _before_left_join)
         left = left.input
     if not isinstance(left, Join) or left.how != "left":
         return None

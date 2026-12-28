@@ -1433,6 +1433,9 @@ _CALLS: dict[str, Callable[..., Any]] = {
         for name in ("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil")
     },
     "round": lambda ev, node, args: args[0].round(node.kwargs["decimals"]),
+    "round_away": lambda ev, node, args: row_functions.round_away(
+        args[0], node.kwargs["decimals"]
+    ),
     "diff": _call_diff,
     "pct_change": _call_pct_change,
     "cum_sum": lambda ev, node, args: _arrow_bool_as_int(args[0]).cumsum(),

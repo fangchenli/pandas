@@ -395,6 +395,25 @@ for _name, _kernel in {
     register_kernel(_name, "arrow")(_kernel)
 
 
+@register_kernel("round_away", "arrow")
+def arrow_round_away(arr: PyArrowArray, decimals: int) -> PyArrowArray:
+    """Numbers to a number of decimals, halves away from zero."""
+    values = arr if pa.types.is_floating(arr.type) else pc.cast(arr, pa.float64())
+    scale = pa.scalar(10.0 ** abs(decimals), values.type)
+
+    def run(part: PyArrowArray) -> PyArrowArray:
+        grow, shrink = pc.multiply, pc.divide
+        if decimals < 0:
+            grow, shrink = shrink, grow
+        size = grow(pc.abs(part), scale)
+        whole = pc.floor(size)
+        up = pc.greater_equal(pc.subtract(size, whole), pa.scalar(0.5, part.type))
+        size = shrink(pc.add(whole, pc.cast(up, part.type)), scale)
+        return pc.if_else(pc.less(part, pa.scalar(0, part.type)), pc.negate(size), size)
+
+    return parallel_elementwise(run, values)
+
+
 def _two_valued_operand(*operands: Any) -> bool:
     """Whether a comparison has eager NumPy-bool semantics, by Arrow type.
 

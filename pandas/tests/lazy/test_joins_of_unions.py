@@ -9,6 +9,7 @@ import pandas._testing as tm
 from pandas.lazy import (
     col,
     concat,
+    lit,
 )
 from pandas.lazy.optimize import joins_of_unions
 from pandas.lazy.plan import (
@@ -59,6 +60,10 @@ def _by_month(sales, returns, days, how="inner"):
             col("price").sum().alias("price"), col("price").count().alias("n")
         )
     joined = both.join(days.lazy(), left_on="day", right_on="key", how=how)
+    return _of_month(joined)
+
+
+def _of_month(joined):
     joined = joined.filter(col("month") == 3)
     return joined.group_by("day").agg(
         col("price").sum().alias("price"), col("price").count().alias("n")
@@ -89,11 +94,29 @@ def test_missing_keys_in_one_input(sales, returns, days):
     tm.assert_frame_equal(result, expected)
 
 
-def test_large_keys_that_floats_mix_up(sales, returns, days):
+def _with_float_keys(days):
+    return days.lazy().with_columns(col("key").cast("float64").alias("key"))
+
+
+def test_keys_made_floats_for_the_union(sales, returns, days):
+    # (as SQL does: the union has floats)
+    returns["day"] = returns["day"].astype("float64").where(returns.index % 5 != 0)
+    both = concat([sales.lazy(), returns.lazy()])
+    lf = _of_month(both.join(_with_float_keys(days), left_on="day", right_on="key"))
+    assert _joined_unions(lf) == (1, 0)
+    result = lf.collect().sort_values("day", ignore_index=True)
+    tm.assert_frame_equal(result, _expected(sales, returns, days))
+
+
+@pytest.mark.parametrize("floats", [False, True])
+def test_large_keys_that_floats_mix_up(sales, returns, days, floats):
     # as floats, some of these keys are equal: only the union has them so
     returns["day"] = returns["day"].astype("float64").where(returns.index % 5 != 0)
     days["key"] += 1 << 53
-    assert _joined_unions(_by_month(sales, returns, days)) == (0, 1)
+    right = _with_float_keys(days) if floats else days.lazy()
+    both = concat([sales.lazy(), returns.lazy()])
+    lf = _of_month(both.join(right, left_on="day", right_on="key"))
+    assert _joined_unions(lf) == (0, 1)
 
 
 def test_not_worth_it_or_not_the_same(sales, returns, days):
@@ -112,3 +135,25 @@ def test_not_worth_it_or_not_the_same(sales, returns, days):
     grouped = seen.group_by("day").agg(col("price").sum().alias("price"))
     total = both.group_by("day").agg(col("price").sum().alias("all"))
     assert _joined_unions(grouped.join(total, on="day")) == (0, 1)
+
+
+def test_zeros_for_the_union_are_made_after_the_joins(sales, returns, days):
+    # (TPC-DS q5: the sales have no refund, the returns no price)
+    sold = sales.lazy().select("day", "price", lit(0.0).alias("refund"))
+    back = returns.lazy().select(
+        "day", lit(0.0).alias("price"), col("price").alias("r")
+    )
+    back = back.rename({"r": "refund"})
+    joined = concat([sold, back]).join(days.lazy(), left_on="day", right_on="key")
+    query = joined.filter(col("month") == 3)
+    query = query.group_by("day").agg(
+        col("price").sum().alias("price"), col("refund").sum().alias("refund")
+    )
+    joins = [n for n in each_node(query._get_optimized_plan()) if isinstance(n, Join)]
+    assert len(joins) == 2
+    for join in joins:
+        assert "refund" not in join.left.resolve_schema().names
+    result = query.collect().sort_values("day", ignore_index=True)
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    expected = expected.sort_values("day", ignore_index=True)
+    tm.assert_frame_equal(result, expected)
