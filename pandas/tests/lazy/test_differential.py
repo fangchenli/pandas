@@ -383,6 +383,8 @@ _GATES_NOT_LOWERED = {
     # the definitions; lowered in the modules that import them
     ("pandas.lazy.cost", "RADIX_MIN_ROWS"),
     ("pandas.lazy.cost", "PARALLEL_TAKE_MIN_ROWS"),
+    # only for plans on several workers; lowered in test_distributed_keys_first.py
+    ("pandas.lazy.cost", "KEYS_FIRST_MIN_ROWS"),
     # the numexpr evaluator has tests of its own (it is an optional install)
     ("pandas.lazy.backends.array_eval", "_NUMEXPR_MIN_ELEMENTS"),
 }
