@@ -280,6 +280,7 @@ class Optimizer:
             LimitPushdown,
             SortLimitToTopK,
         )
+        from pandas.lazy.optimize.matched_first import MatchedFirst
         from pandas.lazy.optimize.one_row_joins import OneRowJoinsLater
         from pandas.lazy.optimize.project_lift import ProjectAboveJoin
         from pandas.lazy.optimize.projection_pruning import ProjectionPruning
@@ -352,6 +353,8 @@ class Optimizer:
             ConstantKeyRemoval(),
             # the one row of a scalar subquery, joined to the groups
             OneRowJoinsLater(),
+            # rows without a match in any of several left joins, before these
+            MatchedFirst(),
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),

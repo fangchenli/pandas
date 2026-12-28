@@ -553,6 +553,7 @@ class PhysicalPlanner:
             left_on=node.left_on,
             right_on=node.right_on,
             how=node.how,
+            may_keep_more=node.may_keep_more,
             suffix=node.suffix,
             schema=node.resolve_schema(),
             left_rows_estimate=left_rows,

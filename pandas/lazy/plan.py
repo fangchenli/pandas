@@ -1595,6 +1595,9 @@ class Join(LogicalPlan):
     suffix: tuple[str, str] = ("_x", "_y")  # Suffixes for overlapping columns
     # The rows of the result may come in any order, as they may in SQL
     any_order: bool = False
+    # Rows of a semi join without a match are dropped again above, so it may keep them
+    # all where few have none
+    may_keep_more: bool = False
 
     def key_pairs(self) -> list[tuple[str, str]]:
         return join_key_pairs(self.on, self.left_on, self.right_on)

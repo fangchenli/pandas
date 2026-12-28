@@ -13,6 +13,7 @@ their keys are all that is read of the right one.
 
 from __future__ import annotations
 
+import operator
 from typing import TYPE_CHECKING
 
 from pandas.lazy.expr import Expr
@@ -22,6 +23,7 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+    Literal,
 )
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.equal_keys import compares_one_of
@@ -49,7 +51,13 @@ if TYPE_CHECKING:
     from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
 
-_COMPARISONS = frozenset({"equal", "less", "less_equal", "greater", "greater_equal"})
+_COMPARISONS = {
+    "equal": operator.eq,
+    "less": operator.lt,
+    "less_equal": operator.le,
+    "greater": operator.gt,
+    "greater_equal": operator.ge,
+}
 
 
 class InnerForLeft(PlanVisitor):
@@ -69,7 +77,7 @@ class InnerForLeft(PlanVisitor):
             return plan
         filled = build_join_column_mapping(join).right_columns
         parts = split_conjuncts(plan.predicate._ir)
-        if not any(_fails_if_missing(part, filled) for part in parts):
+        if not any(fails_if_missing(part, filled) for part in parts):
             return plan
         inner = _as_inner(join, self._columns_read(below))
         if inner is None:
@@ -105,18 +113,34 @@ class InnerForLeft(PlanVisitor):
         return self._read.get(id(node)) or set(node.resolve_schema().names)
 
 
-def _fails_if_missing(node: IRNode, columns: dict[str, str]) -> bool:
+def fails_if_missing(node: IRNode, columns: dict[str, str]) -> bool:
     """Whether a condition is not true where all of ``columns`` are missing."""
     if not isinstance(node, Call):
         return False
     if node.function == "and_":
-        return any(_fails_if_missing(arg, columns) for arg in node.args)
+        return any(fails_if_missing(arg, columns) for arg in node.args)
     if node.function == "or_":
-        return all(_fails_if_missing(arg, columns) for arg in node.args)
+        return all(fails_if_missing(arg, columns) for arg in node.args)
     if node.function == "is_not_null" or node.function in _COMPARISONS:
         if any(isinstance(arg, FieldRef) and arg.name in columns for arg in node.args):
             return True
+        if node.function in _COMPARISONS and len(node.args) == 2:
+            left, right = (_value_if_missing(arg, columns) for arg in node.args)
+            if left is not None and right is not None:
+                return not _COMPARISONS[node.function](left, right)
     return compares_one_of(node, columns)
+
+
+def _value_if_missing(node: IRNode, columns: dict[str, str]) -> float | None:
+    """The number that ``node`` is where all of ``columns`` are missing, as
+    ``coalesce(amount, 0)``; None if that is not known."""
+    if isinstance(node, Call) and node.function in ("coalesce", "fill_null"):
+        first, *rest = node.args
+        if not node.kwargs and isinstance(first, FieldRef) and first.name in columns:
+            return _value_if_missing(rest[0], columns) if len(rest) == 1 else None
+    if isinstance(node, Literal) and type(node.value) in (int, float):
+        return node.value if node.value == node.value else None
+    return None
 
 
 def _as_inner(join: Join, read: set[str]) -> LogicalPlan | None:

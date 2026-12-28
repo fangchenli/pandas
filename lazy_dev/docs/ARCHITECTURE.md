@@ -311,6 +311,15 @@ ones (`engine/morsel/table_pipeline.py`, `_libs/lazy_morsel.pyx`):
 - **Tests in Python** (texts, `CASE`) wait until 65,536 rows have come together from several
   morsels, so that threads do not take turns in many short steps.
 
+### Which Rows Have a Match
+
+A semi or anti join of large tables (`physical/join/members.py`) reads several number keys
+as one number per row, like a chain. Each key of the shorter table first sets three bits
+in a small table (16 bits per key), which leaves about one in a hundred of the rows
+without a match, and only the rest is looked up in a hash table. On all cores, from
+100,000 rows: 5.5 million rows against 4.3 million keys took 210 ms before and 80 after,
+where few match.
+
 ### Windows and Distinct Out of Core
 
 Over a Parquet scan too large for the memory budget, windows and rankings run

@@ -14,10 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy import (
-    engine_entry,
-    threads,
-)
+from pandas.lazy import threads
 from pandas.lazy.backends.join_keys import (
     as_i8,
     int_values,
@@ -31,10 +28,7 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     key_member_mask,
 )
-from pandas.lazy.backends.numpy.slices import (
-    joined,
-    nonzero_rows,
-)
+from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.numpy.sort import stable_argsort
 from pandas.lazy.backends.numpy.words import (
     int_range,
@@ -124,36 +118,6 @@ def _dense_membership_keep(
     if not semi:
         np.logical_not(member, out=member)
     return nonzero_rows(member)
-
-
-def _membership_keep(left: np.ndarray, right: np.ndarray, semi: bool) -> np.ndarray:
-    """``_dense_membership_keep`` of int64 keys in any range, by a hash table."""
-    from pandas._libs.lazy_morsel import probe_unique
-
-    # (a repeated key has one slot, like the others)
-    slots = engine_entry.hash_build(as_i8(right))[0]
-    left = as_i8(left)
-
-    def part(lo: int, hi: int) -> np.ndarray:
-        kept = np.empty(hi - lo, dtype=np.intp)
-        rows, *unread = np.empty((3, threads.SLICE_ROWS), dtype=np.intp)
-        n_kept = 0
-        for at in range(lo, hi, threads.SLICE_ROWS):
-            n = min(threads.SLICE_ROWS, hi - at)
-            found = rows[: probe_unique(left, None, at, n, slots, rows, *unread)]
-            if not semi:
-                alone = np.ones(n, dtype=bool)
-                alone[found - at] = False
-                found = np.flatnonzero(alone) + at
-            kept[n_kept : n_kept + len(found)] = found
-            n_kept += len(found)
-        return kept[:n_kept]
-
-    return joined(in_parts(len(left), part, _PROBED_ON_THREADS_MIN_ROWS))
-
-
-# Keys looked up in a hash table by several threads, from so many on
-_PROBED_ON_THREADS_MIN_ROWS = 100_000
 
 
 def same_type(a: ArrayLike, b: ArrayLike) -> bool:

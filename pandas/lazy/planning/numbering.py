@@ -262,7 +262,9 @@ class Numbering:
         left, left_columns = self._look_at(plan.left)
         right, right_columns = self._look_at(plan.right)
         keys = tuple((left_columns[a], right_columns[b]) for a, b in plan.key_pairs())
-        rows = self._number("join", plan.how, plan.any_order, left, right, keys)
+        rows = self._number(
+            "join", plan.how, plan.any_order, plan.may_keep_more, left, right, keys
+        )
         if plan.how in ("semi", "anti"):
             return rows, left_columns
         origins = build_join_column_mapping(plan)

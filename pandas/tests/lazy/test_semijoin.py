@@ -352,20 +352,45 @@ class TestDenseMembership:
         assert len(_dense_membership_keep(empty, left, True)) == 0
 
     @pytest.mark.parametrize("semi", [True, False])
+    @pytest.mark.parametrize("bits", [True, False])
     @pytest.mark.parametrize(
-        "n_left, n_right", [(0, 5), (5, 0), (3, 1), (20_000, 300), (300_000, 50_000)]
+        "n_left, n_right",
+        [
+            *[(0, 0), (0, 5), (5, 0), (3, 1), (2, 900), (20_000, 300)],
+            *[(300, 20_000), (300_000, 50_000), (120_000, 110_000)],
+        ],
     )
-    def test_wide_ranges_by_a_hash_table(self, semi, n_left, n_right):
-        from pandas.lazy.physical.join.pairs import _membership_keep
+    def test_wide_ranges_by_a_hash_table(
+        self, semi, n_left, n_right, bits, monkeypatch
+    ):
+        from pandas.lazy.physical.join import members
 
+        monkeypatch.setattr(members, "_BITS_MIN_ROWS", 0 if bits else 10**9)
         rng = np.random.default_rng(0)
         info = np.iinfo(np.int64)
-        keys = rng.integers(info.min, info.max, 2 * n_right + 1)
-        keys = np.concatenate([[info.min, -1, 0, info.max], keys])
-        left, right = rng.choice(keys, n_left), rng.choice(keys, n_right)
-        keep = _membership_keep(left, right, semi)
-        expected = np.flatnonzero(np.isin(left, right) == semi)
-        tm.assert_numpy_array_equal(keep, expected, check_dtype=False)
+        for n_other in (0, 20 * n_right):
+            keys = rng.integers(info.min, info.max, 2 * n_right + 1)
+            keys = np.concatenate([[info.min, -1, 0, info.max], keys])
+            right = rng.choice(keys, n_right)
+            others = rng.integers(info.min, info.max, n_other)
+            left = rng.choice(np.concatenate([keys, others]), n_left)
+            keep = members.rows_among(left, right, semi)
+            expected = np.flatnonzero(np.isin(left, right) == semi)
+            tm.assert_numpy_array_equal(keep, expected, check_dtype=False)
+
+    @pytest.mark.parametrize("matched, n", [(0.9, 5000), (0.1, 500)])
+    def test_rows_without_a_match_may_stay(self, matched, n, monkeypatch):
+        from pandas.lazy.physical.join import members
+
+        monkeypatch.setattr(members, "_BITS_MIN_ROWS", 1)
+        rng = np.random.default_rng(0)
+        left = np.where(rng.random(5000) < matched, 7, rng.integers(9, 10**9, 5000))
+        right = np.arange(8)
+        kept = members.rows_among(left, right, True, may_keep_more=True)
+        assert len(kept) == (5000 if n == 5000 else (left == 7).sum())
+        others = [left, left % 3]
+        kept = members.rows_among_several(others, [right, right % 3], True, True)
+        assert len(kept) == (5000 if n == 5000 else (left == 7).sum())
 
 
 class TestEagerCount:

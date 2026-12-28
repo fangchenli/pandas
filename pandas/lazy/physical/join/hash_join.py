@@ -51,7 +51,10 @@ from pandas.lazy.backends.numpy.slices import (
     row_numbers,
 )
 from pandas.lazy.backends.numpy.words import shared_words
-from pandas.lazy.backends.types import is_index_col
+from pandas.lazy.backends.types import (
+    is_index_col,
+    n_rows,
+)
 from pandas.lazy.physical.base import (
     OrderDropped,
     PhysicalPlan,
@@ -67,11 +70,14 @@ from pandas.lazy.physical.gather import (
 )
 from pandas.lazy.physical.join import grace
 from pandas.lazy.physical.join.composite import _selected
+from pandas.lazy.physical.join.members import (
+    rows_among,
+    rows_among_several,
+)
 from pandas.lazy.physical.join.pairs import (
     _dense_membership_keep,
     _from_either,
     _masked_integers,
-    _membership_keep,
     _one_key,
     _order_by,
     _without_missing_keys,
@@ -189,6 +195,8 @@ class PhysicalHashJoin(PhysicalPlan):
     gives_batches: bool = False
     # The columns that are read above (set by the planner): others need not be there
     outputs: frozenset[str] | None = None
+    # A semi join that may keep rows without a match (``plan.Join``)
+    may_keep_more: bool = False
 
     def key_pairs(self) -> list[tuple[str, str]]:
         return join_key_pairs(self.on, self.left_on, self.right_on)
@@ -308,6 +316,8 @@ class PhysicalHashJoin(PhysicalPlan):
         """The left rows that have a match on the right, or have none."""
         pairs = self.key_pairs()
         lkeys, rkeys = [left for left, _ in pairs], [right for _, right in pairs]
+        if self.may_keep_more and n_rows(right_data) >= n_rows(left_data):
+            return left_data
 
         if len(lkeys) == 1:
             pair = values_of_pair(left_data[lkeys[0]], right_data[rkeys[0]])
@@ -315,6 +325,19 @@ class PhysicalHashJoin(PhysicalPlan):
             if matched is not None:
                 kept = nonzero_rows(matched if self.how == "semi" else ~matched)
                 return _rows_of(left_data, kept)
+        else:
+            both = [values_of_pair(left_data[a], right_data[b]) for a, b in pairs]
+            keep = rows_among_several(
+                [a for a, _ in both],
+                [b for _, b in both],
+                self.how == "semi",
+                self.may_keep_more,
+            )
+            if self.may_keep_more and keep is not None:
+                if len(keep) == n_rows(left_data):
+                    return left_data
+            if keep is not None:
+                return _rows_of(left_data, keep)
         lk, rk = {}, {}
         for a, b in zip(lkeys, rkeys, strict=True):
             lk[a], rk[b] = comparable(*values_of_pair(left_data[a], right_data[b]))
@@ -323,7 +346,7 @@ class PhysicalHashJoin(PhysicalPlan):
             ask, among = paired
             keep = _dense_membership_keep(ask, among, self.how == "semi")
             if keep is None:
-                keep = _membership_keep(ask, among, self.how == "semi")
+                keep = rows_among(ask, among, self.how == "semi")
             return _rows_of(left_data, keep)
 
         # The rows to keep are found from the key columns only, in their
