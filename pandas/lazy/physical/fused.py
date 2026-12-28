@@ -37,7 +37,10 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     key_member_mask,
 )
-from pandas.lazy.backends.numpy.slices import nonzero_rows
+from pandas.lazy.backends.numpy.slices import (
+    min_max,
+    nonzero_rows,
+)
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_arrow,
@@ -1271,7 +1274,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             a = np.asarray(arr)
             if a.dtype.kind not in "iu":
                 return None
-            mn, mx = int(a.min()), int(a.max())
+            mn, mx = min_max(a)
             card = mx - mn + 1
             if card > 2_000_000:
                 return None

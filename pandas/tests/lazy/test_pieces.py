@@ -19,7 +19,10 @@ from pandas._libs.lazy_pieces import (
 )
 
 from pandas.lazy.backends.arrow import chunks
-from pandas.lazy.backends.arrow.chunks import take_numbers
+from pandas.lazy.backends.arrow.chunks import (
+    take_numbers,
+    take_texts,
+)
 from pandas.lazy.backends.arrow.core import arrow_take
 from pandas.lazy.backends.join_keys import int_values
 
@@ -81,6 +84,77 @@ def test_take(name, order):
             assert taken.null_count == expected.null_count
             if order != "missing":
                 assert arrow_take(column, rows).combine_chunks().equals(expected)
+
+
+TEXTS = ["string", "large_string", "binary", "large_binary"]
+
+
+def _texts(rng, kind, sizes, gaps=0.2):
+    parts = []
+    for size in sizes:
+        skipped = int(rng.integers(0, 12))
+        texts = ["é" * int(k) + str(k) * (k % 3) for k in rng.integers(0, 9, size + 12)]
+        missing = rng.random(len(texts)) < rng.choice([0, gaps])
+        array = pa.array(texts, mask=missing).cast(kind)
+        parts.append(array.slice(skipped, size))
+    return pa.chunked_array(parts, type=kind)
+
+
+@pytest.mark.parametrize("name", TEXTS)
+@pytest.mark.parametrize("on_threads", [True, False])
+def test_take_texts(name, on_threads, monkeypatch):
+    if on_threads:
+        monkeypatch.setattr(chunks, "_TAKE_TEXTS", 16)
+    rng = np.random.default_rng(3)
+    for sizes in ([5], [3, 0, 40], [0, 9, 1, 1, 64, 0], [8] * 20, [100, 1, 1, 1]):
+        column = _texts(rng, _type(name), sizes)
+        whole = column.combine_chunks()
+        for n in (0, 1, 7, 8, 9, 100, 1000):
+            for lowest in (0, -1):
+                rows = rng.integers(lowest, len(column), n)
+                expected = whole.take(pa.array(rows, mask=rows < 0))
+                for arr in (column, whole):
+                    taken = take_texts(arr, rows)
+                    taken.validate(full=True)
+                    assert taken.equals(expected)
+                if lowest == 0:
+                    taken = arrow_take(column, pa.array(rows))
+                    assert taken.combine_chunks().equals(expected)
+                    taken = arrow_take(whole, rows)
+                    assert taken.equals(expected)
+
+
+@pytest.mark.parametrize("name", TEXTS)
+def test_texts_without_text(name):
+    column = pa.chunked_array([[""] * 3, [None], []], type=pa.string())
+    column = column.cast(_type(name))
+    taken = take_texts(column, np.array([3, 0, 2, -1]))
+    assert taken.cast(pa.string()).to_pylist() == [None, "", "", None]
+
+
+def test_texts_not_in_the_column():
+    column = pa.chunked_array([["a", "b"], ["c"]])
+    for row in (3, -2, 2**40):
+        assert take_texts(column, np.array([0, row])) is None
+        with pytest.raises(pa.ArrowIndexError, match="out of bounds"):
+            arrow_take(column, np.array([0, row]))
+
+
+def test_more_bytes_than_offsets(monkeypatch):
+    # 2.2 GB of text do not fit into one array of strings
+    text = "x" * (1 << 20)
+    column = pa.chunked_array([[text], [text]])
+    rows = np.zeros(2200, dtype=np.int64)
+    monkeypatch.setattr(np, "empty", _no_large_array(np.empty))
+    assert take_texts(column, rows) is None
+
+
+def _no_large_array(empty):
+    def checked(shape, dtype=float):
+        assert np.prod(shape) < 1 << 20
+        return empty(shape, dtype=dtype)
+
+    return checked
 
 
 def test_take_on_threads(monkeypatch):

@@ -28,12 +28,12 @@ from pandas.lazy.backends.numpy.join import (
     inner_join_indexers_i8,
     key_member_mask,
 )
-from pandas.lazy.backends.numpy.slices import nonzero_rows
-from pandas.lazy.backends.numpy.sort import stable_argsort
-from pandas.lazy.backends.numpy.words import (
-    int_range,
-    shared_words,
+from pandas.lazy.backends.numpy.slices import (
+    min_max,
+    nonzero_rows,
 )
+from pandas.lazy.backends.numpy.sort import stable_argsort
+from pandas.lazy.backends.numpy.words import shared_words
 from pandas.lazy.physical.gather import (
     chunks_of,
     is_arrow,
@@ -107,7 +107,7 @@ def _dense_membership_keep(
     if member is None:
         # a stray build value far from the rest: only the build values
         # inside the probe's own range can match
-        lmin, lmax = left.min(), left.max()
+        lmin, lmax = min_max(left)
         inside = right[(right >= lmin) & (right <= lmax)]
         if len(inside) == 0:
             member = np.zeros(n, dtype=bool)
@@ -158,15 +158,15 @@ def _one_value(a: ArrayLike, b: ArrayLike) -> bool:
     """Whether whole numbers are the same one in all rows of two tables."""
     if not (is_i64_key(a) and is_i64_key(b) and len(a) and len(b) and a[0] == b[0]):
         return False
-    ends = int_range(a)
-    return ends[0] == ends[1] and ends == int_range(b)
+    ends = min_max(a)
+    return ends[0] == ends[1] and ends == min_max(b)
 
 
 def _shared_packing(left: list[np.ndarray], right: list[np.ndarray]) -> Packing | None:
     """``key_packing`` of two key columns over the rows of both tables."""
     first, second = (
-        np.array([*int_range(a), *int_range(b)])
-        for a, b in zip(left, right, strict=True)
+        np.array([end for rows in sides if len(rows) for end in min_max(rows)])
+        for sides in zip(left, right, strict=True)
     )
     return key_packing(first, second)
 

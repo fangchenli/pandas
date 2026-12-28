@@ -235,6 +235,10 @@ class _Test:
 _SELECTIVE = 0.5
 
 
+# One row in so many at least goes through the probes first, to know what these keep.
+_SAMPLED_OF = 256
+
+
 # The tests that no kernel runs wait for so many rows of a worker's morsels.
 _TESTED_AT_ONCE = 1 << 16
 
@@ -501,6 +505,19 @@ class TablePipeline(MorselPipeline):
             share *= edge.rate()
         return share <= _SELECTIVE
 
+    def _run_untested(self, prog: Any, st: _State, lo: int, hi: int) -> int:
+        """The morsel through ``prog``, whose rows wait for the other tests: a few at
+        a time, the threads would wait for each other there."""
+        n, sel, _, refs = self._run_compiled(prog, st, lo, hi)
+        if n:
+            if sel is None:
+                sel = np.arange(lo, hi, dtype=np.intp)
+            st.untested.append((lo, hi, sel, refs))
+            st.untested_rows += n
+            if st.untested_rows >= _TESTED_AT_ONCE:
+                self._run_python_tests(st)
+        return n
+
     def _run_compiled(
         self, prog: Any, st: _State, lo: int, hi: int
     ) -> tuple[int, np.ndarray | None, None, list[tuple[Edge, np.ndarray]]]:
@@ -588,8 +605,9 @@ class TablePipeline(MorselPipeline):
                     st.grow(-m)  # ``sel`` keeps its old buffer alive
                     buf = None
                     out = st.a
-                edge.seen += n
-                edge.kept += m
+                if late or not self._python_tests:
+                    edge.seen += n
+                    edge.kept += m
                 if not (lookup.unique and m == n):
                     pos = st.pos[:m]
                     if packed is not None or isinstance(edge.keys[0], lm.StoredKeys):
@@ -635,17 +653,20 @@ class TablePipeline(MorselPipeline):
 
     def run_morsel(self, st: _State, lo: int, hi: int) -> int:
         prog, post_done = self._compiled()
-        if prog is not None and self._in_one_call():
+        if prog is not None and self._python_tests:
+            sampled = 0
+            if self.edges and self.edges[0].seen * _SAMPLED_OF < hi:
+                # what the probes keep of all rows, not of those that pass the tests
+                # (TPC-DS q76: rows with one missing key miss others as well)
+                cut = min(lo + _STEP_ROWS, hi)
+                sampled = self._run_untested(prog, st, lo, cut)
+                if cut == hi:
+                    return sampled
+                lo = cut
+            if self._in_one_call():
+                return sampled + self._run_untested(prog, st, lo, hi)
+        if prog is not None and not self._python_tests:
             n, sel, buf, refs = self._run_compiled(prog, st, lo, hi)
-            if n and self._python_tests:
-                # (a few rows at a time, the threads would wait for each other)
-                if sel is None:
-                    sel = np.arange(lo, hi, dtype=np.intp)
-                st.untested.append((lo, hi, sel, refs))
-                st.untested_rows += n
-                if st.untested_rows >= _TESTED_AT_ONCE:
-                    self._run_python_tests(st)
-                return n
         else:
             post_done = False
             n, sel, buf, refs = self._run_steps(st, lo, hi)

@@ -438,6 +438,9 @@ def _of_texts(
     column = _numbered_column(arrays, name)
     if column is None or not 0 < 2 * len(column.source) < len(column.rows):
         return None
+    filled = _filled(column, unaliased(expr._ir))
+    if filled is not None:
+        return filled
     values = ArrayEvaluator({name: column.source}, schema=schema).evaluate(expr._ir)
     if is_text(values) or getattr(values, "dtype", None) == object:
         return _numbered(values, column.rows)
@@ -451,6 +454,30 @@ def _of_texts(
     if len(values) != len(column.source):
         return None
     return taken(values, column.rows)
+
+
+def _filled(column: NumberedText, node: IRNode) -> NumberedText | None:
+    """``column`` with a text for its missing value, with the same texts and numbers as
+    far as that goes. (Every level of a rollup asks for this: then the union of them
+    needs no new numbers.)"""
+    texts = column.source
+    if not isinstance(node, Call) or node.function != "fill_null":
+        return None
+    if len(node.args) != 2 or not is_text(texts) or texts.null_count > 1:
+        return None
+    field, value = node.args
+    if not isinstance(field, FieldRef) or not isinstance(value, Literal):
+        return None
+    if not isinstance(value.value, str):
+        return None
+    if not texts.null_count:
+        return column
+    same = pc.index(texts, pa.scalar(value.value, texts.type)).as_py()
+    if same < 0:
+        return NumberedText(pc.fill_null(texts, value.value), column.rows)
+    missing = pc.index(pc.is_null(texts), True).as_py()
+    rows = column.rows
+    return NumberedText(texts, where(rows == missing, same, rows))
 
 
 def _chosen(

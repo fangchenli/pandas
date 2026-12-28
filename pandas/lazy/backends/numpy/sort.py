@@ -10,6 +10,8 @@ from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.backends.numpy.slices import (
     any_row,
+    by_slices,
+    min_max,
     row_numbers,
 )
 from pandas.lazy.backends.numpy.words import in_one_word
@@ -152,11 +154,16 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
         # -0.0's bit pattern is exactly the sign bit (_SIGN64). It equals
         # +0.0, so it must not sort before it; excluding it from the
         # negative branch maps its key onto +0.0's, keeping the tie stable.
-        neg = ((u >> np.uint64(63)) != 0) & (u != _SIGN64)
-        keys = np.where(neg, ~u, u | _SIGN64).astype(np.uint64, copy=False)
+
+        def upwards(lo: int, hi: int) -> np.ndarray:
+            some = u[lo:hi]
+            neg = ((some >> np.uint64(63)) != 0) & (some != _SIGN64)
+            return np.where(neg, ~some, some | _SIGN64)
+
+        keys = by_slices(len(u), np.uint64, upwards)
     elif kind == "i":
         u = np.ascontiguousarray(arr, dtype=np.int64).view(np.uint64)
-        keys = u ^ _SIGN64
+        keys = by_slices(len(u), np.uint64, lambda lo, hi: u[lo:hi] ^ _SIGN64)
     elif kind == "u":
         keys = np.ascontiguousarray(arr, dtype=np.uint64)
     else:
@@ -165,11 +172,12 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
     if not len(keys):
         return np.empty(0, dtype=np.int64)
     # only the bits that the keys differ in are sorted by
-    low = keys.min()
-    bits = int(keys.max() - low).bit_length()
+    low, high = min_max(keys)
+    bits = (high - low).bit_length()
     if not bits:
         return np.arange(len(keys), dtype=np.int64)
-    keys = keys - low
+    held = keys
+    keys = by_slices(len(held), np.uint64, lambda lo, hi: held[lo:hi] - np.uint64(low))
 
     if len(keys) >= RADIX_PARALLEL_MIN_ROWS:
         n_threads = threads_for(len(keys), RADIX_PARALLEL_MIN_ROWS)

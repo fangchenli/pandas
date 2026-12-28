@@ -106,17 +106,8 @@ def _ends(key: np.ndarray) -> tuple[int, int] | None:
 _MIN_ROWS = 200_000
 
 
-def int_range(key: np.ndarray) -> tuple[int, int]:
-    """The smallest and largest of a column of integers or booleans with rows."""
-    if key.dtype == np.uint64:
-        return int(key.min()), int(key.max())
-    ends = _ends(key)
-    assert ends is not None
-    return ends
-
-
 def whole_range(key: np.ndarray) -> tuple[int, int] | None:
-    """``int_range`` of a column of whole numbers below 2 ** 53, also held as floats
+    """``min_max`` of a column of whole numbers below 2 ** 53, also held as floats
     with gaps; None for others."""
     if not len(key) or not (
         key.dtype == bool

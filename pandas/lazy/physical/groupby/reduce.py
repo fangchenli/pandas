@@ -26,6 +26,7 @@ from pandas.lazy.backends.numpy.join import strictly_increasing
 from pandas.lazy.backends.numpy.slices import (
     as_int64,
     by_slices,
+    min_max,
     nonzero_rows,
     where,
 )
@@ -42,7 +43,6 @@ from pandas.lazy.physical.groupby.keys import (
     _is_sorted,
     groupby_pool,
     known_group_sizes,
-    min_max,
     min_max_within,
 )
 from pandas.lazy.threads import (
@@ -1305,7 +1305,7 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
         return False
     if len(arr) < 2 or strictly_increasing(arr):
         return True  # the usual primary-key layout
-    lo, hi = int(arr.min()), int(arr.max())
+    lo, hi = min_max(arr)
     if hi - lo + 1 <= 4 * len(arr):
         return int(np.bincount(arr - lo).max()) <= 1
     if len(arr) >= gates.PARALLEL_FACTORIZE_MIN_ROWS:

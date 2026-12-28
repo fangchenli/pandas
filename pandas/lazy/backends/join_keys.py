@@ -43,6 +43,7 @@ from pandas.lazy.backends.numpy.join import (
     by_slices,
 )
 from pandas.lazy.backends.numpy.objects import shared_codes
+from pandas.lazy.backends.numpy.slices import min_max
 from pandas.lazy.backends.numpy.words import whole_range
 from pandas.lazy.backends.types import (
     is_arrow,
@@ -471,7 +472,7 @@ def whole_keys(arr: ArrayLike) -> ArrayLike | None:
         numbers, missing, _ = found
         return pa.array(numbers, mask=numbers == MISSING) if missing else numbers
     if isinstance(arr, np.ndarray):
-        low, high = (int(arr.min()), int(arr.max())) if len(arr) else (0, 0)
+        low, high = min_max(arr) if len(arr) else (0, 0)
     else:
         ends = pc.min_max(arr)
         low, high = ends["min"].as_py() or 0, ends["max"].as_py() or 0
@@ -483,7 +484,7 @@ def _unused(arr: ArrayLike) -> tuple[int, int]:
     if not len(arr) or (not isinstance(arr, np.ndarray) and arr.null_count == len(arr)):
         return 0, 1
     if isinstance(arr, np.ndarray):
-        low, high = int(arr.min()), int(arr.max())
+        low, high = min_max(arr)
     else:
         ends = pc.min_max(arr)
         low, high = ends["min"].as_py(), ends["max"].as_py()
@@ -547,7 +548,10 @@ class _Pair:
 
 
 def _width(arr: np.ndarray) -> int:
-    return int(arr.max()) - int(arr.min()) if len(arr) else 0
+    if not len(arr):
+        return 0
+    low, high = min_max(arr)
+    return high - low
 
 
 def key_packing(k1: np.ndarray, k2: np.ndarray) -> Packing | None:
@@ -555,9 +559,8 @@ def key_packing(k1: np.ndarray, k2: np.ndarray) -> Packing | None:
     int64 holds it."""
     if not len(k1):
         return (0, 1, 0, 1)
-    lo1, lo2 = int(k1.min()), int(k2.min())
-    span1 = int(k1.max()) - lo1 + 1
-    span2 = int(k2.max()) - lo2 + 1
+    (lo1, hi1), (lo2, hi2) = min_max(k1), min_max(k2)
+    span1, span2 = hi1 - lo1 + 1, hi2 - lo2 + 1
     if span1 > (2**62) // span2:
         return None
     return (lo1, span1, lo2, span2)
@@ -670,7 +673,7 @@ def has_match(left: ArrayLike, right: ArrayLike) -> np.ndarray | None:
     if asked is None:
         return None
     codes = as_i8(keys.codes)
-    low, high = int(codes.min()), int(codes.max())
+    low, high = min_max(codes)
     if high - low >= max(_PLACES_PER_ROW * len(other), _MIN_PLACES):
         return None
     members = KeyMembers(low, high - low + 1)
@@ -715,5 +718,5 @@ def ranked_keys(
 def _largest(arr: ArrayLike) -> int:
     """The largest of a column of integers, 0 when there is none."""
     if isinstance(arr, np.ndarray):
-        return int(arr.max()) if len(arr) else 0
+        return min_max(arr)[1] if len(arr) else 0
     return pc.max(arr).as_py() or 0

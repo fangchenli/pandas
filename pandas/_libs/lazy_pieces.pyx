@@ -27,6 +27,20 @@ from libc.stdlib cimport (
     calloc,
     free,
 )
+from libc.string cimport memcpy
+
+
+cdef extern from *:
+    """
+    #if defined(_MSC_VER) && !defined(__clang__)
+    #include <xmmintrin.h>
+    #define PANDAS_READ_SOON(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
+    #else
+    #define PANDAS_READ_SOON(p) __builtin_prefetch((const void *)(p))
+    #endif
+    """
+    void READ_SOON "PANDAS_READ_SOON" (const void* p) noexcept nogil
+
 
 ctypedef fused integer_t:
     int8_t
@@ -37,6 +51,10 @@ ctypedef fused integer_t:
     uint16_t
     uint32_t
     uint64_t
+
+ctypedef fused offset_t:
+    int32_t
+    int64_t
 
 ctypedef fused word_t:
     uint8_t
@@ -118,6 +136,7 @@ def copy_integers(
 
 cdef struct Piece:
     const char* values
+    const char* data  # of texts, whose offsets are the values
     const uint8_t* valid  # NULL: none is missing
     Py_ssize_t offset
     int64_t start  # its first row in the column
@@ -126,27 +145,32 @@ cdef struct Piece:
 cdef class Pieces:
     """The pieces of a column of numbers: ``values``, ``valid`` (or None) and
     ``offset`` of each are its two buffers and the place of its first value there.
-    Pieces have at least one row."""
+    Pieces have at least one row. For a column of texts ``values`` are their offsets,
+    and ``data`` has the buffer of each piece with the texts themselves (or None)."""
 
     cdef:
         Piece* pieces
         Py_buffer* held
         Py_ssize_t n_pieces, n_held
         int64_t n
+        double per_row  # pieces for a row
         Py_ssize_t width
-        bint any_missing
+        bint any_missing, texts
 
-    def __cinit__(self, Py_ssize_t width, list pieces):
+    def __cinit__(self, Py_ssize_t width, list pieces, list data=None):
         cdef:
             Py_ssize_t i, offset, length
 
         if width not in (1, 2, 4, 8):
             raise ValueError("values of 1, 2, 4 or 8 bytes")
         self.width = width
+        self.texts = data is not None
+        if self.texts and (width < 4 or len(data) != len(pieces)):
+            raise ValueError("texts have offsets of 4 or 8 bytes and data")
         self.n_pieces = len(pieces)
         # (one more, whose start ends the last)
         self.pieces = <Piece*>calloc(self.n_pieces + 1, sizeof(Piece))
-        self.held = <Py_buffer*>calloc(2 * self.n_pieces + 1, sizeof(Py_buffer))
+        self.held = <Py_buffer*>calloc(3 * self.n_pieces + 1, sizeof(Py_buffer))
         if self.pieces is NULL or self.held is NULL:
             raise MemoryError()
         for i, (values, valid, offset, length) in enumerate(pieces):
@@ -155,8 +179,11 @@ cdef class Pieces:
             self.pieces[i].start = self.n
             self.pieces[i].offset = offset
             self.pieces[i].values = (
-                self._hold(values, (offset + length) * width) + offset * width
+                self._hold(values, (offset + length + self.texts) * width)
+                + offset * width
             )
+            if self.texts:
+                self.pieces[i].data = self._texts_of(i, length, data[i])
             if valid is not None:
                 self.any_missing = True
                 self.pieces[i].valid = <const uint8_t*>self._hold(
@@ -164,6 +191,7 @@ cdef class Pieces:
                 )
             self.n += length
         self.pieces[self.n_pieces].start = self.n
+        self.per_row = self.n_pieces / <double>self.n if self.n else 0
 
     cdef const char* _hold(self, object data, Py_ssize_t size) except NULL:
         cdef Py_buffer* view = &self.held[self.n_held]
@@ -172,6 +200,23 @@ cdef class Pieces:
         if view.len < size:
             raise ValueError("a buffer is shorter than its piece")
         return <const char*>view.buf
+
+    cdef const char* _texts_of(
+        self, Py_ssize_t i, Py_ssize_t length, object data
+    ) except? NULL:
+        cdef:
+            const char* offsets = self.pieces[i].values
+            int64_t end
+
+        if self.width == 4:
+            end = (<const int32_t*>offsets)[length]
+        else:
+            end = (<const int64_t*>offsets)[length]
+        if not end:
+            return NULL
+        if data is None:
+            raise ValueError("texts without data")
+        return self._hold(data, end)
 
     def __dealloc__(self):
         cdef Py_ssize_t i
@@ -194,6 +239,8 @@ cdef class Pieces:
             or out_valid.shape[0] < (rows.shape[0] + 7) // 8
         ):
             raise ValueError("the results are not as long as the rows")
+        if self.texts:
+            raise ValueError("a column of texts")
         if not rows.shape[0]:
             return 0
         if self.width == 8:
@@ -205,7 +252,123 @@ cdef class Pieces:
         return _take[uint8_t](self, rows, &out[0], &out_valid[0])
 
 
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def find_texts(
+        self,
+        const int64_t[::1] rows,
+        int64_t[::1] places,
+        offset_t[::1] ends,
+        uint8_t[::1] out_valid,
+    ):
+        """
+        Where the texts at ``rows`` are, into ``places``, and where each ends in the
+        result, into ``ends``, counted from the first; a bit into ``out_valid`` as in
+        ``take``.
+
+        Returns the bytes of the texts and how many are missing (-1: a row is not in
+        the column). ``ends`` are of use if the bytes fit into them.
+        """
+        cdef:
+            Py_ssize_t i, k = 0, n = rows.shape[0], missing = 0
+            const Piece* piece
+            const offset_t* offsets
+            int64_t row, begin, size, total = 0
+            uint8_t bits = 0
+            bint there
+
+        if (
+            places.shape[0] != n
+            or ends.shape[0] != n
+            or out_valid.shape[0] < (n + 7) // 8
+        ):
+            raise ValueError("the results are not as long as the rows")
+        if not self.texts or self.width != sizeof(offset_t):
+            raise ValueError("not a column of texts with such offsets")
+        with nogil:
+            for i in range(n):
+                row = rows[i]
+                there = 0 <= row < self.n
+                if there:
+                    piece = &self.pieces[k]
+                    if not piece.start <= row < self.pieces[k + 1].start:
+                        k = _piece_of(self, row)
+                        piece = &self.pieces[k]
+                    row -= piece.start
+                    there = piece.valid is NULL or _is_set(
+                        piece.valid, piece.offset + row
+                    )
+                elif row != -1:
+                    missing = -1
+                    break
+                if there:
+                    offsets = <const offset_t*>piece.values
+                    begin = offsets[row]
+                    size = offsets[row + 1] - begin
+                    if size > 0:
+                        places[i] = <int64_t>(piece.data + begin)
+                        total += size
+                missing += not there
+                ends[i] = <offset_t>total
+                bits |= <uint8_t>(there << (i & 7))
+                if i & 7 == 7:
+                    out_valid[i >> 3] = bits
+                    bits = 0
+            if n & 7 and missing >= 0:
+                out_valid[n >> 3] = bits
+        return total, missing
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def copy_texts(
+        self, const int64_t[::1] places, offset_t[::1] ends, int64_t start,
+        uint8_t[::1] out,
+    ):
+        """
+        Copy the texts that ``find_texts`` has found to ``out`` from ``start`` on, and
+        count their ``ends`` from there.
+        """
+        cdef:
+            Py_ssize_t i, n = places.shape[0]
+            int64_t begin = start, end
+
+        if ends.shape[0] != n:
+            raise ValueError("places and ends differ in length")
+        if n and not 0 <= start <= start + ends[n - 1] <= out.shape[0]:
+            raise ValueError("the texts do not fit")
+        with nogil:
+            for i in range(n):
+                end = start + ends[i]
+                if end > begin:
+                    if i + 12 < n and ends[i + 12] > ends[i + 11]:
+                        READ_SOON(<const char*>places[i + 12])
+                    memcpy(&out[begin], <const char*>places[i], end - begin)
+                    begin = end
+                ends[i] = <offset_t>end
+
+
 @cython.cdivision(True)
+cdef inline Py_ssize_t _piece_of(Pieces column, int64_t row) noexcept nogil:
+    """The piece of a ``row`` of the column."""
+    cdef:
+        const Piece* pieces = column.pieces
+        Py_ssize_t middle, low = 0, high = column.n_pieces
+
+    # (the groups of rows of a file are as long as each other, but for the last)
+    middle = <Py_ssize_t>(row * column.per_row)
+    if middle < high and pieces[middle].start <= row < pieces[middle + 1].start:
+        return middle
+    if 0 < middle <= high and pieces[middle - 1].start <= row < pieces[middle].start:
+        return middle - 1
+    while high - low > 1:
+        middle = (low + high) // 2
+        if pieces[middle].start <= row:
+            low = middle
+        else:
+            high = middle
+    return low
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 cdef Py_ssize_t _take(
@@ -215,7 +378,7 @@ cdef Py_ssize_t _take(
         const Piece* pieces = column.pieces
         const word_t* values = NULL
         const uint8_t* valid = NULL
-        Py_ssize_t i, low, high, middle, offset = 0
+        Py_ssize_t i, offset = 0
         Py_ssize_t n = rows.shape[0], missing = 0, k = 0
         int64_t row, start = 0, length = 0, n_rows = column.n
         uint8_t bits = 0
@@ -241,14 +404,7 @@ cdef Py_ssize_t _take(
                 ):
                     k += 1
                 else:
-                    low, high = 0, column.n_pieces
-                    while high - low > 1:
-                        middle = (low + high) // 2
-                        if pieces[middle].start <= row:
-                            low = middle
-                        else:
-                            high = middle
-                    k = low
+                    k = _piece_of(column, row)
                 start = pieces[k].start
                 length = pieces[k + 1].start - start
                 values = <const word_t*>pieces[k].values

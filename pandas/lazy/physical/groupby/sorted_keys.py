@@ -14,13 +14,15 @@ from typing import (
 
 import numpy as np
 
-from pandas.lazy.backends.numpy.slices import nonzero_rows
+from pandas.lazy.backends.numpy.slices import (
+    min_max,
+    nonzero_rows,
+)
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby import gates
 from pandas.lazy.physical.groupby.keys import (
     _is_sorted,
     groupby_pool,
-    min_max,
 )
 from pandas.lazy.physical.groupby.reduce import (
     _CODED_DISTINCT_AGGS,

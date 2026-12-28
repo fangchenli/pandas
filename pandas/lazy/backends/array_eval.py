@@ -58,6 +58,7 @@ from pandas.lazy.backends.convert import (
 from pandas.lazy.backends.domain import outside_kernel_domain
 from pandas.lazy.backends.numpy.core import UFUNCS
 from pandas.lazy.backends.numpy.slices import (
+    any_row,
     by_slices,
     where,
 )
@@ -1992,12 +1993,17 @@ class ArrayEvaluator:
             # NaN or inf to an integer: pandas refuses (IntCastingNaNError),
             # NumPy would make up a number
             plain = arr.dtype != object and not (
-                kind in "iu" and arr.dtype.kind == "f" and not np.isfinite(arr).all()
+                kind in "iu"
+                and arr.dtype.kind == "f"
+                and any_row(len(arr), lambda lo, hi: ~np.isfinite(arr[lo:hi]))
             )
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype
             if is_arrow_backed(arr):
                 return arr.cast(self._dtype_to_arrow(resolved), safe=not rounds)
+            numbers = arr.dtype.kind in "iufb" and kind in "iufb"
+            if numbers and isinstance(dtype, np.dtype):
+                return by_slices(len(arr), dtype, lambda lo, hi: arr[lo:hi])
             return arr.astype(resolved)
         to_arrow = _arrow_cast(arr, dtype)
         if to_arrow is not None:

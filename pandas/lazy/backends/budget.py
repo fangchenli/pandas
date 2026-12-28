@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from typing import (
     TYPE_CHECKING,
     TypeVar,
@@ -47,6 +48,8 @@ STREAM_SHARE = 0.25
 # The state of the operators takes at most this share; the rest is for the batch
 # being read and what is made of it
 STATE_SHARE = 0.5
+# Seconds between two looks at the memory that the process holds
+_LOOK_EVERY = 0.02
 
 _UNITS = {
     "": 1,
@@ -186,6 +189,7 @@ class MemoryBudget:
         # what the process held before the query, its tables above all: the default
         # budget is a share of the memory that was free beside it
         self._held_before = 0 if explicit else _resident_bytes()
+        self._looked_at = time.monotonic()
         self._used = 0
         self._peak = 0
         self._lock = threading.Lock()
@@ -249,8 +253,16 @@ class MemoryBudget:
         """Give freed heap memory back to the system (``trim_heap``) when
         the query holds much: always under a budget the user set, else
         past half the budget (a small query does not pay for it)."""
-        if self.explicit or (_resident_bytes() - self._held_before > self.limit // 2):
+        if self.explicit:
             trim_heap()
+            return
+        # (the system takes up to 0.1 ms to tell the memory held, and no query fills
+        # half the budget in this time)
+        now = time.monotonic()
+        if now - self._looked_at > _LOOK_EVERY:
+            self._looked_at = now
+            if _resident_bytes() - self._held_before > self.limit // 2:
+                trim_heap()
 
     def choice(self, node: object, what: str, make: Callable[[], T]) -> T:
         """``make()``, made once a query for ``node`` (pipelines that each

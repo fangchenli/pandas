@@ -49,6 +49,32 @@ def any_row(n: int, test: Callable[[int, int], np.ndarray]) -> bool:
     return any(in_parts(n, part, threads.SLICED_MIN_ROWS))
 
 
+def min_max(values: np.ndarray) -> tuple[int, int]:
+    """The smallest and the largest of integers or booleans, at least one."""
+    if len(values) <= threads.SLICE_ROWS:
+        return int(values.min()), int(values.max())
+
+    def ends(lo: int, hi: int) -> tuple[int, int]:
+        # (both of a slice while the processor's cache has it)
+        slices = [
+            values[a : min(a + threads.SLICE_ROWS, hi)]
+            for a in range(lo, hi, threads.SLICE_ROWS)
+        ]
+        found = [(some.min(), some.max()) for some in slices]
+        return int(min(low for low, _ in found)), int(max(high for _, high in found))
+
+    parts = in_parts(len(values), ends, threads.SLICED_MIN_ROWS)
+    return min(low for low, _ in parts), max(high for _, high in parts)
+
+
+def are_rows_of(rows: np.ndarray, n: int) -> bool:
+    """Whether all ``rows`` (integers) are among ``n`` rows, from 0."""
+    if not len(rows):
+        return True
+    low, high = min_max(rows)
+    return low >= 0 and high < n
+
+
 def any_missing(codes: np.ndarray) -> bool:
     """Whether one of the ``codes`` is below 0."""
     return any_row(len(codes), lambda lo, hi: codes[lo:hi] < 0)

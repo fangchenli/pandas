@@ -65,6 +65,13 @@ def aggregate_at_places(
     first: np.ndarray,
     before: int = 0,
 ) -> bool: ...
+def merge_places(
+    steps: list[tuple[int, list[np.ndarray]]],
+    rows: list[np.ndarray],
+    first: list[np.ndarray],
+    lo: int,
+    hi: int,
+) -> None: ...
 def places_of_rows(
     keys: list[tuple[np.ndarray, _Valid | None, int, int, int, int]],
     selection: np.ndarray | None,

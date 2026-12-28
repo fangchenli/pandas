@@ -34,6 +34,7 @@ from pandas._config import get_option
 
 from pandas.compat._optional import import_optional_dependency
 
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.slices import (
     by_slices,
@@ -100,19 +101,23 @@ class LateColumn:
             source, len(rows)
         ):
             return None
-        if isinstance(source, pa.ChunkedArray):
-            source = source.combine_chunks()
+        import pyarrow.compute as pc
+
+        none = len(source)
         if isinstance(source, np.ndarray):
             source = np.append(source, np.nan)
+        elif source.null_count:
+            # (the same texts: those who number them do so once)
+            none = pc.index(pc.is_null(source), True).as_py()
         else:
-            source = pa.concat_arrays([source, pa.nulls(1, source.type)])
+            source = pa.concat_arrays([one_chunk(source), pa.nulls(1, source.type)])
         # (some row for the missing ones, for now)
         at = by_slices(
             len(rows),
             np.int64,
             lambda lo, hi: np.where(
                 missing[lo:hi],
-                len(source) - 1,
+                none,
                 self.rows.take(rows[lo:hi], mode="clip"),
             ),
         )

@@ -18,6 +18,8 @@ from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
     take_numbers,
+    takes_texts,
+    worth_threads,
 )
 from pandas.lazy.backends.convert import (
     get_array_backend,
@@ -26,6 +28,7 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.numpy.slices import (
     any_row,
+    are_rows_of,
     by_slices,
     row_numbers,
 )
@@ -134,6 +137,9 @@ def parallel_take_many(jobs: list[tuple[ArrayLike, ArrayLike]]) -> list[ArrayLik
             out = np.empty(len(idx), dtype=arr.dtype)
             outs.append(out)
             tasks.extend((arr, idx, out, lo) for lo in range(0, len(idx), piece))
+        elif is_arrow(arr) and takes_texts(arr):
+            # (shared among the threads there)
+            outs.append(take_column(arr, idx))
         else:
             outs.append(None)
             tasks.append((arr, idx, None, j))
@@ -292,8 +298,7 @@ def _all_plain_numbers(items: list[tuple[str, ArrayLike]], indices: ArrayLike) -
         and isinstance(indices, np.ndarray)
         and indices.dtype.kind in "iu"
         and all(isinstance(a, np.ndarray) and not a.dtype.hasobject for _, a in items)
-        and int(indices.min()) >= 0
-        and int(indices.max()) < min(len(a) for _, a in items)
+        and are_rows_of(indices, min(len(a) for _, a in items))
     )
 
 
@@ -310,7 +315,14 @@ def _taken_in_pieces(
     step = -(-n_idx // n_pieces)
     tasks: list[tuple[str, ArrayLike, int | None]] = []
     chunked = set()
+    out: dict[str, ArrayLike] = {}
     for name, arr in items:
+        if is_arrow(arr) and takes_texts(arr):
+            pieces_of_it = arr.num_chunks if isinstance(arr, pa.ChunkedArray) else 1
+            if worth_threads(n_idx) or pieces_of_it > 1:
+                # (shared among the threads there)
+                out[name] = dispatch_kernel("take", "arrow", arr, indices)
+                continue
         if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
             chunked.add(name)
             arr = arr.chunk(0)
@@ -328,14 +340,12 @@ def _taken_in_pieces(
     pieces: dict[str, list[ArrayLike]] = {}
     for name, part in pool.map(run, tasks):
         pieces.setdefault(name, []).append(part)
-    out = {}
-    for name, _ in items:
-        parts = pieces[name]
+    for name, parts in pieces.items():
         col = parts[0] if len(parts) == 1 else one_chunk(pa.chunked_array(parts))
         if name in chunked and isinstance(col, pa.Array):
             col = pa.chunked_array([col])
         out[name] = col
-    return out
+    return {name: out[name] for name, _ in items}
 
 
 def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:

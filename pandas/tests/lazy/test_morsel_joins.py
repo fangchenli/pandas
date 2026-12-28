@@ -8,6 +8,7 @@ The contract of the join pipelines: the same rows as the whole-column chain
 order cannot be observed, so every comparison here sorts first.
 """
 
+import copy
 import itertools
 import os
 
@@ -730,7 +731,11 @@ def _check_one_call_against_steps(monkeypatch):
     def both(self, prog, st, lo, hi):
         n, sel, buf, refs = compiled(self, prog, st, lo, hi)
         other = table_pipeline._State(max(st.cap, hi - lo), len(self.edges))
-        m, sel2, _, refs2 = self._run_steps(other, lo, hi)
+        # (the tests that no kernel runs come later)
+        steps = copy.copy(self)
+        steps.tests = [test for test in self.tests if test[0] != "expr"]
+        steps._python_tests = []
+        m, sel2, _, refs2 = steps._run_steps(other, lo, hi)
         if m and self._program[1]:
             # the program applied the filter over the joined columns
             keep = self._post_rows(sel2, lo, m, refs2)
@@ -965,6 +970,36 @@ class TestJoinChains:
         _same_rows(lazy, frame.merge(da, on="a").merge(db, on="b"))
         programs = [root._program for root in forced if root._program is not None]
         assert programs
+
+    @pytest.mark.parametrize("one_call", [True, False])
+    def test_probes_before_and_after_a_test_in_python(self, one_call, forced):
+        # (TPC-DS q76: only rows that the test keeps have keys without a match, so
+        # it is no use to probe before it)
+        n = 60_000
+        rare = np.arange(n) % 50 == 0
+        keys = np.arange(n) % 40
+        fact = pd.DataFrame({"a": keys, "b": rare * 7, "v": np.arange(n)})
+        small = 4 if one_call else 40
+        dim = pd.DataFrame({"a": np.arange(small), "x": np.arange(small)})
+        fact.loc[rare & (fact["v"] % 3 > 0), "a"] = 99
+        other = pd.DataFrame({"b": np.arange(9), "y": np.arange(9)})
+        lazy = (
+            fact.lazy()
+            .filter(col("b") * 2 + col("b") > 3)
+            .join(dim.lazy(), on="a")
+            .join(other.lazy(), on="b")
+        )
+        eager = fact[fact["b"] > 1].merge(dim, on="a").merge(other, on="b")
+        _same_rows(lazy, eager)
+        (edge,) = (e for e in forced[0].edges if "x" in e.child.data)
+        if one_call:
+            # (``forced`` counts them again)
+            assert edge.seen >= n
+            assert edge.rate() < 0.2
+        else:
+            # some rows of all, of which nearly all match
+            assert 0 < edge.seen < n
+            assert edge.rate() > 0.9
 
     @pytest.mark.parametrize("one_call", [True, False])
     def test_switch(self, rng, forced, one_call, monkeypatch):

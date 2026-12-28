@@ -31,7 +31,11 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
     take_numbers,
+    take_texts,
+    takes_texts,
+    worth_threads,
 )
+from pandas.lazy.backends.numpy.slices import are_rows_of
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -544,9 +548,26 @@ def arrow_take(
         taken = _take_chunked(arr, indices)
         if taken is not None:
             return taken
+    elif takes_texts(arr) and worth_threads(len(indices)):
+        rows = _row_numbers(indices)
+        texts = None if rows is None else take_texts(arr, rows)
+        if texts is not None:
+            return texts if isinstance(arr, pa.Array) else pa.chunked_array([texts])
     if isinstance(indices, np.ndarray):
         indices = pa.array(indices)
     return pc.take(arr, indices)
+
+
+def _row_numbers(indices: PyArrowArray | np.ndarray) -> np.ndarray | None:
+    """``indices`` as int64; None for other than row numbers, and with missing ones."""
+    if is_arrow(indices):
+        if indices.null_count:
+            return None
+        indices = indices.to_numpy()
+    idx = np.asarray(indices)
+    if idx.dtype.kind not in "iu" or idx.ndim != 1:
+        return None
+    return idx.astype(np.int64, copy=False)
 
 
 def _take_chunked(
@@ -556,20 +577,19 @@ def _take_chunked(
     chunks into one array first, copying every value (1.5 s for 9,000 rows
     of 20M titles read from Parquet, or an offset overflow). None for
     indices it does not take (missing ones, out of range)."""
-    if is_arrow(indices):
-        if indices.null_count:
-            return None
-        indices = indices.to_numpy()
-    idx = np.asarray(indices)
-    if idx.dtype.kind not in "iu" or idx.ndim != 1:
+    idx = _row_numbers(indices)
+    if idx is None:
         return None
-    taken = take_numbers(arr, idx.astype(np.int64, copy=False))
+    if takes_texts(arr):
+        texts = take_texts(arr, idx)
+        if texts is not None:
+            return pa.chunked_array([texts])
+    taken = take_numbers(arr, idx)
     if taken is not None:
         return taken
     n = len(arr)
-    if len(idx) and (idx.min() < 0 or idx.max() >= n):
+    if not are_rows_of(idx, n):
         return None
-    idx = idx.astype(np.int64, copy=False)
     lengths = np.fromiter((len(c) for c in arr.chunks), np.int64, arr.num_chunks)
     starts = np.concatenate([[0], np.cumsum(lengths)[:-1]])
     owner = np.searchsorted(starts, idx, side="right") - 1

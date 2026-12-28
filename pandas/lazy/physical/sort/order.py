@@ -363,6 +363,21 @@ def _coarse_key(first: ArrayLike, descending: bool) -> np.ndarray | None:
     Text without a missing value has its first eight bytes, as a whole number."""
     if isinstance(first, np.ndarray):
         return _number_key(first, descending) if first.dtype.kind in "biufmM" else None
+    if pa.types.is_floating(first.type):
+        # (missing values and NaN come last in either direction)
+        values = selection_to_numpy(pc.fill_null(first, np.nan))
+        return by_slices(
+            len(values),
+            np.float64,
+            lambda lo, hi: np.nan_to_num(
+                -values[lo:hi] if descending else values[lo:hi],
+                nan=np.inf,
+                posinf=np.inf,
+                neginf=-np.inf,
+            ),
+        )
+    if pa.types.is_boolean(first.type):
+        first = first.cast(pa.uint8())
     if not is_text(first):
         return _whole_numbers(first, descending)
     if first.null_count:

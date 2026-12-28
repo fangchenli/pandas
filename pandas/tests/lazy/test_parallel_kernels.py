@@ -3,6 +3,7 @@ across the threads: each is checked against the plain NumPy / pandas
 computation it replaces."""
 
 import datetime
+import itertools
 
 import numpy as np
 import pytest
@@ -197,7 +198,7 @@ class TestParallelFactorize:
         tm.assert_numpy_array_equal(sizes[order], counts[by_first])
 
 
-class TestSmallKeys:
+class TestManyKeys:
     """Keys of very many groups, moved to small buckets first."""
 
     @pytest.fixture(autouse=True)
@@ -207,36 +208,48 @@ class TestSmallKeys:
 
     @pytest.mark.parametrize("n", [1, 2, 700, 40_000])
     @pytest.mark.parametrize("least", [-(2**63), -7, 0, 2**63 - 2**36])
-    @pytest.mark.parametrize("n_keys", [1, 50, 2**32, 2**36])
+    @pytest.mark.parametrize("n_keys", [1, 50, 2**32, 2**36, 2**64 - 1])
     def test_matches_factorize(self, n, least, n_keys):
         rng = np.random.default_rng(n)
         offsets = rng.integers(0, n_keys, n, dtype=np.uint64)
         keys = (offsets + np.uint64(least % 2**64)).view(np.int64)
-        lowest = int(keys.min())
+        ways = {None} if n_keys > 2**36 else {None, int(keys.min())}
         want, uniques = pd.factorize(keys)
         first_rows = np.unique(want, return_index=True)[1]
-        for ordered in (True, False):
-            codes, reps, sizes = gb_keys._factorize_small(keys, lowest, ordered)
+        for ordered, lowest in itertools.product((True, False), ways):
+            codes, reps, sizes = gb_keys._factorize_many(keys, lowest, ordered)
             assert len(reps) == len(uniques)
             tm.assert_numpy_array_equal(keys[reps][codes], keys)
             tm.assert_numpy_array_equal(np.sort(reps), first_rows)
             tm.assert_numpy_array_equal(np.bincount(codes), sizes, check_dtype=False)
             if ordered:
                 tm.assert_numpy_array_equal(codes, want.astype(np.int64))
-            none, same, equal = gb_keys._factorize_small(keys, lowest, ordered, False)
+            none, same, equal = gb_keys._factorize_many(keys, lowest, ordered, False)
             assert len(none) == 0
             tm.assert_numpy_array_equal(same, reps)
             tm.assert_numpy_array_equal(equal, sizes)
 
-    def test_taken_for_many_groups_in_a_small_range(self, rng):
-        least = gb_keys._least_of_many_small
+    def test_taken_for_many_groups(self, rng):
         keys = rng.permutation(50_000) * 80_000 - 3
+        assert gb_keys._are_many(keys)
+        assert not gb_keys._are_many(keys % 1000)
+        assert not gb_keys._are_many(keys[:0])
+        assert not gb_keys._is_sorted(keys[:0])  # (as one row: no order seen)
+        least = gb_keys._least_of_small
         assert least(keys) == -3
         assert least(keys * 16 - 3) == -51  # (32 bits, and the 16 buckets)
         assert least(keys * 32) is None
-        assert least(keys % 1000) is None  # few groups
-        assert least(keys[:0]) is None
-        assert not gb_keys._is_sorted(keys[:0])  # (as one row: no order seen)
+
+    def test_wide_keys_with_the_same_record(self):
+        """The record has 32 of the bits that the bucket leaves open."""
+        times = 0x9E3779B97F4A7C15
+        back = pow(times, -1, 2**64)
+        mixed = [5 << 40, 5 << 40 | 1, 5 << 40, 7 << 40, 5 << 40 | 2, 5 << 40 | 1]
+        keys = np.array([m * back % 2**64 for m in mixed], np.uint64).view(np.int64)
+        codes, reps, sizes = gb_keys._factorize_many(keys, None, ordered=True)
+        assert codes.tolist() == [0, 1, 0, 2, 3, 1]
+        assert reps.tolist() == [0, 1, 3, 4]
+        assert sizes.tolist() == [2, 2, 1, 1]
 
     def test_kernels_refuse_keys_and_arrays_that_do_not_fit(self):
         keys = np.array([0, 2**36], dtype=np.int64)
@@ -254,6 +267,10 @@ class TestSmallKeys:
         records = np.zeros(2, dtype=np.uint64)
         with pytest.raises(ValueError, match="do not fit"):
             lg.factorize_small_keys(records, np.array([0, 2]), 0, 1, short)
+        with pytest.raises(ValueError, match="fewer keys"):
+            lg.factorize_small_keys(
+                records, np.array([0, 2]), 0, 1, short[:0], keys[:1]
+            )
         with pytest.raises(ValueError, match="do not fit"):
             lg.codes_of_small_keys(records, 0, 2, short, keys, keys.copy())
 

@@ -1594,6 +1594,115 @@ def aggregate_at_places(
     return bool(fits)
 
 
+cdef inline double _smaller(double a, double b) noexcept nogil:
+    return a if a <= b or b != b else b
+
+
+cdef inline double _larger(double a, double b) noexcept nogil:
+    return a if a >= b or b != b else b
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef void _merge_sums(
+    double* total, double* lost, const double* more, const double* more_lost,
+    Py_ssize_t n,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t i
+        double both, part
+    for i in range(n):
+        both = total[i] + more[i]
+        part = both - total[i]
+        # (Knuth's: what ``both`` lacks, whichever of the two is larger)
+        lost[i] = (
+            lost[i] + more_lost[i]
+            - ((total[i] - (both - part)) + (more[i] - part))
+        )
+        total[i] = both
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def merge_places(
+    list steps, list rows, list first, Py_ssize_t lo, Py_ssize_t hi
+) -> None:
+    """
+    Put what several threads found for the places ``lo:hi`` (``aggregate_at_places``)
+    into what the first of them found.
+
+    ``steps`` has the kind of each step and its arrays, one of each thread, ``rows``
+    and ``first`` one of each thread. The totals of a float sum are final then.
+    """
+    cdef:
+        double[::1] total, more
+        int64_t[::1] into, others
+        int64_t[::1] own_rows = rows[0], own_first = first[0]
+        const int64_t[::1] more_rows, more_first
+        Py_ssize_t i, n, size = own_rows.shape[0]
+        int kind
+
+    if not 0 <= lo <= hi <= size:
+        raise ValueError("no such places")
+    for kind, parts in steps:
+        if kind in (SUM_INT, COUNT_ROWS, COUNT_FLOAT, MIN_INT, MAX_INT):
+            into = parts[0]
+            for other in parts[1:]:
+                others = other
+                if into.shape[0] < size or others.shape[0] < size:
+                    raise ValueError("arrays of different sizes")
+                with nogil:
+                    if kind == MIN_INT:
+                        for i in range(lo, hi):
+                            into[i] = min(into[i], others[i])
+                    elif kind == MAX_INT:
+                        for i in range(lo, hi):
+                            into[i] = max(into[i], others[i])
+                    else:
+                        for i in range(lo, hi):
+                            into[i] += others[i]
+            continue
+        n = 2 * size if kind == SUM_FLOAT else size
+        if kind not in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+            raise ValueError("not a step whose places can be merged here")
+        total = parts[0]
+        for other in parts[1:]:
+            more = other
+            if total.shape[0] < n or more.shape[0] < n:
+                raise ValueError("arrays of different sizes")
+            if lo == hi:
+                continue
+            with nogil:
+                if kind == MIN_FLOAT:
+                    for i in range(lo, hi):
+                        total[i] = _smaller(total[i], more[i])
+                elif kind == MAX_FLOAT:
+                    for i in range(lo, hi):
+                        total[i] = _larger(total[i], more[i])
+                else:
+                    _merge_sums(
+                        &total[lo], &total[size + lo], &more[lo], &more[size + lo],
+                        hi - lo,
+                    )
+        if kind == SUM_FLOAT:
+            with nogil:
+                for i in range(lo, hi):
+                    # (infinite totals have nothing that they lost)
+                    if total[size + i] - total[size + i] == 0:
+                        total[i] -= total[size + i]
+    for other_rows, other_first in zip(rows[1:], first[1:], strict=True):
+        more_rows, more_first = other_rows, other_first
+        if more_rows.shape[0] != size or more_first.shape[0] != size:
+            raise ValueError("arrays of different sizes")
+        with nogil:
+            for i in range(lo, hi):
+                if more_rows[i] > 0 and (
+                    own_rows[i] == 0 or more_first[i] < own_first[i]
+                ):
+                    own_first[i] = more_first[i]
+                own_rows[i] += more_rows[i]
+
+
 # The three steps for more places than fit the cache: the place of each row, the rows
 # by ranges of ``2 ** shift`` places, and the aggregates of one range
 

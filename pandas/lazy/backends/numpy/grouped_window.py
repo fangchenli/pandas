@@ -27,6 +27,7 @@ import pyarrow.compute as pc
 from pandas.lazy import threads
 from pandas.lazy.backends.arrow.chunks import take_numbers
 from pandas.lazy.backends.numpy.slices import (
+    any_missing,
     by_slices,
     mixed_radix,
 )
@@ -305,8 +306,8 @@ def grouped_window(
     if coded is None:
         return None
     labels, n_groups = coded
-    missing = labels < 0
-    has_missing = bool(missing.any())
+    missing = by_slices(len(labels), bool, lambda lo, hi: labels[lo:hi] < 0)
+    has_missing = any_missing(labels)
 
     if function == "row_number":
         return _with_missing(_running_count(labels), missing, has_missing)

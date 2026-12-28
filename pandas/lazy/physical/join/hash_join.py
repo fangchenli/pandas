@@ -732,7 +732,7 @@ class PhysicalHashJoin(PhysicalPlan):
         del li, ri  # (as long as the result each)
         n_left = len(right_rows)
         left_rows = row_numbers(n_left) if rows is None else rows
-        rest = np.flatnonzero(alone)
+        rest = nonzero_rows(alone)
         if len(rest):
             none = np.full(len(rest), -1, dtype=np.int64)
             left_rows = joined([left_rows, none])
@@ -740,7 +740,12 @@ class PhysicalHashJoin(PhysicalPlan):
         if by is not None:
             order = _order_by(
                 [
-                    joined([parallel_index(lk, left_rows[:n_left]), rk[rest]])
+                    joined(
+                        [
+                            parallel_index(lk, left_rows[:n_left]),
+                            parallel_index(rk, rest),
+                        ]
+                    )
                     for lk, rk in zip(*by, strict=True)
                 ]
             )

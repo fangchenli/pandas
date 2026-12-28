@@ -23,6 +23,7 @@ from pandas.lazy.backends.numpy.join import (
     give_pos,
     join_pool,
 )
+from pandas.lazy.backends.numpy.slices import min_max
 from pandas.lazy.engine.morsel.scheduler import (
     fork,
     on_worker,
@@ -340,7 +341,7 @@ class Lookup:
         if keys.dtype == np.int64 and keys.flags.c_contiguous:
             kmin, kmax = lm.minmax_i8(keys)
         else:
-            kmin, kmax = int(keys.min()), int(keys.max())
+            kmin, kmax = min_max(keys)
         kmin = int(kmin)
         span = int(kmax) - kmin + 1
         limit = _dense_limit(n)

@@ -48,14 +48,6 @@ def test_whole_range(many_parts, values, ends):
     assert words.whole_range(np.array(values)) == ends
 
 
-@pytest.mark.parametrize("dtype", ["i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8"])
-def test_int_range(dtype):
-    ends = np.iinfo(dtype)
-    assert words.int_range(np.array([ends.max] * 3, dtype)) == (ends.max, ends.max)
-    both = np.array([ends.max, ends.min, 1], dtype)
-    assert words.int_range(both) == (ends.min, ends.max)
-
-
 @pytest.mark.parametrize("descending", [False, True])
 def test_order_of_words(many_parts, descending):
     rng = np.random.default_rng(8)

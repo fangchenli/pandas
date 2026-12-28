@@ -41,6 +41,7 @@ INTS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"]
 @pytest.fixture(params=[1, 1 << 40], ids=["threads", "one"])
 def shared_rows(request, monkeypatch):
     monkeypatch.setattr(places, "_SHARED_ROWS", request.param)
+    monkeypatch.setattr(places, "_TURN_ROWS", 7)
 
 
 @pytest.fixture

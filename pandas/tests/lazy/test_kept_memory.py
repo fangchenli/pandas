@@ -8,7 +8,10 @@ import time
 import numpy as np
 import pytest
 
-from pandas._libs import lazy_memory
+from pandas._libs import (
+    lazy_memory,
+    lazy_morsel,
+)
 
 from pandas import DataFrame
 import pandas._testing as tm
@@ -53,6 +56,19 @@ def test_block_is_used_again(kept):
     del second
     small = np.empty(_MANY // 8)
     assert _address(small) != address
+
+
+def test_buffers_of_the_morsels(kept):
+    # those of a worker are used by the next one, and by arrays
+    buffers = lazy_morsel.MorselScratch(3, 1 << 16)
+    assert lazy_memory.idle_bytes() == 0
+    del buffers
+    idle = lazy_memory.idle_bytes()
+    assert idle >= (5 + 3 + 4) * 8 << 16
+    buffers = lazy_morsel.MorselScratch(3, 1 << 16)
+    assert lazy_memory.idle_bytes() == 0
+    del buffers
+    assert lazy_memory.idle_bytes() == idle
 
 
 @pytest.mark.parametrize("n", [100, _MANY // 16, _MANY, 32 * _MANY])
@@ -188,6 +204,7 @@ def test_memory_is_given_back_for_what_the_query_holds(monkeypatch):
     held, given = [10_000], []
     monkeypatch.setattr(budget, "_resident_bytes", lambda: held[0])
     monkeypatch.setattr(budget, "trim_heap", lambda: given.append(held[0]))
+    monkeypatch.setattr(budget, "_LOOK_EVERY", -1)
     own = MemoryBudget(1000, explicit=False)
     own.trim()
     held[0] = 10_400

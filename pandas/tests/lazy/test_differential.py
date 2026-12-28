@@ -238,6 +238,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.engine.group_batches._TEXT_GROUPS_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.engine.group_batches._SOME_GROUPS_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.groupby.places._SHARED_ROWS", 0)
+    mp.setattr("pandas.lazy.physical.groupby.places._TURN_ROWS", 3)
     mp.setattr("pandas.lazy.physical.scan.parquet._PLACED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.scan.tasks._PLACED_ROWS", 7)
     mp.setattr("pandas.lazy.backends.arrow.coded_text._ROWS", 7)

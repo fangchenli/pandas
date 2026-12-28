@@ -38,6 +38,7 @@ from pandas.lazy.backends.numpy.objects import (
     compared_dates,
 )
 from pandas.lazy.backends.numpy.slices import (
+    are_rows_of,
     by_slices,
     taken,
     where,
@@ -371,8 +372,7 @@ def numpy_take(
         and isinstance(indices, np.ndarray)
         and indices.dtype.kind in "iu"
         and not arr.dtype.hasobject
-        and 0 <= int(indices.min())
-        and int(indices.max()) < len(arr)
+        and are_rows_of(indices, len(arr))
     ):
         # In bounds and non-negative, so ``mode="clip"`` gives the same
         # result; the default ``"raise"`` goes through a buffered path that

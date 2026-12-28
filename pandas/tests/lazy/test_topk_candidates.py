@@ -275,3 +275,23 @@ def test_scattered_ids_of_a_large_source_are_not_checked(monkeypatch):
     assert physical_groupby_reduce._source_key_unique(
         pd.DataFrame({"id": np.random.default_rng(1).permutation(2000)}), "id"
     )
+
+
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("k", [1, 10, 300, 900])
+def test_arrow_numbers_and_flags(k, down, small_gates):
+    """Missing values and NaN come last, by either direction."""
+    rng = np.random.default_rng(k)
+    n = 1_000
+    some = [None, np.nan, np.inf, -np.inf, 0.0, -0.0, 1.5, -2.5]
+    floats = pa.array(rng.choice(np.array(some, dtype=object), n), pa.float64())
+    flags = pa.array(rng.choice(np.array([None, True, False], dtype=object), n))
+    row = pa.array(np.arange(n))
+    for first in (floats, floats.cast(pa.float32()), flags):
+        keys = [first, pa.chunked_array([row])]
+        found = order.first_in_order(keys, (down, not down), k)
+        expected = order.row_order(keys, (down, not down))[:k]
+        assert np.asarray(found).tolist() == np.asarray(expected).tolist()
+        assert order._candidates([first], (down,), k) is None or len(
+            order._candidates([first], (down,), k)
+        ) >= k

@@ -47,6 +47,25 @@ def rng():
     return np.random.default_rng(11)
 
 
+@pytest.mark.parametrize("dtype", ["i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8"])
+@pytest.mark.parametrize("n", [1, 64, 65, 1000])
+def test_min_max(dtype, n):
+    ends = np.iinfo(dtype)
+    values = np.ones(n, dtype)
+    values[-1] = ends.max
+    assert slices.min_max(values) == (1 if n > 1 else ends.max, ends.max)
+    values[n // 2] = ends.min
+    assert slices.min_max(values) == (ends.min, ends.max if n > 1 else ends.min)
+    assert slices.min_max(np.arange(n) >= n) == (0, 0)
+
+
+def test_are_rows_of(n):
+    rows = np.arange(n)[::-1]
+    assert slices.are_rows_of(rows, n)
+    assert slices.are_rows_of(rows, n - 1) == (n == 0)
+    assert slices.are_rows_of(rows - 1, n) == (n == 0)
+
+
 def test_columns(n, rng):
     values = rng.integers(-5, 50, n)
     tm.assert_numpy_array_equal(slices.row_numbers(n), np.arange(n))

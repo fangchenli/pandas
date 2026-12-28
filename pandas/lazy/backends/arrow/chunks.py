@@ -11,7 +11,10 @@ copies).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    TypeVar,
+)
 import weakref
 
 import numpy as np
@@ -27,7 +30,11 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.lazy.backends.types import ArrayDict
+
+T = TypeVar("T")
 
 # Below this many bytes one thread copies as fast.
 _PARALLEL_MIN_BYTES = 16 << 20
@@ -223,24 +230,44 @@ def _joined_fixed(arr: pa.ChunkedArray) -> pa.Array:
 # id(column) -> (weak reference to it, its pieces). A morsel asks for a few thousand
 # rows of a column, and to look at 100 pieces takes as long as to read them.
 _PIECES: dict[int, tuple[weakref.ref[pa.ChunkedArray], Pieces]] = {}
-# Rows that one thread takes.
+# Rows that one thread takes, of numbers and of texts.
 _TAKE_ROWS = 1 << 18
+_TAKE_TEXTS = 1 << 15
+_TEXT_OFFSETS: dict[pa.DataType, np.dtype[np.signedinteger]] = {
+    pa.string(): np.dtype(np.int32),
+    pa.binary(): np.dtype(np.int32),
+    pa.large_string(): np.dtype(np.int64),
+    pa.large_binary(): np.dtype(np.int64),
+}
+
+
+def _pieces_of(chunks: list[pa.Array], typ: pa.DataType) -> Pieces:
+    parts, data = [], []
+    for chunk in chunks:
+        if len(chunk):
+            valid, values, *texts = chunk.buffers()
+            valid = valid if chunk.null_count else None
+            parts.append((values, valid, chunk.offset, len(chunk)))
+            data.extend(texts)
+    if typ in _TEXT_OFFSETS:
+        return Pieces(_TEXT_OFFSETS[typ].itemsize, parts, data)
+    return Pieces(typ.bit_width // 8, parts)
 
 
 def _pieces(arr: pa.ChunkedArray) -> Pieces:
     known = _PIECES.get(id(arr))
     if known is not None and known[0]() is arr:
         return known[1]
-    parts = []
-    for chunk in arr.chunks:
-        if len(chunk):
-            valid, values = chunk.buffers()
-            valid = valid if chunk.null_count else None
-            parts.append((values, valid, chunk.offset, len(chunk)))
-    made = Pieces(arr.type.bit_width // 8, parts)
+    made = _pieces_of(arr.chunks, arr.type)
     weakref.finalize(arr, _PIECES.pop, id(arr), None)
     _PIECES[id(arr)] = weakref.ref(arr), made
     return made
+
+
+def _on_threads(fn: Callable[[int], T], items: range) -> list[T]:
+    if len(items) < 2 or on_elementwise_thread() or thread_count() < 2:
+        return [fn(item) for item in items]
+    return list(elementwise_pool().map(fn, items))
 
 
 def take_numbers(arr: pa.ChunkedArray, rows: np.ndarray) -> pa.ChunkedArray | None:
@@ -261,14 +288,68 @@ def take_numbers(arr: pa.ChunkedArray, rows: np.ndarray) -> pa.ChunkedArray | No
             rows[lo:hi], values[lo * width : hi * width], valid[lo // 8 : (hi + 7) // 8]
         )
 
-    starts = range(0, n, _TAKE_ROWS)
-    if len(starts) < 2 or on_elementwise_thread() or thread_count() < 2:
-        missing = [take(lo) for lo in starts]
-    else:
-        missing = list(elementwise_pool().map(take, starts))
+    missing = _on_threads(take, range(0, n, _TAKE_ROWS))
     if -1 in missing:
         return None
     gaps = sum(missing)
     buffers = [pa.py_buffer(valid) if gaps else None, pa.py_buffer(values)]
     taken = pa.Array.from_buffers(arr.type, n, buffers, null_count=gaps)
     return pa.chunked_array([taken])
+
+
+def takes_texts(arr: pa.ChunkedArray | pa.Array) -> bool:
+    """Whether ``take_texts`` is for the type of ``arr``."""
+    return arr.type in _TEXT_OFFSETS
+
+
+def worth_threads(n: int) -> bool:
+    """Whether ``take_texts`` shares ``n`` rows among threads, if it is called here.
+    (On one thread Arrow is as fast on an array in one piece.)"""
+    return n >= 2 * _TAKE_TEXTS and thread_count() > 1 and not on_elementwise_thread()
+
+
+def take_texts(arr: pa.ChunkedArray | pa.Array, rows: np.ndarray) -> pa.Array | None:
+    """The texts at the int64 ``rows`` of ``arr`` (``takes_texts``), read and written
+    in place by all threads; -1 is a missing value. None for other rows that are not in
+    the column and for more bytes than the type can hold."""
+    if isinstance(arr, pa.ChunkedArray):
+        pieces = _pieces(arr)
+    else:
+        pieces = _pieces_of([arr], arr.type)
+    n, offset = len(rows), _TEXT_OFFSETS[arr.type]
+    rows = np.ascontiguousarray(rows)
+    places = np.empty(n, dtype=np.int64)
+    ends = np.empty(n + 1, dtype=offset)
+    ends[0] = 0
+    valid = np.empty((n + 7) // 8, dtype=np.uint8)
+
+    def find(lo: int) -> tuple[int, int]:
+        hi = min(lo + _TAKE_TEXTS, n)
+        return pieces.find_texts(
+            rows[lo:hi],
+            places[lo:hi],
+            ends[lo + 1 : hi + 1],
+            valid[lo // 8 : (hi + 7) // 8],
+        )
+
+    found = _on_threads(find, range(0, n, _TAKE_TEXTS))
+    size = sum(part[0] for part in found)
+    if any(part[1] < 0 for part in found) or size > np.iinfo(offset).max:
+        return None
+    starts = _starts([part[0] for part in found])
+    data = np.empty(size, dtype=np.uint8)
+
+    def copy(lo: int) -> None:
+        hi = min(lo + _TAKE_TEXTS, n)
+        start = starts[lo // _TAKE_TEXTS]
+        pieces.copy_texts(places[lo:hi], ends[lo + 1 : hi + 1], start, data)
+
+    _on_threads(copy, range(0, n, _TAKE_TEXTS))
+    gaps = sum(part[1] for part in found)
+    buffers = [valid if gaps else None, ends, data]
+    return pa.Array.from_buffers(
+        arr.type,
+        n,
+        [None if part is None else pa.py_buffer(part) for part in buffers],
+        null_count=gaps,
+    )

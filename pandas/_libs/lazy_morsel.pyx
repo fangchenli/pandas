@@ -35,6 +35,11 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_memory cimport (
+    give_memory,
+    take_memory,
+)
+
 cnp.import_array()
 
 cdef extern from "Python.h":
@@ -1846,15 +1851,15 @@ cdef class MorselScratch:
 
     def __dealloc__(self):
         cdef int p
-        free(self.buffers)
+        give_memory(self.buffers)
         for p in range(_MAX_OPS + 1):
-            free(self.kept[p])
+            give_memory(self.kept[p])
 
     cdef bint lengthen(self, Py_ssize_t cap) noexcept nogil:
         """Buffers of ``cap`` rows for a step; whether there was memory for them."""
-        free(self.buffers)
+        give_memory(self.buffers)
         self.cap = cap
-        self.buffers = <Py_ssize_t*>malloc(
+        self.buffers = <Py_ssize_t*>take_memory(
             (_BUFFERS + self.n_probes) * cap * sizeof(Py_ssize_t)
         )
         return self.buffers != NULL
@@ -1866,12 +1871,12 @@ cdef class MorselScratch:
         cdef Py_ssize_t* larger
         cdef int p
         for p in range(self.n_probes + 1):
-            larger = <Py_ssize_t*>malloc(room * sizeof(Py_ssize_t))
+            larger = <Py_ssize_t*>take_memory(room * sizeof(Py_ssize_t))
             if larger == NULL:
                 return False
             if used:
                 memcpy(larger, self.kept[p], used * sizeof(Py_ssize_t))
-            free(self.kept[p])
+            give_memory(self.kept[p])
             self.kept[p] = larger
         self.room = room
         return True

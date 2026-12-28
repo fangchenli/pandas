@@ -20,6 +20,10 @@ from pandas.lazy.backends.numpy.sort import (
     stable_argsort,
 )
 from pandas.lazy.physical import late
+from pandas.lazy.physical.numbered_texts import late_values
+
+pa = pytest.importorskip("pyarrow")
+import pyarrow.compute as pc
 
 
 @pytest.fixture
@@ -96,6 +100,33 @@ def test_values_of_texts(groups, value):
     query = groups.select(value.alias("value"), col("all"), col("month"))
     check(query)
     check(query.group_by("value").agg(col("all").sum().alias("sum")))
+
+
+@pytest.mark.parametrize("has_the_text", [True, False])
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_a_text_for_the_missing_ones(has_the_text, missing):
+    texts = pa.array(["a", *["-"] * has_the_text, *[None] * missing, "b"])
+    column = late.NumberedText(texts, np.arange(40_000) % len(texts))
+    arrays = late.LateColumns({"t": column})
+    expr = col("t").fill_null("-").alias("t")
+    found = dict(late_values((expr,), arrays, None))[id(expr)][1]
+    if missing == 0 or (has_the_text and missing == 1):
+        # (a union with the column itself needs no new numbers)
+        assert found.source is texts
+    expected = pc.fill_null(column.gather(), "-")
+    assert pa.array(found.gather()).equals(pa.array(expected))
+
+
+@pytest.mark.parametrize("has_none", [True, False])
+def test_missing_rows_share_the_missing_text(has_none):
+    texts = pa.array(["a", None, "b"] if has_none else ["a", "b"])
+    column = late.NumberedText(texts, np.arange(40_000) % len(texts))
+    rows = np.arange(len(column))[::-1]
+    found = column.take_or_missing(rows, rows % 3 == 0)
+    assert (found.source is texts) == has_none
+    assert found.source.null_count == 1
+    expected = column.gather().take(pa.array(rows, mask=rows % 3 == 0))
+    assert found.gather().equals(expected)
 
 
 def test_text_of_a_dropped_row(frames):

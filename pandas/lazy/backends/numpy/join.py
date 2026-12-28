@@ -19,6 +19,7 @@ from pandas.lazy.backends import (
     register_kernel,
 )
 from pandas.lazy.backends.numpy.objects import factorized
+from pandas.lazy.backends.numpy.slices import min_max
 from pandas.lazy.threads import (
     LazyPool,
     in_parts,
@@ -131,8 +132,7 @@ def dense_unique_join(
     left-row-major exactly like the hash kernel.
     """
     n_right = len(right_keys)
-    kmin = int(right_keys.min())
-    kmax = int(right_keys.max())
+    kmin, kmax = min_max(right_keys)
     span = kmax - kmin + 1
     limit = min(
         _DENSE_JOIN_MAX_SLOTS,
@@ -295,7 +295,7 @@ class KeyMembers:
     def of(cls, present: np.ndarray, max_span: int) -> KeyMembers | None:
         """Those of ``present`` (NumPy integers, at least one); None when
         they are more than ``max_span`` apart."""
-        low, high = int(present.min()), int(present.max())
+        low, high = min_max(present)
         if high - low + 1 > max_span or high > np.iinfo(np.int64).max:
             # (uint64 keys past the int64 range: the kernel reads int64)
             return None

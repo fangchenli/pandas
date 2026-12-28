@@ -9,6 +9,7 @@ are stored, NumPy's and Arrow's (``lazy_rows.aggregate_at_places``).
 from __future__ import annotations
 
 import bisect
+from itertools import pairwise
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -19,6 +20,7 @@ import pyarrow as pa
 
 from pandas._libs.lazy_rows import (
     aggregate_at_places,
+    merge_places,
     smallest_and_largest,
 )
 
@@ -32,12 +34,11 @@ from pandas.lazy.backends.numpy.slices import (
 )
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby.exact_sums import (
-    exact_total,
     spread_of_all,
 )
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
-    in_slices,
+    in_parts,
     on_engine_thread,
     shared_pool,
     thread_count,
@@ -47,6 +48,7 @@ from pandas.lazy.threads import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
     )
 
@@ -69,6 +71,12 @@ _SHARED_ROWS_PER_PLACE = 8
 _ROWS_PER_SHARED_PLACE = 2
 # Rows from which several threads add them
 _SHARED_ROWS = 1 << 18
+# Rows a thread adds at a time, or more, and at most so many times
+_TURN_ROWS = 1 << 16
+_TURNS = 16
+# The places that a thread merges at a time, and the numbers that one merges alone
+_MERGED_PLACES = 1 << 14
+_MERGED_ALONE = 1 << 18
 # Fewer groups for the rows than this are sorted by their first row
 _ROWS_PER_SORTED_GROUP = 50
 # Values that tell the step between those of a key that are far apart
@@ -152,12 +160,11 @@ class PlacedKeys(NamedTuple):
 
 
 class _Step(NamedTuple):
-    """How values are added to their place, and places of two threads."""
+    """How values are added to their place."""
 
     kind: int
     dtype: type
     start: float
-    merge: Callable[..., np.ndarray] | None
     # For each place: a float sum has a second one for what rounding has added, a spread
     # has the squares of the distances from the mean, the mean and the count
     numbers: int = 1
@@ -168,14 +175,14 @@ class _Step(NamedTuple):
 
 
 # (as in lazy_rows.pyx)
-_SUM_FLOAT = _Step(0, np.float64, 0.0, None, 2)
-_SUM_INT = _Step(1, np.int64, 0, np.add)
-COUNT = _Step(3, np.int64, 0, np.add)
-_MIN_FLOAT = _Step(4, np.float64, np.nan, np.fmin)
-_MAX_FLOAT = _Step(5, np.float64, np.nan, np.fmax)
-_MIN_INT = _Step(6, np.int64, _INT64.max, np.minimum)
-_MAX_INT = _Step(7, np.int64, _INT64.min, np.maximum)
-_SPREAD = _Step(9, np.float64, 0.0, None, 3)
+_SUM_FLOAT = _Step(0, np.float64, 0.0, 2)
+_SUM_INT = _Step(1, np.int64, 0)
+COUNT = _Step(3, np.int64, 0)
+_MIN_FLOAT = _Step(4, np.float64, np.nan)
+_MAX_FLOAT = _Step(5, np.float64, np.nan)
+_MIN_INT = _Step(6, np.int64, _INT64.max)
+_MAX_INT = _Step(7, np.int64, _INT64.min)
+_SPREAD = _Step(9, np.float64, 0.0, 3)
 
 
 def aggregates_by_place(
@@ -214,10 +221,21 @@ def aggregates_by_place(
     read += [column for _, column in steps.values()]
     piece_ends = sorted({end for column in read for end in column.ends})
 
-    def add(lo: int, hi: int) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
-        into = [step.places(size + 1) for step, _ in steps.values()]
+    kinds = [step for step, _ in steps.values()]
+    # The threads take turns, as some cores are slower. (Not for a spread: its last
+    # digits depend on which rows are added together.)
+    n_turns = n_threads
+    if n_threads > 1 and _SPREAD not in kinds:
+        n_turns = max(n_threads, min(n // _TURN_ROWS, n_threads * _TURNS))
+    cuts = [n * i // n_turns for i in range(n_turns + 1)]
+    turns = iter(list(pairwise(cuts)))
+
+    def add(
+        own: Iterable[tuple[int, int]],
+    ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
+        into = [step.places(size + 1) for step in kinds]
         rows, first = np.zeros((2, size + 1), dtype=np.int64)
-        for a, b in within_pieces(piece_ends, lo, hi):
+        for a, b in (ab for turn in own for ab in within_pieces(piece_ends, *turn)):
             todo = [
                 (step.kind, out, *column.rows(a, b))
                 for out, (step, column) in zip(into, steps.values(), strict=True)
@@ -229,18 +247,24 @@ def aggregates_by_place(
                 return None
         return into, rows, first
 
-    cuts = [n * i // n_threads for i in range(n_threads + 1)]
     if n_threads == 1:
-        parts = [add(0, n)]
+        parts = [add(turns)]
+    elif n_turns == n_threads:
+        parts = list(pool().map(add, [[turn] for turn in turns]))
     else:
-        parts = list(pool().map(add, cuts[:-1], cuts[1:]))
+        parts = list(pool().map(add, [turns] * n_threads))
     done = [part for part in parts if part is not None]
     if len(done) < len(parts):
         return None
     places, rows, first = done[0]
-    kinds = [step for step, _ in steps.values()]
     if len(done) > 1:
-        in_slices(size + 1, lambda lo, hi: _merge(done, kinds, lo, hi))
+        least = _MERGED_ALONE // (each * len(done))
+        in_parts(
+            size + 1,
+            lambda lo, hi: _merge(done, kinds, lo, hi),
+            max(least, 1),
+            part_rows=_MERGED_PLACES,
+        )
     places = [values[: size + 1] for values in places]
     at = nonzero_rows(rows[:size] > 0)
     reps = taken(first, at)
@@ -261,18 +285,15 @@ def _merge(
 ) -> None:
     """Put what all threads found for the places ``lo:hi`` into the first of
     ``parts``."""
-    places, rows, first = parts[0]
-    for i, step in enumerate(steps):
-        if step.merge is None:
-            some = [part[0][i].reshape(step.numbers, -1)[:, lo:hi] for part in parts]
-            some[0][0] = (exact_total if step is _SUM_FLOAT else spread_of_all)(some)
-            continue
-        into = places[i][lo:hi]
-        for part in parts[1:]:
-            step.merge(into, part[0][i][lo:hi], out=into)
-    for _, more_rows, more_first in parts[1:]:
-        np.copyto(first[lo:hi], more_first[lo:hi], where=rows[lo:hi] == 0)
-        rows[lo:hi] += more_rows[lo:hi]
+    found, rows, first = zip(*parts, strict=True)
+    todo = []
+    for step, arrays in zip(steps, zip(*found, strict=True), strict=True):
+        if step is _SPREAD:
+            some = [part.reshape(step.numbers, -1)[:, lo:hi] for part in arrays]
+            some[0][0] = spread_of_all(some)
+        else:
+            todo.append((step.kind, list(arrays)))
+    merge_places(todo, list(rows), list(first), lo, hi)
 
 
 def within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int]]:

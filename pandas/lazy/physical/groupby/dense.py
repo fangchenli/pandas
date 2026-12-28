@@ -22,7 +22,7 @@ import numpy as np
 
 from pandas._libs.lazy_rows import add_at_keys
 
-from pandas.lazy.physical.groupby.keys import min_max
+from pandas.lazy.backends.numpy.slices import min_max
 from pandas.lazy.threads import (
     shared_pool,
     threads_for,

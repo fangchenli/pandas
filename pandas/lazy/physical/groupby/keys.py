@@ -41,6 +41,7 @@ from pandas.lazy.backends.numpy.slices import (
     as_int64,
     by_slices,
     joined,
+    min_max,
     mixed_radix,
     nonzero_rows,
     put,
@@ -609,18 +610,6 @@ _EARLY_EXIT_SORT_CHECK = frozenset(
 )
 
 
-def min_max(keys: np.ndarray) -> tuple[int, int]:
-    """Smallest and largest of a non-empty NumPy int column, per row chunk
-    on the pool when long (NumPy's reductions give up the GIL; both of 2M
-    int64 rows take 1.1 ms on one thread)."""
-
-    def part(lo: int, hi: int) -> tuple[int, int]:
-        return int(keys[lo:hi].min()), int(keys[lo:hi].max())
-
-    parts = in_parts(len(keys), part, gates.PARALLEL_GROUPBY_MIN_ROWS, groupby_pool)
-    return min(p[0] for p in parts), max(p[1] for p in parts)
-
-
 _RANGE_SAMPLE = 1024
 
 
@@ -993,9 +982,10 @@ def _parallel_factorize(
         codes = no_codes if counted else _codes_at_runs(of_runs, starts, n)
         _remember_groups(codes, taken(starts, known[0]), known[1])
         return codes, n_groups
-    least = _least_of_many_small(keys) if runs is None else None
-    if least is not None:
-        codes, reps, sizes = _factorize_small(keys, least, ordered, not counted)
+    if runs is None and _are_many(keys):
+        codes, reps, sizes = _factorize_many(
+            keys, _least_of_small(keys), ordered, not counted
+        )
         _remember_groups(codes, reps, sizes)
         return codes, len(reps)
     nt = max(threads_for(n, gates.PARALLEL_FACTORIZE_MIN_ROWS), 1)
@@ -1043,7 +1033,7 @@ def _parallel_factorize(
     return codes, len(merged)
 
 
-# Keys go through ``_factorize_small`` if this share of a sample of rows have a key
+# Keys go through ``_factorize_many`` if this share of a sample of rows have a key
 # of their own: about 200,000 groups and more, whose table a cache does not hold
 _MOST_ALONE = 0.98
 _ALONE_SAMPLE = 8192
@@ -1059,27 +1049,31 @@ def _small_key_bucket_bits(n: int) -> int:
     return n_buckets.bit_length() - 1
 
 
-def _least_of_many_small(keys: np.ndarray) -> int | None:
-    """The smallest of ``keys`` if ``_factorize_small`` takes them and is faster:
-    many rows, very many groups, and a range that fits 32 bits and those that tell the
-    buckets apart."""
+def _are_many(keys: np.ndarray) -> bool:
+    """Whether ``_factorize_many`` takes ``keys`` and is faster: many rows, very many
+    groups."""
     n = len(keys)
     if not max(gates.SMALL_KEYS_MIN_ROWS, 1) <= n < 1 << 32:
-        return None
+        return False
     sample = keys[:: max(n // _ALONE_SAMPLE, 1)]
-    if len(np.unique(sample)) < _MOST_ALONE * len(sample):
-        return None
-    ends = min_max_within(keys, 1 << 32 + _small_key_bucket_bits(n))
+    return len(np.unique(sample)) >= _MOST_ALONE * len(sample)
+
+
+def _least_of_small(keys: np.ndarray) -> int | None:
+    """The smallest of ``keys`` if their range fits 32 bits and those that tell the
+    buckets apart."""
+    ends = min_max_within(keys, 1 << 32 + _small_key_bucket_bits(len(keys)))
     return None if ends is None else ends[0]
 
 
-def _factorize_small(
-    keys: np.ndarray, least: int, ordered: bool, coded: bool = True
+def _factorize_many(
+    keys: np.ndarray, least: int | None, ordered: bool, coded: bool = True
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``_factorize_from_classified`` for int64 ``keys`` in the range of
-    ``_least_of_many_small``: what the bucket leaves open of a key is one number with
-    its row, so a row is moved to its bucket and compared there without reading
-    ``keys`` again. The codes are empty if not ``coded``."""
+    """``_factorize_from_classified`` for int64 ``keys``, the smallest of which is
+    ``least`` (``_least_of_small``): what the bucket leaves open of a key is one number
+    with its row, so a row is moved to its bucket and compared there without reading
+    ``keys`` again. Without ``least`` it is some of the key, and equal ones are looked
+    up in ``keys``. The codes are empty if not ``coded``."""
     from pandas._libs.lazy_groupby import (
         codes_of_small_keys,
         count_small_keys,
@@ -1090,13 +1084,14 @@ def _factorize_small(
 
     n = len(keys)
     n_buckets = 1 << _small_key_bucket_bits(n)
+    wide = least is None
     records = np.empty(n, dtype=np.uint64)
 
     def count(lo: int, hi: int, shift: int, counts: np.ndarray) -> None:
-        count_small_keys(keys, least, lo, hi, shift, counts)
+        count_small_keys(keys, least or 0, lo, hi, shift, counts, wide)
 
     def scatter(lo: int, hi: int, shift: int, starts: np.ndarray) -> None:
-        scatter_small_keys(keys, least, lo, hi, shift, starts, records)
+        scatter_small_keys(keys, least or 0, lo, hi, shift, starts, records, wide)
 
     off = _scattered(n, n_buckets, count, scatter)
     step = n_buckets // _SMALL_KEY_TASKS
@@ -1105,7 +1100,9 @@ def _factorize_small(
     pool = groupby_pool()
 
     def fac(task: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        return factorize_small_keys(records, off, task[0], task[1], of_records)
+        return factorize_small_keys(
+            records, off, *task, of_records, keys if wide else None
+        )
 
     parts = list(pool.map(fac, tasks))
     if ordered:
@@ -1735,7 +1732,7 @@ def _first_appearance_key_codes(
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_boolean(t) and not arr.null_count:
-        return _bool_codes(arr.to_numpy(zero_copy_only=False), ordered or alone)
+        return _bool_codes(selection_to_numpy(arr), ordered or alone)
     if is_text_type(t):
         found = text_codes(arr, ordered)
         if found is not None:

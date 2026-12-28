@@ -17,8 +17,10 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.numpy.distinct import equality_values
 from pandas.lazy.backends.numpy.objects import factorized
-from pandas.lazy.backends.numpy.slices import by_slices
-from pandas.lazy.backends.numpy.words import int_range
+from pandas.lazy.backends.numpy.slices import (
+    by_slices,
+    min_max,
+)
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.physical.sort.order import dictionary_codes
 
@@ -111,7 +113,7 @@ def first_rows_of_numbers(arr: np.ndarray) -> np.ndarray | None:
         idx[0] = True
         np.not_equal(arr[1:], arr[:-1], out=idx[1:])
         return np.flatnonzero(idx)
-    lo, hi = int_range(arr)
+    lo, hi = min_max(arr)
     span = hi - lo + 1
     if span > max(4 * n, 1 << 20):
         return None

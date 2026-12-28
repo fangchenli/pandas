@@ -658,6 +658,11 @@ cdef inline uint64_t _mixed_small(uint64_t key, int shift) noexcept nogil:
     return key * GOLDEN << (shift - 32)
 
 
+cdef inline uint64_t _mixed(uint64_t key, int shift, bint wide) noexcept nogil:
+    """``_mixed_small``, or a ``wide`` key of 64 bits as another one."""
+    return key * GOLDEN if wide else _mixed_small(key, shift)
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def count_small_keys(
@@ -667,9 +672,10 @@ def count_small_keys(
     Py_ssize_t hi,
     int shift,
     int64_t[::1] counts,
+    bint wide=False,
 ):
     """``partition_counts`` of ``keys - least``, each of which must fit 32 bits and
-    those that tell the buckets apart."""
+    those that tell the buckets apart if not ``wide``."""
     cdef:
         Py_ssize_t i
         uint64_t key, seen = 0
@@ -679,8 +685,8 @@ def count_small_keys(
         for i in range(lo, hi):
             key = <uint64_t>keys[i] - <uint64_t>least
             seen |= key
-            counts[<Py_ssize_t>(_mixed_small(key, shift) >> shift)] += 1
-    if seen >> 32 >> (64 - shift):
+            counts[<Py_ssize_t>(_mixed(key, shift, wide) >> shift)] += 1
+    if not wide and seen >> 32 >> (64 - shift):
         raise ValueError("a key has too many bits")
 
 
@@ -694,9 +700,11 @@ def scatter_small_keys(
     int shift,
     int64_t[::1] cur,
     uint64_t[::1] records,
+    bint wide=False,
 ):
     """``scatter_hashes`` for keys counted by ``count_small_keys``: a record is what
-    the bucket does not say of ``key - least``, times 2 ** 32, and the row."""
+    the bucket does not say of ``key - least`` (some of it if ``wide``), times 2 ** 32,
+    and the row."""
     cdef:
         Py_ssize_t i, b
         uint64_t key
@@ -705,7 +713,7 @@ def scatter_small_keys(
     with nogil:
         for i in range(lo, hi):
             key = <uint64_t>keys[i] - <uint64_t>least
-            key = _mixed_small(key, shift)
+            key = _mixed(key, shift, wide)
             b = <Py_ssize_t>(key >> shift)
             records[cur[b]] = key >> (shift - 32) << 32 | <uint64_t>i
             cur[b] += 1
@@ -719,9 +727,11 @@ def factorize_small_keys(
     Py_ssize_t first,
     Py_ssize_t last,
     int32_t[::1] codes,
+    const int64_t[::1] keys=None,
 ):
     """Factorize the buckets ``first..last-1`` of ``scatter_small_keys``, which lie at
-    ``offsets``, one after the other with one small table.
+    ``offsets``, one after the other with one small table. With ``keys``, those of the
+    rows, these are compared where records are alike (they are ``wide``).
 
     Returns the first row and the number of rows of each group; ``codes`` gets the
     group of each record, unless it is empty (nothing reads it)."""
@@ -730,13 +740,15 @@ def factorize_small_keys(
         Py_ssize_t largest = 0, n_groups = 0
         uint64_t record, at, n_slots, held = 0, mask, slot
         int shift
-        bint coded = codes.shape[0] > 0
+        bint coded = codes.shape[0] > 0, wide = keys is not None
         uint64_t* slots = NULL
         int64_t* firsts = NULL
         int64_t* sizes = NULL
         cnp.ndarray[int64_t, ndim=1] rows, counts
     if m >= 2**31 or (coded and codes.shape[0] < records.shape[0]):
         raise ValueError("codes do not fit the records")
+    if wide and keys.shape[0] < records.shape[0]:
+        raise ValueError("fewer keys than records")
     for b in range(first, last):
         largest = max(largest, offsets[b + 1] - offsets[b])
     with nogil:
@@ -770,10 +782,14 @@ def factorize_small_keys(
                             break
                         if (slot ^ record) >> 32 == 0:
                             held = (slot & 0xFFFFFFFFULL) - 1
-                            sizes[held] += 1
-                            if coded:
-                                codes[i] = <int32_t>held
-                            break
+                            if not wide or (
+                                keys[firsts[held]]
+                                == keys[<Py_ssize_t>(record & 0xFFFFFFFFULL)]
+                            ):
+                                sizes[held] += 1
+                                if coded:
+                                    codes[i] = <int32_t>held
+                                break
                         at = (at + 1) & mask
     free(slots)
     if slots == NULL or firsts == NULL or sizes == NULL:

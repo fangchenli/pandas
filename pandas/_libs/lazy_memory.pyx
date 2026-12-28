@@ -258,18 +258,17 @@ cdef void *_calloc(void *ctx, size_t nelem, size_t elsize) noexcept nogil:
     return _block(nelem * elsize, True)
 
 
-cdef void _free(void *ctx, void *ptr, size_t size) noexcept nogil:
+cdef bint _freed(void *ptr) noexcept nogil:
+    """Keep the block at ``ptr`` for others; False if there is none."""
     cdef Block *block = NULL
     global _idle, _idle_bytes
     if ptr == NULL or not _may_be_block(ptr):
-        _plain.free(_plain.ctx, ptr, size)
-        return
+        return False
     PyThread_acquire_lock(_lock, WAIT_LOCK)
     block = _find(ptr, True)
     if block == NULL:
         PyThread_release_lock(_lock)
-        _plain.free(_plain.ctx, ptr, size)
-        return
+        return False
     block.next = NULL
     if block.size <= _most_idle:
         block.next = _idle
@@ -278,6 +277,25 @@ cdef void _free(void *ctx, void *ptr, size_t size) noexcept nogil:
         block = _beyond_most() if _idle_bytes > _most_idle else NULL
     PyThread_release_lock(_lock)
     _unmap(block)
+    return True
+
+
+cdef void _free(void *ctx, void *ptr, size_t size) noexcept nogil:
+    if not _freed(ptr):
+        _plain.free(_plain.ctx, ptr, size)
+
+
+cdef void *take_memory(size_t size) noexcept nogil:
+    """``malloc``, of a kept block if one is long enough."""
+    if size < LEAST or not LAZY_MEMORY_KEPT:
+        return malloc(size)
+    return _block(size, False)
+
+
+cdef void give_memory(void *ptr) noexcept nogil:
+    """``free`` of what ``take_memory`` gave."""
+    if not _freed(ptr):
+        free(ptr)
 
 
 cdef void *_realloc(void *ctx, void *ptr, size_t new_size) noexcept nogil:

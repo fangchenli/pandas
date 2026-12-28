@@ -7,6 +7,7 @@ import pyarrow as pa
 import pytest
 
 from pandas._libs import lazy_groupby as lg
+from pandas._libs.lazy_rows import merge_places
 
 import pandas as pd
 import pandas._testing as tm
@@ -122,6 +123,54 @@ def test_parts_add_up_as_the_whole():
     result = exact_total(list(parts))
     expected = np.array([math.fsum(values[codes == code]) for code in range(50)])
     tm.assert_numpy_array_equal(result, expected)
+
+
+def test_places_of_several_threads():
+    rng = np.random.default_rng(5)
+    size, n_parts = 1000, 4
+    sums = rng.normal(size=(n_parts, 2, size)) * [[[1.0], [1e-17]]]
+    sums[0, 0, 3], sums[1, 0, 4], sums[2, :, 5] = np.inf, np.nan, np.inf
+    numbers = rng.integers(-99, 99, (n_parts, size))
+    floats = rng.normal(size=(n_parts, size))
+    floats[rng.random(floats.shape) < 0.5] = np.nan
+    rows = rng.integers(0, 2, (n_parts, size))
+    first = rng.integers(0, 10**6, (n_parts, size))
+    # (kinds as in lazy_rows.pyx)
+    folds = {
+        1: (numbers, np.add),
+        3: (numbers, np.add),
+        6: (numbers, np.minimum),
+        7: (numbers, np.maximum),
+        4: (floats, np.fmin),
+        5: (floats, np.fmax),
+    }
+    expected = {kind: fold.reduce(values) for kind, (values, fold) in folds.items()}
+    expected[0] = exact_total(list(sums))
+    all_rows = rows.sum(axis=0)
+    earliest = np.where(rows > 0, first, 2**40).min(axis=0)
+    parts = {0: [part.ravel().copy() for part in sums]}
+    parts |= {kind: [v.copy() for v in values] for kind, (values, _) in folds.items()}
+    given = list(rows.copy()), list(first.copy())
+    for lo, hi in ((0, 1), (1, 1), (1, 700), (700, size)):
+        merge_places(list(parts.items()), *given, lo, hi)
+    for kind, arrays in parts.items():
+        tm.assert_numpy_array_equal(arrays[0][:size], expected[kind])
+    tm.assert_numpy_array_equal(given[0][0], all_rows)
+    some = all_rows > 0
+    tm.assert_numpy_array_equal(given[1][0][some], earliest[some])
+
+
+def test_places_that_cannot_be_merged():
+    rows = [np.ones(3, dtype=np.int64) for _ in range(2)]
+    with pytest.raises(ValueError, match="no such places"):
+        merge_places([], rows, rows, 0, 4)
+    for kind, size in ((0, 3), (1, 2), (4, 2)):
+        kinds = np.int64 if kind == 1 else np.float64
+        parts = [np.ones(size, dtype=kinds) for _ in range(2)]
+        with pytest.raises(ValueError, match="different sizes"):
+            merge_places([(kind, parts)], rows, rows, 0, 3)
+    with pytest.raises(ValueError, match="can be merged"):
+        merge_places([(9, [np.ones(9)] * 2)], rows, rows, 0, 3)
 
 
 def test_slots_for_the_digits_lost():
