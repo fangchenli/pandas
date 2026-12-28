@@ -15,6 +15,14 @@ is written once.
 """
 
 cimport cython
+from cpython.datetime cimport (
+    PyDate_CheckExact,
+    PyDateTime_GET_DAY,
+    PyDateTime_GET_MONTH,
+    PyDateTime_GET_YEAR,
+    import_datetime,
+)
+from cpython.float cimport PyFloat_CheckExact
 from cpython.ref cimport (
     Py_INCREF,
     Py_XDECREF,
@@ -54,6 +62,7 @@ cimport numpy as cnp
 from pandas._libs.lazy_sums cimport add_exactly
 
 cnp.import_array()
+import_datetime()
 
 cdef extern from *:
     """
@@ -2705,6 +2714,34 @@ def object_addresses(cnp.ndarray values):
         cnp.ndarray[int64_t, ndim=1] out = np.empty(n, dtype=np.int64)
     for i in range(n):
         out[i] = <int64_t><Py_ssize_t>objects[i]
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def numbers_of_dates(cnp.ndarray values):
+    """``datetime.date`` objects as int32 numbers in their order, 0 for None or NaN.
+    None if there are other objects."""
+    if values.dtype != object or values.ndim != 1:
+        raise ValueError("not a column of objects")
+    cdef:
+        cnp.ndarray rows = np.ascontiguousarray(values)
+        PyObject **objects = <PyObject **>cnp.PyArray_DATA(rows)
+        Py_ssize_t i, n = rows.shape[0]
+        cnp.ndarray[int32_t, ndim=1] out = np.empty(n, dtype=np.int32)
+        object value
+    for i in range(n):
+        value = <object>objects[i]
+        if PyDate_CheckExact(value):
+            out[i] = (
+                PyDateTime_GET_YEAR(value) << 9
+                | PyDateTime_GET_MONTH(value) << 5
+                | PyDateTime_GET_DAY(value)
+            )
+        elif value is None or (PyFloat_CheckExact(value) and value != value):
+            out[i] = 0
+        else:
+            return None
     return out
 
 

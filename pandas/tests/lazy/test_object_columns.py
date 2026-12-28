@@ -1,12 +1,14 @@
 """Object columns stay object columns, whatever their values are."""
 
 import datetime
+import operator
 
 import numpy as np
 import pytest
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.core.ops.array_ops import comparison_op
 from pandas.lazy import col
 from pandas.lazy.backends.numpy import objects
 
@@ -138,3 +140,77 @@ class TestRepeatedObjects:
         got = frame.lazy().group_by("d", "a").agg(col("n").sum().alias("n")).collect()
         expected = frame.groupby(["d", "a"], as_index=False, sort=False)["n"].sum()
         tm.assert_frame_equal(got.dropna(ignore_index=True), expected)
+
+
+class TestDatesAsNumbers:
+    """Columns of ``datetime.date`` objects, compared as numbers."""
+
+    @staticmethod
+    def _dates(seed, missing=(None, np.nan), n=300):
+        rng = np.random.default_rng(seed)
+        days = [
+            datetime.date(1, 1, 1),
+            datetime.date(9999, 12, 31),
+            *(datetime.date(2020, m, d) for m in (1, 2, 12) for d in (1, 28)),
+            *missing,
+        ]
+        out = np.empty(n, dtype=object)
+        out[:] = [days[i] for i in rng.integers(0, len(days), n)]
+        return out
+
+    @pytest.mark.parametrize("name", ["eq", "ne", "lt", "le", "gt", "ge"])
+    @pytest.mark.parametrize("missing", [(), (None,), (None, np.nan)])
+    def test_comparisons(self, name, missing):
+        op = getattr(operator, name)
+        a, b = self._dates(0, missing), self._dates(1, missing)
+        for other in (datetime.date(2020, 2, 1), datetime.date(1, 1, 1), b):
+            got = objects.compared_dates(op, a, other)
+            tm.assert_numpy_array_equal(got, comparison_op(a, other, op))
+        frame = pd.DataFrame({"a": a, "b": b})
+        for expr in (
+            op(col("a"), datetime.date(2020, 2, 28)),
+            op(datetime.date(2020, 2, 28), col("a")),
+            op(col("a"), col("b")),
+        ):
+            query = frame.lazy().filter(expr)
+            expected = query.collect(use_physical_planner=False)
+            tm.assert_frame_equal(query.collect(), expected)
+
+    def test_left_to_eager(self):
+        dates = self._dates(0)
+        times = np.append(dates, [datetime.datetime(2020, 1, 1, 5)])
+        for a, b in (
+            (times, datetime.date(2020, 1, 1)),
+            (np.append(dates, [pd.NaT]), datetime.date(2020, 1, 1)),
+            (dates, pd.Timestamp("2020-01-01")),
+            (dates, "2020-01-01"),
+            (dates, np.arange(len(dates))),
+            (np.array(["a", None], dtype=object), "a"),
+        ):
+            assert objects.compared_dates(operator.eq, a, b) is None
+        assert objects.date_numbers(np.arange(3)) is None
+
+    @pytest.mark.parametrize("sort", [False, True])
+    @pytest.mark.parametrize("missing", [(), (None, np.nan)])
+    def test_factorized(self, sort, missing):
+        dates = self._dates(3, missing)
+        codes, values = objects.factorized(dates, sort=sort)
+        expected, expected_values = pd.factorize(dates, sort=sort)
+        tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+        tm.assert_numpy_array_equal(values, expected_values)
+
+    def test_strided(self):
+        dates = self._dates(4)
+        got = objects.date_numbers(dates[::-3])
+        tm.assert_numpy_array_equal(got, objects.date_numbers(dates[::-3].copy()))
+        numbers = got[got != 0].tolist()
+        there = [d for d in dates[::-3] if not pd.isna(d)]
+        assert list(map(objects.date_of_number, numbers)) == there
+
+    @pytest.mark.parametrize("how", ["inner", "left", "outer", "semi", "anti"])
+    def test_joins_of_few_rows(self, how):
+        left = pd.DataFrame({"d": self._dates(5, (None,), 40), "a": range(40)})
+        right = pd.DataFrame({"d": self._dates(6, (None,), 15), "b": range(15)})
+        query = left.lazy().join(right.lazy(), on="d", how=how)
+        expected = query.collect(use_physical_planner=False)
+        tm.assert_frame_equal(query.collect(), expected)

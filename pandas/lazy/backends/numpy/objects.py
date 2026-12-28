@@ -2,20 +2,31 @@
 Numbers for the values of a column of Python objects.
 
 The rows of a join, or of a file of dates, share few objects. They are told apart by
-their addresses, and only one row of each object is hashed and compared.
+their addresses, and only one row of each object is hashed and compared. Dates are read
+as numbers.
 """
 
 from __future__ import annotations
 
+import datetime
+import operator
+from typing import TYPE_CHECKING
+
 import numpy as np
 
-from pandas._libs.lazy_rows import object_addresses
+from pandas._libs.lazy_rows import (
+    numbers_of_dates,
+    object_addresses,
+)
 
 from pandas.lazy.backends.numpy.slices import taken
 from pandas.lazy.threads import (
     in_parts,
     on_threads,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Rows from which objects are told apart by their addresses, and those looked at first
 REPEATED_MIN_ROWS = 200_000
@@ -71,6 +82,12 @@ def factorized(arr: np.ndarray, sort: bool = False) -> tuple[np.ndarray, np.ndar
     """``pd.factorize``: int64 codes, -1 for a missing value, and the values."""
     import pandas as pd
 
+    days = date_numbers(arr)
+    if days is not None:
+        codes, distinct = pd.factorize(np.where(days, days, np.nan), sort=sort)
+        dates = np.empty(len(distinct), dtype=object)
+        dates[:] = [date_of_number(int(number)) for number in distinct]
+        return codes.astype(np.int64, copy=False), dates
     repeated = codes_of_objects(arr)
     codes, values = pd.factorize(arr if repeated is None else repeated[1], sort=sort)
     codes = codes.astype(np.int64, copy=False)
@@ -84,6 +101,9 @@ def shared_codes(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray] 
     ones last. None where they have no order, or many objects."""
     import pandas as pd
 
+    days = date_numbers(a), date_numbers(b)
+    if days[0] is not None and days[1] is not None:
+        return _missing_last(days[0]), _missing_last(days[1])
     left, right = (codes_of_objects(arr, _SHARED_MIN_ROWS) for arr in (a, b))
     if left is None and right is None:
         return None
@@ -102,3 +122,52 @@ def shared_codes(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray] 
     cut = len(parts[0][1])
     of_left, of_right = np.append(codes[:cut], len(values)), codes[cut:]
     return taken(of_left, parts[0][0]), taken(of_right, parts[1][0])
+
+
+def date_numbers(arr: np.ndarray) -> np.ndarray | None:
+    """A column of ``datetime.date`` objects as int32 numbers in their order, 0 for a
+    missing one; None if there are other objects."""
+    if arr.dtype != object or arr.ndim != 1:
+        return None
+    return numbers_of_dates(arr)
+
+
+def number_of_date(date: datetime.date) -> int:
+    return date.year << 9 | date.month << 5 | date.day
+
+
+def date_of_number(number: int) -> datetime.date:
+    return datetime.date(number >> 9, number >> 5 & 15, number & 31)
+
+
+def _missing_last(days: np.ndarray) -> np.ndarray:
+    return np.where(days, days, _AFTER_ALL_DATES).astype(np.int64)
+
+
+_AFTER_ALL_DATES = np.iinfo(np.int32).max
+
+
+def compared_dates(
+    op: Callable[[np.ndarray, np.ndarray | int], np.ndarray],
+    left: np.ndarray,
+    right: object,
+) -> np.ndarray | None:
+    """``op``, a comparison, of dates with a date or as many, False where one is missing
+    (``!=``: True). None for other objects."""
+    if type(right) is not datetime.date and not isinstance(right, np.ndarray):
+        return None
+    days = date_numbers(left)
+    if days is None:
+        return None
+    others: np.ndarray | int | None
+    if isinstance(right, np.ndarray):
+        others = date_numbers(right)
+        if others is None or len(others) != len(days):
+            return None
+        there = (days != 0) & (others != 0)
+    else:
+        assert isinstance(right, datetime.date)
+        others = number_of_date(right)
+        there = days != 0
+    found = op(days, others)
+    return found | ~there if op is operator.ne else found & there

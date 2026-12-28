@@ -33,7 +33,10 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.numpy.distinct import (
     sorted_distinct,
 )
-from pandas.lazy.backends.numpy.objects import codes_of_objects
+from pandas.lazy.backends.numpy.objects import (
+    codes_of_objects,
+    compared_dates,
+)
 from pandas.lazy.backends.numpy.slices import (
     by_slices,
     taken,
@@ -118,11 +121,14 @@ def _compare(op: Callable[..., Any], left: ArrayLike, right: Any) -> np.ndarray:
     if isinstance(left, np.ndarray) and left.dtype == object:
         from pandas.core.ops.array_ops import comparison_op
 
-        return np.asarray(comparison_op(left, right, op))
+        found = compared_dates(op, left, right)
+        return np.asarray(comparison_op(left, right, op)) if found is None else found
     if isinstance(right, np.ndarray) and right.dtype == object:
         from pandas.core.ops.array_ops import comparison_op
 
-        return np.asarray(comparison_op(right, left, _REFLECTED[op]))
+        op = _REFLECTED[op]
+        found = compared_dates(op, right, left)
+        return np.asarray(comparison_op(right, left, op)) if found is None else found
     try:
         return op(left, right)
     except OverflowError:
