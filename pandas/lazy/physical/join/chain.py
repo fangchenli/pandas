@@ -48,7 +48,9 @@ from pandas.lazy.threads import LazyPool
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
+        Sequence,
     )
     from typing import (
         Any,
@@ -269,9 +271,14 @@ class PhysicalJoinChain(PhysicalPlan):
                 return self._finish_projected(
                     context, ran_comp, prefiltered, projected, encode
                 )
-            first = None if batch is not None else self._joins_first(base_arrays)
-            if first is not None:
-                return self._execute_in_two(context, base_arrays, first)
+            first = None if batch is not None else self.joins_first(base_arrays)
+            if first is not None and (
+                len(next(iter(dict.values(base_arrays[first + 1])), ()))
+                >= _IN_TWO_MIN_ROWS
+            ):
+                head, rest = self.in_two(base_arrays, first)
+                joined = head.execute_arrays(context, base_arrays[: first + 1])
+                return rest.execute_arrays(context, [joined, *base_arrays[first + 1 :]])
         if alone or not compose_ok:
             tables = _all_materialized(base_arrays)
             joined = tables[0]
@@ -301,28 +308,27 @@ class PhysicalJoinChain(PhysicalPlan):
         assert acc is not None
         return self._with_deferred_out(context, acc)
 
-    def _joins_first(self, base_arrays: list[ArrayDict]) -> int | None:
+    def joins_first(self, columns: Sequence[Iterable[str]]) -> int | None:
         """How many of the joins to run as a chain of their own, for the morsels to
-        take the others: those before one whose keys are columns of several tables.
-        None if there is no such join to a long table (TPC-DS q72 joins catalog sales
-        and its dates to inventory by item and date)."""
-        owners = dict.fromkeys(base_arrays[0], 0)
+        take the others: those before one whose keys are columns of several tables
+        (TPC-DS q72 joins catalog sales and its dates to inventory by item and date).
+        ``columns``: those of each base."""
+        owners = dict.fromkeys(columns[0], 0)
         for i, step in enumerate(self.steps):
-            right = base_arrays[i + 1]
             keys = [left for left, _ in step.key_pairs()]
             if not all(key in owners for key in keys):
                 return None
             if i and len({owners[key] for key in keys}) > 1:
-                n = len(next(iter(dict.values(right)), ()))
-                return i if n >= _IN_TWO_MIN_ROWS else None
-            for name in right:
+                return i
+            for name in columns[i + 1]:
                 owners.setdefault(name, i + 1)
         return None
 
-    def _execute_in_two(
-        self, context: ExecutionContext, base_arrays: list[ArrayDict], first: int
-    ) -> ArrayDict:
-        """The result of the ``first`` joins as the left-most table of the others."""
+    def in_two(
+        self, columns: Sequence[Iterable[str]], first: int
+    ) -> tuple[PhysicalJoinChain, PhysicalJoinChain]:
+        """The ``first`` joins, and the others with the result of these as their
+        left-most table."""
         names = None
         if self.outputs is not None:
             read = set(self.outputs) | set(self.deferred) | set(self.coded)
@@ -330,8 +336,7 @@ class PhysicalJoinChain(PhysicalPlan):
                 read |= get_referenced_columns(self.prefilter)
             for step in self.steps[first:]:
                 read |= {left for left, _ in step.key_pairs()}
-            have = {name for arrays in base_arrays[: first + 1] for name in arrays}
-            names = frozenset(read & have)
+            names = frozenset(read & set().union(*columns[: first + 1]))
         head = replace(
             self,
             bases=self.bases[: first + 1],
@@ -345,9 +350,7 @@ class PhysicalJoinChain(PhysicalPlan):
             partial=None,
             group_keys=(),
         )
-        joined = head.execute_arrays(context, base_arrays[: first + 1])
-        rest = replace(self, bases=self.bases[first:], steps=self.steps[first:])
-        return rest.execute_arrays(context, [joined, *base_arrays[first + 1 :]])
+        return head, replace(self, bases=self.bases[first:], steps=self.steps[first:])
 
     def _execute_bases(
         self, context: ExecutionContext

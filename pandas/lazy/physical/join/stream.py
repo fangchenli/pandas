@@ -112,6 +112,13 @@ def chain_batches(
     for i in (slot, *splits):
         schema = cast("StreamedBatches", base_arrays[i]).schema
         changing |= set() if schema is None else set(schema.fields)
+    # (not again for each batch: the joins that the morsels do not take with it)
+    first = None if splits else chain.joins_first(_columns(base_arrays))
+    if first is not None and first < slot:
+        head, chain = chain.in_two(_columns(base_arrays), first)
+        held = cast("list[ArrayDict]", base_arrays[: first + 1])
+        base_arrays = [head.execute_arrays(context, held), *base_arrays[first + 1 :]]
+        slot -= first
     node = dataclasses.replace(
         chain, coded=tuple(c for c in chain.coded if c not in changing)
     )
@@ -154,6 +161,16 @@ def chain_batches(
             yield node.execute_arrays(context, cast("list[ArrayDict]", arrays))
     finally:
         batch.kept.release()
+
+
+def _columns(tables: list[ArrayDict | StreamedBatches]) -> list[Iterable[str]]:
+    """The names of the columns of each table."""
+    return [
+        (table.schema.fields if table.schema is not None else ())
+        if isinstance(table, StreamedBatches)
+        else table
+        for table in tables
+    ]
 
 
 def materialized_batch(arrays: ArrayDict) -> ArrayDict:

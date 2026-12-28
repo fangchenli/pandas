@@ -389,18 +389,23 @@ class Probe(NamedTuple):
     keys: list[str]
 
 
-def probes_from(chain: PhysicalJoinChain, slot: int) -> dict[int, Probe] | None:
+def probes_from(
+    chain: PhysicalJoinChain, slot: int, each_key: bool = False
+) -> dict[int, Probe] | None:
     """The tables of ``chain`` in the order they are reached from base
-    ``slot``, and how. None when a step joins to columns of two tables."""
+    ``slot``, and how. None when a step joins to columns of two tables, unless
+    ``each_key``: a table is then reached by some of its keys."""
     owner: dict[str, int] = dict.fromkeys(chain.bases[0].output_schema.fields, 0)
     links: list[tuple[int, list[str], int, list[str]]] = []
     for i, step in enumerate(chain.steps, start=1):
-        pairs = step.key_pairs()
-        owners = {owner.get(left) for left, _ in pairs}
-        parent = owners.pop() if len(owners) == 1 else None
-        if parent is None:
+        by_parent: dict[int | None, list[tuple[str, str]]] = {}
+        for left, right in step.key_pairs():
+            by_parent.setdefault(owner.get(left), []).append((left, right))
+        if None in by_parent or (len(by_parent) != 1 and not each_key):
             return None
-        links.append((parent, [p[0] for p in pairs], i, [p[1] for p in pairs]))
+        for parent, pairs in by_parent.items():
+            assert parent is not None
+            links.append((parent, [p[0] for p in pairs], i, [p[1] for p in pairs]))
         for name in chain.bases[i].output_schema.fields:
             owner.setdefault(name, i)
     found: dict[int, Probe] = {}

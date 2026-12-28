@@ -15,7 +15,11 @@ from pandas.lazy.backends.join_keys import (
     whole_keys,
 )
 from pandas.lazy.backends.types import n_rows
-from pandas.lazy.engine.batches import streams_into_join
+from pandas.lazy.engine.batches import (
+    chain_slot,
+    streamed_sides,
+    streams_into_join,
+)
 from pandas.lazy.engine.graph import NodeSink
 from pandas.lazy.ir import (
     FieldRef,
@@ -35,6 +39,7 @@ from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.join.memory import (
     Probe,
     probes_from,
+    split_tables,
 )
 from pandas.lazy.physical.scan.key_filter import (
     KeyFilter,
@@ -57,6 +62,8 @@ _MOST_SHARE = 0.7
 _MOST_KEPT = 0.25
 # Where so few are left, no more keys are looked up.
 _FEW = 0.002
+# Keys whose row groups have more of the rows are not compared with the statistics.
+_MOST_GROUPS = 0.9
 
 
 def read_last(
@@ -73,7 +80,7 @@ def read_last(
             isinstance(scan, PhysicalParquetScan)
             and scan.shared is None
             and scan.limit is None
-            and not streams_into_join(feeder, context)
+            and not _is_split(feeder, context)
             and all(
                 isinstance(op, (PhysicalMaterialize, PhysicalProject, PhysicalFilter))
                 for op in feeder.operators
@@ -83,6 +90,23 @@ def read_last(
         ):
             found.append((rows, feeder.pid, feeder))
     return [feeder for _, _, feeder in sorted(found)]
+
+
+def _is_split(feeder: Pipeline, context: ExecutionContext) -> bool:
+    """Whether the join takes the scan of ``feeder`` in batches and splits a table by
+    key: the keys of that one are not known before."""
+    if not streams_into_join(feeder, context):
+        return False
+    slot = chain_slot(feeder, context)
+    if slot is None:
+        sides = streamed_sides(feeder, context)
+        return len(sides) > 1 or any(
+            side.split or side.sample_key for side in sides.values()
+        )
+    assert isinstance(feeder.sink, NodeSink)
+    chain = feeder.sink.node
+    assert isinstance(chain, PhysicalJoinChain)
+    return bool(split_tables(chain, slot, context.memory_budget))
 
 
 def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
@@ -97,11 +121,11 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
         rows = _rows_of(sink, slot)
         if probe.parent == feeder.sink_slot and rows is not None and rows <= file_rows:
             inputs.append((rows, slot, probe))
-    # (by column, with the share of the values that are keys)
+    # by column: the share of the rows it keeps, ...
     kept: dict[str, tuple[float, KeyFilter]] = {}
+    # ... and those that leave out whole row groups
+    skipping = []
     for _, slot, probe in sorted(inputs, key=lambda found: found[0]):
-        if _share_kept(kept) < _FEW:
-            break
         for name, key in zip(probe.parent_keys, probe.keys, strict=True):
             column = _column_of_file(feeder, name)
             ends = None if column is None else _range_of(scan, column)
@@ -112,12 +136,26 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
             if found is None:
                 continue
             share = found.share(*ends)
-            if share <= _MOST_SHARE and (column not in kept or share < kept[column][0]):
+            if share > _MOST_GROUPS:
+                continue
+            groups = scan.share_of_groups(found)
+            if groups <= _MOST_GROUPS:
+                skipping.append(found)
+                share = min(share / groups, 1.0) if groups else 1.0
+            if (
+                share <= _MOST_SHARE
+                and _share_kept(kept) >= _FEW
+                and (column not in kept or share < kept[column][0])
+            ):
                 kept[column] = share, found
-    if kept and _share_kept(kept) <= _MOST_KEPT:
+    if _share_kept(kept) > _MOST_KEPT:
+        kept = {}
+    if kept or skipping:
         fewest_first = sorted(kept.values(), key=lambda pair: pair[0])
         feeder.source_node = dataclasses.replace(
-            scan, key_filters=tuple(found for _, found in fewest_first)
+            scan,
+            key_filters=tuple(found for _, found in fewest_first),
+            group_filters=tuple(skipping),
         )
 
 
@@ -149,7 +187,7 @@ def _probes(sink: NodeSink, slot: int) -> dict[int, Probe]:
     match, and how they are reached from it."""
     node = sink.node
     if isinstance(node, PhysicalJoinChain):
-        return probes_from(node, slot) or {}
+        return probes_from(node, slot, each_key=True) or {}
     if not isinstance(node, PhysicalHashJoin):
         return {}
     if not (

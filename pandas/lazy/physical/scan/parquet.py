@@ -215,6 +215,8 @@ class PhysicalParquetScan(ParquetInfo):
     # Keys of the tables this one is joined to: other rows may be left out (set by
     # engine/key_filters.py)
     key_filters: tuple[KeyFilter, ...] = field(default=(), compare=False, repr=False)
+    # ... and those that only leave out whole row groups
+    group_filters: tuple[KeyFilter, ...] = field(default=(), compare=False, repr=False)
 
     # The rows being read on another thread (engine/small_reads.py)
     ahead: Future[ArrayDict] | None = field(default=None, compare=False, repr=False)
@@ -685,7 +687,7 @@ class PhysicalParquetScan(ParquetInfo):
             return None
         if any(has_view_types(f.physical_schema, needed) for f in fragments):
             return None  # (read cast, see ``_open``)
-        keys = self._usable_keys(fragments)
+        keys = self._usable_keys(self.key_filters, fragments)
         if any(
             pa.types.is_dictionary(dataset.schema.field(c).type)
             for c in columns
@@ -694,7 +696,11 @@ class PhysicalParquetScan(ParquetInfo):
             # (a categorical's categories are the values of every row group)
             tasks = tasks_of(fragments, None, rows)
         else:
-            tests: list[RowGroupTest] = [*comparisons(self.predicate), *keys]
+            tests: list[RowGroupTest] = [
+                *comparisons(self.predicate),
+                *keys,
+                *self._usable_keys(self.group_filters, fragments),
+            ]
             tasks = tasks_of(fragments, self.pruning_filter(), rows, tests)
         filters: dict[str, FilterFirst] = {}
         if self.predicate is not None or keys:
@@ -730,13 +736,13 @@ class PhysicalParquetScan(ParquetInfo):
         )
 
     def _usable_keys(
-        self, fragments: list[ds.ParquetFileFragment]
+        self, filters: tuple[KeyFilter, ...], fragments: list[ds.ParquetFileFragment]
     ) -> tuple[KeyFilter, ...]:
-        """The key filters whose columns all files have as integers."""
+        """Those of ``filters`` whose columns all files have as integers."""
         schemas = [fragment.physical_schema for fragment in fragments]
         return tuple(
             key
-            for key in self.key_filters
+            for key in filters
             if all(takes_key_filters(s.field(key.column).type) for s in schemas)
         )
 
@@ -795,7 +801,7 @@ class PhysicalParquetScan(ParquetInfo):
         first = self._read_filtered_first(dataset)
         if first is not None:
             return first
-        if self.predicate is not None or self.key_filters:
+        if self.predicate is not None or self.key_filters or self.group_filters:
             # the row groups are read and tested on all cores, the
             # predicate's columns first
             rows = _KEYS_TASK_ROWS if self.key_filters else _TASK_ROWS
@@ -948,6 +954,7 @@ class PhysicalParquetScan(ParquetInfo):
             self.predicate is None
             or not self.top_k_above
             or self.key_filters
+            or self.group_filters
             or not get_option("compute.lazy.late_gather")
         ):
             return None

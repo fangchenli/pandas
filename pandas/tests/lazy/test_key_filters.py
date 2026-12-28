@@ -53,14 +53,16 @@ def files(tmp_path, monkeypatch, request):
 
 @pytest.fixture
 def reads(monkeypatch):
-    """The rows each scan of the sales gives, and the columns of its key filters."""
+    """The rows each scan of the sales gives, and the columns whose keys leave out rows
+    or whole row groups."""
     seen = []
     read = PhysicalParquetScan._read_whole
 
     def noted(self, context):
         arrays = read(self, context)
         if "sales" in self.path:
-            seen.append((n_rows(arrays), [key.column for key in self.key_filters]))
+            used = [key.column for key in (*self.key_filters, *self.group_filters)]
+            seen.append((n_rows(arrays), list(dict.fromkeys(used))))
         return arrays
 
     monkeypatch.setattr(PhysicalParquetScan, "_read_whole", noted)
@@ -94,7 +96,60 @@ def test_with_a_filter_of_its_own(files, reads):
         return kept.join(few, left_on="day", right_on="d")
 
     result = both(query, files)
-    assert reads == [(len(result), ["day"])]
+    ((rows, columns),) = reads
+    assert columns == ["day"]
+    # (30 days of 365 are in 2 of 10 row groups)
+    assert len(result) <= rows < ROWS / 10
+
+
+def test_row_groups_left_out_where_the_rows_are_not_looked_up(files, monkeypatch):
+    used = []
+    read = PhysicalParquetScan._read_whole
+
+    def noted(self, context):
+        if "sales" in self.path:
+            used.append([*map(len, (self.key_filters, self.group_filters))])
+        return read(self, context)
+
+    monkeypatch.setattr(PhysicalParquetScan, "_read_whole", noted)
+
+    def query(sales, days, items):
+        few = days.filter(col("month") < 7)
+        return sales.join(few, left_on="day", right_on="d")
+
+    both(query, files)
+    assert used == [[0, 1]]
+
+
+@pytest.mark.parametrize("budget", ["100KB", "1GB"])
+def test_a_file_read_in_batches(files, monkeypatch, budget):
+    batches = []
+    read = PhysicalParquetScan._row_group_batches
+
+    def noted(self, *args, **kwargs):
+        if "sales" in self.path:
+            used = (*self.key_filters, *self.group_filters)
+            batches.append({key.column for key in used})
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(PhysicalParquetScan, "_row_group_batches", noted)
+
+    def query(sales, days, items):
+        few = days.filter(col("month") == 3)
+        some = items.filter(col("brand") < 20)
+        joined = sales.join(few, left_on="day", right_on="d")
+        joined = joined.join(some, left_on="item", right_on="i")
+        return (
+            joined.group_by("brand")
+            .agg(col("amount").sum().alias("total"))
+            .sort("brand")
+        )
+
+    frames = {name: pd.read_parquet(path).lazy() for name, path in files.items()}
+    tables = {name: scan(path) for name, path in files.items()}
+    result = query(**tables).collect(memory_budget=budget)
+    tm.assert_frame_equal(result, query(**frames).collect())
+    assert batches == [{"day", "item"}]
 
 
 @pytest.mark.parametrize("how", ["left", "inner"])

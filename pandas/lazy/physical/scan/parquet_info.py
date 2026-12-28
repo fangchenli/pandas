@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.physical.range_parts import KeySample
+    from pandas.lazy.physical.scan.row_groups import RowGroupTest
     from pandas.lazy.types import (
         Schema,
     )
@@ -254,6 +255,28 @@ class ParquetInfo(PhysicalPlan):
     def number_range(self, column: str) -> tuple[Any, Any] | None:
         """As ``key_range``, for floats too."""
         low, high = [], []
+        for _, chunk in self._number_chunks(column):
+            stats = chunk.statistics
+            if stats is None or not stats.has_min_max:
+                return None
+            low.append(stats.min)
+            high.append(stats.max)
+        if not low or not isinstance(low[0], (int, float)):
+            return None
+        return min(low), max(high)
+
+    def share_of_groups(self, test: RowGroupTest) -> float:
+        """The share of the rows in row groups that ``test`` does not rule out."""
+        rows = left = 0
+        for n, chunk in self._number_chunks(test.column):
+            rows += n
+            left += 0 if test.rules_out(chunk) else n
+        return left / rows if rows else 1.0
+
+    def _number_chunks(self, column: str) -> list[tuple[int, pq.ColumnChunkMetaData]]:
+        """A column of numbers in the row groups that are read, with their rows; none
+        for other columns."""
+        found: list[tuple[int, pq.ColumnChunkMetaData]] = []
         for metadata, groups in self._row_groups():
             if not groups:
                 continue
@@ -267,20 +290,15 @@ class ParquetInfo(PhysicalPlan):
                 None,
             )
             if index is None:
-                return None
+                return []
             kind = metadata.schema.column(index).logical_type.type
             if kind not in ("NONE", "INT"):
                 # (reading a date of another age would raise)
-                return None
+                return []
             for g in groups:
-                stats = metadata.row_group(g).column(index).statistics
-                if stats is None or not stats.has_min_max:
-                    return None
-                low.append(stats.min)
-                high.append(stats.max)
-        if not low or not isinstance(low[0], (int, float)):
-            return None
-        return min(low), max(high)
+                group = metadata.row_group(g)
+                found.append((group.num_rows, group.column(index)))
+        return found
 
     def codable(self, names: set[str], limit: int | None) -> dict[str, pa.DataType]:
         """The text columns of ``names`` to read as codes, by their type in

@@ -315,7 +315,10 @@ range and its missing values. A frame in memory is
 sampled: if all values are equally frequent, `n` rows of the sample show
 `d * (1 - exp(-n / d))` of `d` values, which is solved for `d`. A Parquet file answers
 from its footers, which do not count distinct values: whole numbers are taken to
-have as many as their range is wide, if that is no more than the rows. Joins and
+have as many as their range is wide, if that is no more than the rows. Texts have about
+as many as the list of values that Arrow gives for a row group (the most of three, not
+read if it takes more than 64 KB; `distinct_texts`). That one quarter's name keeps 1 in
+800 days, not 1 in 10, lets TPC-DS q17 join the days before the returns. Joins and
 concats pass the statistics of their inputs on, a group-by those of its keys. A column
 moved by a constant (`week - 52`), or with a constant for some rows, has those of the
 column (`computed_statistics`). A group-by leaves as many rows as its keys have

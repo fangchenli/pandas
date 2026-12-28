@@ -18,15 +18,16 @@ from typing import (
     Any,
 )
 
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+from pandas.lazy.backends.types import is_text_type
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Sequence,
     )
-
-    import pyarrow as pa
 
 _Stamp = tuple[int, ...]
 
@@ -40,6 +41,8 @@ _kept: OrderedDict[tuple[str, tuple[str, ...]], tuple[list[_Stamp], Any]] = (
     OrderedDict()
 )
 _lock = threading.Lock()
+# Lists of values that take more bytes than this in a file are not read to plan
+_LONG_LIST = 1 << 16
 
 
 def _stamps(paths: tuple[str, ...]) -> list[_Stamp] | None:
@@ -103,6 +106,39 @@ def footer(path: str) -> pq.FileMetaData:
 def arrow_schema(path: str) -> pa.Schema:
     """The schema of the file ``path``."""
     return kept("schema", [path], lambda: pq.ParquetFile(path).schema_arrow)
+
+
+def distinct_texts(files: Sequence[str], name: str) -> tuple[int, int] | None:
+    """How many texts the column ``name`` has in a row group of the ``files``, the most
+    of a few, and the rows of that. From the lists of values that the file has; None if
+    it does not have them, or if they are long."""
+
+    def read() -> tuple[int, int] | None:
+        groups = [
+            (path, g) for path in files for g in range(footer(path).num_row_groups)
+        ]
+        most = None
+        for i in sorted({0, len(groups) // 2, len(groups) - 1}) if groups else ():
+            path, g = groups[i]
+            place = arrow_schema(path).get_field_index(name)
+            if place < 0 or not is_text_type(arrow_schema(path).field(place).type):
+                return None
+            group = footer(path).row_group(g)
+            chunks = map(group.column, range(place, group.num_columns))
+            chunk = next((c for c in chunks if c.path_in_schema == name), None)
+            if chunk is None or not chunk.has_dictionary_page:
+                return None
+            if chunk.data_page_offset - chunk.dictionary_page_offset > _LONG_LIST:
+                return None
+            file = LocalFile(path, metadata=footer(path), read_dictionary=[name])
+            first = next(file.iter_batches(64, row_groups=[g], columns=[name]), None)
+            if first is None or not pa.types.is_dictionary(first.schema.field(0).type):
+                continue
+            found = len(first.column(0).dictionary), group.num_rows
+            most = found if most is None else max(most, found)
+        return most
+
+    return kept(f"distinct {name}", files, read)
 
 
 def has_missing(files: list[str], name: str) -> bool:

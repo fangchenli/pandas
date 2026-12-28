@@ -409,7 +409,7 @@ where Arrow decodes it in 34: the rest went into writing rows to memory that the
 then dropped (December 27, 2026).
 
 - **Read last.** The inputs of a join that are Parquet scans of 200K rows or more, read
-  whole, run after the others (`engine/key_filters.py`), the smaller ones first. Each
+  whole or in batches, run after the others (`engine/key_filters.py`), the smaller ones first. Each
   gets the keys that the inputs next to it have (`physical/scan/key_filter.py`), without
   those of rows that have no match behind them: the items of a brand, the days of a
   month. Inner joins and semi joins, and the right table of a left or anti join.
@@ -422,10 +422,21 @@ then dropped (December 27, 2026).
 - **Row groups** without a key between their least and greatest value are not read. So
   are those that a comparison in the filter rules out, where the column has missing
   values too (`physical/scan/row_groups.py`): Arrow before 27 reads all of these.
+- **Keys for row groups only** (`group_filters`, December 28). A file in the order of its
+  days is cut by its row groups, and its days need not be looked up as well. A key that
+  leaves out a tenth of the rows this way is always compared with the statistics; only
+  what is left of its share counts for the rule above.
+- **A table that is read in batches** is cut too, unless another table is split by key.
+  And the joins between the tables before it run once, not for every batch, where the
+  morsels would not take them with it (`chain_batches`).
+
+TPC-DS at scale 10 from files (4 cores, ms, before and after, DuckDB on the same files):
+q72 8,500 / 690 / 410, q39 980 / 350 / 190, q82 820 / 240 / 190, q37 780 / 160 / 140,
+q21 840 / 140 / 70, q22 1,130 / 530 / 540. All 99: 62.5 to 48.0 s, DuckDB 44.5. A part of
+that comes from the number of different texts (OPTIMIZER.md, "Estimates").
 
 Not done: Arrow cannot skip rows within a row group, so all rows of a column are decoded
-if one is kept. Scans that give batches to a join, a shared read, or rows with their
-labels are read as before.
+if one is kept. A shared read, or rows with their labels, are read as before.
 
 The same day, for all scans: numbers with missing values, texts and booleans go to the
 engine's arrays without a DataFrame in between. A filter that keeps nearly all rows

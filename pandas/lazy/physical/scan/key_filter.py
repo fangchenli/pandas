@@ -62,13 +62,15 @@ class KeyFilter:
 
     def share(self, low: float, high: float) -> float:
         """The share of the whole numbers from ``low`` to ``high`` that are keys."""
-        return self._found(low, high) / (high - low + 1)
+        return int(np.count_nonzero(self._between(low, high))) / (high - low + 1)
 
-    def _found(self, low: float, high: float) -> int:
+    def _between(self, low: float, high: float) -> np.ndarray:
+        """Whether each whole number from ``low`` to ``high`` is a key (without those
+        below the least key and above the greatest)."""
         table, start = self.members.table, self.members.low
         first = min(max(low - start, 0), len(table))
         last = min(max(high - start + 1, 0), len(table))
-        return int(np.count_nonzero(table[int(first) : int(last)]))
+        return table[int(first) : int(last)].view(bool)
 
     def rules_out(self, column: pq.ColumnChunkMetaData) -> bool:
         """Whether the statistics of a row group tell that none of its rows is kept."""
@@ -82,7 +84,7 @@ class KeyFilter:
             or stats.null_count
         ):
             return False
-        return not self._found(stats.min, stats.max)
+        return not self._between(stats.min, stats.max).any()
 
     def mask(self, column: pa.ChunkedArray) -> np.ndarray:
         """The rows kept, as a mask. (Of floats that are not whole some more: the join

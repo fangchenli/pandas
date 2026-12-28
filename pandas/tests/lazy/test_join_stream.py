@@ -787,3 +787,29 @@ def test_joined_frames_not_shared_with_the_result():
     result.iloc[:, :] = -1
     tm.assert_frame_equal(fact, before[0])
     tm.assert_frame_equal(left, before[1])
+
+
+def test_joins_before_the_streamed_table_run_once(star, streamed, monkeypatch):
+    composed = []
+    compose = PhysicalJoinChain._compose_step
+
+    def noted(self, step, comp, right):
+        composed.append(step)
+        return compose(self, step, comp, right)
+
+    monkeypatch.setattr(PhysicalJoinChain, "_compose_step", noted)
+
+    # the keys of the fact table are columns of two others
+    def query(fact, da, db, dc):
+        small = da.filter(col("x") > 0.0).with_columns((col("a") % 60).alias("k"))
+        both = small.join(db, left_on="k", right_on="b")
+        joined = both.join(fact, left_on=["a", "y"], right_on=["a", "c"])
+        return (
+            joined.group_by("name")
+            .agg(col("v").sum().alias("vs"), col("x").count().alias("n"))
+            .sort("name")
+        )
+
+    _check(query, star, budget="1MB")
+    assert len(streamed) == 1
+    assert not composed

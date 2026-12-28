@@ -19,6 +19,7 @@ from pandas.lazy.optimize.cardinality import (
 )
 
 pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
 
 ROWS = 200_000
 DAY = 86_400.0
@@ -193,3 +194,30 @@ def test_rows_of_a_frame_that_grows():
         query = table.select("a")
         assert len(query.collect()) == rows
         assert query._plan.estimate_row_count() == rows
+
+
+def test_different_texts_of_a_file(tmp_path):
+    rows = 30_000
+    table = pa.table(
+        {
+            "state": np.resize([f"state {i}" for i in range(50)], rows),
+            "id": [f"id {i}" for i in range(rows)],
+            "none": pa.nulls(rows, pa.string()),
+            "price": np.random.default_rng(0).normal(size=rows),
+        }
+    )
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    for part in range(2):
+        path = folder / f"{part}.parquet"
+        pq.write_table(table, path, row_group_size=10_000)
+    for path in (folder / "0.parquet", folder / "*.parquet", folder):
+        source = scan(str(path), format="parquet")._plan
+        assert source.column_statistics("state").ndv == 50
+        assert (source.column_statistics("id").ndv or rows) >= rows
+        assert source.column_statistics("price").ndv is None
+        assert source.column_statistics("other") is None
+        assert (source.column_statistics("none").ndv or 1) == 1
+
+    few = scan(str(folder), format="parquet").filter(col("state") == "state 7")
+    assert few._get_optimized_plan().estimate_row_count() == 2 * rows // 50

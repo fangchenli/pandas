@@ -307,7 +307,8 @@ ones (`engine/morsel/table_pipeline.py`, `_libs/lazy_morsel.pyx`):
   and a large file is then read at the keys that they leave (`engine/key_filters.py`).
 - **Chains in two.** A join whose keys come from several earlier tables cannot be looked
   up from the largest table alone. The joins before it run as a chain of their own, and
-  the rest starts from their result (`physical/join/chain.py`, q72).
+  the rest starts from their result (`physical/join/chain.py`, q72). Where the largest
+  table comes in batches, they run once for all of them (`physical/join/stream.py`).
 - **Tests in Python** (texts, `CASE`) wait until 65,536 rows have come together from several
   morsels, so that threads do not take turns in many short steps.
 

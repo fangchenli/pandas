@@ -70,6 +70,7 @@ from pandas.lazy.backends.csv_reader import (
 )
 from pandas.lazy.backends.parquet_files import (
     arrow_schema as arrow_schema_of,
+    distinct_texts,
     footer,
     has_missing,
     kept,
@@ -904,21 +905,33 @@ class ParquetSource(LogicalPlan):
         """`ColumnStats` from Parquet row-group metadata, or None.
 
         Min/max and null counts are aggregated across all row groups (and
-        files for a glob) straight from the footer — no data is read. Parquet
-        does not carry a reliable cross-group distinct count: ``ndv`` is the width
-        of the range of whole numbers where that is no more than the rows, else
-        None, and equality predicates fall back to the constant model.
+        files of a glob or a folder) from the footers. ``ndv`` is the width of the
+        range of whole numbers where that is no more than the rows, for texts about
+        the number that a row group lists, else None: equality predicates then fall
+        back to the constant model.
         """
         cache = getattr(self, "_col_stats_cache", None)
         if cache is None:
             cache = self._read_column_statistics()
             object.__setattr__(self, "_col_stats_cache", cache)
-        return cache.get(name)
+        stats = cache.get(name)
+        if stats is None or stats.ndv is not None or self.pieces is not None:
+            return stats
+        try:
+            found = distinct_texts(self._files(), name)
+        except _ESTIMATE_ERRORS:
+            return stats
+        if found is None:
+            return stats
+        from pandas.lazy.optimize.cardinality import distinct_of_sample
+
+        ndv = distinct_of_sample(*found, stats.row_count or found[1])
+        return replace(stats, ndv=max(1, ndv), approximate=True)
 
     def _read_column_statistics(self) -> dict[str, ColumnStats]:
         if self.pieces is not None:
             return _parquet_statistics(self.pieces.metadata())
-        files = glob.glob(self.path) if "*" in self.path else [self.path]
+        files = self._files()
         return kept(
             "statistics",
             files,
