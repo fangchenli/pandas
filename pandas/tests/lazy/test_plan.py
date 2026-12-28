@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import pandas as pd
+import pandas._testing as tm
 from pandas.lazy.expr import col
 from pandas.lazy.plan import (
     DataFrameSource,
@@ -281,6 +282,34 @@ class TestCardinalityEstimation:
         assert "build=right" in decision
         assert "500000x400000" in decision
 
+    @pytest.mark.parametrize("n_texts", [3, 60_000])
+    @pytest.mark.parametrize("missing", [0.0, 0.3, 1.0])
+    def test_column_stats_of_texts(self, n_texts, missing):
+        # hashed where they lie: pieces, slices and missing values
+        pa = pytest.importorskip("pyarrow")
+        from pandas.lazy.backends.arrow.text_hashes import text_hashes
+        from pandas.lazy.optimize.cardinality import compute_column_stats
+
+        rng = np.random.default_rng(0)
+        texts = np.array([f"text {i}" for i in range(n_texts)] + [""], dtype=object)
+        numbers = rng.integers(0, n_texts + 1, 100_000)
+        gone = rng.random(100_000) < missing
+        whole = pa.array(texts[numbers], pa.large_string(), mask=gone)
+        pieces = [whole.slice(0, 7), whole.slice(7, 0), whole.slice(7, 60_001)]
+        values = pa.chunked_array([*pieces, whole.slice(60_008)])
+        rows = np.arange(3, 100_000, 7)
+        for at in (rows, None):
+            hashes = text_hashes(values, at)
+            kept = numbers[~gone] if at is None else numbers[at][~gone[at]]
+            assert len(hashes) == len(kept)
+            _, codes = np.unique(hashes, return_inverse=True)
+            tm.assert_numpy_array_equal(pd.factorize(codes)[0], pd.factorize(kept)[0])
+        stats = compute_column_stats(pd.Series(values, dtype="str"))
+        if missing == 1.0:
+            assert (stats.ndv, stats.null_count) == (1, 100_000)
+        else:
+            assert stats.ndv == pytest.approx(n_texts + 1, rel=0.1)
+
     def test_compute_column_stats_ndv_and_range(self):
         import numpy as np
 
@@ -410,7 +439,8 @@ class TestCardinalityEstimation:
         found = {name: plan.column_statistics(name) for name in frame}
         assert found["few"].ndv == 7
         assert found["key"].ndv == 1000
-        assert [found[n].ndv for n in ("wide", "text", "none")] == [None] * 3
+        assert found["text"].ndv == 1  # (its smallest text is its largest)
+        assert found["wide"].ndv is None and found["none"].ndv is None
         assert plan.estimate_row_count() == 1000
 
     @pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "semi"])

@@ -790,7 +790,7 @@ class SelectBuilder:
         for label, node in self.projections if selected is None else selected:
             value = values.value(node)
             is_null = value == NULL
-            missing = is_null or (isinstance(value, Val) and value.missing)
+            missing = is_null or (isinstance(value, Val) and value.may_miss)
             ir = value.expr._ir if isinstance(value, Val) else None
             if isinstance(ir, FieldRef) and ir.name not in taken:
                 name = ir.name
@@ -928,7 +928,7 @@ def _common_zone(outputs: list[Output], columns: list[str], names: Names) -> str
     zones = [
         zone_of(
             Values(Relation(output.frame, []), names, {}),
-            Val(col(name), names.may_miss(name)),
+            Val(col(name), partial(names.may_miss, name)),
         )
         for output, name in zip(outputs, columns, strict=True)
         if name not in output.untyped
@@ -970,7 +970,7 @@ def _alike(outputs: list[Output], names: Names) -> list[Output]:
             if name in used or name in output.untyped:
                 new = names.again(label, name)
             if zone is not None:
-                moment = Val(col(name), names.may_miss(name))
+                moment = Val(col(name), partial(names.may_miss, name))
                 expr = values.expr(in_zone(values, moment, zone))
                 new = names.fresh(label, moment.may_miss)
             used.add(new)

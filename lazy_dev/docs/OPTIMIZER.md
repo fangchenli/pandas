@@ -334,7 +334,9 @@ has in a filter are taken together: `BETWEEN` keeps what lies between them, not 
 product of both shares. So are lists of its values: `year IN (2001, 2002) AND (year = 2001
 OR year = 2002)` keeps two years, not two of two hundred times two of two hundred. The
 sample leaves out missing values and stays in the storage of
-the column. A column costs 1 to 5 ms the first time that it is asked for.
+the column. A column costs about 1 ms the first time that it is asked for: numbers are
+sorted once for all that is asked, and texts hashed where they lie
+(`backends/arrow/text_hashes.py`).
 
 ### What Planning Costs
 
@@ -346,7 +348,13 @@ calls ([TYPE_SYSTEM.md](TYPE_SYSTEM.md)), where the columns of a join come from
 whether missing values may hide (`may_hide_missing`, kept per node), how many rows a
 node has (`estimate_row_count`, also kept per node), and column labels
 (`types.column_names`: labels of `str` type are converted from Arrow each time).
-`ProjectionPruning` and `JoinReorder` are the slowest passes, 0.12 s each.
+`JoinReorder` (0.09 s) and `ProjectionPruning` (0.07 s) are the slowest passes.
+
+The first query on a table costs more, as its columns are looked at then. With all tables
+at scale 10 new to each query, planning the 99 took 4.2 s until December 28, 2026, and
+2.1 s since (0.6 s when asked again). Timings of repeated queries do not show this.
+Translating looks for missing values too, each time, because a NumPy column can be written
+to: 0.23 of 0.79 s before, 0.09 of 0.61 s now. `sqlglot[c]` saves another 0.12 s.
 
 ### Backends
 
