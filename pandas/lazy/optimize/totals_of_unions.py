@@ -61,7 +61,9 @@ from pandas.lazy.optimize.join_reorder import (
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
+    Distinct,
     Project,
+    with_fields,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.walk import reader_counts
@@ -100,6 +102,10 @@ class TotalsOfUnions(PlanVisitor):
         plan = self.over_visited(plan)
         return (_by_input(plan) if apart else None) or plan
 
+    def visit_distinct(self, plan: Distinct) -> LogicalPlan:
+        plan = self.over_visited(plan)
+        return _distinct_once(plan) or plan
+
     def _reads_a_union_alone(self, plan: Aggregate) -> bool:
         """Whether a union is below ``plan`` that nothing else reads: its rows are not
         put together for another reader anyway."""
@@ -124,17 +130,77 @@ def _down_to_union(plan: LogicalPlan) -> Iterator[LogicalPlan]:
         yield plan
 
 
-def _inputs(union: Concat) -> Iterator[LogicalPlan]:
+def _inputs(union: Concat) -> list[LogicalPlan]:
     """The inputs of a union, and of unions that are inputs of it."""
+    inputs = []
     for part in union.inputs:
-        *projects, last = _down_to_union(part)
-        if not isinstance(last, Concat):
-            yield part
-            continue
-        for below in _inputs(last):
-            for project in reversed(projects):
-                below = Project(below, project.exprs)  # type: ignore[attr-defined]
-            yield below
+        projects, last = _row_wise_above(part)
+        parts = _through(projects, last) if isinstance(last, Concat) else None
+        inputs += [part] if parts is None else parts
+    return inputs
+
+
+def _row_wise_above(plan: LogicalPlan) -> tuple[list[Project], LogicalPlan]:
+    """The projections on top of ``plan`` that see one row at a time, and the rest."""
+    projects = []
+    while isinstance(plan, Project) and all(is_row_wise(e._ir) for e in plan.exprs):
+        projects.append(plan)
+        plan = plan.input
+    return projects, plan
+
+
+def _through(projects: list[Project], union: Concat) -> list[LogicalPlan] | None:
+    """The inputs of ``union`` with the ``projects`` on top of it on each; None if what
+    these compute depends on the type that the union has for all."""
+    inputs = _inputs(union)
+    if any(not isinstance(_value(e._ir), FieldRef) for p in projects for e in p.exprs):
+        schema = union.resolve_schema()
+        read = _columns_of(e._ir for e in projects[-1].exprs)
+        if not _of_one_type(inputs, read, schema):
+            return None
+    return [_projected(projects, plan) for plan in inputs]
+
+
+def _projected(projects: list[Project], plan: LogicalPlan) -> LogicalPlan:
+    for project in reversed(projects):
+        plan = Project(plan, project.exprs)
+    return plan
+
+
+def _distinct_once(plan: Distinct) -> LogicalPlan | None:
+    """The distinct rows of a union without a distinct in its inputs before, which
+    leaves most rows there: SQL's ``a UNION b UNION c`` has two (TPC-DS q75)."""
+    projects, union = _row_wise_above(plan.input)
+    if not isinstance(union, Concat):
+        return None
+    inputs: list[LogicalPlan] = []
+    found = False
+    for part in _inputs(union):
+        above, last = _row_wise_above(part)
+        if isinstance(last, Distinct) and _keeps_most(last):
+            part = _projected(above, last.input)
+            found = True
+        inputs.append(part)
+    if not found:
+        return None
+    union = Concat(tuple(inputs))
+    inputs = _inputs(union)
+    out = with_fields(plan, input=_projected(projects, Concat(tuple(inputs))))
+    same = _types(out) == _types(plan)
+    return out if same else None
+
+
+def _keeps_most(plan: Distinct) -> bool:
+    rows = rows_of_joins(plan.input)
+    if plan.subset is not None or rows is None:
+        return False
+    groups = _combinations(plan.input, set(plan.resolve_schema().names))
+    return groups is not None and groups * 2 > rows
+
+
+def _types(plan: LogicalPlan) -> list[object]:
+    schema = plan.resolve_schema()
+    return [schema[name].to_pandas_dtype() for name in schema.names]
 
 
 def _by_input(plan: Aggregate) -> LogicalPlan | None:
@@ -146,7 +212,7 @@ def _by_input(plan: Aggregate) -> LogicalPlan | None:
     union, columns = computed
     assert isinstance(union, Concat)
     schema = union.resolve_schema()
-    inputs = tuple(_inputs(union))
+    inputs = _inputs(union)
     rows = [rows_of_joins(part) or part.estimate_row_count() for part in inputs]
     if len(rows) < 2 or sum(n or 0 for n in rows) < _UNION_MIN_ROWS:
         return None

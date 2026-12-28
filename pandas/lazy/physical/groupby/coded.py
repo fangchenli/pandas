@@ -618,7 +618,7 @@ def _coded_group_ids(
         if late is not None:
             return _GroupIds(*late) if late[1] else None
     combined = _hashed_key_tuple_codes(
-        [input_arrays[k] for k in group_cols], n, ordered
+        [input_arrays[k] for k in group_cols], n, ordered, counted
     )
     if combined is None:
         code_list, n_list = [], []

@@ -99,6 +99,54 @@ def test_computed_values_of_nested_unions():
     assert plan.count("Aggregate(") == 4
 
 
+def test_a_running_sum_of_a_nested_union_stays_above_it():
+    a, b, c = (_sales(i).lazy() for i in range(3))
+    inner = concat([a, b]).select(col("count").cum_sum().alias("count"))
+    query = concat([inner, c.select("count")]).agg(col("count").sum().alias("s"))
+    plan = _check(query)
+    assert plan.count("Aggregate(") == 3
+
+
+def test_text_of_a_nested_union_of_two_types():
+    ints = _sales(0).assign(price=3).lazy()
+    inner = concat([ints, _sales(1).lazy()]).select(
+        col("price").fill_null(0).cast("str").alias("text")
+    )
+    texts = concat([inner, pd.DataFrame({"text": ["3", "3.0"]}).lazy()])
+    _check(texts.group_by("text").agg(col("text").count().alias("n")), False)
+
+
+def _distincts(query):
+    fresh = type(query)(query._plan, query._schema)
+    expected = fresh.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(query.collect(), expected)
+    return query.explain().count("Distinct(")
+
+
+@pytest.mark.parametrize("storage", ["numpy", "pyarrow"])
+def test_distinct_rows_of_unions_once(storage):
+    a, b, c, d = (_sales(i, storage=storage).lazy() for i in (0, 1, 0, 2))
+    ab = concat([a, b]).distinct()
+    abc = concat([ab, c]).distinct()
+    assert _distincts(abc) == 1
+    assert _distincts(concat([d, abc]).distinct()) == 1
+    renamed = abc.select("shop", (col("count") + 1).alias("price"), col("count"))
+    assert _distincts(concat([renamed, d.select(*renamed.columns)]).distinct()) == 1
+
+
+def test_distinct_rows_of_inputs_first():
+    a, b, c = (_sales(i, 400).lazy() for i in range(3))
+    # few rows are left of the first two
+    few = concat([a.select("shop"), b.select("shop")]).distinct()
+    assert _distincts(concat([few, c.select("shop")]).distinct()) == 2
+    # not the same rows
+    some = concat([concat([a, b]).distinct("count"), c]).distinct()
+    assert _distincts(some) == 2
+    numbered = concat([a, b]).distinct()
+    numbered = numbered.with_columns(col("count").cum_sum().alias("count"))
+    assert _distincts(concat([numbered, c]).distinct()) == 2
+
+
 def test_integers_too_large_for_a_sum():
     # (a sum of integers wraps, a mean does not)
     large = pd.DataFrame({"count": [2**62, 2**62, 2**62 - 1]})

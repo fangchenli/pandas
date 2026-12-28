@@ -1084,6 +1084,27 @@ class TestKeysInOneWord:
         other = np.array([0, 2**12, 5])
         assert nsort.in_one_word([key, other], 62) is None
 
+    @pytest.mark.parametrize("ordered", [True, False])
+    def test_many_group_keys(self, rng, monkeypatch, ordered):
+        monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 0)
+        n = 5000
+        row = rng.integers(0, 60, n)
+        wide = np.where(row % 7, row * 10.0**9, -0.0)
+        keys = [wide, row % 7 == 0, row % 5, (row % 5).astype(np.int8), row % 3, row]
+        word = gb_keys._one_word(keys)
+        codes, n_groups = gb_keys._hashed_key_tuple_codes(keys, n, ordered)
+        expected, uniques = pd.factorize(row)
+        assert len(np.unique(word)) == n_groups == len(uniques)
+        if ordered:
+            tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+        else:
+            pairs = np.unique(np.stack([codes, expected]), axis=1)
+            assert pairs.shape[1] == n_groups
+        # few keys, missing values, parts of numbers, and very many groups
+        assert gb_keys._one_word(keys[:5]) is None
+        for other in (np.where(row == 3, np.nan, 1.0), row / 2, np.arange(n) * 999):
+            assert gb_keys._one_word([*keys[1:], other]) is None
+
 
 @pytest.mark.parametrize("dtype", ["int64", "float32", "float64", "M8[us]", "m8[ns]"])
 def test_where_on_threads(rng, monkeypatch, dtype):

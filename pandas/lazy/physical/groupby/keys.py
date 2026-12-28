@@ -48,6 +48,7 @@ from pandas.lazy.backends.numpy.slices import (
     taken,
     where,
 )
+from pandas.lazy.backends.numpy.words import in_one_word
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -1400,6 +1401,10 @@ def _chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
     return list(arr.chunks) if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
+def _has_nan(key: np.ndarray) -> bool:
+    return any_row(len(key), lambda lo, hi: np.isnan(key[lo:hi]))
+
+
 def _as_whole_numbers(key: np.ndarray) -> np.ndarray | None:
     """A key as whole numbers that are equal where its values are; None if some are
     missing, or the type has none."""
@@ -1408,7 +1413,7 @@ def _as_whole_numbers(key: np.ndarray) -> np.ndarray | None:
     if key.dtype.kind == "b":
         return key.view(np.uint8)
     if key.dtype.kind == "f" and key.dtype.itemsize == 8:
-        if any_row(len(key), lambda lo, hi: np.isnan(key[lo:hi])):
+        if _has_nan(key):
             return None
         # (with -0.0 as 0.0)
         numbers = by_slices(len(key), key.dtype, lambda lo, hi: key[lo:hi] + 0.0)
@@ -1419,8 +1424,29 @@ def _as_whole_numbers(key: np.ndarray) -> np.ndarray | None:
     return None
 
 
+# Keys from which on one word is made of them: two hashes of a few cost no more
+_WORD_MIN_COLUMNS = 6
+
+
+def _one_word(keys: list[ArrayLike]) -> np.ndarray | None:
+    """Many keys of whole numbers as one, with one table for it: SQL has two for each
+    column that may have missing values. None for few keys, for other kinds or missing
+    values, and if there are very many groups, which are parted by a hash first."""
+    numbers = [key for key in keys if isinstance(key, np.ndarray)]
+    if len(numbers) < max(len(keys), _WORD_MIN_COLUMNS):
+        return None
+    n = len(numbers[0])
+    sample = in_one_word([key[:: max(n // _ALONE_SAMPLE, 1)] for key in numbers])
+    if sample is None or len(np.unique(sample)) >= _MOST_ALONE * len(sample):
+        return None
+    if any(key.dtype.kind == "f" and _has_nan(key) for key in numbers):
+        return None
+    word = in_one_word(numbers)
+    return None if word is None else word.view(np.int64)
+
+
 def _hashed_key_tuple_codes(
-    keys: list[ArrayLike], n: int, ordered: bool = True
+    keys: list[ArrayLike], n: int, ordered: bool = True, counted: bool = False
 ) -> tuple[np.ndarray, int] | None:
     """First-appearance group ids of several keys from ONE parallel hash
     factorize of the key tuple, in place of coding each key and combining
@@ -1430,7 +1456,8 @@ def _hashed_key_tuple_codes(
 
     Taken when a key is wide (an int range too large to address directly, or
     text longer than a byte), where the per-key codes each cost a hash table.
-    None when the keys are few, small, hold nulls or are of another kind."""
+    None when the keys are few, small, hold nulls or are of another kind.
+    Whole numbers may go as one word (``counted``: see ``_parallel_factorize``)."""
     if (
         len(keys) < 2
         or n < gates.PARALLEL_FACTORIZE_MIN_ROWS
@@ -1438,6 +1465,9 @@ def _hashed_key_tuple_codes(
         or on_engine_thread()
     ):
         return None
+    word = _one_word(keys)
+    if word is not None:
+        return _parallel_factorize(word, ordered, counted)
     int_like: list[tuple[str, np.ndarray]] = []
     strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
     wide = False
