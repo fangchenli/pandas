@@ -33,7 +33,7 @@ def _not_loaded(*args: Any, **kwargs: Any) -> Any:
     raise RuntimeError("the pipeline engine (pandas.lazy.engine) is not imported")
 
 
-# engine.pipeline.execute_as_pipelines(plan, context) -> ArrayDict
+# engine.pipeline.execute_as_pipelines(plan, context, any_order) -> ArrayDict
 execute_plan: Any = _not_loaded
 # engine.morsel.jointree.run_chain(steps, base_arrays, ...)
 run_chain: Any = _not_loaded

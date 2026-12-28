@@ -1346,9 +1346,10 @@ class Aggregate(LogicalPlan):
             return 1
 
         input_count = self.input.estimate_row_count()
-        if input_count is None:
-            return None
+        return None if input_count is None else self.groups_among(input_count)
 
+    def groups_among(self, input_count: int) -> int:
+        """The estimated groups of so many rows of its input."""
         # one row for each combination of keys: as many as there are, if the keys
         # have nothing to do with each other and the rows fall anywhere
         places = 1.0

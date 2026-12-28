@@ -65,6 +65,7 @@ from pandas.lazy.physical.groupby.keys import (
     known_group_sizes,
     late_text_key_codes,
 )
+from pandas.lazy.physical.groupby.place_ranges import aggregates_by_ranges
 from pandas.lazy.physical.groupby.places import aggregates_by_place
 from pandas.lazy.physical.groupby.reduce import (
     _CODED_AGGS,
@@ -689,9 +690,14 @@ def grouped_by_place(
     agg_specs: list[AggSpec],
     selection: np.ndarray | None,
     top: TopGroups | None,
+    ordered: bool = True,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """``_coded_grouped_arrays`` where the keys have few possible values."""
     placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
+    if placed is None:
+        placed = aggregates_by_ranges(
+            input_arrays, group_cols, agg_specs, selection, ordered and top is None
+        )
     if placed is None or top is None:
         return placed
     return _only_top(*placed, top, GroupKeys(input_arrays, group_cols))
@@ -705,6 +711,7 @@ def _coded_grouped_arrays(
     quantiles: Mapping[str, tuple[float, str]] | None = None,
     top: TopGroups | None = None,
     arguments: Mapping[str, Mapping[str, int]] | None = None,
+    ordered: bool = True,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
@@ -718,7 +725,7 @@ def _coded_grouped_arrays(
 
     With ``top`` only the groups it keeps come back, in its order; the
     groups need no numbering by first appearance then (their first rows
-    break the ties)."""
+    break the ties). They may also come in any order if not ``ordered``."""
     keys = GroupKeys(input_arrays, group_cols)
     funcs = {f for _, _, f in agg_specs}
     if not agg_specs or not funcs <= _CODED_AGGS:
@@ -736,7 +743,9 @@ def _coded_grouped_arrays(
         if fast is not None:
             return fast
     if not arguments:
-        placed = grouped_by_place(input_arrays, group_cols, agg_specs, selection, top)
+        placed = grouped_by_place(
+            input_arrays, group_cols, agg_specs, selection, top, ordered
+        )
         if placed is not None:
             return placed
     cols = _value_columns(input_arrays, agg_specs, arguments)
@@ -751,7 +760,7 @@ def _coded_grouped_arrays(
         group_cols,
         n,
         selection,
-        ordered=top is None,
+        ordered=ordered and top is None,
         counted=only_counted and selection is None,
     )
     if coded is None:

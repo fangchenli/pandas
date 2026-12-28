@@ -15,6 +15,7 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.optimize.fd import dependent_group_keys
+from pandas.lazy.optimize.row_order import nodes_in_any_order
 from pandas.lazy.physical.base import (
     PhysicalMaterialize,
     PhysicalPlan,
@@ -240,6 +241,12 @@ class PhysicalPlanner:
         # execute-once PhysicalCachedSubplan.
         self._shared_ids = _shared_subplans(logical_plan)
         self._shared_wrappers: dict[int, PhysicalCachedSubplan] = {}
+        # (an index shows the order of the rows that it was made of)
+        self._in_any_order = (
+            nodes_in_any_order(logical_plan)
+            if self._shared_ids and not self.preserve_index
+            else set()
+        )
         self._parquet_scans = []
         self._index_seen = self.preserve_index or any(
             isinstance(node, SetIndex) for node in each_node(logical_plan)
@@ -292,7 +299,10 @@ class PhysicalPlanner:
                 inner = self._plan_recursive(logical_plan)
                 shared.add(nid)
                 wrapper = PhysicalCachedSubplan(
-                    inner=inner, key=nid, schema=logical_plan.resolve_schema()
+                    inner=inner,
+                    key=nid,
+                    schema=logical_plan.resolve_schema(),
+                    any_order=nid in self._in_any_order,
                 )
                 self._shared_wrappers[nid] = wrapper
             return wrapper

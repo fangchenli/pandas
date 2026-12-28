@@ -1167,6 +1167,20 @@ cdef void _load(
         memcpy(out, <const double*>column.data + start, m * sizeof(double))
 
 
+cdef void _load_rows(
+    Stored* column, const int32_t* chosen, Py_ssize_t m, loaded_t* out
+) noexcept nogil:
+    """The values of a column in the ``m`` rows ``chosen``."""
+    cdef Py_ssize_t j
+    for j in range(m):
+        if column.kind == AS_DOUBLE:
+            out[j] = <loaded_t>(<const double*>column.data)[chosen[j]]
+        elif column.kind == AS_INT64:
+            out[j] = <loaded_t>(<const int64_t*>column.data)[chosen[j]]
+        else:
+            _load[loaded_t](column, chosen[j], 1, &out[j])
+
+
 cdef bint _add_float_places(
     PlacedKey* key, Py_ssize_t start, Py_ssize_t m, int64_t* at, uint8_t* dropped
 ) noexcept nogil:
@@ -1254,23 +1268,31 @@ cdef bint _add_places(
 
 cdef void _apply(
     int kind, void* into, const int64_t* at, Stored* column, Py_ssize_t start,
-    Py_ssize_t m, Py_ssize_t n_places
+    const int32_t* chosen, Py_ssize_t m, Py_ssize_t n_places, double* f, bint loaded
 ) noexcept nogil:
-    """A step of ``aggregate_at_places`` for the ``m`` rows from ``start`` on."""
+    """A step of ``aggregate_at_places`` for the ``m`` rows from ``start`` on, or those
+    ``chosen``. ``f`` has room for floats, or has them already (``loaded``)."""
     cdef:
         int64_t v[PLACE_BLOCK]
-        double f[PLACE_BLOCK]
         int64_t* whole = <int64_t*>into
         double* real = <double*>into
         int64_t neutral
         uint8_t present[PLACE_BLOCK]
-        bint gaps = (
-            column.valid != NULL and _have_values(column, start, m, present)
-        )
+        bint gaps = column.valid != NULL
         Py_ssize_t j
+    if loaded:
+        gaps = False
+    elif gaps and chosen == NULL:
+        gaps = _have_values(column, start, m, present)
+    elif gaps:
+        for j in range(m):
+            present[j] = _has_value(column, chosen[j])
     # (a missing value becomes one that the step does not count)
     if kind in (SUM_INT, MIN_INT, MAX_INT):
-        _load[int64_t](column, start, m, v)
+        if chosen == NULL:
+            _load[int64_t](column, start, m, v)
+        else:
+            _load_rows[int64_t](column, chosen, m, v)
         if gaps:
             neutral = 0
             if kind == MIN_INT:
@@ -1279,8 +1301,11 @@ cdef void _apply(
                 neutral = INT64_MIN
             for j in range(m):
                 v[j] = v[j] if present[j] else neutral
-    else:
-        _load[double](column, start, m, f)
+    elif not loaded:
+        if chosen == NULL:
+            _load[double](column, start, m, f)
+        else:
+            _load_rows[double](column, chosen, m, f)
         if gaps:
             for j in range(m):
                 f[j] = f[j] if present[j] else NAN
@@ -1358,6 +1383,138 @@ def smallest_and_largest(
     return None if low > high else (low, high)
 
 
+cdef class _Places:
+    """The keys of ``aggregate_at_places``, as it reads them."""
+
+    cdef:
+        PlacedKey* parts
+        Py_ssize_t n_keys, n_rows
+        int64_t size  # the places that the keys have
+        bint gaps  # a key may be missing
+        const uint8_t* chosen
+        object alive
+
+    def __cinit__(self, list keys, const uint8_t[::1] selection):
+        self.n_keys, self.n_rows = len(keys), len(keys[0][0])
+        self.size = 1
+        self.gaps = False
+        self.chosen = NULL
+        self.alive = keys, selection
+        if selection is not None:
+            if selection.shape[0] != self.n_rows:
+                raise ValueError("no such rows")
+            if self.n_rows:
+                self.chosen = &selection[0]
+        self.parts = <PlacedKey*>malloc(self.n_keys * sizeof(PlacedKey))
+        if self.parts == NULL:
+            raise MemoryError()
+        for j, (values, valid, low, width, unit, stride) in enumerate(keys):
+            if width < 1 or unit < 1 or stride != self.size:
+                raise ValueError("the keys do not fill the places")
+            self.size *= width
+            self.parts[j].values = _stored(values, valid, self.n_rows)
+            self.gaps |= self.parts[j].values.valid != NULL
+            self.gaps |= self.parts[j].values.kind == AS_DOUBLE
+            self.parts[j].low = <uint64_t><int64_t>low
+            self.parts[j].width = width
+            self.parts[j].unit = unit
+            self.parts[j].stride = stride
+
+    def __dealloc__(self):
+        free(self.parts)
+
+    cdef bint of_rows(
+        self, Py_ssize_t start, Py_ssize_t m, int64_t* at
+    ) noexcept nogil:
+        """The places of the ``m`` rows from ``start`` on; False when one has none."""
+        cdef:
+            uint8_t dropped[PLACE_BLOCK]
+            Py_ssize_t j
+        memset(at, 0, m * sizeof(int64_t))
+        if self.gaps:
+            memset(dropped, 0, m)
+        for j in range(self.n_keys):
+            if not _add_places(&self.parts[j], start, m, at, dropped):
+                return False
+        if self.gaps:
+            for j in range(m):
+                at[j] = self.size if dropped[j] else at[j]
+        if self.chosen != NULL:
+            for j in range(m):
+                at[j] = at[j] if self.chosen[start + j] else self.size
+        return True
+
+
+cdef class _Steps:
+    """The steps of ``aggregate_at_places``, each into an array of ``n_places``."""
+
+    cdef:
+        Stored* columns
+        int* kinds
+        void** into
+        Py_ssize_t n_steps, n_places
+        object alive
+
+    def __cinit__(self, list steps, Py_ssize_t n_rows, Py_ssize_t n_places):
+        cdef:
+            int64_t[::1] whole
+            double[::1] real
+        self.n_steps, self.n_places, self.alive = len(steps), n_places, steps
+        self.columns = <Stored*>malloc(max(self.n_steps, 1) * sizeof(Stored))
+        self.kinds = <int*>malloc(max(self.n_steps, 1) * sizeof(int))
+        self.into = <void**>malloc(max(self.n_steps, 1) * sizeof(void*))
+        if self.columns == NULL or self.kinds == NULL or self.into == NULL:
+            raise MemoryError()
+        for j, (kind, out, values, valid) in enumerate(steps):
+            if kind not in (
+                SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT
+            ):
+                raise ValueError(f"no step {kind}")
+            self.kinds[j] = kind
+            self.columns[j] = _stored(values, valid, n_rows)
+            if len(out) != n_places * (2 if kind == SUM_FLOAT else 1):
+                raise ValueError("not as many places as the keys have")
+            # (the views check the types)
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+                real = out
+                self.into[j] = &real[0]
+            else:
+                whole = out
+                self.into[j] = &whole[0]
+            if self.columns[j].kind == AS_DOUBLE and kind in (
+                SUM_INT, MIN_INT, MAX_INT
+            ):
+                raise TypeError("floats as whole numbers")
+
+    def __dealloc__(self):
+        free(self.columns)
+        free(self.kinds)
+        free(self.into)
+
+    cdef void add(
+        self, const int64_t* at, Py_ssize_t start, const int32_t* chosen, Py_ssize_t m
+    ) noexcept nogil:
+        """The ``m`` rows from ``start`` on, or those ``chosen``, to the places ``at``."""
+        cdef:
+            double floats[PLACE_BLOCK]
+            Stored* loaded = NULL  # the column that they are of
+            Stored* column
+            bint as_floats
+            Py_ssize_t j
+        for j in range(self.n_steps):
+            column = &self.columns[j]
+            as_floats = self.kinds[j] not in (SUM_INT, MIN_INT, MAX_INT)
+            _apply(
+                self.kinds[j], self.into[j], at, column, start, chosen, m,
+                self.n_places, floats,
+                as_floats and loaded != NULL and column.data == loaded.data
+                and column.kind == loaded.kind and column.valid == loaded.valid
+                and column.offset == loaded.offset,
+            )
+            if as_floats:
+                loaded = column
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def aggregate_at_places(
@@ -1379,92 +1536,183 @@ def aggregate_at_places(
     added to them (see ``add_exactly``).
     ``valid`` is None, or the bits of the rows that have a value and the place of the
     first (Arrow's). ``rows`` gets the rows of each place and ``first`` the first of
-    them, counted from ``before``: the rows before those given. All have one more place than the keys, for the rows not in ``selection`` or
-    with a missing key. Returns False, with the arrays of no use, when a row has no
-    place."""
+    them, counted from ``before``: the rows before those given. All have one more place
+    than the keys, for the rows not in ``selection`` or with a missing key. Returns
+    False, with the arrays of no use, when a row has no place."""
     cdef:
-        Py_ssize_t i, j, m, n = len(keys[0][0]), n_keys = len(keys)
-        Py_ssize_t n_steps = len(steps), size = 1
-        PlacedKey* parts = NULL
-        Stored* columns = NULL
-        int* kinds = NULL
-        void** into = NULL
+        _Places places = _Places(keys, selection)
+        _Steps todo = _Steps(steps, places.n_rows, places.size + 1)
+        Py_ssize_t i, j, m
         int64_t at[PLACE_BLOCK]
-        uint8_t dropped[PLACE_BLOCK]
-        int64_t[::1] whole
-        double[::1] real
-        bint chosen = selection is not None, fits = True, gaps = False
-    if not 0 <= lo <= hi <= n or (chosen and selection.shape[0] != n):
+        bint fits = True
+    if not 0 <= lo <= hi <= places.n_rows:
         raise ValueError("no such rows")
-    for _, _, _, width, unit, stride in keys:
-        if width < 1 or unit < 1 or stride != size:
-            raise ValueError("the keys do not fill the places")
-        size *= width
-    if rows.shape[0] != size + 1 or first.shape[0] != size + 1:
+    if rows.shape[0] != places.size + 1 or first.shape[0] != places.size + 1:
         raise ValueError("not as many places as the keys have")
-    parts = <PlacedKey*>malloc(n_keys * sizeof(PlacedKey))
-    columns = <Stored*>malloc(max(n_steps, 1) * sizeof(Stored))
-    kinds = <int*>malloc(max(n_steps, 1) * sizeof(int))
-    into = <void**>malloc(max(n_steps, 1) * sizeof(void*))
-    try:
-        if parts == NULL or columns == NULL or kinds == NULL or into == NULL:
-            raise MemoryError()
-        for j, (values, valid, low, width, unit, stride) in enumerate(keys):
-            parts[j].values = _stored(values, valid, n)
-            gaps |= parts[j].values.valid != NULL
-            gaps |= parts[j].values.kind == AS_DOUBLE
-            parts[j].low = <uint64_t><int64_t>low
-            parts[j].width = width
-            parts[j].unit = unit
-            parts[j].stride = stride
-        for j, (kind, out, values, valid) in enumerate(steps):
-            if kind not in (
-                SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT
-            ):
-                raise ValueError(f"no step {kind}")
-            kinds[j] = kind
-            columns[j] = _stored(values, valid, n)
-            if len(out) != (size + 1) * (2 if kind == SUM_FLOAT else 1):
-                raise ValueError("not as many places as the keys have")
-            # (the views check the types; ``steps`` keeps the arrays alive)
-            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
-                real = out
-                into[j] = &real[0]
-            else:
-                whole = out
-                into[j] = &whole[0]
-            if columns[j].kind == AS_DOUBLE and kind in (SUM_INT, MIN_INT, MAX_INT):
-                raise TypeError("floats as whole numbers")
-        with nogil:
-            i = lo
-            while i < hi and fits:
-                m = min(PLACE_BLOCK, hi - i)
-                memset(at, 0, m * sizeof(int64_t))
-                if gaps:
-                    memset(dropped, 0, m)
-                for j in range(n_keys):
-                    fits &= _add_places(&parts[j], i, m, at, dropped)
-                if not fits:
-                    break
-                if gaps:
-                    for j in range(m):
-                        at[j] = size if dropped[j] else at[j]
-                if chosen:
-                    for j in range(m):
-                        at[j] = at[j] if selection[i + j] else size
-                for j in range(m):
-                    if rows[at[j]] == 0:
-                        first[at[j]] = before + i + j
-                    rows[at[j]] += 1
-                for j in range(n_steps):
-                    _apply(kinds[j], into[j], at, &columns[j], i, m, size + 1)
-                i += m
-    finally:
-        free(parts)
-        free(columns)
-        free(kinds)
-        free(into)
+    with nogil:
+        i = lo
+        while i < hi:
+            m = min(PLACE_BLOCK, hi - i)
+            fits = places.of_rows(i, m, at)
+            if not fits:
+                break
+            for j in range(m):
+                if rows[at[j]] == 0:
+                    first[at[j]] = before + i + j
+                rows[at[j]] += 1
+            todo.add(at, i, NULL, m)
+            i += m
     return bool(fits)
+
+
+# The three steps for more places than fit the cache: the place of each row, the rows
+# by ranges of ``2 ** shift`` places, and the aggregates of one range
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def places_of_rows(
+    list keys,
+    const uint8_t[::1] selection,
+    int shift,
+    int32_t[::1] out,
+    int64_t[::1] counts,
+):
+    """The place of each row, for ``keys`` as in ``aggregate_at_places``. Adds the rows
+    of each range of places to ``counts``. Returns False when a row has no place."""
+    cdef:
+        _Places places = _Places(keys, selection)
+        Py_ssize_t i = 0, j, m, n = places.n_rows
+        int64_t at[PLACE_BLOCK]
+        bint fits = True
+    if places.size >= INT32_MAX or not 0 <= shift < 32:
+        raise ValueError("too many places")
+    if out.shape[0] != n or counts.shape[0] != (places.size >> shift) + 1:
+        raise ValueError("not as many rows or ranges as the keys have")
+    with nogil:
+        while i < n:
+            m = min(PLACE_BLOCK, n - i)
+            fits = places.of_rows(i, m, at)
+            if not fits:
+                break
+            for j in range(m):
+                out[i + j] = <int32_t>at[j]
+                counts[at[j] >> shift] += 1
+            i += m
+    return bool(fits)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def rows_by_places(
+    const int32_t[::1] places,
+    int shift,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] starts,
+    int32_t[::1] out_places,
+    int32_t[::1] out_rows,
+) -> None:
+    """Write the rows ``lo:hi`` and their ``places`` from ``starts`` on, which has a
+    number for each range of places and is moved past what was written."""
+    cdef:
+        Py_ssize_t i, n_ranges = starts.shape[0], n = places.shape[0]
+        int64_t to
+        int32_t place
+        bint fits = True
+    if not 0 <= lo <= hi <= n or n > INT32_MAX or not 0 <= shift < 32:
+        raise ValueError("no such rows")
+    if out_places.shape[0] != n or out_rows.shape[0] != n:
+        raise ValueError("no room for each row")
+    with nogil:
+        for i in range(lo, hi):
+            place = places[i]
+            if not 0 <= place >> shift < n_ranges:
+                fits = False
+                break
+            to = starts[place >> shift]
+            if not 0 <= to < n:
+                fits = False
+                break
+            starts[place >> shift] = to + 1
+            out_places[to] = place
+            out_rows[to] = <int32_t>i
+    if not fits:
+        raise ValueError("the starts do not fit the places")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def aggregate_rows_at_places(
+    const int32_t[::1] places,
+    const int32_t[::1] chosen,
+    int64_t low,
+    list steps,
+    int64_t n_rows,
+    int64_t[::1] rows,
+    int64_t[::1] first,
+) -> None:
+    """Add the rows ``chosen``, of columns of ``n_rows``, to the arrays of ``steps`` at
+    their ``places``, counted from ``low`` on. The rest is as for
+    ``aggregate_at_places``, with an array's place for each of ``rows``."""
+    cdef:
+        _Steps todo = _Steps(steps, n_rows, rows.shape[0])
+        Py_ssize_t i = 0, j, m, n = chosen.shape[0], size = rows.shape[0]
+        int64_t at[PLACE_BLOCK]
+        bint fits = True
+    if places.shape[0] != n or first.shape[0] != size:
+        raise ValueError("not as many places as rows")
+    with nogil:
+        while i < n:
+            m = min(PLACE_BLOCK, n - i)
+            for j in range(m):
+                at[j] = places[i + j] - low
+                fits &= (0 <= at[j] < size) & (0 <= chosen[i + j] < n_rows)
+            if not fits:
+                break
+            for j in range(m):
+                if rows[at[j]] == 0:
+                    first[at[j]] = chosen[i + j]
+                rows[at[j]] += 1
+            todo.add(at, 0, &chosen[i], m)
+            i += m
+    if not fits:
+        raise ValueError("a row or place past the last")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def take_groups(const int64_t[::1] rows, list columns, Py_ssize_t start) -> int:
+    """For each ``(values, out)`` of ``columns``, both of numbers of eight bytes, write
+    the values of the places with any ``rows`` into ``out`` from ``start`` on. Returns
+    how many these are."""
+    cdef:
+        Py_ssize_t i, k = 0, n = rows.shape[0]
+        cnp.ndarray values, out
+        # (one more, as each place is written before it is known to count)
+        int32_t[::1] at = np.empty(n + 1, dtype=np.int32)
+        const uint64_t* found
+        uint64_t* to
+    if n >= INT32_MAX:
+        raise ValueError("too many places")
+    with nogil:
+        for i in range(n):
+            at[k] = <int32_t>i
+            k += rows[i] != 0
+    for values, out in columns:
+        if (
+            values.itemsize != 8 or out.itemsize != 8 or values.shape[0] < n
+            or values.ndim != 1 or out.ndim != 1
+            or not 0 <= start <= out.shape[0] - k
+            or not values.flags.c_contiguous or not out.flags.carray
+        ):
+            raise ValueError("columns that do not fit the places")
+        found = <const uint64_t*>cnp.PyArray_DATA(values)
+        to = <uint64_t*>cnp.PyArray_DATA(out) + start
+        with nogil:
+            for i in range(k):
+                to[i] = found[at[i]]
+    return k
 
 
 # --------------------------------------------------------------------------

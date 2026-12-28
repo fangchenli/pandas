@@ -65,6 +65,34 @@ def aggregate_at_places(
     first: np.ndarray,
     before: int = 0,
 ) -> bool: ...
+def places_of_rows(
+    keys: list[tuple[np.ndarray, _Valid | None, int, int, int, int]],
+    selection: np.ndarray | None,
+    shift: int,
+    out: np.ndarray,
+    counts: np.ndarray,
+) -> bool: ...
+def rows_by_places(
+    places: np.ndarray,
+    shift: int,
+    lo: int,
+    hi: int,
+    starts: np.ndarray,
+    out_places: np.ndarray,
+    out_rows: np.ndarray,
+) -> None: ...
+def aggregate_rows_at_places(
+    places: np.ndarray,
+    chosen: np.ndarray,
+    low: int,
+    steps: list[tuple[int, np.ndarray, np.ndarray, _Valid | None]],
+    n_rows: int,
+    rows: np.ndarray,
+    first: np.ndarray,
+) -> None: ...
+def take_groups(
+    rows: np.ndarray, columns: list[tuple[np.ndarray, np.ndarray]], start: int
+) -> int: ...
 def pack_column(
     values: np.ndarray,
     missing: np.ndarray | None,

@@ -40,6 +40,7 @@ from pandas.lazy.optimize.project_lift import selected_names
 from pandas.lazy.optimize.row_order import joins_in_any_order
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
+    Aggregate,
     CSVSource,
     Filter,
     Join,
@@ -176,9 +177,10 @@ class _Block:
 class _Estimates:
     """Rows and costs of the joins of a block."""
 
-    def __init__(self, block: _Block) -> None:
+    def __init__(self, block: _Block, rows: dict[int, float] | None = None) -> None:
         self.block = block
-        self._rows: dict[int, float] = {}
+        # those of tables, where they are known
+        self._rows: dict[int, float] = rows or {}
         self._growths: dict[tuple[int, tuple[tuple[int, str], ...]], float] = {}
         self._known: dict[tuple[int, str], ColumnStats | None] = {}
         # for each table its keys, with the class of each
@@ -290,7 +292,9 @@ class _Estimates:
         """The rows of ``table`` before any filter."""
         stats = self._statistics(table, name)
         if stats is not None and stats.row_count:
-            return stats.row_count
+            # (fewer than ``_rows_of_table`` found for the groups of a chain of joins;
+            # not ``rows``, which would count each join below over and over)
+            return max(stats.row_count, int(self._rows.get(table, 0)))
         return all_rows(self.block.tables[table])
 
     def _shares_in_common(self, i: int, a: str, j: int, b: str) -> tuple[float, float]:
@@ -396,17 +400,56 @@ class JoinReorder(PlanVisitor):
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        free = id(plan) in self._in_any_order and id(plan) not in self._as_written
-        if plan.how == "inner" and free:
-            block = _Block()
-            tree = self._collect_join(plan, block)
-            block.selected.update(plan.resolve_schema().names)
-            if tree is not None and len(block.tables) > 2 and block.is_free():
-                estimates = _Estimates(block)
-                order = _best_order(estimates, tree)
-                if order is not None:
-                    return _with_columns_of(plan, _joined(estimates, order))
-        return self.over_visited(plan)
+        return self._reordered(plan, plan) or self.over_visited(plan)
+
+    def visit_filter(self, plan: Filter) -> LogicalPlan:
+        # (its condition may go below some of the joins in their new order)
+        node: LogicalPlan = plan
+        n_filters = 0
+        while self._readers[id(node)] < 2:
+            if isinstance(node, Filter) and is_row_wise(node.predicate._ir):
+                n_filters += 1
+            elif not isinstance(node, Project) or selected_names(node) is None:
+                break
+            node = node.input
+        found = None
+        if isinstance(node, Join) and self._readers[id(node)] < 2:
+            found = self._reordered(plan, node, n_filters)
+        return found or self.over_visited(plan)
+
+    def _reordered(
+        self, plan: LogicalPlan, join: Join, n_filters: int = 0
+    ) -> LogicalPlan | None:
+        """``plan``, which has ``n_filters`` filters above ``join``, with the joins of
+        its block in another order; None if they stay, or no filter goes below one."""
+        free = id(join) in self._in_any_order and id(join) not in self._as_written
+        if join.how != "inner" or not free:
+            return None
+        block = _Block()
+        as_written = set(self._as_written)
+        if n_filters:
+            tree = self._collect(plan, block)
+            # others between the joins take the chain of joins apart already: one more
+            # that keeps most rows would do so again
+            if len(block.filters) > n_filters:
+                self._as_written = as_written  # (the joins are visited without them)
+                return None
+        else:
+            tree = self._collect_join(join, block)
+        block.selected.update(plan.resolve_schema().names)
+        if tree is None or len(block.tables) < 3 or not block.is_free():
+            return None
+        rows = {i: _rows_of_table(table) for i, table in enumerate(block.tables)}
+        estimates = _Estimates(block, rows)
+        order = _best_order(estimates, tree)
+        if order is None:
+            return None
+        if n_filters:
+            names = {name for table in order[:-1] for name in block.names[table]}
+            if not any(get_referenced_columns(f) <= names for f in block.filters):
+                self._as_written = as_written
+                return None
+        return _with_columns_of(plan, _joined(estimates, order))
 
     def _collect(self, plan: LogicalPlan, block: _Block) -> _Tree | None:
         """Add the tables and keys below ``plan`` to ``block``."""
@@ -580,6 +623,16 @@ def rows_of_joins(plan: LogicalPlan) -> float | None:
     return max(1.0, rows * growth)
 
 
+def _rows_of_table(plan: LogicalPlan) -> float:
+    """The rows of a table of a block, which may be the groups of a chain of joins."""
+    if isinstance(plan, (Filter, Project)):
+        return _rows_of_table(plan.input) * _rows(plan) / _rows(plan.input)
+    if isinstance(plan, Aggregate) and plan.group_by:
+        rows = rows_of_joins(plan.input) or _rows(plan.input)
+        return float(plan.groups_among(int(rows)))
+    return rows_of_joins(plan) or _rows(plan)
+
+
 def _renamed(plan: Join) -> set[str]:
     """The names with a suffix that ``plan`` gives to columns of both sides."""
     left, right = plan.left.resolve_schema().names, plan.right.resolve_schema().names
@@ -590,13 +643,13 @@ def _renamed(plan: Join) -> set[str]:
 def _best_order(estimates: _Estimates, tree: _Tree) -> list[int] | None:
     """The order of the tables that costs clearly less than ``tree``, if any does."""
     block = estimates.block
-    if max(all_rows(table) for table in block.tables) < _MIN_REORDER_ROWS:
+    largest = max(map(estimates.rows, range(len(block.tables))))
+    if max(largest, *map(all_rows, block.tables)) < _MIN_REORDER_ROWS:
         return None
     orders = [estimates.from_table(i) for i in range(len(block.tables))]
     found = [order for order in orders if order is not None]
     if not found:
         return None
-    largest = max(map(estimates.rows, range(len(block.tables))))
 
     def weighed(first: int, cost: float) -> float:
         return cost * (1 if estimates.rows(first) == largest else _LARGEST_NOT_FIRST)
@@ -620,11 +673,14 @@ def _with_columns_of(plan: LogicalPlan, joined: LogicalPlan) -> LogicalPlan:
 def _inner_join(
     left: LogicalPlan, right: LogicalPlan, pairs: list[tuple[int, str, str]]
 ) -> Join:
+    """A join of a block, whose order of rows is not seen."""
     left_keys = tuple(name for _, name, _ in pairs)
     right_keys = tuple(name for _, _, name in pairs)
     if left_keys == right_keys:
-        return Join(left, right, on=left_keys, how="inner")
-    return Join(left, right, left_on=left_keys, right_on=right_keys, how="inner")
+        return Join(left, right, on=left_keys, how="inner", any_order=True)
+    return Join(
+        left, right, left_on=left_keys, right_on=right_keys, how="inner", any_order=True
+    )
 
 
 def _joined(estimates: _Estimates, order: list[int]) -> LogicalPlan:

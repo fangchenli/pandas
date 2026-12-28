@@ -477,3 +477,46 @@ def test_random_orders(seed, dtype_backend):
         )
         frame = frame.sort("town", "month")
     check(frame)
+
+
+def _above_the_mean(sales, items, shops):
+    """Sales by item and shop above the mean of the shop, and texts of the item."""
+    by = sales.lazy().join(shops.lazy(), left_on="shop", right_on="s_shop")
+    sums = by.group_by("item", "shop").agg(col("price").sum().alias("total"))
+    means = sums.group_by("shop").agg(col("total").mean().alias("mean"))
+    means = means.select(col("shop").alias("m_shop"), col("mean"))
+    frame = items.lazy().join(sums, left_on="i_item", right_on="item")
+    return frame.join(means, left_on="shop", right_on="m_shop")
+
+
+def test_filter_above_the_joins_goes_below_one():
+    sales, items, shops, _ = frames()
+    frame = with_joins(_above_the_mean(sales, items, shops), any_order=True)
+    frame = frame.filter(col("total") > col("mean") * 3).select(
+        "i_item", "kind", "total"
+    )
+    plan = frame._get_optimized_plan()
+    last = next(node for node in nodes(plan, Join))
+    assert last.right_on == ("i_item",)
+    assert last.any_order
+    assert nodes(last.left, Filter)
+    check(frame, by=["i_item", "total"])
+
+
+def test_filter_above_the_joins_that_needs_all_stays():
+    sales, items, shops, _ = frames()
+    frame = with_joins(_above_the_mean(sales, items, shops), any_order=True)
+    frame = frame.filter(col("total") > col("mean") + col("kind"))
+    plan = frame._get_optimized_plan()
+    top = next(node for node in nodes(plan, Filter))
+    assert len(nodes(top, Join)) == len(nodes(plan, Join))
+    check(frame, by=["i_item", "shop"])
+
+
+def test_filter_above_joins_that_two_read():
+    sales, items, shops, _ = frames()
+    frame = with_joins(_above_the_mean(sales, items, shops), any_order=True)
+    kept = frame.filter(col("total") > col("mean") * 3)
+    frame = kept.group_by("kind").agg(col("total").sum().alias("a"))
+    other = kept.group_by("kind").agg(col("i_item").max().alias("b"))
+    check(frame.join(other, on="kind").sort("kind"))

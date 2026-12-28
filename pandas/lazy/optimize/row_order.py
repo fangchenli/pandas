@@ -1,5 +1,5 @@
 """
-Which joins may give their rows in any order, since no result shows it.
+Which joins and other steps may give their rows in any order, since no result shows it.
 
 The order of rows shows in the result, in what a limit or a distinct on some columns
 keeps, and in functions such as ``first`` or ``shift``. It does not show below a sort
@@ -23,6 +23,7 @@ from pandas.lazy.plan import (
     Sort,
     TopK,
 )
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -33,8 +34,13 @@ if TYPE_CHECKING:
 
 def joins_in_any_order(plan: LogicalPlan) -> set[int]:
     """The ids of the joins in ``plan`` whose order of rows is not seen."""
+    joins = {id(node) for node in each_node(plan) if isinstance(node, Join)}
+    return joins & nodes_in_any_order(plan)
+
+
+def nodes_in_any_order(plan: LogicalPlan) -> set[int]:
+    """The ids of all nodes in ``plan`` whose order of rows is not seen."""
     seen: dict[int, bool] = {}
-    joins: set[int] = set()
     stack = [(plan, True)]
     while stack:
         node, shown = stack.pop()
@@ -43,10 +49,8 @@ def joins_in_any_order(plan: LogicalPlan) -> set[int]:
         if seen.get(id(node), False) or seen.get(id(node)) is shown:
             continue
         seen[id(node)] = shown
-        if isinstance(node, Join):
-            joins.add(id(node))
         stack.extend(_inputs(node, shown))
-    return {join for join in joins if not seen[join]}
+    return {node_id for node_id, shown in seen.items() if not shown}
 
 
 def _inputs(node: LogicalPlan, shown: bool) -> list[tuple[LogicalPlan, bool]]:

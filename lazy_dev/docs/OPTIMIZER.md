@@ -213,6 +213,10 @@ number, so that two copies of a subquery are found by their numbers.
   takes 850 ms instead of 1,700, and 1,550 instead of 2,680 from Parquet (DuckDB 1,430 on
   its own tables).
 
+What is run once for several readers gives its rows in any order if none of them shows it
+(`row_order.nodes_in_any_order`, `PhysicalCachedSubplan.any_order`): the 2.3 million groups
+of TPC-DS q65 are not sorted by their first rows.
+
 TPC-DS at scale 10 in memory, 4 threads, ms: q88 510 to 135, q65 920 to 595, q9 570 to
 440, q44 158 to 105, q90 68 to 50. The search takes 2% of the time to plan.
 
@@ -269,7 +273,10 @@ below a sort on all keys of a group-by, below aggregates of the whole frame, in 
 right side of a semi or anti join, or marked with `Join(..., any_order=True)`, as SQL
 may do. A block of such joins is a list of tables and of classes of equal columns, so
 that `a = b` and `b = c` also joins `a` with `c`. Filters between the joins go to the
-first join that has their columns, selections to the tables.
+first join that has their columns, selections to the tables. A filter above all joins
+goes along if none is between them (TPC-DS q65 keeps 8% of the rows before it joins the
+texts of the items). Beside others it stays: it takes a chain of joins apart, which costs
+more than it saves where it keeps most rows (q72).
 
 A join costs the rows that it leaves and three times the rows that go into a table of
 keys (the smaller of its right side and its result). From each table one order is
@@ -290,6 +297,10 @@ What the estimates must get right, each found by a query that became slow:
   the sales counts. A filter may leave rows inside that part or spread over all, so the
   geometric mean of both is taken.
 - Joins on several keys: no more combinations than a side has rows.
+- The groups of a chain of joins: from the rows of the chain, which may be many more than
+  its smallest table has (`_rows_of_table`; TPC-DS q65 expected 359 groups of 2.3
+  million). `SemiJoinsLater` still takes the lower number, as with the right one TPC-DS
+  q23 computes a group-by twice that two semi joins could share.
 - An OR above several joins implies a filter for each table. It is only added once, or
   its share is multiplied several times.
 - A join that keeps more than 0.8 of the rows is taken to keep them all: the counts of

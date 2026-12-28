@@ -9,7 +9,6 @@ are stored, NumPy's and Arrow's (``lazy_rows.aggregate_at_places``).
 from __future__ import annotations
 
 import bisect
-import math
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -128,6 +127,23 @@ class _Key(NamedTuple):
     unit: int
 
 
+class PlacedKeys(NamedTuple):
+    """Keys, each combination of whose values has a place."""
+
+    keys: list[_Key]
+    size: int
+
+    def rows(
+        self, lo: int, hi: int
+    ) -> list[tuple[np.ndarray, tuple[np.ndarray, int] | None, int, int, int, int]]:
+        """The rows ``lo:hi``, which are in one piece, for the kernels."""
+        out, stride = [], 1
+        for key in self.keys:
+            out.append((*key.column.rows(lo, hi), key.low, key.width, key.unit, stride))
+            stride *= key.width
+        return out
+
+
 class _Step(NamedTuple):
     """How values are added to their place, and places of two threads."""
 
@@ -136,11 +152,16 @@ class _Step(NamedTuple):
     start: float
     merge: Callable[..., np.ndarray]
 
+    def places(self, size: int) -> np.ndarray:
+        """As many places without a value. (A float sum has as many again for what
+        rounding has added.)"""
+        return np.full(size * (1 + (self is _SUM_FLOAT)), self.start, self.dtype)
+
 
 # (as in lazy_rows.pyx)
 _SUM_FLOAT = _Step(0, np.float64, 0.0, np.add)
 _SUM_INT = _Step(1, np.int64, 0, np.add)
-_COUNT_FLOAT = _Step(3, np.int64, 0, np.add)
+COUNT = _Step(3, np.int64, 0, np.add)
 _MIN_FLOAT = _Step(4, np.float64, np.nan, np.fmin)
 _MAX_FLOAT = _Step(5, np.float64, np.nan, np.fmax)
 _MIN_INT = _Step(6, np.int64, _INT64.max, np.minimum)
@@ -157,9 +178,9 @@ def aggregates_by_place(
     these; on all threads, or on this one if it is the engine's own. None where the
     keys may have many values, or a key or an aggregate has no kernel here. (One key
     with many values: ``reduce._direct_address_grouped_arrays``.)"""
-    if not all(_may_have_places(dict.get(arrays, name)) for name in group_cols):
+    if not all(may_have_places(dict.get(arrays, name)) for name in group_cols):
         return None
-    planned = _steps(arrays, specs)
+    planned = planned_steps(arrays, specs)
     if planned is None:
         return None
     steps, outputs = planned
@@ -169,37 +190,31 @@ def aggregates_by_place(
     # (its rows, the first one, and what the steps find)
     each = 2 + sum(1 + (step is _SUM_FLOAT) for step, _ in steps.values())
     most = min(int(n / per_place), _MOST_NUMBERS // each)
-    keys = _placed_keys(arrays, group_cols, most)
+    keys = placed_keys(arrays, group_cols, most)
     if keys is None:
         return None
-    size = math.prod(key.width for key in keys)
+    size = keys.size
     n_threads = 1
     if shared:
         n_threads = int(n / (_ROWS_PER_SHARED_PLACE * size))
         n_threads = max(1, min(n_threads, thread_count()))
-    strides = [math.prod(key.width for key in keys[:i]) for i in range(len(keys))]
     chosen = None if selection is None else selection.view(np.uint8)
-    read = [*(key.column for key in keys), *(column for _, column in steps.values())]
+    read = [key.column for key in keys.keys]
+    read += [column for _, column in steps.values()]
     piece_ends = sorted({end for column in read for end in column.ends})
 
     def add(lo: int, hi: int) -> tuple[list[np.ndarray], np.ndarray, np.ndarray] | None:
-        into: list[np.ndarray] = [
-            # (a float sum has as many again for what rounding has added)
-            np.full((size + 1) * (1 + (step is _SUM_FLOAT)), step.start, step.dtype)
-            for step, _ in steps.values()
-        ]
+        into = [step.places(size + 1) for step, _ in steps.values()]
         rows, first = np.zeros((2, size + 1), dtype=np.int64)
-        for a, b in _within_pieces(piece_ends, lo, hi):
-            strided = [
-                (*key.column.rows(a, b), key.low, key.width, key.unit, stride)
-                for key, stride in zip(keys, strides, strict=True)
-            ]
+        for a, b in within_pieces(piece_ends, lo, hi):
             todo = [
                 (step.kind, out, *column.rows(a, b))
                 for out, (step, column) in zip(into, steps.values(), strict=True)
             ]
             some = None if chosen is None else chosen[a:b]
-            if not aggregate_at_places(strided, todo, 0, b - a, some, rows, first, a):
+            if not aggregate_at_places(
+                keys.rows(a, b), todo, 0, b - a, some, rows, first, a
+            ):
                 return None
         return into, rows, first
 
@@ -207,7 +222,7 @@ def aggregates_by_place(
     if n_threads == 1:
         parts = [add(0, n)]
     else:
-        parts = list(_pool().map(add, cuts[:-1], cuts[1:]))
+        parts = list(pool().map(add, cuts[:-1], cuts[1:]))
     done = [part for part in parts if part is not None]
     if len(done) < len(parts):
         return None
@@ -219,11 +234,11 @@ def aggregates_by_place(
     at = nonzero_rows(rows[:size] > 0)
     reps = taken(first, at)
     if any_row(len(reps) - 1, lambda lo, hi: reps[lo:hi] >= reps[lo + 1 : hi + 1]):
-        at, reps = _in_row_order(at, reps, n)
+        at, reps = in_row_order(at, reps, n)
     found = {
         name: taken(values, at) for name, values in zip(steps, places, strict=True)
     }
-    found[_ROWS] = taken(rows, at)
+    found[ROWS_OF_GROUP] = taken(rows, at)
     return {out: make(found) for out, make in outputs.items()}, reps
 
 
@@ -249,7 +264,7 @@ def _merge(
         rows[lo:hi] += more_rows[lo:hi]
 
 
-def _within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int]]:
+def within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int]]:
     """The rows ``lo:hi`` cut where a piece of a column ends."""
     for end in ends[bisect.bisect_right(ends, lo) :]:
         if lo >= hi:
@@ -258,7 +273,7 @@ def _within_pieces(ends: list[int], lo: int, hi: int) -> Iterator[tuple[int, int
         lo = end
 
 
-def _in_row_order(
+def in_row_order(
     at: np.ndarray, reps: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """The places ``at`` and their first rows ``reps``, in the order of these."""
@@ -273,7 +288,7 @@ def _in_row_order(
     return taken(place, reps), reps
 
 
-def _may_have_places(key: object) -> bool:
+def may_have_places(key: object) -> bool:
     """Whether the type of a key is one with places. (Not that of a text that is not
     gathered yet: it stays so.)"""
     if isinstance(key, np.ndarray):
@@ -291,13 +306,15 @@ def _may_have_places(key: object) -> bool:
 
 
 # Not the name of a step: the rows of each group
-_ROWS = ("", "rows")
+ROWS_OF_GROUP = ("", "rows")
 
 _Steps = dict[tuple[str, str], tuple[_Step, _Column]]
 _Outputs = dict[str, "Callable[[dict[tuple[str, str], np.ndarray]], ArrayLike]"]
 
 
-def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] | None:
+def planned_steps(
+    arrays: ArrayDict, specs: list[AggSpec]
+) -> tuple[_Steps, _Outputs] | None:
     """The steps for ``specs`` by column and what they find, and how each output is
     made of what was found; None for one without a step."""
     steps: _Steps = {}
@@ -317,8 +334,8 @@ def _steps(arrays: ArrayDict, specs: list[AggSpec]) -> tuple[_Steps, _Outputs] |
             col: str = col, column: _Column = column, floats: bool = floats
         ) -> tuple[str, str]:
             if not floats and not column.has_gaps:
-                return _ROWS
-            steps[col, "count"] = _COUNT_FLOAT, column
+                return ROWS_OF_GROUP
+            steps[col, "count"] = COUNT, column
             return col, "count"
 
         if func == "count":
@@ -423,20 +440,21 @@ def _mean_of(
     return mean
 
 
-def _placed_keys(
+def placed_keys(
     arrays: ArrayDict, group_cols: list[str], most: int
-) -> list[_Key] | None:
+) -> PlacedKeys | None:
     """The keys with the places of their values; None for a key that is no whole
     number or date, or more than ``most`` places."""
     keys = []
+    size = 1
     for name in group_cols:
         column = _key_column(arrays[name])
-        key = None if column is None else _placed_key(column, most)
+        key = None if column is None else _placed_key(column, most // size)
         if key is None:
             return None
-        most //= key.width
+        size *= key.width
         keys.append(key)
-    return keys
+    return PlacedKeys(keys, size)
 
 
 def _key_column(values: ArrayLike) -> _Column | None:
@@ -509,17 +527,17 @@ def _ends_of_values(column: _Column) -> tuple[int, int]:
 
     def part(i: int) -> list[tuple[int, int]]:
         lo, hi = n * i // n_threads, n * (i + 1) // n_threads
-        pieces = (column.rows(a, b) for a, b in _within_pieces(column.ends, lo, hi))
+        pieces = (column.rows(a, b) for a, b in within_pieces(column.ends, lo, hi))
         ends = (smallest_and_largest(*p, 0, len(p.values)) for p in pieces)
         return [found for found in ends if found is not None]
 
     parts = range(n_threads)
-    done = map(part, parts) if n_threads == 1 else _pool().map(part, parts)
+    done = map(part, parts) if n_threads == 1 else pool().map(part, parts)
     found = [ends for some in done for ends in some]
     if not found:
         return 0, 0
     return min(low for low, _ in found), max(high for _, high in found)
 
 
-def _pool() -> LazyPool:
+def pool() -> LazyPool:
     return shared_pool("lazy-group-places")

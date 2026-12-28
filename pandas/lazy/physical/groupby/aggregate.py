@@ -679,6 +679,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             agg_specs,
             selection=selection,
             top=self.top_groups,
+            ordered=self._keeps_order(),
         )
         if coded is None:
             return None
@@ -766,6 +767,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             selection,
             self._quantiles(),
             top=self.top_groups if complete else None,
+            ordered=self._keeps_order(),
             arguments=self._agg_arguments(),
         )
         if coded is None:
@@ -1006,7 +1008,11 @@ class PhysicalHashAggregate(PhysicalUnary):
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
         coded = _coded_grouped_arrays(
-            input_arrays, group_cols, agg_specs, top=self.top_groups
+            input_arrays,
+            group_cols,
+            agg_specs,
+            top=self.top_groups,
+            ordered=self._keeps_order(),
         )
         if coded is not None:
             return self._coded_result(
@@ -1043,7 +1049,12 @@ class PhysicalHashAggregate(PhysicalUnary):
                 return self._place_group_keys(da, group_cols, context)
         if backend == "arrow":
             placed = grouped_by_place(
-                input_arrays, group_cols, agg_specs, selection, self.top_groups
+                input_arrays,
+                group_cols,
+                agg_specs,
+                selection,
+                self.top_groups,
+                self._keeps_order(),
             )
             if placed is not None:
                 return self._coded_result(
@@ -1057,6 +1068,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             agg_specs,
             selection=selection,
             top=self.top_groups,
+            ordered=self._keeps_order(),
         )
         if coded is None:
             return None
@@ -1072,7 +1084,12 @@ class PhysicalHashAggregate(PhysicalUnary):
         """Grouped aggregation of Arrow columns: by places or on group codes when
         that beats acero, else acero (Table.group_by), else pandas."""
         placed = grouped_by_place(
-            input_arrays, group_cols, agg_specs, None, self.top_groups
+            input_arrays,
+            group_cols,
+            agg_specs,
+            None,
+            self.top_groups,
+            self._keeps_order(),
         )
         if placed is not None:
             return self._coded_result(
@@ -1080,7 +1097,11 @@ class PhysicalHashAggregate(PhysicalUnary):
             )
         if _coded_beats_acero(input_arrays, group_cols, agg_specs):
             coded = _coded_grouped_arrays(
-                input_arrays, group_cols, agg_specs, top=self.top_groups
+                input_arrays,
+                group_cols,
+                agg_specs,
+                top=self.top_groups,
+                ordered=self._keeps_order(),
             )
             if coded is not None:
                 return self._coded_result(
@@ -1098,7 +1119,11 @@ class PhysicalHashAggregate(PhysicalUnary):
         # An aggregation acero lacks (e.g. median): on the group codes,
         # else pandas groups the Arrow columns itself.
         coded = _coded_grouped_arrays(
-            input_arrays, group_cols, agg_specs, top=self.top_groups
+            input_arrays,
+            group_cols,
+            agg_specs,
+            top=self.top_groups,
+            ordered=self._keeps_order(),
         )
         if coded is not None:
             return self._coded_result(
@@ -1162,6 +1187,10 @@ class PhysicalHashAggregate(PhysicalUnary):
             if name not in group_cols:
                 out[name] = arr
         return out
+
+    def _keeps_order(self) -> bool:
+        """Whether the groups must come in the order of their first rows."""
+        return not self.order_free or self.ties_checked
 
     def _agg_arguments(self) -> dict[str, dict[str, int]]:
         """Per output, the arguments of its aggregate that differ from the

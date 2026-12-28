@@ -82,6 +82,8 @@ class PhysicalCachedSubplan(PhysicalPlan):
     inner: PhysicalPlan
     key: int
     schema: Schema
+    # No reader sees the order of the rows
+    any_order: bool = False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         result = self.execute_selection(context)
@@ -116,7 +118,7 @@ class PhysicalCachedSubplan(PhysicalPlan):
                 # (not direct recursion) so it keeps morsel parallelism and
                 # the decision layer — direct execution cost q15 3.5x.
                 context.subplan_cache[self.key] = engine_entry.execute_plan(
-                    self.inner, context
+                    self.inner, context, self.any_order
                 )
             return context.subplan_cache[self.key]
 

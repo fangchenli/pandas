@@ -318,14 +318,18 @@ def write_as_pipelines(
     PipelineExecutor().execute(graph, context)
 
 
-def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> ArrayDict:
-    """Compile a physical plan to a pipeline graph and execute it."""
+def execute_as_pipelines(
+    plan: PhysicalPlan, context: ExecutionContext, any_order: bool = False
+) -> ArrayDict:
+    """Compile a physical plan to a pipeline graph and execute it. ``any_order``: the
+    rows may come in any order, as with ``context.order_relaxed``."""
     from pandas.lazy.engine.decisions import annotate_decisions
 
+    any_order = any_order or context.order_relaxed
     plan = over_sorts(plan, context)
     graph = annotate_decisions(
         PipelineCompiler().compile(plan),
-        order_relaxed=context.order_relaxed,
+        order_relaxed=any_order,
         check_ties=True,
     )
     try:
@@ -338,9 +342,7 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
     context.key_dictionaries.clear()
     context.deferred_columns.clear()
     context.table_keys.clear()
-    graph = annotate_decisions(
-        PipelineCompiler().compile(plan), order_relaxed=context.order_relaxed
-    )
+    graph = annotate_decisions(PipelineCompiler().compile(plan), any_order)
     return PipelineExecutor().execute(graph, context)
 
 
