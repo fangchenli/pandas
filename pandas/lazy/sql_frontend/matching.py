@@ -164,7 +164,8 @@ class Matcher:
             y = Val(right.with_room(y.expr), y.may_miss)
         self.left_keys.append(self._named(self.left, x, self.left_keys))
         self.right_keys.append(self._named(self.right, y, self.right_keys))
-        if x.missing and y.missing:
+        # (the joined table first: it is mostly the shorter one to look through)
+        if y.missing and x.missing:
             self._unsafe.append((self.left_keys[-1], self.right_keys[-1]))
 
     def _named(self, relation: Relation, value: Val, taken: list[str]) -> str:

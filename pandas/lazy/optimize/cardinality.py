@@ -25,6 +25,7 @@ from dataclasses import (
     replace,
 )
 import datetime
+from functools import lru_cache
 import math
 from typing import (
     TYPE_CHECKING,
@@ -43,6 +44,7 @@ from pandas.compat._optional import import_optional_dependency
 
 import pandas as pd
 from pandas.lazy.backends.arrow.core import arrow_take
+from pandas.lazy.backends.arrow.text_hashes import text_hashes
 from pandas.lazy.backends.numpy.distinct import (
     distinct_count,
     sorted_distinct,
@@ -458,6 +460,17 @@ def distinct_of_sample(distinct: int, size: int, rows: int) -> int:
     return min(rows, round(high))
 
 
+@lru_cache(maxsize=8)
+def _sampled_rows(n: int, size: int) -> np.ndarray:
+    """Up to ``size`` of ``n`` rows, in order, the same ones each time."""
+    # Not strided: a stride aliases against periodic or sorted data (``arange(n) % 7``
+    # strided by 7 is only zeros). Each row once: a unique column then has as many
+    # values as the sample has rows, which ``distinct_of_sample`` relies on.
+    rows = sorted_distinct(np.random.default_rng(0).integers(0, n, size))
+    rows.flags.writeable = False
+    return rows
+
+
 def _sample(
     series: Series, rows: np.ndarray | None
 ) -> tuple[np.ndarray | pa.ChunkedArray, int]:
@@ -523,45 +536,48 @@ def compute_column_stats(
     if n == 0:
         return ColumnStats(row_count=0)
 
-    # Random sample (not strided): a stride aliases against periodic or sorted
-    # data — e.g. ``arange(n) % 7`` strided by 7 samples only zeros. Indices
-    # are de-duplicated so ``sample_n`` counts distinct positions; a unique
-    # column then saturates exactly (every position a distinct value), which
-    # the extrapolation below relies on. A fixed seed keeps planning
-    # deterministic. Only the sample is materialized — a full ``to_numpy`` on a
-    # 10M-row column is ~5 ms and dominated planning when sizing joins.
-    rows = None
-    if n > sample_size:
-        rows = sorted_distinct(np.random.default_rng(0).integers(0, n, sample_size))
+    # (only the sample is read: all of a 10M-row column takes longer than planning)
+    rows = _sampled_rows(n, sample_size) if n > sample_size else None
     if isinstance(series.dtype, pd.CategoricalDtype):
         codes = series.cat.codes.to_numpy()
         return _categorical_stats(codes, len(series.dtype.categories), rows)
     approximate = rows is not None
+    texts = getattr(series.array, "_pa_array", None)
+    if rows is not None and texts is not None and pa.types.is_large_string(texts.type):
+        # (to build a column of the sampled texts takes longer than to hash them)
+        hashes = text_hashes(texts, rows)
+        if not len(hashes):
+            return ColumnStats(row_count=n, ndv=1, null_count=n, approximate=True)
+        ndv = distinct_of_sample(distinct_count(hashes), len(hashes), n)
+        return ColumnStats(row_count=n, ndv=ndv, approximate=True)
     sample, size = _sample(series, rows)
     if not len(sample):
         return ColumnStats(row_count=n, ndv=1, null_count=n, approximate=approximate)
-    try:
-        ndv = (
-            pc.count_distinct(sample).as_py()
-            if isinstance(sample, pa.ChunkedArray)
-            else len(pd.unique(sample))
-        )
-    except (TypeError, ValueError, pa.ArrowNotImplementedError):
-        return ColumnStats(row_count=n)
-    if len(sample) < n:
-        ndv = distinct_of_sample(ndv, len(sample), n)
-
     min_val = max_val = None
     histogram = null_count = None
     if isinstance(sample, np.ndarray) and sample.dtype.kind in "iuf":
+        ordered = np.sort(sample)
+        ndv = 1 + int(np.count_nonzero(ordered[1:] != ordered[:-1]))
         # (from the sample: a scan of the column would take longer than to plan)
-        min_val, max_val = float(sample.min()), float(sample.max())
+        min_val, max_val = float(ordered[0]), float(ordered[-1])
         null_count = int((1 - len(sample) / size) * n)
         # Equi-depth histogram of the finite values, if they differ.
-        clean = sample.astype(np.float64)
-        clean = clean[np.isfinite(clean)]
-        if clean.size >= HIST_BUCKETS and clean.min() < clean.max():
-            histogram = _sorted_quantiles(np.sort(clean), HIST_BUCKETS + 1)
+        clean = ordered.astype(np.float64)
+        if not (math.isfinite(min_val) and math.isfinite(max_val)):
+            clean = clean[np.isfinite(clean)]
+        if clean.size >= HIST_BUCKETS and clean[0] < clean[-1]:
+            histogram = _sorted_quantiles(clean, HIST_BUCKETS + 1)
+    else:
+        try:
+            ndv = (
+                pc.count_distinct(sample).as_py()
+                if isinstance(sample, pa.ChunkedArray)
+                else len(pd.unique(sample))
+            )
+        except (TypeError, ValueError, pa.ArrowNotImplementedError):
+            return ColumnStats(row_count=n)
+    if len(sample) < n:
+        ndv = distinct_of_sample(ndv, len(sample), n)
 
     return ColumnStats(
         row_count=n,

@@ -23,6 +23,7 @@ from cpython.mem cimport (
 )
 from libc.stdint cimport (
     int8_t,
+    int16_t,
     int32_t,
     int64_t,
     uint8_t,
@@ -35,11 +36,17 @@ from libc.string cimport (
     memset,
 )
 
+import sys
+
 import numpy as np
 
 cimport numpy as cnp
 
 cnp.import_array()
+
+ctypedef fused offset_t:
+    int32_t
+    int64_t
 
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_limit(int most) noexcept nogil
@@ -273,6 +280,123 @@ def lookup_u8(
     with nogil:
         for i in range(start, stop):
             out[i] = table[codes[i]]
+
+
+cdef bint _LITTLE_ENDIAN = sys.byteorder == "little"
+
+cdef enum:
+    # Slots of the hash table of ``codes_of_texts``, four or more for each text
+    CODE_SLOTS = 1024
+
+
+cdef inline uint64_t _first_word(
+    const uint8_t* data, int64_t start, int64_t length, int64_t size
+) noexcept nogil:
+    """The first eight bytes of a text, zeros after its end."""
+    cdef uint64_t word = 0
+    if length >= 8:
+        memcpy(&word, data + start, 8)
+    elif length > 0:
+        if start + 8 <= size and _LITTLE_ENDIAN:
+            # (reads into the next text)
+            memcpy(&word, data + start, 8)
+            word <<= 64 - 8 * length
+        else:
+            memcpy(&word, data + start, length)
+            if _LITTLE_ENDIAN:
+                word <<= 64 - 8 * length
+    return word
+
+
+cdef inline int64_t _code_slot(uint64_t word, int64_t length) noexcept nogil:
+    cdef uint64_t h = (word ^ <uint64_t>length) * <uint64_t>0x9E3779B97F4A7C15ULL
+    h ^= h >> 32
+    return <int64_t>((h * <uint64_t>0xD6E8FEB86659FD93ULL) >> 54)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def codes_of_texts(
+    const offset_t[::1] offsets,
+    const uint8_t[::1] data,
+    const uint8_t[::1] valid,
+    Py_ssize_t first,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    const int64_t[::1] known_offsets,
+    const uint8_t[::1] known_data,
+    uint8_t[::1] out,
+) -> int:
+    """The number of each text among up to 255 known ones, into ``out[start:stop]``.
+
+    Row ``i`` is row ``first + i`` of an Arrow column (``offsets``, ``data``, and the
+    bits of ``valid``, none for a column without missing values). A missing text gets
+    255, and so does one that is not known. Returns how many are not known.
+    """
+    cdef:
+        Py_ssize_t i, row, n_known = known_offsets.shape[0] - 1
+        int64_t slot, begin, length, size = data.shape[0], code
+        int64_t known_size = known_data.shape[0]
+        uint64_t word
+        uint64_t words[255]
+        int64_t lengths[255]
+        int16_t slots[CODE_SLOTS]
+        const uint8_t* texts = &data[0] if size else NULL
+        const uint8_t* known = &known_data[0] if known_size else NULL
+        bint has_missing = valid.shape[0] > 0
+        Py_ssize_t unknown = 0
+    if n_known > 255:
+        raise ValueError("more than 255 texts")
+    if (
+        start < 0
+        or stop > out.shape[0]
+        or first < 0
+        or first + stop > offsets.shape[0] - 1
+        or (has_missing and first + stop > 8 * valid.shape[0])
+    ):
+        raise ValueError("rows outside the column")
+    with nogil:
+        memset(slots, 255, sizeof(slots))
+        for i in range(n_known):
+            begin = known_offsets[i]
+            length = known_offsets[i + 1] - begin
+            words[i] = _first_word(known, begin, length, known_size)
+            lengths[i] = length
+            slot = _code_slot(words[i], length)
+            while slots[slot] >= 0:
+                slot = (slot + 1) & (CODE_SLOTS - 1)
+            slots[slot] = <int16_t>i
+        for i in range(start, stop):
+            row = first + i
+            if has_missing and not (valid[row >> 3] >> (row & 7)) & 1:
+                out[i] = 255
+                continue
+            begin = offsets[row]
+            length = offsets[row + 1] - begin
+            word = _first_word(texts, begin, length, size)
+            slot = _code_slot(word, length)
+            while True:
+                code = slots[slot]
+                if code < 0:
+                    unknown += 1
+                    out[i] = 255
+                    break
+                if (
+                    words[code] == word
+                    and lengths[code] == length
+                    and (
+                        length <= 8
+                        or memcmp(
+                            texts + begin + 8,
+                            known + known_offsets[code] + 8,
+                            length - 8,
+                        ) == 0
+                    )
+                ):
+                    out[i] = <uint8_t>code
+                    break
+                slot = (slot + 1) & (CODE_SLOTS - 1)
+    return unknown
 
 
 def _limit_simd(most):

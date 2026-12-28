@@ -24,6 +24,8 @@ import weakref
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.text_hashes import text_hashes
+from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -205,4 +207,9 @@ def _has_no_repeats(source: DataFrameSource, name: str, values: Any) -> bool:
     stats = source.column_statistics(name)
     if stats is None or stats.ndv is None or stats.ndv < 0.9 * len(values):
         return False  # (seen from a sample)
+    if pa.types.is_large_string(kind):
+        return (
+            values.null_count <= 1
+            and distinct_count(text_hashes(values)) == len(values) - values.null_count
+        )
     return len(pc.unique(values)) == len(values)

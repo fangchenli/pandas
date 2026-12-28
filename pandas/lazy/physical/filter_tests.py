@@ -224,7 +224,7 @@ def filter_mask(
     tests: list[ColumnTest] = []
     if not any(isinstance(test, ColumnTest) for test in found.tests):
         return selection_mask(evaluator.evaluate(node), n)
-    # (a test of a text column was counted above, see ``column_codes``)
+    # (a test that codes could answer has been answered above)
     without_codes = ArrayEvaluator(arrays, schema=schema)
     without_codes._no_codes = True
     for test in found.tests:
