@@ -30,7 +30,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 |---|---|---|
 | AG1 | Arrow: `take` crashes on more than 2 GB of text | arrow #25822 (open) |
 | AG30 | Arrow: `take` and `filter` give wrong rows for a slice of a fixed-size list of fixed-size lists | arrow #56338 (open) |
-| - | Arrow: the Parquet reader decodes all rows of a row group, no matter how few are wanted (TPC-DS q17: 370 of 560 ms) | arrow #38865 (open) |
+| AG31 | Arrow: the Parquet reader decodes all rows of a row group, no matter how few are wanted (TPC-DS q17: 370 of 560 ms); skipping would save half of that at best | arrow #38865 (open), arrow #56296 (open), arrow #50453 (open) |
 | AG9 | Arrow: `string_view` kernels, the umbrella; selection | arrow #44336 (open), arrow #50164 (open) |
 | AG20 | DataFusion: Substrait aggregates have no phase | datafusion #25100 (open) |
 | AG26 | NumPy: `np.unique` of integers is slow | numpy #31969 (open), numpy #32873 (open) |
