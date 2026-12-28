@@ -1267,10 +1267,12 @@ def _count_dtype(node: Call, schema: Schema) -> LazyDtype:
     one, grouped or over the whole column."""
     arrow = masked = False
     if node.args:
-        # (temporal and string ArrowDtype counts are Arrow too)
+        # (temporal and string ArrowDtype counts are Arrow too, and those of times of
+        # the day, binary and lists)
         dtypes = _operand_dtypes(node, schema)
-        arrow = _arrow_operand(node, schema, temporal=True) or any(
-            map(_is_arrow_string, dtypes)
+        arrow = (
+            _arrow_operand(node, schema, temporal=True)
+            or infer_expr_dtype(node.args[0], schema).na_semantics == "arrow"
         )
         masked = not arrow and _na_operand(node, schema) and not dtypes[0].is_string()
     if masked:

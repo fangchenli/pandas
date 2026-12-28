@@ -17,11 +17,11 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-import pandas.lazy.expr as expr_module
 from pandas.lazy import col
+import pandas.lazy.expr as expr_module
 from pandas.lazy.type_inference import _CALL_DTYPE_RULES
 
-pytest.importorskip("pyarrow")
+pa = pytest.importorskip("pyarrow")
 
 
 def _frame(storage: str) -> pd.DataFrame:
@@ -187,6 +187,28 @@ FIRST_ARGUMENT_TYPED = {
     *("str_pad", "str_repeat", "str_reverse", "str_rjust", "str_swapcase"),
     *("str_title", "str_zfill"),
 }
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([1, None, 2]).cast(pa.time64("us")),
+        pa.array([1, None, 2], pa.int32()).cast(pa.time32("s")),
+        pa.array([b"a", None, b"b"]),
+        pa.array([[1], None, [2]]),
+        pa.array(["a", None, "b"]),
+    ],
+    ids=lambda values: str(values.type),
+)
+def test_count_of_an_arrow_column_is_arrow(values):
+    column = pd.array(values, dtype=pd.ArrowDtype(values.type))
+    df = pd.DataFrame({"k": [1, 1, 2], "v": column})
+    count = col("v").count().alias("n")
+    result = df.lazy().group_by("k").agg(count).collect()
+    expected = df.groupby("k", as_index=False).agg(n=("v", "count"))
+    tm.assert_frame_equal(result, expected)
+    whole = df.lazy().agg(count).collect()
+    tm.assert_frame_equal(whole, pd.DataFrame({"n": [2]}, dtype="int64[pyarrow]"))
 
 
 def test_every_call_has_a_dtype_rule_or_is_listed():
