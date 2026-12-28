@@ -97,8 +97,15 @@ class LateColumn:
         """The column at ``rows``, a missing value where ``missing`` is set. None if
         that would copy more than it saves, or cannot be."""
         source = self.source
-        if type(self) not in (LateColumn, NumberedText) or not few_values(
-            source, len(rows)
+        if type(self) not in (LateColumn, NumberedText) or not (
+            few_values(source, len(rows))
+            # (no copy if it has a missing value: half as many rows as texts will do)
+            or (
+                not isinstance(source, np.ndarray)
+                and late_source(source)
+                and source.null_count
+                and max(len(source) // 2, _LATE_MIN_ROWS) <= len(rows)
+            )
         ):
             return None
         import pyarrow.compute as pc

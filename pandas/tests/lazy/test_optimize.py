@@ -284,6 +284,26 @@ class TestProjectionPruning:
         expected = pd.DataFrame({"a": [1, 2]})
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("read", [["g", "s"], ["s"], ["g"]])
+    def test_removes_unread_aggregates(self, read):
+        df = pd.DataFrame({"g": [1, 2, 1], "a": [3, 4, 5], "b": [6, 7, 8]})
+        groups = (
+            df.lazy()
+            .group_by("g")
+            .agg(col("a").sum().alias("s"), col("b").max().alias("b"))
+        )
+        query = groups.select(*read)
+        aggregate = Optimizer().optimize(query._plan)
+        while not isinstance(aggregate, Aggregate):
+            (aggregate,) = aggregate.children()
+        assert aggregate.resolve_schema().names == ["g", "s"]
+        assert aggregate.input.resolve_schema().names == ["g", "a"]
+        expected = pd.DataFrame({"g": [1, 2], "s": [8, 4]})[read]
+        tm.assert_frame_equal(query.collect(), expected)
+        # (the filter reads the other one)
+        kept = groups.filter(col("b") > 7).select(*read).collect()
+        tm.assert_frame_equal(kept, expected[:1])
+
     def test_preserves_filter_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         ldf = df.lazy("a", "b").filter(col("b") > 4).select("a")

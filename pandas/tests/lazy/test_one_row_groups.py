@@ -11,7 +11,10 @@ from pandas.lazy.optimize import (
     early_groups,
     one_row_groups,
 )
-from pandas.lazy.plan import Aggregate
+from pandas.lazy.plan import (
+    Aggregate,
+    Project,
+)
 from pandas.lazy.walk import each_node
 
 pytest.importorskip("pyarrow")
@@ -89,6 +92,22 @@ def test_ids_that_are_all_different(key):
     # (the customer alone has a row for each year)
     _check(joined.group_by("id", "name").agg(*SUMS), 2)
     _check(joined.group_by("name", "year").agg(*SUMS), 2)
+
+
+def test_keys_that_nothing_reads():
+    joined = _joined(_sales(), _customers(note=[f"note {i}" for i in range(N)]))
+    query = joined.group_by("id", "name", "note", "year").agg(*SUMS)
+    query = query.select("id", "total")
+    _check(query, 1)
+    plan = Optimizer().optimize(query._plan)
+    read = set().union(
+        *(
+            node.resolve_schema().names
+            for node in each_node(plan)
+            if isinstance(node, (Project, Aggregate))
+        )
+    )
+    assert not {"note", "name", "most", "least"} & read
 
 
 def test_ids_that_repeat():

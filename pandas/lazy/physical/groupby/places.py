@@ -611,4 +611,4 @@ def _ends_of_values(column: _Column) -> tuple[int, int]:
 
 
 def pool() -> LazyPool:
-    return shared_pool("lazy-group-places")
+    return shared_pool("lazy-group-places", takes_turns=True)

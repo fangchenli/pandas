@@ -13,15 +13,19 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import threads
 from pandas.lazy.backends.numpy.grouped_rank import (
     group_codes,
     order_keys,
 )
 from pandas.lazy.backends.numpy.slices import (
     by_slices,
+    nonzero_rows,
+    taken,
     where,
 )
 from pandas.lazy.backends.types import is_arrow
+from pandas.lazy.threads import in_parts
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayLike
@@ -63,13 +67,17 @@ def first_of_groups(
         order = by_slices(n, np.uint64, lambda lo, hi: ~upwards[lo:hi])
     if valid is not None:
         order = where(valid, order, np.uint64(0 if missing_first else 2**64 - 1))
-    find(
-        np.ascontiguousarray(codes),
-        np.ascontiguousarray(order),
-        k,
-        n_groups,
-        out.view(np.uint8),
-    )
+    codes, order = np.ascontiguousarray(codes), np.ascontiguousarray(order)
+
+    def of_part(lo: int, hi: int) -> None:
+        find(codes[lo:hi], order[lo:hi], k, n_groups, out.view(np.uint8)[lo:hi])
+
+    if len(in_parts(n, of_part, threads.SLICED_MIN_ROWS)) > 1:
+        # (the first ones of a group are among those of each part)
+        rows = nonzero_rows(out)
+        kept = np.empty(len(rows), dtype=np.uint8)
+        find(taken(codes, rows), taken(order, rows), k, n_groups, kept)
+        out[rows] = kept
     return out
 
 

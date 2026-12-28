@@ -2,6 +2,7 @@
 the lazy engine uses."""
 
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -120,9 +121,9 @@ def test_arrow_use_threads():
         assert not threads.arrow_use_threads()
 
 
-def test_pool_map_runs_its_first_task_on_the_caller():
-    # the caller does a share instead of waiting, and that share runs as if
-    # on the pool (no fan-out from inside it)
+def test_pool_map_runs_tasks_on_the_caller_too():
+    # the caller takes tasks instead of waiting, and they run as if on the
+    # pool (no fan-out from inside it)
     pool = threads.shared_pool("lazy-test-map", workers=2)
     try:
         caller = threading.current_thread().name
@@ -132,8 +133,9 @@ def test_pool_map_runs_its_first_task_on_the_caller():
 
         got = list(pool.map(where, range(4)))
         assert [i for i, _, _ in got] == [0, 1, 2, 3]
-        assert got[0][1] == caller
+        assert all(name == caller or name.startswith("lazy-test") for _, name, _ in got)
         assert all(on for _, _, on in got)
+        assert list(pool.map(where, [7])) == [(7, caller, True)]
         assert not threads.on_engine_thread()
         assert list(pool.map(where, [])) == []
         assert list(pool.map(lambda a, b: a + b, [1, 2], [10, 20])) == [11, 22]
@@ -151,13 +153,85 @@ def test_pool_map_raises_in_order(failing):
                 raise ValueError(i)
             return i
 
-        results = pool.map(run, range(4))  # nothing raised yet
+        results = pool.map(run, range(4))  # raised in its turn
         seen = []
         with pytest.raises(ValueError, match=str(failing)):
             seen.extend(results)
         assert seen == list(range(failing))
     finally:
         threads._pools.pop("lazy-test-raise").shutdown()
+
+
+def test_pool_tasks_after_a_failed_one_do_not_run():
+    pool = threads.shared_pool("lazy-test-raise", workers=1)
+    ran = []
+
+    def run(i):
+        ran.append(i)
+        if i == 1:
+            raise ValueError(i)
+
+    try:
+        with pytest.raises(ValueError, match="1"):
+            list(pool.map(run, range(5)))
+        assert ran == [0, 1]
+    finally:
+        threads._pools.pop("lazy-test-raise").shutdown()
+
+
+def test_no_more_tasks_at_once_than_threads(monkeypatch):
+    # (two callers, each with a pool of its own, as for the inputs of a join)
+    monkeypatch.setattr(threads, "_LONGEST_WAIT", 20)
+    names = ["lazy-test-a", "lazy-test-b"]
+    lock = threading.Lock()
+    running, most = 0, 0
+
+    def run():
+        nonlocal running, most
+        with threads.core_turn(), lock:  # (its own turn: not a second one)
+            running += 1
+            most = max(most, running)
+        time.sleep(0.002)
+        with lock:
+            running -= 1
+
+    with pd.option_context("compute.lazy.threads", 2):
+        try:
+            pools = [threads.shared_pool(n, workers=4, takes_turns=True) for n in names]
+            for task in [pool.submit(run) for _ in range(10) for pool in pools]:
+                task.result(timeout=20)
+        finally:
+            for name in names:
+                threads._pools.pop(name).shutdown()
+    assert most == 2
+
+
+def test_turn_not_waited_for_for_ever(monkeypatch):
+    # who holds the turns may wait for the one that asks
+    monkeypatch.setattr(threads, "_LONGEST_WAIT", 0.01)
+    with pd.option_context("compute.lazy.threads", 1):
+        pool = threads.shared_pool("lazy-test-turn", workers=1, takes_turns=True)
+        try:
+            with threads.core_turn():
+                assert pool.submit(int).result(timeout=20) == 0
+            with threads.core_turn():  # (given back once)
+                assert threads._turns[1].empty()
+        finally:
+            threads._pools.pop("lazy-test-turn").shutdown()
+    assert threads._turns[1].qsize() == 1
+
+
+def test_pool_map_does_not_wait_for_a_thread_without_a_turn(monkeypatch):
+    monkeypatch.setattr(threads, "_LONGEST_WAIT", 20)
+    with pd.option_context("compute.lazy.threads", 1):
+        pool = threads.shared_pool("lazy-test-turn", workers=2, takes_turns=True)
+        try:
+            with threads.core_turn():
+                began = time.perf_counter()
+                assert list(pool.map(abs, [-1, -2, -3])) == [1, 2, 3]
+                assert time.perf_counter() - began < 10
+        finally:
+            threads._pools.pop("lazy-test-turn").shutdown()
 
 
 def test_pool_shut_down_by_its_own_thread():

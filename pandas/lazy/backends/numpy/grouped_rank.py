@@ -196,7 +196,7 @@ def grouped_rank(
         n_tasks = min(threads_for(n, _PARALLEL_MIN_ROWS), n_groups)
     bounds = np.linspace(0, n_groups, n_tasks + 1).astype(np.int64)
     list(
-        shared_pool("lazy-rank").map(
+        shared_pool("lazy-rank", takes_turns=True).map(
             lambda lo, hi: rank_groups(codes, order, kind, lo, hi, out),
             bounds[:-1].tolist(),
             bounds[1:].tolist(),

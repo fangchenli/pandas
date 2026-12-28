@@ -19,8 +19,13 @@ from functools import (
     cache,
     partial,
 )
+import itertools
 import os
 from pathlib import Path
+from queue import (
+    Empty,
+    SimpleQueue,
+)
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -93,6 +98,53 @@ def threads_for(n: int, min_rows: int) -> int:
         return 1
     most = min(thread_count(), usable_cores())
     return min(most, max(2, _GATES_MEASURED_ON * n // max(min_rows, 1)))
+
+
+# The turns that threads take at the cores (``core_turn``), for each number of them
+_turns: dict[int, SimpleQueue[None]] = {}
+_turn = threading.local()
+
+# A thread that waited this long (seconds) for a turn goes ahead without one: who
+# holds the turns may be waiting for it.
+_LONGEST_WAIT = 0.05
+
+
+@contextmanager
+def core_turn() -> Iterator[None]:
+    """Hold one of as many turns as the engine may use threads. The inputs of a join
+    that run side by side each hand work to the pools, and with more busy threads than
+    cores the one with the interpreter lock is often not running: the others wait
+    milliseconds for it (TPC-DS q4, q14 and q23 were 10% faster on 2 threads than
+    on 4)."""
+    if getattr(_turn, "held", False):
+        yield
+        return
+    n = thread_count()
+    turns = _turns.get(n)
+    if turns is None:
+        with _lock:
+            turns = _turns.get(n)
+            if turns is None:
+                turns = SimpleQueue()
+                for _ in range(n):
+                    turns.put(None)
+                _turns[n] = turns
+    try:
+        turns.get(timeout=_LONGEST_WAIT)
+    except Empty:
+        turns = None
+    _turn.held = True
+    try:
+        yield
+    finally:
+        _turn.held = False
+        if turns is not None:
+            turns.put(None)
+
+
+def _in_turn[T](fn: Callable[..., T], /, *args: object, **kwargs: object) -> T:
+    with core_turn():
+        return fn(*args, **kwargs)
 
 
 # Every pool of the engine names its threads ``lazy-...``; the elementwise
@@ -179,10 +231,16 @@ class LazyPool(ThreadPoolExecutor):
     and strict-mode ledgers, NumPy's error state) holds in its workers and
     never reaches another query's. Every pool of the engine is one."""
 
+    # Whether each task holds a ``core_turn``: for tasks that compute and wait for none
+    takes_turns = False
+
     def submit(
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> Future[Any]:
-        return super().submit(copy_context().run, fn, *args, **kwargs)
+        run = copy_context().run
+        if self.takes_turns:
+            return super().submit(run, _in_turn, fn, *args, **kwargs)
+        return super().submit(run, fn, *args, **kwargs)
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         # (what a failed query leaves may be collected on a thread of its own pool,
@@ -199,41 +257,64 @@ class LazyPool(ThreadPoolExecutor):
         timeout: float | None = None,
         chunksize: int = 1,
     ) -> Iterator[_T]:
-        """``Executor.map`` that runs the first task on the calling thread
-        while the pool runs the rest: the caller would only wait, and
-        handing a task to a sleeping worker and back costs ~0.1-0.2 ms, as
-        much as a whole cheap kernel over 2M rows. The first task runs as if
-        on the pool (``on_engine_thread`` is true in it). Its error, like a
-        worker's, is raised when the results reach it."""
+        """``Executor.map`` whose tasks are taken in turn by the calling thread and by
+        no more workers than there are tasks for: the caller would only wait, and
+        handing a task to a sleeping worker costs ~0.03-0.2 ms, as much as a whole
+        cheap kernel over 2M rows. The caller runs them as if on the pool
+        (``on_engine_thread`` is true in them). The first error is raised when the
+        results reach it, and the tasks after it may not have run."""
         calls = list(zip(*iterables, strict=False))
         if not calls:
             return iter(())
-        futures = [self.submit(fn, *call) for call in calls[1:]]
-        first: list[_T] = []
-        failed: BaseException | None = None
-        try:
-            with standing_in_for(self._thread_name_prefix or ""):
-                first.append(copy_context().run(fn, *calls[0]))
-        except BaseException as err:  # raised in order, like a worker's
-            failed = err
-        return self._results(first, failed, futures, timeout)
+        tasks = _Tasks(fn, calls)
+        helpers = [
+            self.submit(tasks.run)
+            for _ in range(min(self._max_workers, len(calls)) - 1)
+        ]
+        with standing_in_for(self._thread_name_prefix or ""):
+            copy_context().run(tasks.run)
+        for helper in reversed(helpers):
+            if not helper.cancel():
+                break
+        return tasks.results(timeout)
 
-    @staticmethod
-    def _results(
-        first: list[_T],
-        failed: BaseException | None,
-        futures: list[Future[_T]],
-        timeout: float | None,
-    ) -> Iterator[_T]:
-        try:
-            if failed is not None:
-                raise failed
-            yield from first
-            for future in futures:
-                yield future.result(timeout)
-        finally:
-            for future in futures:
-                future.cancel()
+
+class _Tasks[T]:
+    """Calls of ``fn`` that several threads take in turn."""
+
+    def __init__(self, fn: Callable[..., T], calls: list[tuple[object, ...]]) -> None:
+        self._fn = fn
+        self._calls = calls
+        self._next = itertools.count()
+        self._found: dict[int, T] = {}
+        self._failed: dict[int, BaseException] = {}
+        self._ended: SimpleQueue[None] = SimpleQueue()
+
+    def run(self) -> None:
+        """Take calls until there are no more; after a failed one they are not run."""
+        while (i := next(self._next)) < len(self._calls):
+            try:
+                if not self._failed:
+                    self._found[i] = self._fn(*self._calls[i])
+            except BaseException as err:
+                self._failed[i] = err
+            self._ended.put(None)
+
+    def results(self, timeout: float | None) -> Iterator[T]:
+        """In the order of the calls, up to the first that failed, once all ended.
+        (A thread that has not begun by then finds nothing left to do.)"""
+        for _ in self._calls:
+            try:
+                self._ended.get(timeout=timeout)
+            except Empty:
+                raise TimeoutError from None
+        return self._in_order()
+
+    def _in_order(self) -> Iterator[T]:
+        for i in range(len(self._calls)):
+            if i in self._failed:
+                raise self._failed[i]
+            yield self._found.pop(i)
 
 
 def in_context(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -246,13 +327,17 @@ _pools: dict[str, LazyPool] = {}
 
 
 def shared_pool(
-    prefix: str, limit: int | None = None, workers: int | None = None
+    prefix: str,
+    limit: int | None = None,
+    workers: int | None = None,
+    takes_turns: bool = False,
 ) -> LazyPool:
     """The engine's pool whose threads are named ``prefix...``, created on
     first use. It has ``thread_count()`` workers (at most ``limit``, and one for each
     core: ``threads_for``), or
     ``workers`` when given, and is replaced when that number changes: the
-    old pool finishes its running tasks and winds down."""
+    old pool finishes its running tasks and winds down. ``takes_turns``: as in
+    ``LazyPool``."""
     if workers is None:
         workers = min(thread_count(), usable_cores())
         if limit is not None:
@@ -266,6 +351,7 @@ def shared_pool(
             if pool is not None:
                 pool.shutdown(wait=False)
             pool = LazyPool(max_workers=workers, thread_name_prefix=prefix)
+            pool.takes_turns = takes_turns
             _pools[prefix] = pool
         return pool
 
@@ -273,7 +359,7 @@ def shared_pool(
 def elementwise_pool() -> LazyPool:
     """The pool row slices of elementwise kernels run on. Work already on
     one of its threads (``on_elementwise_thread``) must not wait on it."""
-    return shared_pool(_ELEMENTWISE_PREFIX)
+    return shared_pool(_ELEMENTWISE_PREFIX, takes_turns=True)
 
 
 def in_parts[T](
@@ -302,10 +388,18 @@ def on_threads[T, R](run: Callable[[T], R], items: Iterable[T]) -> list[R]:
     return list(elementwise_pool().map(run, items))
 
 
-# Rows from which cheap elementwise work is done in slices, and those of a slice (which
-# stays in the processor's cache)
+# Rows from which cheap elementwise work is done in slices, and those of a slice for
+# each thread there is
 SLICED_MIN_ROWS = 500_000
 SLICE_ROWS = 1 << 16
+
+
+def slice_rows() -> int:
+    """The rows of a slice. It stays in the processor's cache, but the threads take
+    turns at Python's lock between two slices, and with short ones they mostly wait for
+    it: the smallest of 16M numbers took 29 ms on four threads by 16K rows, 5 ms by 64K
+    and 3 ms by 256K."""
+    return SLICE_ROWS * min(thread_count(), usable_cores())
 
 
 def in_slices(n: int, run: Callable[[int, int], object]) -> None:
@@ -315,7 +409,8 @@ def in_slices(n: int, run: Callable[[int, int], object]) -> None:
         return
 
     def part(lo: int, hi: int) -> None:
-        for at in range(lo, hi, SLICE_ROWS):
-            run(at, min(at + SLICE_ROWS, hi))
+        step = slice_rows()
+        for at in range(lo, hi, step):
+            run(at, min(at + step, hi))
 
     in_parts(n, part, SLICED_MIN_ROWS)

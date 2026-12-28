@@ -42,6 +42,7 @@ from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.early_groups import _of_types
 from pandas.lazy.optimize.join_reorder import rows_of_table
 from pandas.lazy.optimize.key_sets import never_missing
+from pandas.lazy.optimize.projection_pruning import ProjectionPruning
 from pandas.lazy.optimize.unseen_sort import unique_on
 from pandas.lazy.optimize.utils import build_join_column_mapping
 from pandas.lazy.plan import (
@@ -65,6 +66,11 @@ _MOST_JOINS = 6
 
 class OneRowGroups(PlanVisitor):
     """A projection instead of a group-by that puts no rows together."""
+
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        out = super().optimize(plan)
+        # (keys that nothing above the group-by reads are not needed any more)
+        return plan if out is plan else ProjectionPruning().optimize(out)
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
         plan = self.over_visited(plan)

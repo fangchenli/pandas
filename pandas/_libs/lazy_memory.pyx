@@ -57,6 +57,14 @@ cdef extern from "numpy/arrayobject.h":
     object PyDataMem_SetHandler(object handler)
     object PyDataMem_GetHandler()
 
+cdef extern from "Python.h":
+    ctypedef struct PyThreadState:
+        pass
+
+    int PyGILState_Check() noexcept nogil
+    PyThreadState *PyEval_SaveThread() noexcept nogil
+    void PyEval_RestoreThread(PyThreadState *state) noexcept nogil
+
 cdef extern from *:
     """
     #if defined(__linux__) || defined(__APPLE__)
@@ -93,6 +101,9 @@ cdef enum:
     # tables of keys often are, of which few places are written
     CLEARED = 1 << 28
     SLOTS = 4096
+    # NumPy asks for memory with the GIL held. The other threads get it while a block
+    # of this size is cleared, or comes from or goes back to the system.
+    LONG = 1 << 20
 
 cdef struct Block:
     void *ptr
@@ -119,6 +130,19 @@ cdef inline int _slot(void *ptr) noexcept nogil:
 
 cdef inline bint _may_be_block(void *ptr) noexcept nogil:
     return (<uintptr_t>ptr & 4095) == 0
+
+
+cdef inline PyThreadState *_let_others(size_t size) noexcept nogil:
+    """Release the GIL, if this thread has it, before work on ``size`` bytes. What to
+    give to ``_go_on`` after."""
+    if size < LONG or not PyGILState_Check():
+        return NULL
+    return PyEval_SaveThread()
+
+
+cdef inline void _go_on(PyThreadState *state) noexcept nogil:
+    if state != NULL:
+        PyEval_RestoreThread(state)
 
 
 cdef inline size_t _rounded(size_t size) noexcept nogil:
@@ -156,6 +180,7 @@ cdef Block *_from_idle(size_t size) noexcept nogil:
 cdef void *_block(size_t size, bint cleared) noexcept nogil:
     cdef:
         Block *block = NULL
+        PyThreadState *state
         int at
     if size > (<size_t>1 << 60):
         return NULL
@@ -165,16 +190,20 @@ cdef void *_block(size_t size, bint cleared) noexcept nogil:
         block = _from_idle(size)
         PyThread_release_lock(_lock)
         if block != NULL and cleared:
-            memset(block.ptr, 0, block.size)
+            state = _let_others(size)
+            memset(block.ptr, 0, size)
+            _go_on(state)
     if block == NULL:
         block = <Block *>malloc(sizeof(Block))
         if block == NULL:
             return NULL
         block.size = size
+        state = _let_others(size)
         block.ptr = lazy_memory_map(size, _huge and size >= HUGE)
         if block.ptr == NULL:
             _give_back_idle()
             block.ptr = lazy_memory_map(size, _huge and size >= HUGE)
+        _go_on(state)
         if block.ptr == NULL:
             free(block)
             return NULL
@@ -224,12 +253,14 @@ cdef size_t _unmap(Block *block) noexcept nogil:
     cdef:
         Block *after
         size_t given = 0
+        PyThreadState *state = NULL if block == NULL else _let_others(block.size)
     while block != NULL:
         after = block.next
         given += block.size
         lazy_memory_unmap(block.ptr, block.size)
         free(block)
         block = after
+    _go_on(state)
     return given
 
 

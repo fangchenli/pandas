@@ -573,9 +573,10 @@ def _grouped_spread(
         labels = gid
         if last - first < n_groups:
             labels = np.empty(n, dtype=np.intp)
-            for lo in range(0, n, threads.SLICE_ROWS):
-                part = labels[lo : lo + threads.SLICE_ROWS]
-                np.subtract(gid[lo : lo + threads.SLICE_ROWS], first, out=part)
+            step = threads.slice_rows()
+            for lo in range(0, n, step):
+                part = labels[lo : lo + step]
+                np.subtract(gid[lo : lo + step], first, out=part)
                 part[(part < 0) | (part >= last - first)] = -1
         libgroupby.group_var(
             out[first:last],
@@ -865,7 +866,7 @@ def _bincount_totals(
             # Python ints: np.abs(int64.min) overflows
             vmax = max(map(abs, min_max(v))) if len(v) else 0
             # int64 totals are exact while they cannot overflow
-            int_sum = vmax * n < 2**63
+            int_sum = vmax * n < 2**63 and _counts_in_int64(g_all, v)
             if col in exact and not int_sum and vmax * n >= 2**53:
                 return None  # float accumulation not exact
         if nan is None:
@@ -977,11 +978,13 @@ def _in_floats(g: np.ndarray, w: np.ndarray) -> bool:
 
 
 def _count_or_sum(g: np.ndarray, w: np.ndarray | None, n_groups: int) -> np.ndarray:
-    """``np.bincount`` on one thread; floats with a kernel that does not hold
-    the GIL, so that threads run side by side."""
-    if w is None or not _in_floats(g, w):
-        return np.bincount(g, weights=w, minlength=n_groups)
-    return _float_sums(g, w, 0, len(g), n_groups)[0]
+    """``np.bincount`` on one thread, with exact totals of integers and with kernels
+    that do not hold the GIL, so that threads run side by side."""
+    if _counts_in_int64(g, w):
+        return _int_totals(g, w, 0, len(g), n_groups)
+    if w is not None and _in_floats(g, w):
+        return _float_sums(g, w, 0, len(g), n_groups)[0]
+    return np.bincount(g, weights=w, minlength=n_groups)
 
 
 def _float_sums(
@@ -1165,43 +1168,48 @@ def _counts_in_int64(g: np.ndarray, w: np.ndarray | None) -> bool:
     ) and w.flags.c_contiguous
 
 
+def _int_totals(
+    g: np.ndarray, w: np.ndarray | None, lo: int, hi: int, n_groups: int
+) -> np.ndarray:
+    """The rows ``lo:hi`` of each group, or their integers ``w`` added up, in int64."""
+    from pandas._libs.lazy_groupby import (
+        grouped_int_sum,
+        grouped_row_count,
+    )
+
+    out = np.zeros(n_groups, dtype=np.int64)
+    if w is None:
+        grouped_row_count(g, lo, hi, out)
+    else:
+        grouped_int_sum(g, w.view(np.uint8) if w.dtype == np.bool_ else w, lo, hi, out)
+    return out
+
+
 def _int_counts_many(
     jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int
 ) -> list[np.ndarray]:
     """``_bincount_many`` in int64 for count and integer-sum jobs: one
     scatter-add pass a job (no float64 copy of the weights), row chunks
     side by side with their own totals unless the groups are dense."""
-    from pandas._libs.lazy_groupby import (
-        grouped_int_sum,
-        grouped_row_count,
-    )
-
-    def run(g: np.ndarray, w: np.ndarray | None, lo: int, hi: int) -> np.ndarray:
-        out = np.zeros(n_groups, dtype=np.int64)
-        if w is None:
-            grouped_row_count(g, lo, hi, out)
-        else:
-            grouped_int_sum(
-                g, w.view(np.uint8) if w.dtype == np.bool_ else w, lo, hi, out
-            )
-        return out
-
     n = max(len(g) for g, _ in jobs)
     nt = threads_for(n, gates.PARALLEL_GROUPBY_MIN_ROWS)
     if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
-        return [run(g, w, 0, len(g)) for g, w in jobs]
+        return [_int_totals(g, w, 0, len(g), n_groups) for g, w in jobs]
     if _groups_dense(n_groups, n, nt):
         if n_groups >= _GROUP_RANGES_MIN_GROUPS:
             return _added_by_group_ranges(jobs, n_groups, nt)
         return list(
-            groupby_pool().map(lambda job: run(job[0], job[1], 0, len(job[0])), jobs)
+            groupby_pool().map(
+                lambda job: _int_totals(job[0], job[1], 0, len(job[0]), n_groups),
+                jobs,
+            )
         )
 
     def part(task: tuple[int, int]) -> np.ndarray:
         j, i = task
         g, w = jobs[j]
         step = (len(g) + nt - 1) // nt
-        return run(g, w, i * step, min(len(g), (i + 1) * step))
+        return _int_totals(g, w, i * step, min(len(g), (i + 1) * step), n_groups)
 
     tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
     parts = list(groupby_pool().map(part, tasks))
@@ -1266,7 +1274,8 @@ def _bincount_many(
         # group-sized, and adding them up costs more than the counting; the
         # jobs run side by side instead, each over all its rows
         if n_groups >= _GROUP_RANGES_MIN_GROUPS and all(
-            _counts_in_int64(g, w) if w is None else _in_floats(g, w) for g, w in jobs
+            _counts_in_int64(g, w) or (w is not None and _in_floats(g, w))
+            for g, w in jobs
         ):
             return _added_by_group_ranges(jobs, n_groups, nt)
         return list(

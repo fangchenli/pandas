@@ -461,7 +461,7 @@ class _Lane:
             if self._busy:
                 return
             self._busy = True
-        shared_pool("lazy-group-places").submit(self._work)
+        shared_pool("lazy-group-places", takes_turns=True).submit(self._work)
 
     def _work(self) -> None:
         while True:

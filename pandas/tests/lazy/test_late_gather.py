@@ -45,6 +45,18 @@ def _columns():
     return out
 
 
+def test_missing_rows_of_a_source_with_a_missing_text(counted):
+    source = pa.array([f"t{i}" for i in range(9)] + [None], type=pa.large_string())
+    rows = np.array([3, 9, 0, 1, 1, 2])
+    missing = np.array([False, False, True, False, True, False])
+    found = LateColumn(source, rows).take_or_missing(np.arange(6), missing)
+    assert found.source is source
+    assert found.gather().to_pylist() == ["t3", None, None, "t1", None, "t2"]
+    # (a copy of the texts, for so few rows)
+    whole = LateColumn(source.slice(0, 9), rows % 9)
+    assert whole.take_or_missing(np.arange(6), missing) is None
+
+
 class TestLateColumns:
     @pytest.mark.parametrize(
         "read",
