@@ -356,6 +356,13 @@ at scale 10 new to each query, planning the 99 took 4.2 s until December 28, 202
 Translating looks for missing values too, each time, because a NumPy column can be written
 to: 0.23 of 0.79 s before, 0.09 of 0.61 s now. `sqlglot[c]` saves another 0.12 s.
 
+The first run of all 99 (scale 10, in memory, 4 threads, one run on new tables each) took
+18.7 s, DuckDB 17.2 s; the best of three runs 14.9 and 16.5 s. Of our 3.9 s between the
+two, 1.5 are planning, half a millisecond for each column looked at. Most of the rest is
+the system handing out memory for the first time, which no other allocator or setting of
+Arrow's changed. Filters on texts were the one part to save: columns are coded faster now
+(`codes_of_texts`), and seven queries take 15 to 30% less the first time.
+
 ### Backends
 
 The optimizer makes no backend decisions. At execution each column runs on

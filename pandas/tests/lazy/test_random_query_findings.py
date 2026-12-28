@@ -1072,9 +1072,7 @@ def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
 @pytest.mark.parametrize("filtered", [False, True])
 def test_grouped_spread_on_group_codes(function, column, filtered):
     # grouped std / var went to eager pandas (4x a grouped mean); they run
-    # on the group codes with pandas' own kernel now, eager's values exactly
-    from pandas.lazy.physical.groupby import coded as groupby_coded
-
+    # in the engine now, with eager's values exactly
     rng = np.random.default_rng(3)
     n = 20_000
     k = rng.integers(0, 1500, n).astype(float)
@@ -1094,16 +1092,7 @@ def test_grouped_spread_on_group_codes(function, column, filtered):
     if filtered:
         query = query.filter(col("i") > 0)
     query = query.group_by("k").agg(getattr(col(column), function)().alias("x"))
-    calls = []
-    original = groupby_coded._grouped_spread
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(
-            groupby_coded,
-            "_grouped_spread",
-            lambda *a: calls.append(1) or original(*a),
-        )
-        result = query.collect()
-    assert calls
+    result = query.collect(strict=True)
     source = df[df["i"] > 0] if filtered else df
     expected = getattr(source.groupby("k", sort=False)[column], function)()
     tm.assert_series_equal(

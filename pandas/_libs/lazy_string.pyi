@@ -25,6 +25,17 @@ def lookup_u8(
     table: np.ndarray,  # const uint8_t[::1]
     out: np.ndarray,  # uint8_t[::1]
 ) -> None: ...
+def codes_of_texts(
+    offsets: np.ndarray,  # const int32_t[::1] | const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    valid: np.ndarray,  # const uint8_t[::1]
+    first: int,
+    start: int,
+    stop: int,
+    known_offsets: np.ndarray,  # const int64_t[::1]
+    known_data: np.ndarray,  # const uint8_t[::1]
+    out: np.ndarray,  # uint8_t[::1]
+) -> int: ...
 def simd_available() -> bool: ...
 def use_simd(enable: bool | None = ...) -> bool: ...
 def utf8_char_lengths(

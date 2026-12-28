@@ -161,7 +161,6 @@ def _low_gates(mp):
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
     mp.setattr(fused, "_CONJUNCT_GATHER_COLUMNS_BELOW", 0.5)
     mp.setattr(codes, "_MIN_ROWS", 0)
-    mp.setattr(codes, "_ENCODE_AT_TEST", 1)
     mp.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
     mp.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
     mp.setattr(gb_gates, "GLOBAL_AGGREGATES_PARALLEL_ROWS", 0)

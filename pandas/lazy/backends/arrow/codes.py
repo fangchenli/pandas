@@ -12,10 +12,8 @@ array is alive. An Arrow array is immutable (assigning into an Arrow-backed
 pandas column replaces the array), so its codes cannot go stale; NumPy
 columns can be written in place and are never cached here.
 
-Encoding costs about as much as two tests of the column, so a column is
-encoded the second time it is tested: a single query pays nothing, a
-repeated workload pays once, and an intermediate result (a gathered column
-that lives for one query) is never encoded.
+Encoding costs about as much as one test of the column, so a column is
+encoded the first time it is tested.
 """
 
 from __future__ import annotations
@@ -58,17 +56,14 @@ if TYPE_CHECKING:
 
 # Columns shorter than this are tested as strings (fast enough as they are).
 _MIN_ROWS = 50_000
-# A column is encoded once it has been tested this many times.
-_ENCODE_AT_TEST = 2
 # Distinct values a coded column may hold; code 255 is a null.
 _MAX_VALUES = 255
 _NULL_CODE = 255
 _SAMPLE = 4096
 _PARALLEL_MIN_ROWS = 64_000
 
-# id(array) -> (weakref to the array, state); state is a CodedColumn, False
-# (too many distinct values) or the number of tests seen so far.
-_CACHE: dict[int, tuple[weakref.ref[Any], object]] = {}
+# id(array) -> (weakref to the array, its codes); None: too many distinct values
+_CACHE: dict[int, tuple[weakref.ref[Any], CodedColumn | None]] = {}
 
 
 @dataclass
@@ -134,89 +129,89 @@ def _enabled() -> bool:
 
 def _encode(values: PyArrowArray) -> CodedColumn | None:
     """Codes of a text column; None when it holds too many distinct values."""
+    from pandas._libs.lazy_string import codes_of_texts
+
     n = len(values)
     chunks = values.chunks if isinstance(values, pa.ChunkedArray) else [values]
     chunks = [chunk for chunk in chunks if len(chunk)] or [pa.array([], values.type)]
-    if n > _SAMPLE:
-        step = n // _SAMPLE
-        samples = [
-            chunk.take(pa.array(np.arange(0, len(chunk), step))) for chunk in chunks
+    # (odd, as every second row of a column may hold the same text)
+    step = n // _SAMPLE | 1
+    samples = [chunk.take(pa.array(np.arange(0, len(chunk), step))) for chunk in chunks]
+    # (most columns have no other text than their sample)
+    known = pc.unique(pa.chunked_array(samples)).drop_null().cast(pa.large_string())
+    out = np.empty(n, dtype=np.uint8)
+    buffers = [_buffers(chunk) for chunk in chunks]
+    tasks = []
+    at = 0
+    size = max(-(-n // threads_for(n, _PARALLEL_MIN_ROWS)), 1)
+    if on_elementwise_thread():
+        size = n
+    for i, chunk in enumerate(chunks):
+        tasks += [
+            (i, at, lo, min(lo + size, len(chunk))) for lo in range(0, len(chunk), size)
         ]
-        if len(pc.unique(pa.chunked_array(samples))) > _MAX_VALUES + 1:
-            return None
-    if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
-        pool = _pool()
-        step = -(-n // threads_for(n, _PARALLEL_MIN_ROWS))
-        slices = [
-            chunk.slice(lo, step)
-            for chunk in chunks
-            for lo in range(0, len(chunk), step)
-        ]
-        parts = list(pool.map(pc.dictionary_encode, slices))
-    else:
-        parts = [pc.dictionary_encode(chunk) for chunk in chunks]
-    if any(len(p.dictionary) > _MAX_VALUES for p in parts):
-        return None
-    if len(parts) == 1:
-        dictionary = parts[0].dictionary
-    else:
-        dictionary = pc.unique(pa.concat_arrays([p.dictionary for p in parts]))
-        if len(dictionary) > _MAX_VALUES:
-            return None
-    codes = np.empty(n, dtype=np.uint8)
-    has_null = False
-    lo = 0
-    for part in parts:
-        indices = part.indices
-        hi = lo + len(indices)
-        if len(parts) == 1:
-            remap = np.arange(len(dictionary), dtype=np.uint8)
+        at += len(chunk)
+
+    some = _SAMPLE
+    while len(known) <= _MAX_VALUES:
+        texts = _buffers(known)
+
+        def fill(task: tuple[int, ...]) -> int:
+            i, at, lo, hi = task
+            offsets, data, valid = buffers[i]
+            part = out[at : at + len(chunks[i])]
+            first = chunks[i].offset
+            return codes_of_texts(
+                offsets, data, valid, first, lo, hi, texts[0], texts[1], part
+            )
+
+        if len(tasks) > 1 and not on_elementwise_thread():
+            missed = list(_pool().map(fill, tasks))
         else:
-            remap = np.asarray(pc.index_in(part.dictionary, value_set=dictionary))
-            remap = remap.astype(np.uint8)
-        if indices.null_count:
-            has_null = True
-            null = np.asarray(indices.is_null())
-            idx = np.asarray(indices.fill_null(0))
-            codes[lo:hi] = remap[idx] if len(remap) else 0
-            codes[lo:hi][null] = _NULL_CODE
-        elif hi > lo:
-            codes[lo:hi] = remap[np.asarray(indices)]
-        lo = hi
-    return CodedColumn(codes, dictionary, has_null)
+            missed = list(map(fill, tasks))
+        if not any(missed):
+            has_null = any(chunk.null_count for chunk in chunks)
+            return CodedColumn(out, known.cast(values.type), has_null)
+        found = [known]
+        for (i, at, lo, hi), misses in zip(tasks, missed, strict=True):
+            if misses:
+                rows = lo + np.flatnonzero(out[at + lo : at + hi] == _NULL_CODE)[:some]
+                new = pc.unique(chunks[i].take(pa.array(rows))).drop_null()
+                found.append(new.cast(pa.large_string()))
+        known = pc.unique(pa.concat_arrays(found))
+        some *= 16
+    return None
+
+
+def _buffers(texts: pa.Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The offsets, the bytes and the bits of the rows with a value (none if all have
+    one) of a text array, for all rows of its buffers."""
+    valid, offsets, data = texts.buffers()
+    wide = pa.types.is_large_string(texts.type)
+    return (
+        np.frombuffer(offsets or bytes(8), np.int64 if wide else np.int32),
+        np.frombuffer(data or b"", np.uint8),
+        np.frombuffer(valid if texts.null_count else b"", np.uint8),
+    )
 
 
 def column_codes(arr: ArrayLike | None, *, peek: bool = False) -> CodedColumn | None:
-    """The cached codes of a string column, encoding it when its turn has
-    come (see the module docstring); None when the column is not coded.
+    """The codes of a text column; None when it cannot be coded.
 
-    ``peek`` only reports codes that already exist: it neither encodes nor
-    counts as a test of the column.
+    ``peek`` only reports codes that already exist.
     """
-    if not is_arrow(arr) or len(arr) < _MIN_ROWS:
+    if not is_arrow(arr) or len(arr) < _MIN_ROWS or not _enabled():
         return None
     key = id(arr)
     entry = _CACHE.get(key)
-    if entry is not None and entry[0]() is not arr:
-        entry = None
-    state: Any = entry[1] if entry is not None else 0
-    if isinstance(state, CodedColumn):
-        return state if _enabled() else None
-    if state is False or peek or not _enabled():
+    if entry is not None and entry[0]() is arr:
+        return entry[1]
+    if peek or not is_text_type(arr.type):
         return None
-    if not is_text_type(arr.type):
-        return None
-    seen = state + 1
-    result: object
-    if seen >= _ENCODE_AT_TEST:
-        coded = _encode(arr)
-        result = coded if coded is not None else False
-    else:
-        coded = None
-        result = seen
+    coded = _encode(arr)
     if entry is None:
         weakref.finalize(arr, _CACHE.pop, key, None)
-    _CACHE[key] = (weakref.ref(arr), result)
+    _CACHE[key] = (weakref.ref(arr), coded)
     return coded
 
 

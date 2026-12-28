@@ -30,7 +30,6 @@ def _strings(n, nulls=True, seed=0, type_=None):
 @pytest.fixture
 def coded_everywhere(monkeypatch):
     monkeypatch.setattr(codes, "_MIN_ROWS", 0)
-    monkeypatch.setattr(codes, "_ENCODE_AT_TEST", 1)
 
 
 class TestColumnCodes:
@@ -39,7 +38,6 @@ class TestColumnCodes:
     @pytest.mark.parametrize("type_", [pa.string(), pa.large_string()])
     def test_codes_decode_to_the_column(self, monkeypatch, nulls, parallel, type_):
         monkeypatch.setattr(codes, "_MIN_ROWS", 0)
-        monkeypatch.setattr(codes, "_ENCODE_AT_TEST", 1)
         monkeypatch.setattr(codes, "_PARALLEL_MIN_ROWS", 0 if parallel else 10**9)
         arr = _strings(5_000, nulls, type_=type_)
         coded = codes.column_codes(arr)
@@ -64,16 +62,53 @@ class TestColumnCodes:
         values = [*coded.dictionary.to_pylist(), *[None] * 256]
         assert [values[code] for code in coded.codes] == arr.to_pylist()
 
-    def test_column_is_encoded_on_its_second_test(self, monkeypatch):
-        monkeypatch.setattr(codes, "_MIN_ROWS", 0)
+    def test_column_is_encoded_on_its_first_test(self, coded_everywhere):
         arr = _strings(1_000)
         assert codes.column_codes(arr, peek=True) is None
-        assert codes.column_codes(arr) is None  # first test: counted
-        assert codes.column_codes(arr, peek=True) is None  # a peek is no test
-        assert codes.column_codes(arr) is not None  # second test: encoded
+        coded = codes.column_codes(arr)
+        assert codes.column_codes(arr, peek=True) is coded is not None
+
+    @pytest.mark.parametrize("type_", [pa.string(), pa.large_string()])
+    def test_texts_that_the_sample_misses(self, coded_everywhere, type_):
+        # every text of a few bytes and more, with an equal start or zero bytes
+        rare = [
+            *("a" * n for n in range(20)),
+            *("a" * n + "b" for n in range(20)),
+            *("\0" * n for n in range(1, 12)),
+            "aaaaaaaa\0",
+        ]
+        rows = ["common"] * 60_000
+        for i, text in enumerate(rare):
+            rows[16 * (7 * i + 3) + 1] = text
+        rows[5] = None
+        arr = pa.array(rows, type_)
+        for column in (arr, arr.slice(4), pa.chunked_array([arr.slice(3), arr[:9]])):
+            coded = codes.column_codes(column)
+            values = [*coded.dictionary.to_pylist(), *[None] * 256]
+            assert len(set(values)) == len(coded.dictionary) + 1
+            assert [values[code] for code in coded.codes] == column.to_pylist()
+
+    def test_too_many_texts_outside_the_sample(self, coded_everywhere):
+        rows = ["common"] * 60_000
+        for i in range(255):
+            rows[200 * i + 7] = f"rare {i}"
+        assert codes.column_codes(pa.array(rows)) is None
+        rows[7] = "common"
+        assert len(codes.column_codes(pa.array(rows)).dictionary) == 255
+
+    def test_kernel_checks_its_rows(self):
+        from pandas._libs.lazy_string import codes_of_texts
+
+        offsets, data = np.array([0, 1, 2]), np.frombuffer(b"ab", np.uint8)
+        none = np.empty(0, np.uint8)
+        out = np.empty(3, np.uint8)
+        for first, start, stop in ((0, 0, 3), (1, 0, 2), (-1, 0, 1), (0, -1, 1)):
+            with pytest.raises(ValueError, match="outside the column"):
+                codes_of_texts(
+                    offsets, data, none, first, start, stop, offsets, data, out
+                )
 
     def test_short_or_high_cardinality_or_other_types(self, monkeypatch):
-        monkeypatch.setattr(codes, "_ENCODE_AT_TEST", 1)
         assert codes.column_codes(_strings(100)) is None  # under _MIN_ROWS
         monkeypatch.setattr(codes, "_MIN_ROWS", 0)
         many = pa.array([f"v{i}" for i in range(20_000)], type=pa.large_string())
@@ -105,7 +140,6 @@ class TestColumnCodes:
 
     def test_lookup_matches_table_indexing(self, monkeypatch):
         monkeypatch.setattr(codes, "_MIN_ROWS", 0)
-        monkeypatch.setattr(codes, "_ENCODE_AT_TEST", 1)
         monkeypatch.setattr(codes, "_PARALLEL_MIN_ROWS", 1_000)
         arr = _strings(4_321)
         coded = codes.column_codes(arr)
