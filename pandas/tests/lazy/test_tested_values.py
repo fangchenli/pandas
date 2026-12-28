@@ -192,7 +192,7 @@ def test_rows_of_a_join_with_one_year(days):
         (col("whole") * col("whole"), True),
         (col("whole") - col("float"), False),
         (col("float").is_null(), True),
-        (col("float").fill_null(0), False),
+        (col("float").fill_null(0), True),
         (col("whole") / 2, False),
     ],
 )

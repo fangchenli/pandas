@@ -894,6 +894,11 @@ def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
             pd.array(found, dtype="bool[pyarrow]"), args[0].index, name=args[0].name
         )
     result = args[0].isin(values)
+    if getattr(dtype, "kind", None) == "f" and any(
+        isinstance(value, (int, float, np.number)) and value == 0 for value in values
+    ):
+        # (Arrow's lookup tells -0.0 from 0.0)
+        result |= (args[0] == 0).fillna(False)
     # a mask in the column's storage (eager: NumPy for an Arrow column)
     return result.astype(_storage_dtype(dtype, "bool", "boolean", "bool[pyarrow]"))
 

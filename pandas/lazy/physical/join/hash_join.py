@@ -153,6 +153,29 @@ def _chunked(arr: ArrayLike) -> pa.ChunkedArray:
     return arr if arr.num_chunks else pa.chunked_array([pa.array([], type=arr.type)])
 
 
+def _in_planned_arrow(arrays: ArrayDict, schema: Schema | None) -> ArrayDict:
+    """``arrays`` with NumPy's integers and booleans in Arrow where ``schema`` plans
+    Arrow integers and booleans."""
+    if schema is None:
+        return arrays
+    moved: dict[str, Any] = {}
+    for name, column in raw_items(arrays):
+        planned = schema.fields.get(name)
+        kind = planned.arrow_type if planned is not None else None
+        arr = column.source if isinstance(column, LateColumn) else column
+        if kind is None or not isinstance(arr, np.ndarray):
+            continue
+        if (arr.dtype.kind in "iu" and pa.types.is_integer(kind)) or (
+            arr.dtype.kind == "b" and pa.types.is_boolean(kind)
+        ):
+            typed = pa.array(arr, type=kind)
+            late = isinstance(column, LateColumn)
+            moved[name] = LateColumn(typed, column.rows) if late else typed
+    if not moved:
+        return arrays
+    return with_late({name: moved.get(name, c) for name, c in raw_items(arrays)})
+
+
 @dataclass
 class PhysicalHashJoin(PhysicalPlan):
     """
@@ -272,6 +295,10 @@ class PhysicalHashJoin(PhysicalPlan):
             return self._execute_cross_join(left_arrays, right_arrays)
         if self.how in ("semi", "anti"):
             return self._execute_semi_anti_join(left_arrays, right_arrays)
+        if self.how != "inner":
+            # (counts are held in NumPy, which has no missing integer)
+            left_arrays = _in_planned_arrow(left_arrays, self.left.output_schema)
+            right_arrays = _in_planned_arrow(right_arrays, self.right.output_schema)
         # Only inner joins spill: an outer one needs the rows of a part that
         # has no counterpart filled up with missing values.
         if (
@@ -858,8 +885,16 @@ class PhysicalHashJoin(PhysicalPlan):
             la, ra = left_arrays[a], right_arrays[b]
             if is_arrow_i64_key(la) and right_df[b].dtype.kind == "f":
                 left_df[a] = _masked_integers(la)
+                if a != b:
+                    retyped |= {a: la, b: ra}
+                elif is_arrow(ra):
+                    retyped[a] = la if self.how in ("inner", "left") else ra
             elif is_arrow_i64_key(ra) and left_df[a].dtype.kind == "f":
                 right_df[b] = _masked_integers(ra)
+                if a != b:
+                    retyped |= {a: la, b: ra}
+                elif is_arrow(la):
+                    retyped[b] = ra if self.how == "right" else la
             elif is_arrow(la) != is_arrow(ra):
                 same = in_one_storage(la, ra)
                 if same[0] is not la:

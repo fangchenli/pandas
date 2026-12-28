@@ -15,6 +15,9 @@ optimizer off) and against eager pandas, on a fixed corpus plus seeded
 random pipelines (`LAZY_DIFF_SEEDS=3000` for a longer hunt). Its first
 runs found filter pushdown/fusion past window and broadcast expressions,
 and lost first-appearance group order in four group-by paths.
+`test_random_plans.py` draws plans up to seven steps deep over small tables of many
+types, and compares the plan as written, the optimized one and the one with low size
+gates (`LAZY_PLAN_SEEDS=20000` takes four minutes on four cores).
 
 **Why it exists:** our best findings all have one shape — run a logical op, vary
 one axis, watch something diverge:

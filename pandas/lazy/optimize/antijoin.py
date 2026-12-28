@@ -36,10 +36,13 @@ from pandas.lazy.optimize.utils import (
     get_referenced_columns,
 )
 from pandas.lazy.plan import (
+    Aggregate,
     Concat,
     Filter,
     Join,
     LogicalPlan,
+    Project,
+    with_fields,
 )
 
 if TYPE_CHECKING:
@@ -115,6 +118,26 @@ class AntiJoinRewrite(PlanVisitor):
             return plan
         # (an input that is an anti-join now has no columns of its right side)
         return Concat(ProjectionPruning.same_columns(plan, visited))
+
+    def visit_project(self, plan: Project) -> LogicalPlan:
+        return self._without_lost(plan, "exprs")
+
+    def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
+        return self._without_lost(plan, "agg_exprs")
+
+    def _without_lost(self, plan: Project | Aggregate, field: str) -> LogicalPlan:
+        """``plan`` over its visited input, without the ``field`` expressions over a
+        column that an anti-join there no longer has: nothing above reads them."""
+        visited = self.over_visited(plan)
+        if visited is plan:
+            return plan
+        there = set(visited.input.resolve_schema().names)
+        exprs: tuple[Expr, ...] = getattr(plan, field)
+        kept = tuple(e for e in exprs if get_referenced_columns(e) <= there)
+        if len(kept) == len(exprs):
+            return visited
+        # (a plan of no columns has no rows)
+        return with_fields(visited, **{field: kept}) if kept else plan
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
         visited = self.over_visited(plan)

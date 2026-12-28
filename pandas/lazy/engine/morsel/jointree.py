@@ -310,15 +310,14 @@ def _numbered_links(
                 # floats on one side or both
                 pair = left_keys[0], right_keys[0]
                 own = whole_keys(pair[here == owner])
-                if own is None:
+                held = None if own is None else JoinKeys([own])
+                probed = held and held.in_place([pair[here != owner]])
+                if held is None or probed is None:
                     pair = comparable(*pair)
                     if not joinable(*pair):
                         return None
                     left_keys, right_keys = [pair[0]], [pair[1]]
                 else:
-                    held = JoinKeys([own])
-                    probed = held.in_place([pair[here != owner]])
-                    assert probed is not None
                     sides = probed, held.cols
                     out[i] = (owner, *(sides if here == owner else sides[::-1]))
                     continue
@@ -710,7 +709,7 @@ def _mostly_outside(probed: ArrayLike, held: ArrayLike) -> bool:
     """Whether most of ``probed`` are below or above all of ``held``."""
     if not (is_i64_key(probed) and is_i64_key(held) and len(held)):
         return False
-    least, most = lm.minmax_i8(np.ascontiguousarray(held))
+    least, most = lm.minmax_i8(as_i8(held))
     some = np.asarray(probed)[:: max(len(probed) // _RANGE_SAMPLE, 1)]
     return bool(2 * np.count_nonzero((some >= least) & (some <= most)) < len(some))
 

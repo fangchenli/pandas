@@ -1316,7 +1316,9 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
         return True  # the usual primary-key layout
     lo, hi = min_max(arr)
     if hi - lo + 1 <= 4 * len(arr):
-        return int(np.bincount(arr - lo).max()) <= 1
+        # (int8 keys can be further apart than an int8 holds)
+        wide = arr if arr.dtype.itemsize == 8 else arr.astype(np.int64)
+        return int(np.bincount((wide - wide.dtype.type(lo)).astype(np.intp)).max()) <= 1
     if len(arr) >= gates.PARALLEL_FACTORIZE_MIN_ROWS:
         # scattered ids: a hash table over the whole source column costs
         # more than grouping by every key does, so the guard does not hold

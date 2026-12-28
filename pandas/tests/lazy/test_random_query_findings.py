@@ -1,6 +1,9 @@
 """Findings of a random-query run over NumPy, masked and Arrow columns:
 both evaluators, with and without the optimizer, answer the same."""
 
+import contextlib
+import pickle
+
 import numpy as np
 import pytest
 
@@ -13,6 +16,7 @@ from pandas.lazy import (
     scan,
     when,
 )
+from pandas.tests.lazy.test_differential import CONFIGS
 
 pa = pytest.importorskip("pyarrow")
 
@@ -1226,3 +1230,240 @@ def test_parquet_filter_with_a_constant_on_the_left(tmp_path):
     pd.DataFrame({"j": [1, 2, 3], "g": [-1.0, 2.0, 3.0]}).to_parquet(path)
     result = scan(path).filter(col("j") - col("j") > col("g")).collect()
     assert result["j"].tolist() == [1]
+
+
+# -- the engine alone (eager pandas answers some of these differently) --------
+
+
+def _engine(query):
+    """The engine's answer: the same without the optimizer, and with all size gates
+    low (a small table then takes the paths of large ones)."""
+    raw = query.collect(use_physical_planner=True, optimize=False)
+    result = query.collect(use_physical_planner=True)
+    tm.assert_frame_equal(result, raw)
+    with pytest.MonkeyPatch.context() as patch, contextlib.ExitStack() as stack:
+        CONFIGS["all_low"](patch, stack)
+        low = query.collect(use_physical_planner=True)
+    tm.assert_frame_equal(result, low)
+    return result
+
+
+@pytest.mark.parametrize("dtype", ["double[pyarrow]", "float[pyarrow]", "Float64"])
+@pytest.mark.parametrize("values", [[0, 2], [0.0], list(range(40))])
+def test_isin_zero_finds_negative_zero(dtype, values, tmp_path):
+    df = pd.DataFrame({"x": pd.array([-0.0, 0.0, 3000.5], dtype=dtype)})
+    kept = df.lazy().filter(col("x").isin(values))
+    assert len(_engine(kept)) == 2
+    df.to_parquet(tmp_path / "x.parquet")
+    from_file = scan(str(tmp_path / "x.parquet"))
+    assert len(from_file.filter(col("x").isin(values)).collect()) == 2
+    assert len(from_file.filter(~col("x").isin(values)).collect()) == 1
+
+
+@pytest.mark.parametrize("how, n", [("semi", 2), ("anti", 1)])
+def test_semi_join_matches_negative_zero(how, n):
+    left = pd.DataFrame({"k": pd.array([0.0, -0.0, 1.0], "double[pyarrow]")})
+    for dtype in ("int64[pyarrow]", "double[pyarrow]", "float[pyarrow]"):
+        right = pd.DataFrame({"q": pd.array([0, 2], dtype)})
+        query = left.lazy().join(right.lazy(), left_on="k", right_on="q", how=how)
+        assert [len(query.collect(**mode)) for mode in MODES] == [n] * 4
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_arrow_integer_and_float_keys_keep_their_types(how, swap):
+    ints = pd.DataFrame({"k": pd.array([0, 1, None], "int64[pyarrow]")})
+    floats = pd.DataFrame({"q": pd.array([0.0, 7.5, None], "double[pyarrow]")})
+    (left, a), (right, b) = [(ints, "k"), (floats, "q")][:: -1 if swap else 1]
+    joined = _engine(left.lazy().join(right.lazy(), left_on=a, right_on=b, how=how))
+    assert joined.dtypes.astype(str).to_dict() == {
+        "k": "int64[pyarrow]",
+        "q": "double[pyarrow]",
+    }
+    left, right = left.set_axis(["k"], axis=1), right.set_axis(["k"], axis=1)
+    joined = _engine(left.lazy().join(right.lazy(), on="k", how=how))
+    integers = {"inner": not swap, "left": not swap, "right": swap}.get(how, False)
+    expected = "int64[pyarrow]" if integers else "double[pyarrow]"
+    assert str(joined["k"].dtype) == expected
+
+
+def test_filter_on_a_window_over_missing_keys():
+    df = pd.DataFrame({"k": [1.0, np.nan, 1.0], "v": [1, 2, 3]})
+    counted = df.lazy().with_columns(col("v").count().over("k").alias("n"))
+    assert len(_all_modes(counted.filter(col("n") <= col("n")))) == 2
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int16", "int32", "uint8", "int64"])
+def test_range_of_narrow_join_keys(dtype):
+    from pandas.lazy.engine.morsel.jointree import _mostly_outside
+
+    keys = np.arange(100, dtype=dtype)
+    assert _mostly_outside(keys, np.array([3, 1, 5], dtype=dtype))
+    assert not _mostly_outside(keys, np.array([3, 1, 90], dtype=dtype))
+
+
+def test_unique_int8_key_wider_than_its_type():
+    from pandas.lazy.physical.groupby.reduce import _source_key_unique
+
+    keys = np.array([-100, 100, 0, 5] + list(range(-90, -20)), dtype="int8")
+    assert _source_key_unique(pd.DataFrame({"k": keys}), "k")
+    keys[1] = -100
+    assert not _source_key_unique(pd.DataFrame({"k": keys}), "k")
+
+
+def test_anti_join_below_a_concat_drops_columns_nobody_reads():
+    left = pd.DataFrame({"k": [1, 2, 3, 3], "u": list("dbca"), "g": [1, 1, 2, 2]})
+    right = pd.DataFrame({"q": [2, 3], "id": [7, 8]})
+    joined = left.lazy().join(right.lazy(), left_on="k", right_on="q", how="left")
+    parts = concat([joined.filter(col("id").is_null()), joined.filter(col("g") <= 1)])
+    query = parts.sort("u").filter((col("k") >= 0) & (col("k") <= 2))
+    result = _all_modes(query.group_by("g").agg(col("k").count().alias("n")))
+    assert result.to_dict("list") == {"g": [1], "n": [3]}
+
+
+def test_counts_of_a_left_join_without_a_match_stay_arrow():
+    left = pd.DataFrame({"k": pd.array([None] * 30, "double[pyarrow]")})
+    right = pd.DataFrame(
+        {
+            "s": pd.array(["a", "b", "a"], "string[pyarrow]"),
+            "v": pd.array([1.0, 2.0, 3.0], "double[pyarrow]"),
+        }
+    )
+    renamed = right.lazy().select(col("s").alias("t"), col("v").alias("x"))
+    counts = renamed.group_by("t").agg(col("x").count().alias("n"))
+    for how in ("left", "outer"):
+        query = left.lazy().join(counts, left_on="k", right_on="n", how=how)
+        assert str(_engine(query)["n"].dtype) == "int64[pyarrow]"
+
+
+@pytest.mark.parametrize("dtype", ["float[pyarrow]", "Float32"])
+def test_when_of_float32_and_a_whole_number_as_planned(dtype):
+    df = pd.DataFrame({"x": pd.array([1.5, 2.5], dtype), "i": [1, 2]})
+    chosen = when(col("i") <= col("i")).then(col("x")).otherwise(lit(0))
+    query = df.lazy().with_columns(chosen.alias("z"))
+    planned = query._plan.resolve_schema()["z"].to_pandas_dtype()
+    assert query.collect(use_physical_planner=True)["z"].dtype == planned
+
+
+@pytest.mark.parametrize("n", [1, 2000])
+@pytest.mark.parametrize("dtype", ["str", "category"])
+def test_numbers_of_texts_beside_nan(n, dtype):
+    text = pd.Series(["a", "bb", None, "a"] * n, dtype="str").astype(dtype)
+    df = pd.DataFrame({"s": text, "f": [np.nan, 1, 2.0, np.nan] * n})
+    counts = df.lazy().with_columns(col("s").count().over("s").alias("n"))
+    counted = df.lazy().group_by("f").agg(col("s").count().alias("n"))
+    counted = counted.with_columns(
+        when(col("f") > 1).then(col("f")).otherwise(lit(np.nan)).alias("g")
+    )
+    # NaN is unequal to every number, and neither below nor above one
+    assert len(_all_modes(counted.filter(col("n") != col("g")))) == 2
+    assert len(_all_modes(counted.filter(~(col("n") <= col("g"))))) == 1
+    if dtype == "str":
+        length = col("s").str.len()
+        for test in (length != col("f"), ~(length <= col("f")), ~(col("f") > length)):
+            assert len(_all_modes(df.lazy().filter(test))) == 4 * n
+    assert len(_engine(counts)) == 4 * n
+
+
+def test_mean_of_large_arrow_integers():
+    df = pd.DataFrame({"g": [1] * 4, "v": pd.array([2**62] * 4, "int64[pyarrow]")})
+    result = _all_modes(df.lazy().group_by("g").agg(col("v").mean().alias("m")))
+    assert result["m"].tolist() == [2.0**62]
+
+
+@pytest.mark.parametrize("dtype", ["str", "string[pyarrow]"])
+def test_one_byte_key_renamed_below_a_group_by(dtype):
+    df = pd.DataFrame({"s": pd.array(["a", "b", "a"] * 50, dtype), "v": range(150)})
+    renamed = df.lazy().select(col("s").alias("key"), col("v").alias("x"))
+    result = _all_modes(renamed.group_by("key").agg(col("x").count().alias("n")))
+    assert result.set_index("key")["n"].to_dict() == {"a": 100, "b": 50}
+
+
+def test_chain_of_joins_on_float32_keys():
+    keys = np.array([0, 1, 2, np.nan] * 20, dtype="float32")
+    left = pd.DataFrame({"a": keys, "v": range(80)})
+    right = pd.DataFrame({"b": keys[1:3], "w": [1, 2]})
+    last = pd.DataFrame({"c": keys[:3], "z": [5, 6, 7]})
+    query = left.lazy().join(right.lazy(), left_on="a", right_on="b")
+    result = _engine(query.join(last.lazy(), left_on="a", right_on="c"))
+    assert len(result) == 40
+    assert result.groupby("a")["z"].unique().map(list).to_dict() == {1.0: [6], 2.0: [7]}
+
+
+def test_boolean_of_a_left_join_that_becomes_inner():
+    left = pd.DataFrame({"k": [1, 2, 3]})
+    right = pd.DataFrame({"q": [1, 2], "b": [True, False]})
+    joined = left.lazy().join(right.lazy(), left_on="k", right_on="q", how="left")
+    result = _engine(joined.filter(col("q") > 0))
+    assert str(result["b"].dtype) == "boolean"
+
+
+def test_text_tests_of_an_object_column_combine():
+    df = pd.DataFrame({"s": pd.Series(["a", "bb", None], dtype=object), "i": [1, 2, 3]})
+    starts, positive = col("s").str.startswith("a"), col("i") > 0
+    for test, rows in (
+        (~starts, [2, 3]),
+        (starts & positive, [1]),
+        (~starts & positive, [2, 3]),
+        (starts | (col("i") > 2), [1, 3]),
+    ):
+        assert _engine(df.lazy().filter(test))["i"].tolist() == rows
+
+
+@pytest.mark.parametrize("n", [0, 4])
+def test_categories_without_values(n):
+    empty = pd.Categorical([None] * n)
+    df = pd.DataFrame({"s": empty, "i": range(n)})
+    frame = df.lazy()
+    for query in (
+        frame.sort("s", "i"),
+        concat([frame, frame]),
+        concat([frame, frame]).sort("s", "i"),
+        concat([frame, frame]).group_by("s").agg(col("i").sum().alias("n")),
+        frame.distinct("s"),
+        frame.group_by("i").agg(col("s").count().alias("n")),
+    ):
+        _engine(query)
+
+
+@pytest.mark.parametrize("categories", [[], ["b"]])
+def test_concat_of_other_categories_of_objects(categories):
+    index = pd.Index(categories, dtype=object)
+    first = pd.DataFrame({"s": pd.Categorical([None], categories=index)})
+    second = pd.DataFrame({"s": pd.Categorical(["a"], pd.Index(["a"], dtype=object))})
+    result = _engine(concat([first.lazy(), second.lazy()]))
+    tm.assert_frame_equal(result, pd.concat([first, second], ignore_index=True))
+
+
+def test_difference_of_a_column_with_itself_keeps_the_type():
+    df = pd.DataFrame({"k": [1, 2], "j": pd.Series([3, 4], dtype="int16")})
+    summed = df.lazy().with_columns((col("j") + (col("k") - col("k"))).alias("z"))
+    raised = df.lazy().with_columns((col("j") + col("k") ** 0).alias("z"))
+    assert _all_modes(summed)["z"].dtype == "int64"
+    assert _all_modes(raised)["z"].dtype == "int64"
+
+
+def test_filter_on_a_column_left_out_raises():
+    frame = pd.DataFrame({"a": [1, 2], "b": [3, 4]}).lazy().select("a")
+    with pytest.raises(KeyError, match="b"):
+        frame.filter(col("b") > 3)
+
+
+def test_error_of_a_query_can_be_pickled():
+    df = pd.DataFrame({"a": [1, 2], "s": ["x", "y"]})
+    with pytest.raises(TypeError) as raised:
+        df.lazy().with_columns((col("a") + col("s")).alias("z")).collect()
+    loaded = pickle.loads(pickle.dumps(raised.value))
+    assert type(loaded) is TypeError
+    assert str(loaded) == str(raised.value)
+
+
+def test_first_category_of_a_group_read_in_batches():
+    from pandas.lazy.physical.groupby.acero_batches import takes_batches
+    from pandas.lazy.planning import PhysicalPlanner
+
+    df = pd.DataFrame({"g": [1, 1, 2], "s": pd.Categorical(["b", "a", "a"])})
+    query = df.lazy().group_by("g").agg(col("s").first().alias("f"))
+    assert _all_modes(query)["f"].astype(str).tolist() == ["b", "a"]
+    node = PhysicalPlanner().plan(query._plan)
+    assert not takes_batches(node, ["g"], [("f", "s", "first")])

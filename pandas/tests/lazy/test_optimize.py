@@ -2476,9 +2476,8 @@ class TestExpressionSimplificationAdvanced:
         expected = pd.DataFrame({"a": [1.0, 3.0], "b": [4, 6]})
         tm.assert_frame_equal(result, expected)
 
-    def test_self_subtraction_optimized_for_non_nullable_int(self):
-        """Test x - x IS simplified for non-nullable integer types."""
-        # Non-nullable integers cannot have NaN, so x - x = 0 is safe
+    def test_self_subtraction_of_non_nullable_int(self):
+        """Test x - x is zero for non-nullable integer types."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
         result = df.lazy(

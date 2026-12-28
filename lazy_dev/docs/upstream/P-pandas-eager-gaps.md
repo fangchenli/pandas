@@ -86,6 +86,8 @@ NumPy 2.5.3.
 | P49 | `merge_asof(..., by=text)` of two frames without rows raises `ArrowInvalid: cannot construct ChunkedArray from empty vector and omitted type` when neither text column has a chunk (after a filter, say) | bug | 1 | **known: #72160 (open)**, the same line in `_factorize_keys`, reported for `merge` on two keys. Do not file |
 | P50 | `groupby(...).sum()` and `mean()` of floats give other last digits once the rows are sorted by the key: sorted groups go to `np.add.reduceat` (`_reduceat_aggregate`, #65103, merged 2026-05-19), which leaves out the compensated sum of the Cython kernels. 300,000 values of one decimal in 5,000 groups, against `math.fsum`: 62 sums are not exact in any order, 2,523 when sorted (mean: 61 and 2,472). The two differ by at most 5e-16 of the value, but a comparison with a threshold can change, as in a public notebook. Without the shortcut 5M rows take 80 ms, not 45 | precision, depends on the order | 3 | searched 2026-12-26 (four searches), none found |
 | P51 | `pd.Series(a, dtype="str")` of a NumPy `<U` array (as `np.select`, `np.where` and `np.char` give) makes a Python string for each value: 2M rows take 190 to 250 ms. Read as code points and stored as Arrow text at once they take 20 (`pandas/lazy/capture/parse.py`, `text_of_array`) | speed | 3 | not searched |
+| P52 | `groupby(k).var()` and `std()` of a group with `inf` depend on the order of its rows: `NaN` for `[inf, 0, 1]`, as `Series.var()` gives, and `inf` for `[0, 1, inf]` and `[0, inf, 1]` (the running update of `group_var`) | order of rows | 2 | searched 2026-12-28, none found |
+| P53 | `isin` of a `double[pyarrow]` column tells `-0.0` from `0.0`: `Series([0.0, -0.0]).isin([0.0])` is `[True, False]`, while `== 0.0` and `isin` on NumPy and `Float64` find both (Arrow's `is_in` hashes the bits, `equal` compares) | wrong values | 2 | searched 2026-12-28: Arrow's issues #55948 and #56272 (both open) are about skipped row groups of Parquet files, not about `is_in` |
 
 ### Output
 
@@ -338,5 +340,7 @@ The rules the engine follows where it does not mirror eager are in
 | P47 | Does **not** mirror: both keys become float64 before the join (`planning/planner._numbers_of_categories`) |
 | P48 | Does **not** mirror: values are looked up to the nanosecond in both evaluators (`arrow/core.arrow_isin`) |
 | P49 | Does **not** mirror: such a column gets a chunk first (`backends/asof.py`) |
+| P52 | Mirrors eager on small tables (its function runs there); large ones give `NaN` |
+| P53 | Does **not** mirror: `isin` finds both zeros on every storage (`arrow/core.with_both_zeros`), and so do semi and anti joins |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

@@ -270,9 +270,17 @@ def members_in_pandas(
     by eager pandas. Missing keys match each other, as in ``pd.merge``."""
     import pandas as pd
 
+    def with_one_zero(key: AnyArrayLike) -> pd.Series:
+        # (Arrow's lookups tell -0.0 from 0.0; the sum of the two is 0.0)
+        column = pd.Series(key, copy=False)
+        in_arrow = isinstance(column.dtype, pd.ArrowDtype) and column.dtype.kind == "f"
+        return column + 0.0 if in_arrow else column
+
+    of_left, of_right = [*map(with_one_zero, left)], [*map(with_one_zero, right)]
     if len(left) > 1:
-        return pd.MultiIndex.from_arrays(left).isin(pd.MultiIndex.from_arrays(right))
-    asked, present = (pd.Series(keys[0], copy=False) for keys in (left, right))
+        rows = pd.MultiIndex.from_arrays(of_left)
+        return rows.isin(pd.MultiIndex.from_arrays(of_right))
+    asked, present = of_left[0], of_right[0]
     member = np.array(asked.isin(present), dtype=bool)
     # (``isin`` of a nullable integer finds no missing value)
     if present.isna().any():

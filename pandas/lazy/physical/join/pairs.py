@@ -14,6 +14,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.core.dtypes.missing import isna
+
 from pandas.lazy import threads
 from pandas.lazy.backends.join_keys import (
     as_i8,
@@ -353,8 +355,15 @@ def values_of_pair(left: ArrayLike, right: ArrayLike) -> tuple[ArrayLike, ArrayL
 
 
 def in_storage_of(key: ArrayLike, joined: ArrayLike) -> ArrayLike:
-    """``joined``, made of the times or booleans ``key`` by ``in_one_storage``, in the
-    storage and type of ``key``."""
+    """``joined``, made of the times or booleans ``key`` by ``in_one_storage`` or of
+    integers by ``_masked_integers``, in the storage and type of ``key``."""
+    if isinstance(joined, np.ndarray) and joined.dtype == object and is_arrow(key):
+        # (pd.merge finds no common type of a nullable and an Arrow column)
+        if not pa.types.is_floating(key.type):
+            return pa.array(joined, type=key.type, from_pandas=True)
+        missing = isna(joined)
+        floats = np.where(missing, 0.0, joined).astype("float64")
+        return pa.array(floats, mask=missing).cast(key.type)
     if isinstance(joined, np.ndarray):
         return joined
     if not isinstance(key, np.ndarray):

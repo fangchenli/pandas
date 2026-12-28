@@ -150,3 +150,9 @@ decision.
   last, as with one time key (eager puts them first).
 - Joins match booleans and times whatever holds them: NumPy, masked or Arrow, in any
   unit. `pd.merge` refuses a NumPy time beside an Arrow one, and `isin` finds none equal.
+- `isin` finds `-0.0` for `0` on every storage, as `==` does (eager: not in an Arrow
+  column).
+- `~`, `&` and `|` work on string tests of an object column with missing rows. A missing
+  test is false, or missing beside a nullable column (eager raises for `~`).
+- `var` and `std` of a group with `inf` are missing in a large table. In a small one
+  eager's function runs, which gives `inf` for some orders of the rows.

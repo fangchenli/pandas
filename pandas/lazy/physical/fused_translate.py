@@ -228,6 +228,7 @@ class _Translation:
             if not isinstance(g_ir, FieldRef):
                 return False
             self.spec.group_cols.append(g_ir.name)
+            self.spec.group_names.append(extract_output_name(g))
         return True
 
     def add_aggregate(self, e: Expr) -> bool:

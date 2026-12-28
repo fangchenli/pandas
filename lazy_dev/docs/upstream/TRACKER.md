@@ -54,6 +54,8 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG24 | Arrow: products of decimals do not fit their type and wrap (the half of arrow #35166 (closed) that was left) | wrong values |
 | A24 | Arrow: `make_fragment(row_groups=...)` loses the order | wrong order |
 | P25 | pandas: two groups for `0.0` and `-0.0` of an Arrow key | wrong values |
+| P53 | Arrow, and through it pandas: `is_in` (`isin`) tells `-0.0` from `0.0`, `equal` does not | wrong values |
+| P52 | pandas: `var` and `std` of a group with `inf` are `inf` or `NaN` by the order of its rows | wrong values |
 | P37 | pandas: `groupby(level=[...])` takes a position for a name | wrong values |
 | P38 | pandas: `groupby().resample(on=)` takes labels for positions | wrong values or error |
 | P40 | pandas: `int64[pyarrow]` with a missing value to `Int64` rounds above 2**53 | wrong values |

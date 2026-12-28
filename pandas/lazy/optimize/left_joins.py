@@ -151,22 +151,26 @@ def _value_if_missing(node: IRNode, columns: dict[str, str]) -> float | None:
 
 def _as_inner(join: Join, read: set[str]) -> LogicalPlan | None:
     """A left join as an inner one that gives the columns ``read`` the same types (whole
-    numbers are floats after a left join); None if that takes more than a cast."""
+    numbers are floats after a left join, bools may be missing); None if that takes more than a cast."""
     inner = with_fields(join, how="inner")
     wanted, given = join.resolve_schema(), inner.resolve_schema()
-    casts = set()
+    casts: dict[str, str] = {}
     for name in read:
-        if given[name].as_nullable() != wanted[name].as_nullable():
+        if wanted[name].is_boolean() and given[name].is_boolean():
+            # (NumPy's type has no missing values, so the left join has another one)
+            if given[name].to_pandas_dtype() != wanted[name].to_pandas_dtype():
+                casts[name] = "boolean"
+        elif given[name].as_nullable() != wanted[name].as_nullable():
             if wanted[name].numpy_dtype != "float64":
                 return None
-            casts.add(name)
+            casts[name] = "float64"
     if not casts:
         return inner
     exprs = []
     for name in given.names:
         node: IRNode = FieldRef(name)
         if name in casts:
-            node = Alias(Cast(node, "float64"), name)
+            node = Alias(Cast(node, casts[name]), name)
         exprs.append(Expr(node))
     return Project(inner, tuple(exprs))
 

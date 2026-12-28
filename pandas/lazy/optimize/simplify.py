@@ -41,7 +41,7 @@ class ExpressionSimplification(ExpressionPass):
     Identity-with-Literal Transformations:
         x * 1 -> x           x / 1 -> x
         x + 0 -> x           x - 0 -> x
-        x ** 1 -> x          x ** 0 -> 1
+        x ** 1 -> x
         (x * 0 -> 0 is never applied: NaN * 0 is NaN.)
 
     Logical Transformations (always safe with boolean literals):
@@ -54,7 +54,6 @@ class ExpressionSimplification(ExpressionPass):
         !(a | b) -> !a & !b
 
     Self-referential Transformations (only for non-nullable integer types):
-        x - x -> 0           (safe for non-nullable integers, no NaN)
         x == x -> True       (safe for non-nullable integers)
         x != x -> False      (safe for non-nullable integers)
         x < x -> False       (safe for non-nullable integers)
@@ -271,8 +270,6 @@ class ExpressionSimplification(ExpressionPass):
             if isinstance(right, Literal):
                 if right.value == 1:
                     return left  # x ** 1 -> x
-                if right.value == 0:
-                    return Literal(1)  # x ** 0 -> 1
 
         # Logical AND simplifications
         elif function == "and_":
@@ -349,7 +346,6 @@ class ExpressionSimplification(ExpressionPass):
             - pd.NA has similar 3-valued logic issues
 
         Patterns (when safe):
-            x - x -> 0           (NOT x / x, since 0/0 is undefined)
             x == x -> True
             x != x -> False
             x < x -> False
@@ -363,12 +359,11 @@ class ExpressionSimplification(ExpressionPass):
         if not self._is_safe_for_self_op(operand, function):
             return None
 
-        # Arithmetic self-cancellation (NOT division - 0/0 is undefined)
-        if function == "subtract":
-            return Literal(0)  # x - x -> 0
+        # (not ``x - x`` as 0: a literal takes the type of what it is added to, so an
+        # int16 column plus that would stay one)
 
         # Comparison tautologies/contradictions
-        elif function == "equal":
+        if function == "equal":
             return Literal(True)  # x == x -> True
 
         elif function == "not_equal":

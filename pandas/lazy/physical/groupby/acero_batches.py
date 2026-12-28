@@ -79,6 +79,12 @@ def takes_batches(
     """Whether the group-by can be made of batches: its columns are all in
     Arrow and its aggregates can be merged. That needs less memory at its
     peak than joining the batches, and about twice the time to merge."""
+    schema = node.input.output_schema
+    if schema is not None and any(
+        func != "count" and column in schema and schema[column].categorical is not None
+        for _, column, func in agg_specs
+    ):
+        return False  # (Arrow has no first or last category)
     return (
         bool(group_cols)
         and all(func in _MERGES or func == "mean" for _, _, func in agg_specs)

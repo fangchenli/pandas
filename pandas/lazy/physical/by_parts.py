@@ -43,6 +43,7 @@ from pandas.lazy.physical.partitions import (
     Partitions,
     Placed,
     bounded_map,
+    storable,
 )
 from pandas.lazy.threads import shared_pool
 
@@ -301,6 +302,8 @@ class InputOrder:
         self.pieces: list[ArrayDict] = []
         self.memory = HeldMemory(budget, 1)
         self.files: Partitions | None = None
+        # whether spill files can hold them (a window may give dates as objects)
+        self.storable = True
 
     def add(self, piece: ArrayDict) -> None:
         if not n_rows(piece):
@@ -311,7 +314,8 @@ class InputOrder:
         self.pieces.append(piece)
         size = arrays_nbytes(piece)
         budget = self.budget
-        if budget is None:
+        self.storable &= all(storable(arr, False) for arr in piece.values())
+        if budget is None or not self.storable:
             return
         held = self.memory.nbytes + size
         if held <= budget.share(_ORDER_SHARE) and self.memory.take(size):

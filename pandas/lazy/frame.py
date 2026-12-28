@@ -101,6 +101,7 @@ from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
 from pandas.lazy.optimize.arrow_dates import with_arrow_dates
 from pandas.lazy.optimize.find_missing import WithTypes
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -348,6 +349,11 @@ class LazyDataFrame:
             raise TypeError(
                 f"predicate must be an Expr, got {type(predicate).__name__}"
             )
+
+        # (a source may still have a column that a select left out)
+        for name in sorted(get_referenced_columns(predicate)):
+            if name not in self._schema.index_fields:
+                self._schema[name]
 
         # The predicate must be a boolean mask. A non-boolean expression (e.g.
         # a bare integer column) is reordered by eager pandas via label-based

@@ -391,6 +391,10 @@ def planned_steps(
             dtype != np.int64 or not isinstance(values, np.ndarray)
         ):
             # (Arrow's mean of int64 is that of the exact sum, eager NumPy's is not)
+            if dtype == np.int64:
+                low, high = _ends_of_values(column)
+                if max(-low, high) * column.ends[-1] >= 2**63:
+                    return None  # (the sum may not fit)
             steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), column
             outputs[out] = _mean_of((col, "sum"), counted())
         elif func in ("std", "var"):

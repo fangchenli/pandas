@@ -102,7 +102,10 @@ from pandas.lazy.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
     from datetime import tzinfo
 
     from pandas._typing import Dtype
@@ -675,6 +678,11 @@ def _condition_of_rows(condition: object, n: int) -> ArrayLike:
     return np.full(n, not _is_missing(condition) and bool(condition))
 
 
+def _as_float64(value: Any) -> Any:
+    in_float32 = is_arrow(value) and pa.types.is_float32(value.type)
+    return value.cast(pa.float64()) if in_float32 else value
+
+
 def _arrow_case_when(
     otherwise: Any, cases: list[tuple[ArrayLike, object]], n: int
 ) -> pa.Array | pa.ChunkedArray:
@@ -805,7 +813,12 @@ def _as_eager_error(err: Exception) -> Exception:
     marked = _EAGER_ERROR_CLASSES.get(cls)
     if marked is None:
         try:
-            marked = type(cls.__name__, (cls, _EagerError), {})
+            # (pickled, from a worker, as what pandas raised)
+            marked = type(
+                cls.__name__,
+                (cls, _EagerError),
+                {"__reduce__": lambda err: (cls, err.args)},
+            )
         except TypeError:
             return err
         _EAGER_ERROR_CLASSES[cls] = marked
@@ -916,6 +929,28 @@ def _has_zero(divisor: Any) -> bool:
     if isinstance(divisor, pa.Scalar):
         divisor = divisor.as_py()
     return isinstance(divisor, (int, float, np.number)) and divisor == 0
+
+
+def _objects_as_bools(args: Sequence[object]) -> list[object]:
+    """Bools that are held as objects, as tests of an object column of texts are, in the
+    storage of the other operands. A missing one is false beside NumPy's."""
+    if not any(isinstance(arg, np.ndarray) and arg.dtype == object for arg in args):
+        return list(args)
+    in_arrow = any(map(is_arrow, args))
+    out: list[object] = []
+    for arg in args:
+        if isinstance(arg, np.ndarray) and arg.dtype == object:
+            try:
+                bools = pa.array(arg, from_pandas=True)
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                return list(args)
+            if not (pa.types.is_boolean(bools.type) or pa.types.is_null(bools.type)):
+                return list(args)
+            arg = bools.cast(pa.bool_())
+            if not in_arrow:
+                arg = arg.fill_null(False).to_numpy(zero_copy_only=False)
+        out.append(arg)
+    return out
 
 
 def _integers_divided_by_zero(func: str, left: Any, right: Any) -> np.ndarray | None:
@@ -1611,6 +1646,8 @@ class ArrayEvaluator:
         ):
             return None
         chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+        if not chunks:
+            return np.empty(0, dtype=bool)
         try:
             found = [_category_matches(chunk, value) for chunk in chunks]
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, TypeError):
@@ -1700,6 +1737,8 @@ class ArrayEvaluator:
         args = [self.evaluate(arg) for arg in node.args]
         if func in _ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
+        if func in _MASK_COMBINATORS or func == "invert":
+            args = _objects_as_bools(args)
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
         if func in _OF_LOCAL_TIMES:
@@ -1721,7 +1760,7 @@ class ArrayEvaluator:
                 return divided
 
         # Storage decides the backend; mixed NumPy/Arrow inputs go to eager.
-        backend, args = self._call_backend(func, args)
+        backend, args = self._call_backend(node, args)
         if backend == "eager":
             return self._eager_call(
                 node, args, "mixed NumPy/Arrow inputs", kind="coercion"
@@ -1819,12 +1858,34 @@ class ArrayEvaluator:
             return "no lag/lead kernel"
         return None
 
+    def _planned_numpy(self, node: IRNode, value: Any) -> Any:
+        """Arrow numbers of a column planned in NumPy (the length of a text) in NumPy,
+        as float64 if one is missing. Beside them NaN would become a missing value."""
+        if not is_arrow(value) or not (
+            pa.types.is_integer(value.type) or pa.types.is_floating(value.type)
+        ):
+            return value
+        planned = self._node_dtype(node)
+        if (
+            planned is None
+            or planned.category != "numeric"
+            or planned.arrow_type is not None
+            or planned.pandas_dtype is not None
+            or planned.na_semantics != "nan"
+        ):
+            return value
+        return value.to_numpy(zero_copy_only=False)
+
     def _call_backend(
-        self, func: str, args: list[Any]
+        self, node: Call, args: list[Any]
     ) -> tuple[Literal["arrow", "numpy", "eager"], list[Any]]:
         """The backend the operands' storage selects, with the operands in
         its format: "numpy", "arrow", or "eager" for a mix no kernel takes."""
+        func = node.function
         backend = self._get_backend_for_func(func, args)
+        if backend == "eager" and len(args) == len(node.args):
+            args = list(map(self._planned_numpy, node.args, args))
+            backend = self._get_backend_for_func(func, args)
         if (
             backend == "eager"
             and func in _MASK_COMBINATORS
@@ -2076,6 +2137,10 @@ class ArrayEvaluator:
             return np.full(arr_len, None, dtype=object)
         texts = len(known) < len(values) and all(isinstance(v, str) for v in known)
         if value_storage == "arrow" or times is not None or texts:
+            if planned is not None and planned.numpy_dtype == np.dtype("float64"):
+                # (Arrow takes a float32 column and whole numbers as float32)
+                otherwise = _as_float64(otherwise)
+                evaluated = [(c, _as_float64(v)) for c, v in evaluated]
             result = _arrow_case_when(otherwise, evaluated, arr_len)
             if (
                 planned is not None

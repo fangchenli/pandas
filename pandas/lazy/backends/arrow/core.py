@@ -172,6 +172,25 @@ def _to_the_nanosecond(
     return pa.array(values, type=pa.timestamp("ns", stored.tz)).cast(stored)
 
 
+def with_both_zeros(value_set: pa.Array, column: pa.DataType) -> pa.Array:
+    """``value_set`` for ``is_in`` on a ``column`` type: a zero among them stands for
+    0.0 and -0.0. (Arrow tells the two apart there, but not in ``equal``.)"""
+    kind = value_set.type
+    if not pa.types.is_floating(column) or not (
+        pa.types.is_floating(kind) or pa.types.is_integer(kind)
+    ):
+        return value_set
+    if not pc.any(pc.equal(value_set, 0)).as_py():
+        return value_set
+    if pa.types.is_integer(kind):
+        try:
+            value_set = value_set.cast(column)
+        except pa.ArrowInvalid:  # (is_in then compares whole numbers)
+            return value_set
+    zeros = pa.array([0.0, -0.0]).cast(value_set.type)
+    return pa.concat_arrays([value_set, zeros])
+
+
 @register_kernel("isin", "arrow")
 def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     """Check if values are contained in a set of values."""
@@ -182,6 +201,7 @@ def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     if pa.types.is_timestamp(value_set.type) and pa.types.is_timestamp(arr.type):
         if any(getattr(value, "nanosecond", 0) for value in values):
             value_set = _to_the_nanosecond(values, arr.type, value_set)
+    value_set = with_both_zeros(value_set, arr.type)
     return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 
 

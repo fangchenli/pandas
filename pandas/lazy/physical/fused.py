@@ -1217,6 +1217,8 @@ class FusedAggSpec:
         self.mean_outs: dict[str, tuple[int, int]] = {}
         # source columns of the group keys (or empty)
         self.group_cols: list[str] = []
+        # and what they are called in the result
+        self.group_names: list[str] = []
 
 
 @dataclass
@@ -1391,7 +1393,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
                 return self.fallback.execute(context)
-        built = _decoded_group_keys(spec.group_cols, idx, cards, key_decode)
+        built = _decoded_group_keys(spec.group_names, idx, cards, key_decode)
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
             if oname in spec.mean_outs or oname.startswith("__fused_"):
                 continue
@@ -1400,7 +1402,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         for oname, (s_slot, c_slot) in spec.mean_outs.items():
             cnt = out[c_slot][idx]
             built[oname] = np.where(cnt > 0, out[s_slot][idx] / cnt, np.nan)
-        return {name: built[name] for name in self.schema.names if name in built}
+        return {name: built[name] for name in self.schema.names}
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         arrays = self.scan.execute(context)

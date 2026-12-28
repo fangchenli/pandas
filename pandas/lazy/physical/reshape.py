@@ -344,7 +344,18 @@ class PhysicalConcat(PhysicalPlan):
                 ],
                 "concat",
             )
+            if self._loses_categories(name):
+                result[name] = np.asarray(array_to_pandas(result[name]), dtype=object)
         return with_late(result)
+
+    def _loses_categories(self, name: str) -> bool:
+        """Whether the column is of different categories in the inputs, objects in the
+        result. (Arrow puts dictionaries of one type together.)"""
+        planned = self.schema.fields.get(name)
+        if planned is None or planned.category != "object":
+            return False
+        fields = [plan.output_schema.fields.get(name) for plan in self.inputs]
+        return all(f is not None and f.categorical is not None for f in fields)
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.inputs)

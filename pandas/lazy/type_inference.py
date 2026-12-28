@@ -191,7 +191,8 @@ def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
     """
     True if ``node`` divides NumPy integers by a column (or by 0): it is planned as
     an integer, and float64 with a missing value once a row has 0 // 0 or x % 0. So is
-    a number read off a time or a text, which may be missing (the plan does not look).
+    a number read off a time or a text, which may be missing (the plan does not look),
+    or computed over the rows of an equal key, which may be missing too.
     """
     nodes = [node]
     while nodes:
@@ -213,6 +214,12 @@ def _call_may_miss(call: Call, schema: Schema) -> bool:
     if call.function in _NUMBERS_OF_TEXT:
         result = infer_expr_dtype(call, schema)
         return _is_numpy_number(result, "iu") and not result.nullable
+    if call.function == "window":
+        # (a row whose key is missing belongs to no partition)
+        for key in call.kwargs.get("partition_by") or ():
+            of_key = infer_expr_dtype(key, schema)
+            if of_key.nullable or not _is_numpy_number(of_key, "biu"):
+                return _is_numpy_number(infer_expr_dtype(call, schema), "biu")
     return False
 
 

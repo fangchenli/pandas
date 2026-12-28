@@ -17,6 +17,7 @@ import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
 
+from pandas.lazy.backends.arrow.core import with_both_zeros
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -147,6 +148,13 @@ class ArrowFilter:
             except (TypeError, pa.ArrowInvalid):
                 # Cannot convert values to Arrow, fall back
                 return None
+            target = ir.args[0]
+            if not isinstance(target, FieldRef):
+                if any(value == 0 for value in value_set.to_pylist()):
+                    return None  # (0.0 and -0.0, see with_both_zeros)
+            elif self._is_float(target.name):
+                kind = self.schema.fields[target.name].numpy_dtype
+                value_set = with_both_zeros(value_set, pa.from_numpy_dtype(kind))
             return self._two_valued(pc.is_in(col, value_set=value_set), ir, negated)
 
         if func in ("str_startswith", "str_endswith", "str_contains"):

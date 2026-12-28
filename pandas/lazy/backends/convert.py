@@ -1088,6 +1088,9 @@ def column_array(arr: np.ndarray | ExtensionArray) -> ArrayLike:
         mask = codes == -1
         indices = pa.array(codes, mask=mask if mask.any() else None)
         dictionary = pa.array(arr.categories)
+        if pa.types.is_null(dictionary.type):
+            # (no categories: Arrow puts no dictionaries of nulls together)
+            dictionary = dictionary.cast(pa.large_string())
         return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=arr.ordered)
     # ArrowExtensionArray may store data in _ndarray (ChunkedArray)
     if hasattr(arr, "_ndarray") and is_arrow(arr._ndarray):

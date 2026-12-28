@@ -84,9 +84,12 @@ Anti-pattern: pruning before pushdown (drops filter columns).
 - A file can hide missing values: a CSV source knows its types from the first
   block, and a Parquet file may have no statistics. `LogicalPlan.may_hide_missing`
   tells, and rewrites that rely on an integer or bool column having no missing
-  value (`count(x)` as a count of rows, `x - x`, `x == x`, joins planned on plain
-  integer keys) ask it first. Computed columns can hide them too: a NumPy integer
-  `//` or `%` by a column is planned as an integer, and `0 // 0` is missing.
+  value (`count(x)` as a count of rows, `x == x`, joins planned on plain integer
+  keys) ask it first. Computed columns can hide them too: a NumPy integer `//` or `%`
+  by a column is planned as an integer, and `0 // 0` is missing; so is what a window
+  computes for a row whose `over` key is missing.
+- A rewrite to a constant changes types: a literal takes the type of what it is added
+  to, so `int16 + (k - k)` is int64 and `int16 + 0` int16. `x - x` stays as it is.
 
 Every pass must be semantics-preserving: same values, column order, dtypes,
 and NA propagation. The main correctness machinery:
