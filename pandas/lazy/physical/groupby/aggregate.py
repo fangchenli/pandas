@@ -601,7 +601,7 @@ class PhysicalHashAggregate(PhysicalUnary):
         tables: list[TableKeys],
         context: ExecutionContext,
     ) -> ArrayDict:
-        """Group by the row that keys have in their table, and take them from there."""
+        """Group by the number of keys in their table, and take them from there."""
         first = {table.names[0]: table for table in tables}
         others = {name: t.names[0] for t in tables for name in t.names[1:]}
         row = LazyDtype("numeric", np.dtype(np.int64), None, False)

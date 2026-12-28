@@ -372,6 +372,37 @@ class TestTopKCandidates:
         want = np.asarray(order.row_order(keys, descending)[:k])
         tm.assert_numpy_array_equal(got, want)
 
+    @pytest.mark.parametrize("seed", range(20))
+    def test_after_a_key_that_is_mostly_one_value(self, seed, monkeypatch):
+        import pyarrow as pa
+
+        from pandas.lazy.physical.sort import order
+
+        rng = np.random.default_rng(seed)
+        n, k = 5_000, int(rng.choice([1, 10, 100]))
+        missing = rng.random(n) < (0 if seed % 2 else 0.2)
+        flags = rng.random(n) < 0.05
+        amounts = np.where(missing, np.nan, rng.integers(0, 2_000, n) / 4)
+        names = np.array(["same name, " * 2 + str(i) for i in rng.integers(0, 60, n)])
+        keys = [missing, flags, pa.array(names), amounts, rng.integers(0, 4, n)]
+        if seed % 4 > 1:
+            keys[2:4] = amounts, pa.array(names)
+        descending = (False, bool(seed % 3), *(rng.random(3) < 0.5).tolist())
+        found = []
+        whole = order._candidates
+
+        def candidates(*args):
+            found.append(whole(*args))
+            return found[-1]
+
+        monkeypatch.setattr(order, "_candidates", candidates)
+        got = np.asarray(order.first_in_order(keys, descending, k))
+        want = np.asarray(order.row_order(keys, descending)[:k])
+        tm.assert_numpy_array_equal(got, want)
+        assert len(found) == 1
+        if descending[1] and k < 100:
+            assert len(found[0]) < n // 10
+
     @pytest.mark.parametrize("threads", [1, 4])
     def test_strictly_increasing_chunks(self, threads, monkeypatch):
         import pandas as pd

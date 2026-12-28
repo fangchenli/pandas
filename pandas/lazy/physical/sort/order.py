@@ -117,7 +117,7 @@ def first_in_order(
     if k < len(first):
         if len(keys) == 1 and isinstance(first, np.ndarray):
             return numpy_top_k(first, k, descending[0])
-        rows = _candidates(first, descending[0], k)
+        rows = _candidates(keys, descending, k)
         if rows is not None:
             order = row_order([take_column(key, rows) for key in keys], descending)
             return rows[np.asarray(order[:k])]
@@ -311,22 +311,33 @@ _TOPK_PREFILTER_MIN_RATIO = 16
 _TOPK_PREFILTER_CHUNK_ROWS = 262_144
 
 
-def _candidates(first: ArrayLike, descending: bool, k: int) -> np.ndarray | None:
+def _candidates(
+    keys: list[ArrayLike], descending: tuple[bool, ...], k: int
+) -> np.ndarray | None:
     """The rows that are no later than the ``k``-th by the first key, or by what
     ``_coarse_key`` has of it, in their order: the first ``k`` by all keys are among
-    them (q3 at SF-10: 10 of 1.1M groups by revenue, then date). None if they are too
-    many to be worth it."""
-    n = len(first)
+    them (q3 at SF-10: 10 of 1.1M groups by revenue, then date). By the next key where
+    most rows have the first value of this one (SQL's ``is null`` before a key). None if
+    they are too many to be worth it."""
+    n = len(keys[0])
     if n < _TOPK_PREFILTER_MIN_ROWS or n < k * _TOPK_PREFILTER_MIN_RATIO:
         return None
-    key = _coarse_key(first, descending)
-    if key is None:
-        return None
-    kth = _kth_smallest(key, k)
-    if kth != kth:
-        return None
-    rows = np.flatnonzero(key <= kth)
-    return rows if len(rows) * 2 <= n else None
+    rows = None
+    for key, down in zip(keys, descending, strict=True):
+        numbers = _coarse_key(key if rows is None else take_column(key, rows), down)
+        if numbers is None:
+            return None
+        kth = _kth_smallest(numbers, k)
+        if kth != kth:
+            return None
+        kept = np.flatnonzero(numbers <= kth)
+        if len(kept) < len(numbers):
+            rows = kept if rows is None else rows[kept]
+        if len(kept) * 2 <= n:
+            return rows
+        if is_text(key) or (numbers < kth).any():
+            return None
+    return None
 
 
 def _kth_smallest(key: np.ndarray, k: int) -> Any:
@@ -351,7 +362,7 @@ def _coarse_key(first: ArrayLike, descending: bool) -> np.ndarray | None:
 
     Text without a missing value has its first eight bytes, as a whole number."""
     if isinstance(first, np.ndarray):
-        return _number_key(first, descending) if first.dtype.kind in "iufmM" else None
+        return _number_key(first, descending) if first.dtype.kind in "biufmM" else None
     if not is_text(first):
         return _whole_numbers(first, descending)
     if first.null_count:

@@ -401,15 +401,16 @@ the sketch above:
   in the same order on every run.
 - **Group keys of one table.** When an aggregate groups by several columns of
   one joined table, or by values computed from them, the chain computes them
-  on the table and gives each of its rows the number of the first row with the
-  same keys. The aggregate groups by that one integer and takes the keys from
+  on the table and gives the rows with the same keys one number, counted from 0
+  (962 brands of 102,000 items have few enough for a place each: TPC-DS q57's
+  group-by 76 to 50 ms, q47's 140 to 60 at scale 10). The aggregate groups by that one integer and takes the keys from
   the table (`physical/join/table_keys.py`). This needs a table of at most
   half the joined rows. TPC-DS q11 (14 keys of 100K customers, 2.7M sales):
   1.18 to 0.47 s, q22 0.67 to 0.12 s; the 99 queries 17.6 to 14.8 s.
   One key is enough if it holds Python dates, which are slow to compare (sales
   by day: 208 to 77 ms). A condition on the aggregates right above (`HAVING`)
   runs before the keys are taken, so only the kept groups gather theirs, and
-  counting a key counts the row numbers. If one of the keys is different in each row
+  counting a key counts the numbers. If one of the keys is different in each row
   of the table (found once for an Arrow column) and none is missing, the row itself is
   the number: no key is compared, and those that are computed (SQL makes
   `fill_null(k, ""), is_null(k)` of a key) are computed when something reads them, for

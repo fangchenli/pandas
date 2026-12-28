@@ -26,3 +26,19 @@ def exact_total(parts: Sequence[np.ndarray]) -> np.ndarray:
             totals = both
     # (infinite totals have nothing that they lost)
     return totals - np.where(np.isfinite(lost), lost, 0.0)
+
+
+def spread_of_all(parts: Sequence[np.ndarray]) -> np.ndarray:
+    """The squares of the distances from the mean of all ``parts``, each of which has
+    three rows: these squares, the mean and the number of values (Chan's)."""
+    squares, mean, n = parts[0]
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        for more, more_mean, more_n in parts[1:]:
+            both = n + more_n
+            apart = more_mean - mean
+            share = np.where(both > 0, more_n / both, 0.0)
+            of_first = np.where(both > 0, n / both, 0.0)
+            squares = squares + more + apart * of_first * apart * more_n
+            mean = mean + apart * share
+            n = both
+    return squares

@@ -170,8 +170,16 @@ def test_few_joined_rows_are_not_numbered(numbered):
     assert not numbered
 
 
-def test_first_equal_rows():
-    numbers = table_keys.first_equal_rows
+def test_numbered_rows():
+    def numbers(columns, n):
+        """The first row with the same values, for each row."""
+        found = table_keys.numbered_rows(columns, n)
+        if found is None:
+            return None
+        of_row, firsts = found
+        assert set(of_row) - {-1} == set(range(len(firsts)))
+        return np.where(of_row < 0, -1, firsts[of_row])
+
     texts = pd.array(["a", "b", None, "a", "b"], dtype="str")._pa_array
     others = np.array([1.0, 2.0, 1.0, 1.0, np.nan])
     assert numbers([texts, others], 5).tolist() == [0, 1, -1, 0, -1]
@@ -277,7 +285,7 @@ def _filled_totals(tables):
 def test_row_of_a_table_with_a_unique_key(numbered, compared, backend, monkeypatch):
     # no key is compared or computed for all rows of the table
     combined = []
-    monkeypatch.setattr(table_keys, "first_equal_rows", lambda *a: combined.append(a))
+    monkeypatch.setattr(table_keys, "numbered_rows", lambda *a: combined.append(a))
     totals = _filled_totals(_tables(backend))
     assert len(_check(totals)) == 900
     _check(totals.filter(col("filled") == "c3"))

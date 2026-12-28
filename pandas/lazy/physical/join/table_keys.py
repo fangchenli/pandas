@@ -3,10 +3,10 @@ Group keys that all come from one table of a join chain, numbered on that table.
 
 ``GROUP BY c_customer_id, c_first_name, c_last_name, ..., d_year`` above a join of
 three million sales with a hundred thousand customers: the columns of a customer are
-the same for each of their sales. The chain computes the keys on the table, gives each
-of its rows the number of the first row with the same keys, and hands the aggregate
-that one integer column. The aggregate groups by it and takes the keys of each group
-from the table (``PhysicalHashAggregate._over_table_keys``).
+the same for each of their sales. The chain computes the keys on the table, gives the
+rows with the same keys one number, and hands the aggregate that one integer column.
+The aggregate groups by it and takes the keys of each group from the table
+(``PhysicalHashAggregate._over_table_keys``).
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import numpy as np
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 
+from pandas.lazy.backends.numpy.slices import taken
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -95,16 +96,19 @@ _DIFFERENT_LOCK = threading.Lock()
 class TableKeys:
     """What the aggregate finds in the context (``ExecutionContext.table_keys``)."""
 
-    # The keys. The column of the first one has the row numbers (-1 where a key is
-    # missing), the others are not there.
+    # The keys. The column of the first one has the numbers (-1 where a key is missing),
+    # the others are not there.
     names: tuple[str, ...]
     # Their values on the table, those that are there
     values: ArrayDict
     # What computes the others for some of its rows, when somebody reads them
     computed: dict[str, Callable[[np.ndarray], ArrayLike]] = field(default_factory=dict)
+    # The table's row of each number, None if the rows are numbered as they are
+    row_of: np.ndarray | None = None
 
-    def at(self, rows: np.ndarray) -> ArrayDict:
-        """The keys of the table's rows ``rows``; texts are gathered when read."""
+    def at(self, numbers: np.ndarray) -> ArrayDict:
+        """The keys with ``numbers``; texts are gathered when read."""
+        rows = numbers if self.row_of is None else taken(self.row_of, numbers)
         late: dict[str, LateColumn] = {
             name: LateColumn(values, rows)
             for name, values in raw_items(self.values)
@@ -267,9 +271,10 @@ def keys_of_joined_rows(
                 },
             )
         values = evaluated(table.levels, columns, schema, context)
-        numbers = first_equal_rows([values[name] for name in table.keys], n_rows)
-        if numbers is not None:
-            found = TableKeys(table.keys, values)
+        numbered = numbered_rows([values[name] for name in table.keys], n_rows)
+        if numbered is not None:
+            numbers, firsts = numbered
+            found = TableKeys(table.keys, values, row_of=firsts)
             return {table.keys[0]: parallel_index(numbers, rows)}, found
     columns = comp.gather(table.inputs, late=True)
     return evaluated(table.levels, columns, schema, context), None
@@ -350,9 +355,12 @@ def _has_different_rows(arr: ArrayLike) -> bool:
     return coded is not None and coded[1] == n
 
 
-def first_equal_rows(columns: list[ArrayLike], n: int) -> np.ndarray | None:
-    """For each row the first one with the same values, -1 where one is missing. None
-    for columns that cannot be numbered."""
+def numbered_rows(
+    columns: list[ArrayLike], n: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """A number for each row, the same for rows with the same values, -1 where one is
+    missing, and the first row of each number. None for columns that cannot be
+    numbered."""
     if not all(map(_can_be_numbered, columns)):
         return None
     codes, sizes = [], []
@@ -368,12 +376,7 @@ def first_equal_rows(columns: list[ArrayLike], n: int) -> np.ndarray | None:
     groups, n_groups = combined
     valid = groups >= 0
     whole = bool(valid.all())
-    firsts = _first_rows_of_ordered_codes(groups, valid, whole, n_groups)
-    if whole:
-        return firsts[groups]
-    out = np.full(n, -1, dtype=np.int64)
-    out[valid] = firsts[groups[valid]]
-    return out
+    return groups, _first_rows_of_ordered_codes(groups, valid, whole, n_groups)
 
 
 def _can_be_numbered(arr: ArrayLike) -> bool:

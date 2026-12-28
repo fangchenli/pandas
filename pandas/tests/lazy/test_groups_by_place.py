@@ -74,8 +74,10 @@ def _expected(frame, keys, specs, selection=None):
                 out[name].append(len(values))
             elif func == "sum":
                 out[name].append(values.sum())
-            elif not len(values):
+            elif len(values) < 1 + (func in ("std", "var")):
                 out[name].append(np.nan)
+            elif func in ("std", "var"):
+                out[name].append(getattr(values.astype("float64"), func)(ddof=1))
             else:
                 out[name].append(getattr(values, func)())
     return out, [rows[0] for rows in groups.values()]
@@ -96,7 +98,7 @@ class TestAggregatesByPlace:
         if dtype == "float64":
             values[rng.random(n) < 0.3] = np.nan
         frame = {"k": rng.integers(-3, 4, n), "v": values}
-        funcs = ["count", "sum", "min", "max"]
+        funcs = ["count", "sum", "min", "max", "std", "var"]
         if dtype != "int64":
             funcs.append("mean")
         specs = [(func, "v", func) for func in funcs]
@@ -110,6 +112,26 @@ class TestAggregatesByPlace:
         assert out["min"].dtype == out["max"].dtype == values.dtype
         kind = {"f": "float64", "u": "uint64"}.get(values.dtype.kind, "int64")
         assert out["sum"].dtype == kind
+
+    def test_spread(self, shared_rows):
+        # values far from 0 that differ little, and groups that some threads do not see
+        rng = np.random.default_rng(5)
+        n = 4_000
+        key = rng.integers(0, 5, n)
+        key[-3:] = 6
+        key[:2], key[2], key[3] = 7, 8, 9
+        value = key * 1e6 + rng.integers(0, 3, n)
+        value[key == 4] = 0.1  # no spread at all
+        value[3] = np.inf
+        value[rng.random(n) < 0.1] = np.nan
+        frame = {"k": key, "v": value}
+        specs = [("std", "v", "std"), ("var", "v", "var"), ("n", "v", "count")]
+        out, reps = places.aggregates_by_place(frame, ["k"], specs)
+        groups = pd.DataFrame(frame).groupby("k", sort=False)["v"]
+        for func in ("std", "var"):
+            expected = groups.agg(func).to_numpy()
+            tm.assert_almost_equal(out[func], expected, rtol=1e-9)
+        assert out["std"][key[reps] == 4].tolist() == [0]
 
     @pytest.mark.parametrize("dtype", INTS)
     def test_key_types(self, dtype, shared_rows):

@@ -118,6 +118,7 @@ if TYPE_CHECKING:
         AggSpec,
         ArrayDict,
     )
+    from pandas.lazy.physical.groupby.places import Ends
 
 
 # What acero computes per group for an Arrow value column of a group-by
@@ -693,10 +694,18 @@ def grouped_by_place(
     ordered: bool = True,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """``_coded_grouped_arrays`` where the keys have few possible values."""
-    placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
+    key_ends: Ends = {}
+    placed = aggregates_by_place(
+        input_arrays, group_cols, agg_specs, selection, key_ends
+    )
     if placed is None:
         placed = aggregates_by_ranges(
-            input_arrays, group_cols, agg_specs, selection, ordered and top is None
+            input_arrays,
+            group_cols,
+            agg_specs,
+            selection,
+            ordered and top is None,
+            key_ends,
         )
     if placed is None or top is None:
         return placed

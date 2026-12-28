@@ -877,6 +877,7 @@ cdef enum:
     MIN_INT = 6
     MAX_INT = 7
     ADD_SUMS = 8
+    SPREAD = 9
 
 
 cdef struct Step:
@@ -1266,6 +1267,19 @@ cdef bint _add_places(
     return fits
 
 
+@cython.cdivision(True)
+cdef inline void _add_spread(double* place, Py_ssize_t n_places, double x) noexcept nogil:
+    """Add ``x`` to the squares of the distances from the mean, that mean and the number
+    of values, each ``n_places`` after the other (``moments_add_value``)."""
+    cdef:
+        double delta = x - place[n_places]
+        double n = place[2 * n_places] + 1.0
+        double share = delta / n
+    place[0] += delta * share * (n - 1.0)
+    place[n_places] += share
+    place[2 * n_places] = n
+
+
 cdef void _apply(
     int kind, void* into, const int64_t* at, Stored* column, Py_ssize_t start,
     const int32_t* chosen, Py_ssize_t m, Py_ssize_t n_places, double* f, bint loaded
@@ -1324,6 +1338,10 @@ cdef void _apply(
         for j in range(m):
             if f[j] == f[j]:
                 add_exactly(&real[at[j]], &real[n_places + at[j]], f[j])
+    elif kind == SPREAD:
+        for j in range(m):
+            if f[j] == f[j]:
+                _add_spread(&real[at[j]], n_places, f[j])
     elif kind == COUNT_FLOAT:
         for j in range(m):
             whole[at[j]] += f[j] == f[j]
@@ -1467,15 +1485,16 @@ cdef class _Steps:
             raise MemoryError()
         for j, (kind, out, values, valid) in enumerate(steps):
             if kind not in (
-                SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT
+                SUM_FLOAT, SUM_INT, COUNT_FLOAT, MIN_FLOAT, MAX_FLOAT, MIN_INT, MAX_INT,
+                SPREAD,
             ):
                 raise ValueError(f"no step {kind}")
             self.kinds[j] = kind
             self.columns[j] = _stored(values, valid, n_rows)
-            if len(out) != n_places * (2 if kind == SUM_FLOAT else 1):
+            if len(out) != n_places * {SUM_FLOAT: 2, SPREAD: 3}.get(kind, 1):
                 raise ValueError("not as many places as the keys have")
             # (the views check the types)
-            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT, SPREAD):
                 real = out
                 self.into[j] = &real[0]
             else:
@@ -1533,7 +1552,8 @@ def aggregate_at_places(
     may be of floats that are whole numbers, NaN where one is missing. A
     step is as for ``add_at_keys``, with the values as they are stored and ``valid``;
     the places of a float sum come twice, first the totals and then what rounding has
-    added to them (see ``add_exactly``).
+    added to them (see ``add_exactly``), those of a spread three times
+    (``_add_spread``).
     ``valid`` is None, or the bits of the rows that have a value and the place of the
     first (Arrow's). ``rows`` gets the rows of each place and ``first`` the first of
     them, counted from ``before``: the rows before those given. All have one more place

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         AggSpec,
         ArrayDict,
     )
+    from pandas.lazy.physical.groupby.places import Ends
 
 # Fewer rows are as fast by the other ways to group
 _RANGES_MIN_ROWS = 1_000_000
@@ -59,6 +60,7 @@ def aggregates_by_ranges(
     specs: list[AggSpec],
     selection: np.ndarray | None = None,
     ordered: bool = True,
+    key_ends: Ends | None = None,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """As ``places.aggregates_by_place``, for more places. The groups are in the order
     of these if not ``ordered``."""
@@ -72,7 +74,7 @@ def aggregates_by_ranges(
     most = np.iinfo(np.int32).max  # (rows and places are numbered with it)
     if not _RANGES_MIN_ROWS <= n < most or n_threads < 2 or on_engine_thread():
         return None
-    keys = placed_keys(arrays, group_cols, min(_PLACES_PER_ROW * n, most - 1))
+    keys = placed_keys(arrays, group_cols, min(_PLACES_PER_ROW * n, most - 1), key_ends)
     if keys is None:
         return None
     # (a row is read by its number, so each column has to be in one piece)

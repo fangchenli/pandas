@@ -7,6 +7,7 @@ import itertools
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from pandas._libs.lazy_rows import (
@@ -32,7 +33,7 @@ from pandas.lazy.plan import Aggregate
 from pandas.lazy.walk import each_node
 
 N = 5_000
-FUNCS = ["count", "sum", "min", "max"]
+FUNCS = ["count", "sum", "min", "max", "std", "var"]
 
 
 @pytest.fixture(autouse=True, params=[2, 5, 16])
@@ -51,7 +52,7 @@ def ranged(monkeypatch):
 
     def recorded(*args):
         out = whole(*args)
-        calls.append((out is not None, args[-1]))
+        calls.append((out is not None, args[4]))
         return out
 
     monkeypatch.setattr(coded, "aggregates_by_ranges", recorded)
@@ -139,7 +140,9 @@ def test_arrow_columns_in_pieces(monkeypatch):
         out, reps = place_ranges.aggregates_by_ranges(columns, ["a", "b"], SPECS)
         tm.assert_numpy_array_equal(reps, rows)
         for name, values in expected.items():
-            assert out[name].to_pylist() == values.tolist()
+            found = out[name].to_numpy(zero_copy_only=False)
+            tm.assert_numpy_array_equal(found, values, check_dtype=False)
+            assert not pc.is_nan(out[name].cast(pa.float64())).to_pylist().count(True)
 
 
 def test_no_groups():

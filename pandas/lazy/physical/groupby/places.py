@@ -25,12 +25,16 @@ from pandas._libs.lazy_rows import (
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.numpy.slices import (
     any_row,
+    by_slices,
     nonzero_rows,
     put,
     taken,
 )
 from pandas.lazy.backends.types import is_arrow
-from pandas.lazy.physical.groupby.exact_sums import exact_total
+from pandas.lazy.physical.groupby.exact_sums import (
+    exact_total,
+    spread_of_all,
+)
 from pandas.lazy.physical.groupby.reduce import _arrow_sum_in_eager_type
 from pandas.lazy.threads import (
     in_slices,
@@ -52,6 +56,9 @@ if TYPE_CHECKING:
         ArrayLike,
     )
     from pandas.lazy.threads import LazyPool
+
+    # The smallest and the largest number of a key
+    Ends = dict[str, tuple[int, int]]
 
 # At most so many numbers for each thread to add to, and rows for each place: on the one
 # thread there is, on several together (which other ways to group use as well) and on
@@ -150,22 +157,25 @@ class _Step(NamedTuple):
     kind: int
     dtype: type
     start: float
-    merge: Callable[..., np.ndarray]
+    merge: Callable[..., np.ndarray] | None
+    # For each place: a float sum has a second one for what rounding has added, a spread
+    # has the squares of the distances from the mean, the mean and the count
+    numbers: int = 1
 
     def places(self, size: int) -> np.ndarray:
-        """As many places without a value. (A float sum has as many again for what
-        rounding has added.)"""
-        return np.full(size * (1 + (self is _SUM_FLOAT)), self.start, self.dtype)
+        """As many places without a value."""
+        return np.full(size * self.numbers, self.start, self.dtype)
 
 
 # (as in lazy_rows.pyx)
-_SUM_FLOAT = _Step(0, np.float64, 0.0, np.add)
+_SUM_FLOAT = _Step(0, np.float64, 0.0, None, 2)
 _SUM_INT = _Step(1, np.int64, 0, np.add)
 COUNT = _Step(3, np.int64, 0, np.add)
 _MIN_FLOAT = _Step(4, np.float64, np.nan, np.fmin)
 _MAX_FLOAT = _Step(5, np.float64, np.nan, np.fmax)
 _MIN_INT = _Step(6, np.int64, _INT64.max, np.minimum)
 _MAX_INT = _Step(7, np.int64, _INT64.min, np.maximum)
+_SPREAD = _Step(9, np.float64, 0.0, None, 3)
 
 
 def aggregates_by_place(
@@ -173,6 +183,7 @@ def aggregates_by_place(
     group_cols: list[str],
     specs: list[AggSpec],
     selection: np.ndarray | None = None,
+    key_ends: Ends | None = None,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """The aggregates ``specs`` of each group and its first row, in the order of
     these; on all threads, or on this one if it is the engine's own. None where the
@@ -188,9 +199,9 @@ def aggregates_by_place(
     shared = n >= _SHARED_ROWS and not on_engine_thread()
     per_place = _SHARED_ROWS_PER_PLACE if shared else _ROWS_PER_PLACE
     # (its rows, the first one, and what the steps find)
-    each = 2 + sum(1 + (step is _SUM_FLOAT) for step, _ in steps.values())
+    each = 2 + sum(step.numbers for step, _ in steps.values())
     most = min(int(n / per_place), _MOST_NUMBERS // each)
-    keys = placed_keys(arrays, group_cols, most)
+    keys = placed_keys(arrays, group_cols, most, key_ends)
     if keys is None:
         return None
     size = keys.size
@@ -252,9 +263,9 @@ def _merge(
     ``parts``."""
     places, rows, first = parts[0]
     for i, step in enumerate(steps):
-        if step is _SUM_FLOAT:
-            some = [part[0][i].reshape(2, -1)[:, lo:hi] for part in parts]
-            some[0][0] = exact_total(some)
+        if step.merge is None:
+            some = [part[0][i].reshape(step.numbers, -1)[:, lo:hi] for part in parts]
+            some[0][0] = (exact_total if step is _SUM_FLOAT else spread_of_all)(some)
             continue
         into = places[i][lo:hi]
         for part in parts[1:]:
@@ -360,6 +371,9 @@ def planned_steps(
             # (Arrow's mean of int64 is that of the exact sum, eager NumPy's is not)
             steps[col, "sum"] = (_SUM_FLOAT if floats else _SUM_INT), column
             outputs[out] = _mean_of((col, "sum"), counted())
+        elif func in ("std", "var"):
+            steps[col, "spread"] = _SPREAD, column
+            outputs[out] = _spread_of((col, "spread"), counted(), func)
         else:
             return None
         if not isinstance(values, np.ndarray):
@@ -434,22 +448,51 @@ def _mean_of(
     total: tuple[str, str], count: tuple[str, str]
 ) -> Callable[[dict[tuple[str, str], np.ndarray]], np.ndarray]:
     def mean(found: dict[tuple[str, str], np.ndarray]) -> np.ndarray:
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return np.asarray(found[total] / found[count])
+        totals, n = found[total], found[count]
+
+        def some(lo: int, hi: int) -> np.ndarray:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                return np.asarray(totals[lo:hi] / n[lo:hi])
+
+        return by_slices(len(n), np.float64, some)
 
     return mean
 
 
+def _spread_of(
+    squares: tuple[str, str], count: tuple[str, str], func: str
+) -> Callable[[dict[tuple[str, str], np.ndarray]], np.ndarray]:
+    def spread(found: dict[tuple[str, str], np.ndarray]) -> np.ndarray:
+        of_group, n = found[squares], found[count]
+
+        def some(lo: int, hi: int) -> np.ndarray:
+            # (NaN for a group with one value or none)
+            others = np.where(n[lo:hi] > 1, n[lo:hi] - 1.0, np.nan)
+            variance = of_group[lo:hi] / others
+            return np.sqrt(variance) if func == "std" else variance
+
+        return by_slices(len(n), np.float64, some)
+
+    return spread
+
+
 def placed_keys(
-    arrays: ArrayDict, group_cols: list[str], most: int
+    arrays: ArrayDict,
+    group_cols: list[str],
+    most: int,
+    key_ends: Ends | None = None,
 ) -> PlacedKeys | None:
     """The keys with the places of their values; None for a key that is no whole
-    number or date, or more than ``most`` places."""
+    number or date, or more than ``most`` places. ``key_ends`` keeps what is found for
+    the next call."""
+    key_ends = {} if key_ends is None else key_ends
     keys = []
     size = 1
     for name in group_cols:
         column = _key_column(arrays[name])
-        key = None if column is None else _placed_key(column, most // size)
+        if column is None:
+            return None
+        key = _placed_key(column, most // size, name, key_ends)
         if key is None:
             return None
         size *= key.width
@@ -484,8 +527,8 @@ def _seen_as(
     return pa.chunked_array([chunk.view(kind) for chunk in values.chunks], kind)
 
 
-def _placed_key(column: _Column, most: int) -> _Key | None:
-    """None for more than ``most`` places."""
+def _placed_key(column: _Column, most: int, name: str, key_ends: Ends) -> _Key | None:
+    """The key ``name``; None for more than ``most`` places."""
     n = column.ends[-1]
     if not n:
         return None
@@ -502,9 +545,11 @@ def _placed_key(column: _Column, most: int) -> _Key | None:
     if (some_high - some_low) // unit >= most:
         return None
     try:
-        low, high = _ends_of_values(column)
+        if name not in key_ends:
+            key_ends[name] = _ends_of_values(column)
     except ValueError:
         return None
+    low, high = key_ends[name]
     if low == _INT64.min or high - low > _INT64.max:
         return None
     if high - low < most:
