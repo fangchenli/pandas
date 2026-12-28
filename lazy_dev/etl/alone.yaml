@@ -28,4 +28,4 @@ spec:
             limits: {memory: 108Gi}
           volumeMounts: [{name: spill, mountPath: /spill}]
       volumes: [{name: spill, emptyDir: {}}]
-      securityContext: {fsGroup: 1000}
+      securityContext: {fsGroup: 1001}

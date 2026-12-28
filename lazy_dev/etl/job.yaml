@@ -12,7 +12,8 @@ spec:
   ttlSecondsAfterFinished: 60
   # of the whole job, with the start of the machines
   activeDeadlineSeconds: @SECONDS@
-  backoffLimit: 0
+  # once more, on new pods. The tables appear only when complete, so that is safe
+  backoffLimit: 1
   submitterPodTemplate:
     spec:
       restartPolicy: Never
@@ -24,6 +25,8 @@ spec:
             limits: {memory: 1Gi}
   rayClusterSpec:
     rayVersion: "2.61.0"
+    # KubeRay makes a token, without which this version of Ray does not start
+    authOptions: {mode: token}
     headGroupSpec:
       rayStartParams:
         # no tasks here: it runs the job itself, which plans the queries
@@ -45,7 +48,7 @@ spec:
                 limits: {memory: 16Gi}
               volumeMounts: [{name: spill, mountPath: /spill}]
           volumes: [{name: spill, emptyDir: {}}]
-          securityContext: &user {fsGroup: 1000}
+          securityContext: &user {fsGroup: 1001}
     workerGroupSpecs:
       - groupName: workers
         replicas: @WORKERS@

@@ -7,7 +7,9 @@ several processes of one machine, and one on a Ray cluster**.
 to check the results, `distributed.local.LocalWorkers` runs them on worker
 processes, and `distributed.on_ray.RayWorkers` on the machines of a Ray cluster.
 Ray has only been tried with several of its nodes on one machine, not over a
-real network. `collect(workers=...)` runs a query on either of the last two.
+real network. `collect(workers=...)` runs a query on either of the last two, and
+`sink_parquet(workers=...)` writes its result from the workers. `lazy_dev/etl/`
+has a pipeline for a Ray cluster on Azure.
 
 ## Running a query
 
@@ -37,6 +39,39 @@ query.collect(workers=RayWorkers(threads=4))
 - `strict` also applies in the workers. All 22 TPC-H queries pass with it at SF-1.
 - With `order="relaxed"` no row carries positions for the order of the result.
 - `streaming`, `preserve_index` and `spill_config` are refused.
+- The tasks of a machine share one memory budget, each an equal part
+  (`backends/budget.py`). `memory_budget=` of the workers sets it for a machine.
+
+## Files in Blob storage
+
+`scan` takes URLs that Arrow has a filesystem for, such as
+`abfss://raw@ACCOUNT.dfs.core.windows.net/orders`: a file, a pattern with `*`, or a
+folder with `format=`. `pandas/lazy/files.py` is the only module that knows about
+them.
+
+- Every process connects by itself, with the credentials of its machine. Azure's
+  come from its default chain, which has the identity of a Kubernetes pod in it.
+  `AZURE_STORAGE_KEY` gives an account key instead.
+- Requests are few and large, because each waits for the store: the needed columns
+  of a row group are fetched together, and a CSV file in ranges of 32 MB.
+- A listing is used for two seconds. Files that change in between are not seen.
+- Footers and rows of remote files are not kept from one query to the next.
+
+## Writing from the workers
+
+`ldf.sink_parquet(folder, workers=workers)` writes a Parquet file for each
+partition of the last stage (`output.py`). An order across partitions is that of the
+file names.
+
+- The files are written to `_temporary-<run>/` in the folder. When all are complete
+  they are moved into it, then `_SUCCESS` is written. A query that fails leaves the
+  folder as it was. Blob storage renames a file at once only in accounts with
+  hierarchical namespace; elsewhere it is copied.
+- The moves are not one step: a reader that lists the folder during them sees some of
+  the files. Readers that must not wait for `_SUCCESS`.
+- A folder with files in it is refused, unless `overwrite=True` replaces them.
+- A task that runs twice writes another file, and only the one that was reported is
+  moved.
 
 ## Code written for eager pandas
 
@@ -106,6 +141,8 @@ own rows between those points.
 | `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
 | `summary.py` | A step whose functions read other rows: what each partition returns, how the summaries are combined, and what each partition gets back. |
 | `kept.py` | Results whose rows stay on the workers for later queries. |
+| `keys_first.py` | Which joins send their keys to a scan of a large file before its rows move. |
+| `output.py` | The files of a table that the workers write, and making them visible at the end. |
 | `csv_files.py` | The types of CSV files, and reading again with others. |
 | `exchange.py` | Which worker each row goes to, and putting received rows together. |
 | `stored.py` | The rows that tasks leave for each other. |
@@ -128,6 +165,16 @@ Rules an executor has to keep:
 - An exchange marked "with row positions" has to restore the engine's row
   order. See the next section.
 - An input whose unmatched rows are in the result is never broadcast.
+
+## Keys before rows
+
+The engine filters the scan of a large table by the keys of the small inputs it is
+joined to, because all of them are in one process. On workers the join can be stages
+away from the scan, and all rows of the scan would move to find out that few match.
+`keys_first.py` adds a semi join above such a scan, with the filtered smaller input,
+whose keys are broadcast. It does so only when that input is expected to keep at most
+35% of the rows. TPC-H q9 at SF-10 stores 1.3 GB instead of 3.9 and takes 2.9 s
+instead of 7.0.
 
 ## Row order
 
@@ -165,16 +212,14 @@ bytes that end at a line break. A CSV file does not say what a reader needs to
 know when it starts in the middle:
 
 - **Types.** The coordinator infers them once from the first 64 MB of a file,
-  and every part is read with those types. The engine infers them from the whole
-  file, so a later value that does not fit (a 1.5 among integers) is refused.
-- **Missing values.** One missing value makes a whole integer or bool column
-  another type. The first 64 MB show most of them. When a later part finds one
-  in a column that had none, the query starts again with the right type, up to
-  five times.
-- **Quoted line breaks.** A cut may be inside a quoted value. Each reader
-  checks that no quote is open at the end of its part. If that holds for all of
-  them, no cut was. Otherwise, and for a quote in the middle of a value, the
-  query is refused.
+  and every part is read with those types, by the engine's own parser where it can.
+  A later part may find a value that does not fit: a missing one in an integer
+  column, or a 1.5. Then the query starts again with the type that holds both, up to
+  five times. `WithTypes` keeps what was found.
+- **Quoted line breaks.** A cut may be inside a quoted value. The engine's parser
+  counts the quotes before each cut in the ranges it reads. Arrow's, used for what
+  the first does not read, checks that no quote is open at the end of its part, and
+  the query is refused if one is.
 
 Compressed files and files under 1 MB are not cut, but several files are still
 shared out. A scan with `n_rows` runs on one worker. All workers need to see the
@@ -267,6 +312,8 @@ to reach the scanned files by the same path.
 - `test_distributed_ray.py` runs two nodes, and removes a third one after the
   first stage. The result is right and tasks ran twice; with retries turned off
   the same query fails, so rows were really lost.
+- The same with a table being written: the pipeline of `lazy_dev/etl/` went on when one
+  of two nodes was killed in the middle, and its checks passed.
 
 ## Planning again while a query runs
 
@@ -306,7 +353,8 @@ for this. Every other node uses its own formula over these sizes.
 December 2026, one container with 4 cores and 15 GB. The workers share the cores
 that the engine has to itself, so the difference is overhead. Every result was
 equal to the engine's. A cluster with a real network has not been tried
-(`lazy_dev/cluster/` has the scripts).
+(`lazy_dev/etl/` has a pipeline and
+the template of a cluster).
 
 | Seconds in total | Engine, 4 threads | 4 local workers | Ray, 2 nodes of 2 CPUs |
 |---|---|---|---|
