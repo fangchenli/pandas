@@ -23,6 +23,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 | AG29 | Arrow: a take of a few rows joins all chunks first (20 ms where 0.7 is enough), and fails if the chunks have more than 2 GB of text together | arrow #25822 (open, "needs champion"); arrow #39565 (closed); an earlier try, arrow #41700 (closed), was given up | fork branch `perf-take-few-from-chunks`; on hold (user, 2026-12-26) until arrow #56281 (open) merges |
 | AG29 | Arrow: booleans go to NumPy bit by bit (10.6 ms where 1.3 is enough) | no | fork branch `perf-bool-to-numpy` |
 | SG1 | sqlglot: a percentile inside the order key of another is written to DuckDB as `QUANTILE_CONT(a, a ORDER BY a)` | no | `SG1-sqlglot-nested-percentile.md` |
+| P52 | pandas, **new on `main`, not in 3.1.2**: `var`, `std` and `sem` of a group, or of rows (`axis=1`), with `inf` are `inf` or `NaN` by the order of the values (since pandas #66302 (merged), for 3.2) | no | fork branch `fix-groupby-var-inf`; submit it before 3.2 |
 
 ## Reported by others
 
@@ -55,7 +56,6 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG24 | Arrow: products of decimals do not fit their type and wrap (the half of arrow #35166 (closed) that was left) | wrong values |
 | A24 | Arrow: `make_fragment(row_groups=...)` loses the order | wrong order |
 | P25 | pandas: two groups for `0.0` and `-0.0` of an Arrow key | wrong values |
-| P52 | pandas, **new on `main`, not in 3.1.2**: `var` and `std` of a group with `inf` are `inf` or `NaN` by the order of its rows (since pandas #66302 (merged), for 3.2) | wrong values |
 | P37 | pandas: `groupby(level=[...])` takes a position for a name | wrong values |
 | P38 | pandas: `groupby().resample(on=)` takes labels for positions | wrong values or error |
 | P40 | pandas: `int64[pyarrow]` with a missing value to `Int64` rounds above 2**53 | wrong values |
