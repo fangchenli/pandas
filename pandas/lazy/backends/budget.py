@@ -172,6 +172,26 @@ class MemoryBudgetWarning(PerformanceWarning):
     """
 
 
+# the processes that run queries at a time on this machine, for ``share_budget``
+_shared_by = 1
+
+
+def budget_setting(value: float | str | None) -> float | str | None:
+    """``value``, or the option when it is None, checked before it is sent to worker
+    processes."""
+    if value is None:
+        return _option_budget()
+    parse_size(value)
+    return value
+
+
+def share_budget(processes: int) -> None:
+    """Divide the budget that queries get in this process, unless they ask for one,
+    by the number of worker processes on this machine that each take as much."""
+    global _shared_by
+    _shared_by = processes
+
+
 class MemoryBudget:
     """The bytes the operators of one query may hold at once.
 
@@ -208,14 +228,15 @@ class MemoryBudget:
         of the free memory). None when the free memory is not known."""
         if isinstance(value, MemoryBudget):
             return value
-        if value is None:
-            value = _option_budget()
         if value is not None:
             return cls(parse_size(value))
+        value = _option_budget()
+        if value is not None:
+            return cls(max(parse_size(value) // _shared_by, 1))
         free = available_memory()
         if free is None:
             return None
-        return cls(max(int(free * DEFAULT_SHARE), 1), explicit=False)
+        return cls(max(int(free * DEFAULT_SHARE / _shared_by), 1), explicit=False)
 
     @property
     def used(self) -> int:

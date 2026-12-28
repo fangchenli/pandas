@@ -31,10 +31,13 @@ from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     split_conjuncts,
 )
+from pandas.lazy.files import (
+    files_at,
+    is_url,
+)
 from pandas.lazy.parquet_pieces import (
     has_view_types,
     open_dataset,
-    resolve_paths,
     without_view_types,
 )
 from pandas.lazy.physical.base import (
@@ -146,7 +149,7 @@ class ParquetInfo(PhysicalPlan):
                 dataset = open_dataset(self.path, schema)
             return dataset
 
-        return kept("dataset", resolve_paths(self.path), opened)
+        return kept("dataset", files_at(self.path), opened)
 
     def _row_groups(self) -> Iterator[tuple[pq.FileMetaData, list[int]]]:
         """Each file's footer with the row groups of it that are scanned."""
@@ -233,7 +236,7 @@ class ParquetInfo(PhysicalPlan):
     def can_read_again(self, writes_to: str | None) -> bool:
         """Whether the files can be read a second time at the same cost, and not
         be other files then, as when the query writes to ``writes_to``."""
-        if writes_to == "" or "://" in self.path:
+        if writes_to == "" or is_url(self.path):
             return False
         if writes_to is None or not os.path.exists(writes_to):
             return True
@@ -241,7 +244,7 @@ class ParquetInfo(PhysicalPlan):
         return not any(
             written.startswith(os.path.realpath(path))
             or os.path.samefile(path, writes_to)
-            for path in resolve_paths(self.path)
+            for path in files_at(self.path)
         )
 
     def key_range(self, column: str) -> tuple[int, int] | None:
@@ -448,7 +451,7 @@ class ParquetInfo(PhysicalPlan):
             else:
                 cached = kept(
                     "view types",
-                    resolve_paths(self.path),
+                    files_at(self.path),
                     lambda: has_view_types(open_dataset(self.path).schema),
                 )
             object.__setattr__(self, "_view_types", cached)

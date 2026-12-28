@@ -15,10 +15,8 @@ from __future__ import annotations
 
 from collections import deque
 from functools import partial
-import glob
 import io
 import mmap
-import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +34,14 @@ from pandas.errors import ParserError
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.parquet_files import kept
 from pandas.lazy.backends.types import is_text_type
+from pandas.lazy.files import (
+    file_size,
+    csv_files_at,
+    is_file,
+    is_url,
+    open_lines,
+    read_range,
+)
 from pandas.lazy.threads import (
     READ_PREFIX,
     LazyPool,
@@ -59,6 +65,8 @@ if TYPE_CHECKING:
 # The bytes a thread parses at once. A first part is smaller where the first rows may
 # do (a limit), and the next ones grow.
 PART_BYTES = 1 << 23
+# (at a URL: a few requests side by side)
+_URL_PART_BYTES = 1 << 25
 _FIRST_PART_BYTES = 1 << 16
 _LAST_PART_BYTES = 1 << 20
 # What is read at a place of a sample
@@ -108,12 +116,27 @@ class OtherTypes(Exception):
         self.types = types
 
 
+class OtherTypesInPart(NotImplementedError):
+    """``OtherTypes`` in some parts of the files. Those who read the others need the
+    same types, so the query starts again as a whole."""
+
+    def __init__(self, key: SourceKey, types: dict[str, ColumnType]) -> None:
+        super().__init__(key, types)
+        self.key = key
+        self.types = types
+
+    def __str__(self) -> str:
+        return f"columns of {self.key.path} with values of other types: {self.types}"
+
+
 def source_files(key: SourceKey) -> list[str]:
-    """The files that Arrow need not open: local and not compressed. Empty when it has
+    """The files that Arrow need not open: those not compressed. Empty when it has
     to."""
-    path = key.path
-    files = sorted(glob.glob(path)) if "*" in path else [path]
-    if all(map(os.path.isfile, files)) and not any(
+    try:
+        files = csv_files_at(key.path)
+    except FileNotFoundError:
+        return []
+    if all(map(is_file, files)) and not any(
         file.lower().endswith(COMPRESSED) for file in files
     ):
         return files
@@ -160,7 +183,7 @@ def column_names(format: CSVFormat, file: str) -> list[str] | None:
 
 
 def _column_names(format: CSVFormat, file: str) -> list[str] | None:
-    with open(file, "rb") as lines:
+    with open_lines(file) as lines:
         start = lines.read(format.first_values(file))
         if start.count(b'"') % 2:
             return None
@@ -217,6 +240,10 @@ class CSVReader:
         What the columns to read are planned as.
     all_types : bool
         Whether ``OtherTypes`` comes after a look at all rows, with what fits them all.
+    ranges : list of (str, int, int), optional
+        The lines to read: files with two offsets each. All by default. With them
+        ``batches`` raises ``OtherTypesInPart``, and ``NotImplementedError`` for lines
+        that cannot be read alone.
     """
 
     def __init__(
@@ -226,6 +253,7 @@ class CSVReader:
         names: dict[str, list[str]],
         types: dict[str, ColumnType],
         all_types: bool = False,
+        ranges: list[tuple[str, int, int]] | None = None,
     ) -> None:
         self.key = key
         self.files = files
@@ -234,14 +262,46 @@ class CSVReader:
         self.types = types
         self.nullable = key.dtype_backend is not None
         self.all_types = all_types
+        self.ranges = ranges
         # parsers no thread uses at the moment, with their buffers
         self._idle: dict[tuple[str, ...], list[_Parser]] = {}
+
+    def _all_ranges(self) -> Iterator[tuple[str, int, int]]:
+        if self.ranges is not None:
+            yield from self.ranges
+            return
+        for file in self.files:
+            yield file, self.format.first_values(file), file_size(file)
 
     def batches[T](
         self, then: Callable[[ArrayDict], T], few: bool = False
     ) -> Generator[T]:
         """``then`` of the rows of each part, computed on the thread that read it, in
         order. ``few``: the first rows may be enough."""
+        if self.ranges is None:
+            yield from self._batches(then, few)
+            return
+        try:
+            yield from self._batches(then, few)
+        except OtherTypes as error:
+            # lines that start inside of a quoted value show any types
+            for file, start, _ in self.ranges:
+                if _in_quotes(file, self.format.first_values(file), start):
+                    raise NotImplementedError(
+                        f"a line break inside of a value in {file} at a cut"
+                    ) from None
+            types = {
+                name: _for_both(self.types[name], found)
+                for name, found in error.types.items()
+            }
+            raise OtherTypesInPart(self.key, types) from None
+        except ParserError as error:
+            # the file is wrong, or was cut inside of a quoted value
+            raise NotImplementedError(f"a part that cannot be read: {error}") from None
+
+    def _batches[T](
+        self, then: Callable[[ArrayDict], T], few: bool = False
+    ) -> Generator[T]:
         width = max(thread_count(), 1)
         parts = self._parts(few)
         pending: deque[tuple[_Part, Future[T]]] = deque()
@@ -301,12 +361,11 @@ class CSVReader:
 
     def places(self, n: int) -> Iterator[_Part]:
         """Short parts at ``n`` places, evenly spread over the files."""
-        starts = [self.format.first_values(file) for file in self.files]
-        ends = [os.path.getsize(file) for file in self.files]
-        size = sum(ends) - sum(starts)
+        ranges = list(self._all_ranges())
+        size = sum(stop - start for _, start, stop in ranges)
         every = max(size // n, _PLACE_BYTES)
-        for file, start, end in zip(self.files, starts, ends, strict=True):
-            with open(file, "rb") as lines:
+        for file, start, end in ranges:
+            with open_lines(file) as lines:
                 for at in range(start, end, every):
                     if at > start:
                         lines.seek(at - 1)
@@ -319,21 +378,24 @@ class CSVReader:
 
     def _parts(self, few: bool) -> Iterator[_Part]:
         size = _FIRST_PART_BYTES if few else PART_BYTES
-        for file in self.files:
-            start = self.format.first_values(file)
-            with open(file, "rb") as lines:
-                end = lines.seek(0, os.SEEK_END)
+        for file, start, end in self._all_ranges():
+            most, least = (
+                (_URL_PART_BYTES, PART_BYTES)
+                if is_url(file)
+                else (PART_BYTES, _LAST_PART_BYTES)
+            )
+            with open_lines(file) as lines:
                 while start < end:
                     stop = end
                     # (short ones at the end, for the threads to finish together)
-                    share = max((end - start) // (2 * thread_count()), _LAST_PART_BYTES)
+                    share = max((end - start) // (2 * thread_count()), least)
                     if end - start > min(size, share):
                         lines.seek(start + min(size, share) - 1)
                         lines.readline()
                         stop = lines.tell()
                     yield _Part(file, start, stop)
                     start = stop
-                    size = min(2 * size, PART_BYTES)
+                    size = min(2 * size, most)
 
     def rows(self, part: _Part) -> ArrayDict:
         """The rows of ``part``, in the types the columns are planned with."""
@@ -366,12 +428,36 @@ class CSVReader:
         """``error``, which counts lines from the start of ``part``, with where that
         is."""
         n_lines = 0
-        with open(part.file, "rb") as lines:
+        with open_lines(part.file) as lines:
             left = part.start
             while left and (chunk := lines.read(min(left, 1 << 24))):
                 n_lines += chunk.count(b"\n")
                 left -= len(chunk)
         return ParserError(f"{part.file}, from line {n_lines + 1} on: {error}")
+
+
+def _in_quotes(file: str, start: int, stop: int) -> bool:
+    """Whether a quoted value that began after ``start`` is open at ``stop``. (True
+    may be wrong for quotes inside of values.)"""
+    n_quotes = 0
+    with open_lines(file) as lines:
+        lines.seek(start)
+        while start < stop and (chunk := lines.read(min(stop - start, 1 << 24))):
+            n_quotes += chunk.count(b'"')
+            start += len(chunk)
+    return n_quotes % 2 == 1
+
+
+def _mapped(part: _Part) -> memoryview:
+    before = part.start % mmap.ALLOCATIONGRANULARITY
+    with open(part.file, "rb") as file:
+        pages = mmap.mmap(
+            file.fileno(),
+            before + part.stop - part.start,
+            access=mmap.ACCESS_READ,
+            offset=part.start - before,
+        )
+    return memoryview(pages)[before:]
 
 
 class _InsideQuotes(ParserError):
@@ -404,16 +490,10 @@ class _Parser:
     def read(self, part: _Part) -> dict[str, ArrayLike]:
         # (mapped, not read: copying it takes a fifth of the time of parsing. The parser
         # lets go of it with the next part)
-        before = part.start % mmap.ALLOCATIONGRANULARITY
-        size = part.stop - part.start
-        with open(part.file, "rb") as file:
-            pages = mmap.mmap(
-                file.fileno(),
-                before + size,
-                access=mmap.ACCESS_READ,
-                offset=part.start - before,
-            )
-        data = memoryview(pages)[before:]
+        if is_url(part.file):
+            data = memoryview(read_range(part.file, part.start, part.stop)).cast("B")
+        else:
+            data = _mapped(part)
         as_text = self._columns
         try:
             columns = self._parsed(self._reader, data, part)

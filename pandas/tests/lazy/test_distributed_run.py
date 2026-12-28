@@ -463,17 +463,21 @@ def test_windows_and_constants(fact, value):
     tm.assert_frame_equal(simulate(staged(query), 3), whole)
 
 
+def test_concat_with_rows_that_one_worker_has(fact):
+    small = pd.DataFrame({"id": [1, 5], "k": [2, 3]})
+    ours = fact.select("id", "k")
+    top = ours.sort("id", descending=True).head(3)
+    for frames in ([ours, small.lazy()], [small.lazy(), ours], [top, ours, top]):
+        both = concat(frames)
+        sums = both.group_by("k").agg(col("id").sum().alias("s")).sort("k")
+        for query in (both, sums, both.agg(col("id").sum().alias("s"))):
+            result = simulate(staged(query), 3)
+            tm.assert_frame_equal(result, query.collect())
+
+
 def test_what_it_cannot_run_raises(tables, fact):
-    small = pd.DataFrame({"id": [1], "k": [2]})
-    cases = {
-        "index": fact.set_index("k"),
-        "beside": concat([fact.select("id", "k"), small.lazy()]).agg(
-            col("id").sum().alias("s")
-        ),
-    }
-    for reason, query in cases.items():
-        with pytest.raises(NotImplementedError, match=reason):
-            simulate(staged(query), 2)
+    with pytest.raises(NotImplementedError, match="index"):
+        simulate(staged(fact.set_index("k")), 2)
     with pytest.raises(ValueError, match="at least 1"):
         simulate(staged(fact), 0)
 

@@ -87,3 +87,7 @@ BROADCAST_MAX_FACTOR = 10
 # Partial results of at most this many rows are merged on one worker instead
 # of being hashed across all of them.
 MERGE_ON_ONE_MAX_ROWS = 100_000
+
+# The keys that a join keeps are applied to the scan of a file of at least this many
+# rows on the workers, before its rows move (``distributed/keys_first.py``).
+KEYS_FIRST_MIN_ROWS = 1_000_000

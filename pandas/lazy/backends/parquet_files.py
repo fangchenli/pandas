@@ -22,6 +22,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pandas.lazy.backends.types import is_text_type
+from pandas.lazy.files import (
+    REQUESTS_AT_ONCE,
+    changed_at,
+    filesystem_of,
+    is_url,
+)
+from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -48,6 +55,11 @@ _LONG_LIST = 1 << 16
 def _stamps(paths: tuple[str, ...]) -> list[_Stamp] | None:
     """What changes with the files; None where that does not tell."""
     now = time.time_ns()
+    if any(map(is_url, paths)):
+        found = changed_at(paths) if all(map(is_url, paths)) else None
+        if found is None or any(now - changed < _SETTLED for changed, _ in found):
+            return None
+        return list(found)
     out: list[_Stamp] = []
     for path in paths:
         try:
@@ -65,8 +77,8 @@ def _stamps(paths: tuple[str, ...]) -> list[_Stamp] | None:
 def kept[T](what: str, paths: Sequence[str], make: Callable[[], T]) -> T:
     """What ``make`` gives for the files ``paths``, or gave under the name ``what``
     if they have not changed since. Nobody may change it. For files that are not
-    local, or not known by their paths alone, it is made each time."""
-    files = tuple(map(os.path.abspath, paths))
+    known by their paths alone it is made each time."""
+    files = tuple(p if is_url(p) else os.path.abspath(p) for p in paths)
     stamps = _stamps(files) if 0 < len(files) <= _MOST_FILES else None
     if stamps is None:
         return make()
@@ -98,14 +110,33 @@ class LocalFile(pq.ParquetFile):
         return kept("column places", [self._path], super()._build_nested_paths)
 
 
+def parquet_file(
+    path: str, metadata: pq.FileMetaData | None = None, **kwargs: Any
+) -> pq.ParquetFile:
+    """The Parquet file ``path``, opened to be read in a few places."""
+    if not is_url(path):
+        return LocalFile(path, metadata=metadata, **kwargs)
+    filesystem, inside = filesystem_of(path)
+    return pq.ParquetFile(inside, metadata=metadata, filesystem=filesystem, **kwargs)
+
+
+def read_footers(files: Sequence[str]) -> None:
+    """Read the footers of ``files`` at URLs that are not kept yet, side by side."""
+    new = [file for file in files if is_url(file) and ("footer", (file,)) not in _kept]
+    if len(new) > 1:
+        pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
+        for done in [pool.submit(footer, file) for file in new]:
+            done.result()
+
+
 def footer(path: str) -> pq.FileMetaData:
     """The metadata of the file ``path``."""
-    return kept("footer", [path], lambda: pq.ParquetFile(path).metadata)
+    return kept("footer", [path], lambda: parquet_file(path).metadata)
 
 
 def arrow_schema(path: str) -> pa.Schema:
     """The schema of the file ``path``."""
-    return kept("schema", [path], lambda: pq.ParquetFile(path).schema_arrow)
+    return kept("schema", [path], lambda: parquet_file(path, footer(path)).schema_arrow)
 
 
 def distinct_texts(files: Sequence[str], name: str) -> tuple[int, int] | None:
@@ -130,7 +161,7 @@ def distinct_texts(files: Sequence[str], name: str) -> tuple[int, int] | None:
                 return None
             if chunk.data_page_offset - chunk.dictionary_page_offset > _LONG_LIST:
                 return None
-            file = LocalFile(path, metadata=footer(path), read_dictionary=[name])
+            file = parquet_file(path, footer(path), read_dictionary=[name])
             first = next(file.iter_batches(64, row_groups=[g], columns=[name]), None)
             if first is None or not pa.types.is_dictionary(first.schema.field(0).type):
                 continue
@@ -146,7 +177,7 @@ def has_missing(files: list[str], name: str) -> bool:
 
     def read() -> bool:
         for path in files:
-            file = pq.ParquetFile(path, metadata=footer(path))
+            file = parquet_file(path, footer(path))
             if name not in file.schema_arrow.names:
                 return True
             for batch in file.iter_batches(1 << 20, columns=[name]):

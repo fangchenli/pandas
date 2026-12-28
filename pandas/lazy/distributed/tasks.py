@@ -44,6 +44,7 @@ from pandas.lazy.distributed.exchange import (
     sample,
 )
 from pandas.lazy.distributed.kept import KeptSource
+from pandas.lazy.distributed.output import Written
 from pandas.lazy.distributed.plan import (
     ROW_POSITION,
     Exchange,
@@ -65,6 +66,8 @@ from pandas.lazy.distributed.summary import (
     Received,
     summary_of,
 )
+from pandas.lazy.expr import col
+from pandas.lazy.files import look_again
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.parquet_pieces import find_pieces
 from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
@@ -79,9 +82,12 @@ from pandas.lazy.plan import (
 )
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from pandas import DataFrame
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.distributed.kept import Kept
+    from pandas.lazy.distributed.output import Output
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
         Store,
@@ -139,7 +145,10 @@ class Tasks:
         self._cut_for: dict[int, Exchange] = {}
         # in a worker, the exchanges whose rows were cut like that
         self._ready: set[int] = set()
-        if before is not None:
+        if before is None:
+            # (an earlier query may have written what this one reads)
+            look_again()
+        else:
             self._files = before._files
             self._pieces, self._everywhere = before._pieces, before._everywhere
             self._csv_pieces = before._csv_pieces
@@ -213,7 +222,7 @@ class Tasks:
     def reads(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
         """What the method ``task`` may get from the store, for a store that
         has to bring it there first."""
-        if task != "run_stage":
+        if task not in ("run_stage", "write_stage"):
             exchange = self.plan.exchanges[cast("int", args[0])]
             return self._stage_names(self.sender(exchange), partition)
         stage = self._by_number[cast("int", args[0])]
@@ -234,13 +243,13 @@ class Tasks:
                 else:
                     names.append(self._name(exchange, i, partition))
         for read in in_place:
-            names += self._stage_names(read, partition)
+            names += self._stage_names(read, partition if read.split else 0)
         return list(dict.fromkeys(names))
 
     def writes(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
         """What the method ``task`` puts in the store."""
         number = cast("int", args[0])
-        if task == "report":
+        if task in ("report", "write_stage"):
             return []
         if task == "run_stage":
             name = f"stage-{number}-{partition}"
@@ -333,6 +342,34 @@ class Tasks:
             self._put_cut(name, self.plan.exchanges[cut_for], result, partition)
         seconds = time.perf_counter() - start
         return StageRun(number, partition, seconds, n_rows)
+
+    def write_stage(
+        self,
+        number: int,
+        cut_before: tuple[int, ...],
+        output: Output,
+        types: pa.Schema | None,
+        partition: int,
+    ) -> Written:
+        """Run the last stage on a partition and write its rows to a file, in
+        ``types`` or else their own."""
+        start = time.perf_counter()
+        self._ready.update(cut_before)
+        stage = self._by_number[number]
+        rows = self._fragment(stage, stage.root, partition)
+        plan = rows.plan
+        if rows.positions:
+            plan = Project(plan, tuple(map(col, rows.names())))
+        path = output.path(partition)
+        written = LazyDataFrame(plan, plan.resolve_schema())._write_parquet(
+            path,
+            compression=output.compression,
+            row_group_size=output.row_group_size,
+            strict=self.plan.strict,
+            types=types,
+        )
+        seconds = time.perf_counter() - start
+        return Written(path, written.rows, seconds, written.schema)
 
     def report(self, number: int, partition: int) -> Report:
         """What the coordinator needs to know about a partition's rows."""
@@ -555,9 +592,16 @@ class Tasks:
         if isinstance(item, Exchange):
             rows = self.received(item, partition).rows()
             return replace(rows, everywhere=not item.placement.split)
+        read = self._read_in_place(stage, item)
         if item.placement.split != step.placement.split:
-            raise NotImplementedError("an input on one worker beside split ones")
-        if (read := self._read_in_place(stage, item)) is not None:
+            if read is None or read.split:
+                raise NotImplementedError("an input on one worker beside split ones")
+            # the first partition has its rows
+            stored = self._stage_rows(read, 0)
+            if partition:
+                stored = Stored(stored.frame.iloc[:0], stored.positions)
+            return stored.rows()
+        if read is not None:
             return self._stage_rows(read, partition).rows()
         return self._fragment(stage, item, partition)
 

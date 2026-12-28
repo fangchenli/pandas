@@ -110,21 +110,23 @@ def read_in_order(
 
     def read(task: Task) -> ArrayDict | None:
         fragment = task[0]
+        local = isinstance(fragment.filesystem, LocalFileSystem)
         names = coded(task) or []
         files = idle.setdefault((fragment.path, tuple(names)), [])
         try:
             file = files.pop()
         except IndexError:
-            local = isinstance(fragment.filesystem, LocalFileSystem)
             file = (LocalFile if local else pq.ParquetFile)(
                 fragment.path,
                 filesystem=fragment.filesystem,
                 metadata=metadata[fragment.path],
                 read_dictionary=names,
-                pre_buffer=False,
+                # (at a URL, a request for all columns of the row groups, not for each)
+                pre_buffer=not local,
             )
         arrays = read_task(file, task, few)
-        if len(metadata) <= _FILES_KEPT_OPEN:
+        # (one read with ``pre_buffer`` keeps the bytes of what it read)
+        if local and len(metadata) <= _FILES_KEPT_OPEN:
             files.append(file)
         return arrays
 

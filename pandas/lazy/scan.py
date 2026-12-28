@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os
 from typing import Literal
+from urllib.parse import urlsplit
 
+from pandas.lazy.files import is_url
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import (
     CSVSource,
@@ -158,13 +160,8 @@ def scan(
 
 def _infer_format(path: str) -> Literal["parquet", "csv", "json"] | None:
     """Infer file format from path."""
-    # Remove URL scheme if present
-    path_lower = path.lower()
-
-    # Handle URLs
-    if "://" in path_lower:
-        # Extract path part after scheme
-        path_lower = path_lower.split("://", 1)[1]
+    # (options after the "?" of a URL say nothing about the format)
+    path_lower = (urlsplit(path).path if is_url(path) else path).lower()
 
     # Handle glob patterns - use the pattern itself
     # e.g., "*.parquet" -> ".parquet"

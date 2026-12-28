@@ -35,6 +35,7 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.parquet_files import (
     footer,
+    parquet_file,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -50,10 +51,8 @@ from pandas.lazy.ir import (
     Call,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.parquet_pieces import (
-    has_view_types,
-    resolve_paths,
-)
+from pandas.lazy.files import files_at
+from pandas.lazy.parquet_pieces import has_view_types
 from pandas.lazy.physical.late import (
     raw_items,
     with_late,
@@ -239,8 +238,8 @@ class PhysicalParquetScan(ParquetInfo):
                 file = pq.ParquetFile(piece.file, filesystem=self.pieces.filesystem)
                 yield file, list(piece.row_groups)
             return
-        for path in resolve_paths(self.path):
-            yield pq.ParquetFile(path, metadata=footer(path)), None
+        for path in files_at(self.path):
+            yield parquet_file(path, footer(path)), None
 
     def sample_rows(
         self, groups: Sequence[tuple[ds.ParquetFileFragment, int, int]], rows: int

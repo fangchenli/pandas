@@ -36,6 +36,10 @@ import pyarrow as pa
 
 import pandas as pd
 from pandas import DataFrame
+from pandas.lazy.backends.budget import (
+    budget_setting,
+    share_budget,
+)
 from pandas.lazy.distributed.kept import (
     Kept,
     kept_names,
@@ -54,10 +58,15 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterable,
+        Sequence,
     )
     from multiprocessing.context import BaseContext
     from typing import Self
 
+    from pandas.lazy.distributed.output import (
+        Output,
+        Written,
+    )
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
@@ -85,6 +94,11 @@ class LocalWorkers:
     n_partitions : int, optional
         Into how many parts the rows of a query are divided, by default one
         for each worker. More of them need less memory at a time.
+    memory_budget : int or str, optional
+        The memory that the operators in all workers together may hold, in
+        bytes or as a size such as ``"8GB"``. By default the option
+        ``compute.lazy.memory_budget``, or 60% of the memory free when a stage
+        starts. Past its share a worker goes on with temporary files.
 
     Examples
     --------
@@ -100,6 +114,7 @@ class LocalWorkers:
         threads: int | None = None,
         directory: str | Path | None = None,
         n_partitions: int | None = None,
+        memory_budget: float | str | None = None,
     ) -> None:
         if n_workers < 1:
             raise ValueError("n_workers must be at least 1")
@@ -115,7 +130,7 @@ class LocalWorkers:
             n_workers,
             mp_context=_process_context(),
             initializer=_start_worker,
-            initargs=(self.threads,),
+            initargs=(self.threads, n_workers, budget_setting(memory_budget)),
         )
 
     def __enter__(self) -> Self:
@@ -153,6 +168,10 @@ class LocalWorkers:
         """The result of ``plan``, in files if it is on several workers. Later
         queries read them, and they are removed when nothing refers to it."""
         return self._run(plan, None, Run.kept)
+
+    def write(self, plan: DistributedPlan, output: Output) -> list[Written]:
+        """Write the result of ``plan``, each task the rows it has."""
+        return self._run(plan, None, lambda run: run.written(output))
 
     def _run[T](
         self,
@@ -194,7 +213,11 @@ class _OnWorkers:
         _write(path, (tasks.plan, tasks.n), self._frames)
 
     def on_all(
-        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+        self,
+        tasks: Tasks,
+        task: str,
+        args: tuple[object, ...],
+        partitions: Sequence[int],
     ) -> list[object]:
         work = (self._directory, tasks.version, task, args)
         return _results([self._workers.submit(_run_task, *work, i) for i in partitions])
@@ -252,10 +275,12 @@ def _results[T](futures: Iterable[Future[T]]) -> list[T]:
 _current: tuple[Path, Tasks] | None = None
 
 
-def _start_worker(threads: int) -> None:
+def _start_worker(threads: int, n_workers: int, memory: float | str | None) -> None:
     threading.Thread(target=_end_with_the_caller, daemon=True).start()
     pd.set_option("compute.lazy.threads", threads)
     pa.set_cpu_count(threads)
+    pd.set_option("compute.lazy.memory_budget", memory)
+    share_budget(n_workers)
 
 
 def _end_with_the_caller() -> None:

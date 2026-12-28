@@ -28,8 +28,13 @@ from typing import (
     cast,
 )
 
+from pandas.lazy.backends.csv_reader import (
+    OtherTypesInPart,
+    remember_types,
+)
 from pandas.lazy.csv_pieces import ColumnHasNulls
 from pandas.lazy.distributed.kept import KeptSource
+from pandas.lazy.distributed.output import common_types
 from pandas.lazy.distributed.plan import (
     Exchange,
     Step,
@@ -40,13 +45,22 @@ from pandas.lazy.distributed.tasks import (
     Tasks,
 )
 
+from pandas.lazy.optimize.find_missing import WithTypes
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Sequence,
     )
+
+    import pyarrow as pa
 
     from pandas import DataFrame
     from pandas.lazy.distributed.kept import Kept
+    from pandas.lazy.distributed.output import (
+        Output,
+        Written,
+    )
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import (
         DistributedPlan,
@@ -70,7 +84,11 @@ class Runtime(Protocol):
         """Called with each plan, before any task of it."""
 
     def on_all(
-        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+        self,
+        tasks: Tasks,
+        task: str,
+        args: tuple[object, ...],
+        partitions: Sequence[int],
     ) -> list[object]:
         """The results of the method ``task`` of ``tasks`` on each partition."""
 
@@ -94,6 +112,9 @@ class Workers(Protocol):
     def keep(self, plan: DistributedPlan) -> DataFrame | Kept:
         """The result of ``plan``, left on the workers if it is on several."""
 
+    def write(self, plan: DistributedPlan, output: Output) -> list[Written]:
+        """Write the result of ``plan``, each worker the rows it has."""
+
     def steady(self) -> Workers:
         """These workers, dividing every query into the same number of parts.
 
@@ -115,6 +136,18 @@ def keep_on(workers: Workers, plan: LogicalPlan) -> DataFrame | Kept | None:
     return _on(workers.keep, plan, ordered=True, strict=False)
 
 
+def write_on(
+    workers: Workers, plan: LogicalPlan, output: Output, strict: bool
+) -> list[Written] | None:
+    """Write the result of ``plan``; None when nothing in it can be divided."""
+
+    def write(staged: DistributedPlan) -> list[Written]:
+        return workers.write(staged, output)
+
+    # (a sort at the end puts the ranges of its key in order, one a partition)
+    return _on(write, plan, ordered=False, strict=strict)
+
+
 def _on[T](
     run: Callable[[DistributedPlan], T],
     plan: LogicalPlan,
@@ -123,10 +156,11 @@ def _on[T](
 ) -> T | None:
     """``run`` of the staged ``plan``.
 
-    Starts again when a CSV file has a missing value that the types it was
-    planned with do not allow, now with the right types.
+    Starts again when a CSV file has a value that the types it was planned
+    with do not allow, now with the right types.
     """
     nulls: dict[str, frozenset[str]] = {}
+    reason: NotImplementedError
     for _ in range(_MOST_STARTS):
         staged = plan_distributed(
             plan, ordered=ordered, strict=strict, null_columns=nulls
@@ -137,6 +171,10 @@ def _on[T](
             return run(staged)
         except ColumnHasNulls as error:
             nulls[error.path] = nulls.get(error.path, frozenset()) | error.columns
+            reason = error
+        except OtherTypesInPart as error:
+            remember_types(error.key, error.types)
+            plan = WithTypes(error.key, error.types).optimize(plan)
             reason = error
     raise reason
 
@@ -151,6 +189,8 @@ class Run:
         self.n = n
         self.runtime = runtime
         self.stage_runs: list[StageRun] = []
+        self._output: Output | None = None
+        self._written: list[Written] = []
         for step in plan.steps:
             if isinstance(step.node, KeptSource):
                 kept = step.node.kept
@@ -174,6 +214,12 @@ class Run:
         return self.runtime.keep(
             tasks.stored_as(stage), root.placement, root.node.resolve_schema(), n_rows
         )
+
+    def written(self, output: Output, adapt: bool = True) -> list[Written]:
+        """Run the query and have the workers write the rows."""
+        self._output = output
+        self._finished(adapt)
+        return self._written
 
     def _finished(self, adapt: bool) -> Tasks:
         """The tasks of the last plan, once every stage has run."""
@@ -237,11 +283,41 @@ class Run:
         for exchange in tasks.exchanges_into(stage):
             self._prepare(tasks, exchange)
         partitions = tasks.partitions(stage)
+        if self._output is not None and stage.root is tasks.plan.root:
+            return self._write_stage(tasks, stage, self._output)
         work = (stage.number, tasks.cut_before(stage), cut_for)
         runs = self.runtime.on_all(tasks, "run_stage", work, partitions)
         done = cast("list[StageRun]", runs)
         self.stage_runs += done
         return sum(run.rows for run in done)
+
+    def _write_stage(self, tasks: Tasks, stage: Stage, output: Output) -> int:
+        cut_before = tasks.cut_before(stage)
+
+        def write(partitions: Sequence[int], types: pa.Schema | None) -> list[Written]:
+            work = (stage.number, cut_before, output, types)
+            done = self.runtime.on_all(tasks, "write_stage", work, partitions)
+            return cast("list[Written]", done)
+
+        partitions = tasks.partitions(stage)
+        written = write(partitions, None)
+        # (a file without rows has the types only as far as they are planned)
+        schemas = [part.schema for part in written if part.rows]
+        if schemas and any(schema != schemas[0] for schema in schemas):
+            types = common_types(schemas)
+            others = [
+                i
+                for i, part in enumerate(written)
+                if part.rows and not part.schema.equals(types)
+            ]
+            for i, part in zip(others, write(others, types), strict=True):
+                written[i] = part
+        self._written = written
+        self.stage_runs += [
+            StageRun(stage.number, i, part.seconds, part.rows)
+            for i, part in enumerate(written)
+        ]
+        return sum(part.rows for part in written)
 
     def _prepare(self, tasks: Tasks, exchange: Exchange) -> None:
         if exchange.kind in ("gather", "broadcast") or tasks.is_cut(exchange):

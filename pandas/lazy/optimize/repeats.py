@@ -18,12 +18,15 @@ from pandas.lazy.backends.parquet_files import (
     footer,
     kept,
 )
+from pandas.lazy.files import (
+    files_at,
+    is_url,
+)
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     get_referenced_columns,
 )
-from pandas.lazy.parquet_pieces import resolve_paths
 from pandas.lazy.plan import (
     DataFrameSource,
     Filter,
@@ -75,9 +78,9 @@ def share_of_different(plan: LogicalPlan, names: Iterable[str]) -> float:
             df, ("different", columns), columns, lambda: _of_frame(df, columns)
         )
     if isinstance(plan, ParquetSource) and plan.pieces is None:
-        if "://" in plan.path:
+        if is_url(plan.path):
             return 1.0
-        paths = resolve_paths(plan.path)
+        paths = files_at(plan.path)
         return kept(f"different {columns}", paths, lambda: _of_files(paths, columns))
     return 1.0
 

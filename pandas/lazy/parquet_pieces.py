@@ -14,12 +14,19 @@ from dataclasses import (
     dataclass,
     replace,
 )
-import glob
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+
+from pandas.lazy.files import (
+    REQUESTS_AT_ONCE,
+    files_at,
+    insides,
+    is_url,
+)
+from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -104,22 +111,28 @@ class ParquetPieces:
         return [replace(self, files=tuple(part)) for part in parts]
 
 
-def resolve_paths(path: str) -> list[str]:
-    """``path`` alone, or the files a glob pattern matches in name order."""
-    if "*" in path and "://" not in path:
-        files = sorted(glob.glob(path))
-        if not files:
-            raise FileNotFoundError(f"No files found matching pattern: {path}")
-        return files
-    return [path]
-
-
 def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
     """What is at the file, directory, glob or URL ``path``."""
-    paths = resolve_paths(path)
-    # (a directory or URL has to be given by itself)
+    paths = files_at(path)
+    if is_url(path):
+        filesystem, inside = insides(paths)
+        dataset = ds.dataset(
+            inside, format="parquet", schema=schema, filesystem=filesystem
+        )
+        _read_footers(dataset)
+        return dataset
+    # (a directory has to be given by itself)
     source = path if paths == [path] else paths
     return ds.dataset(source, format="parquet", schema=schema)
+
+
+def _read_footers(dataset: ds.Dataset) -> None:
+    """Read the footers of files in a store side by side, as whoever needs them
+    asks for one after the other. The dataset keeps them."""
+    pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
+    fragments = list(dataset.get_fragments())
+    for done in [pool.submit(f.ensure_complete_metadata) for f in fragments]:
+        done.result()
 
 
 def has_view_types(schema: pa.Schema, names: Iterable[str] | None = None) -> bool:

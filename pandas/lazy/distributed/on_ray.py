@@ -15,6 +15,7 @@ that the query scans by the same path.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import suppress
 import io
 import pickle
@@ -31,6 +32,10 @@ from pandas.compat._optional import import_optional_dependency
 
 import pandas as pd
 from pandas import DataFrame
+from pandas.lazy.backends.budget import (
+    budget_setting,
+    share_budget,
+)
 from pandas.lazy.distributed.kept import (
     Kept,
     kept_names,
@@ -51,6 +56,10 @@ if TYPE_CHECKING:
 
     import ray
 
+    from pandas.lazy.distributed.output import (
+        Output,
+        Written,
+    )
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
@@ -77,6 +86,11 @@ class RayWorkers:
         Into how many parts the rows of a query are divided, by default as
         many as tasks can run at a time. More of them need less memory at a
         time.
+    memory_budget : int or str, optional
+        The memory that the operators of all tasks on a machine together may
+        hold, in bytes or as a size such as ``"64GB"``. By default the option
+        ``compute.lazy.memory_budget``, or 60% of the memory free when a stage
+        starts. Past its share a task goes on with temporary files.
 
     Examples
     --------
@@ -85,12 +99,18 @@ class RayWorkers:
     >>> result = scan("data/*.parquet").collect(workers=workers)  # doctest: +SKIP
     """
 
-    def __init__(self, threads: int = 1, n_partitions: int | None = None) -> None:
+    def __init__(
+        self,
+        threads: int = 1,
+        n_partitions: int | None = None,
+        memory_budget: float | str | None = None,
+    ) -> None:
         if threads < 1:
             raise ValueError("threads must be at least 1")
         self._ray = import_optional_dependency("ray")
         self.threads = threads
         self.n_partitions = n_partitions
+        self.memory_budget = budget_setting(memory_budget)
         # of the last query
         self.stage_runs: list[StageRun] = []
         self.last_plan: DistributedPlan | None = None
@@ -101,7 +121,8 @@ class RayWorkers:
         It is ``n_partitions``, or as many as tasks can run at a time now.
         Machines that join later are used for no more parts than that.
         """
-        return RayWorkers(self.threads, self.n_partitions or len(self._places()))
+        n = self.n_partitions or len(self._places())
+        return RayWorkers(self.threads, n, self.memory_budget)
 
     def _places(self) -> list[str]:
         """The machines, each as often as tasks fit there."""
@@ -138,6 +159,10 @@ class RayWorkers:
         machines. Later queries read it there."""
         return self._run(plan, None, Run.kept)
 
+    def write(self, plan: DistributedPlan, output: Output) -> list[Written]:
+        """Write the result of ``plan``, each task the rows it has."""
+        return self._run(plan, None, lambda run: run.written(output))
+
     def _run[T](
         self,
         plan: DistributedPlan,
@@ -149,7 +174,9 @@ class RayWorkers:
         if n is None:
             n = len(places)
         with LazyPool(thread_name_prefix="distributed") as threads:
-            run = Run(plan, n, _OnRay(places, self.threads, threads))
+            run = Run(
+                plan, n, _OnRay(places, self.threads, self.memory_budget, threads)
+            )
             result = finish(run)
         self.stage_runs = run.stage_runs
         self.last_plan = run.plan
@@ -159,7 +186,13 @@ class RayWorkers:
 class _OnRay:
     """The tasks of one query on a Ray cluster."""
 
-    def __init__(self, places: list[str], cpus: int, threads: LazyPool) -> None:
+    def __init__(
+        self,
+        places: list[str],
+        cpus: int,
+        memory: float | str | None,
+        threads: LazyPool,
+    ) -> None:
         self._ray = import_optional_dependency("ray")
         self._refs = _Refs()
         self.store: Store = self._refs
@@ -168,6 +201,9 @@ class _OnRay:
         self._threads = threads
         self._task = self._ray.remote(num_cpus=cpus)(_run_task)
         self._cpus = cpus
+        # (tasks that a machine runs at a time, by machine)
+        self._at_a_time = Counter(places)
+        self._memory = memory
         self._plans: dict[int, Ref] = {}
         # frames in the query by identity, which are stored once
         self._frames: dict[int, Ref] = {}
@@ -184,7 +220,11 @@ class _OnRay:
         return self._frames[id(frame)]
 
     def on_all(
-        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+        self,
+        tasks: Tasks,
+        task: str,
+        args: tuple[object, ...],
+        partitions: Sequence[int],
     ) -> list[object]:
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -202,7 +242,7 @@ class _OnRay:
                 scheduling_strategy=NodeAffinitySchedulingStrategy(place, soft=True),
             ).remote(
                 (self._query, tasks.version, [plan]),
-                self._cpus,
+                (self._cpus, self._at_a_time[place], self._memory),
                 (task, args, i),
                 reads,
                 writes,
@@ -326,7 +366,7 @@ class _Values:
 
 def _run_task(
     planned: tuple[str, int, list[Ref]],
-    threads: int,
+    share: tuple[int, int, float | str | None],
     work: tuple[str, tuple[object, ...], int],
     reads: list[str],
     writes: list[str],
@@ -337,6 +377,9 @@ def _run_task(
     global _current
     import ray
 
+    threads, at_a_time, memory = share
+    pd.set_option("compute.lazy.memory_budget", memory)
+    share_budget(at_a_time)
     if pd.get_option("compute.lazy.threads") != threads:
         pd.set_option("compute.lazy.threads", threads)
         pa.set_cpu_count(threads)

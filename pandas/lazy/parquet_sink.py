@@ -29,6 +29,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from pandas.lazy.backends.types import is_text_type
+from pandas.lazy.files import create
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -278,15 +279,9 @@ _LOOK_AGAIN = 8
 
 def _open(path: Target) -> pa.NativeFile:
     """An output stream for a path, a URI that Arrow knows or a file object."""
-    import pyarrow.fs as pafs
-
     if hasattr(path, "write"):
         return path if isinstance(path, pa.NativeFile) else pa.PythonFile(path, "w")
-    path = os.fspath(path)
-    filesystem = pafs.LocalFileSystem()
-    if "://" in path:
-        filesystem, path = pafs.FileSystem.from_uri(path)
-    return filesystem.open_output_stream(path, compression=None)
+    return create(os.fspath(path))
 
 
 class WiderTypes(Exception):
@@ -304,7 +299,7 @@ class WiderTypes(Exception):
         self.schema = schema
 
 
-def _with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
+def with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
     """``schema`` with the columns of whole numbers that ``later`` has as
     floats in a type for both, and those without a value in the type of
     ``later``."""
@@ -404,6 +399,8 @@ class ParquetSink:
         self.group_rows = min(row_group_size, _MAX_GROUP_ROWS)
         self.limit = limit
         self.schema: pa.Schema | None = None
+        # those written, once the file is complete
+        self.rows = 0
         self._pool = shared_pool("lazy-sink")
         self._held: list[pa.Table] = []
         self._groups: queue.Queue[tuple[int, int, deque[Future[Any]]] | None] = (
@@ -438,7 +435,7 @@ class ParquetSink:
             try:
                 table = _in_types(table, self.schema)
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-                wider = _with_room(self.schema, schema)
+                wider = with_room(self.schema, schema)
                 if wider.equals(self.schema):
                     raise
                 raise WiderTypes(wider) from None
@@ -542,6 +539,7 @@ class ParquetSink:
                 self._footer[_ROW_GROUPS] = (_LIST, (_STRUCT, groups))
                 footer = thrift_bytes(self._footer)
                 put(footer)
+                self.rows = rows
                 put(len(footer).to_bytes(4, "little"))
                 put(_MAGIC)
         except BaseException as error:  # raised by write or __exit__

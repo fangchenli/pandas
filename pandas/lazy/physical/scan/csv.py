@@ -40,7 +40,12 @@ from pandas.lazy.csv_pieces import (
     ColumnHasNulls,
     columns_with_nulls,
 )
-from pandas.lazy.parquet_pieces import resolve_paths
+from pandas.lazy.files import (
+    arrow_input,
+    file_size,
+    csv_files_at,
+    is_url,
+)
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -171,7 +176,7 @@ class PhysicalCSVScan(PhysicalPlan):
             yield index_if_read(self._read_whole(context), context)
             return
 
-        paths = resolve_paths(self.path)
+        paths = csv_files_at(self.path)
 
         # Configure CSV read options
         read_options = csv.ReadOptions(
@@ -187,7 +192,7 @@ class PhysicalCSVScan(PhysicalPlan):
         for file_path in paths:
             # Create streaming reader
             reader = csv.open_csv(
-                file_path,
+                arrow_input(file_path),
                 read_options=read_options,
                 parse_options=parse_options,
                 convert_options=self._convert_options(),
@@ -238,12 +243,13 @@ class PhysicalCSVScan(PhysicalPlan):
 
     def _reader(self) -> CSVReader | None:
         """The reader of the files; None where Arrow has to read them."""
-        if self.types is None or self.key is None or self.pieces is not None:
+        if self.types is None or self.key is None:
             return None
-        files = source_files(self.key)
+        files = self._files()
+        ranges = None if self.pieces is None else self.pieces.ranges()
         names = {file: column_names(self.key.format, file) for file in files}
         columns = list(self.columns) if self.columns else list(self.types)
-        if not files or any(
+        if (not files and ranges is None) or any(
             found is None
             or len(set(found)) < len(found)
             or not set(columns) <= set(found)
@@ -251,7 +257,14 @@ class PhysicalCSVScan(PhysicalPlan):
         ):
             return None
         types = {name: self.types[name] for name in columns}
-        return CSVReader(self.key, files, names, types, self.again)  # type: ignore[arg-type]
+        return CSVReader(self.key, files, names, types, self.again, ranges)  # type: ignore[arg-type]
+
+    def _files(self) -> list[str]:
+        """The files to read, or to read parts of."""
+        if self.pieces is not None:
+            return list(dict.fromkeys(part.file for part in self.pieces.parts))
+        assert self.key is not None
+        return source_files(self.key)
 
     def _parsed_batches(
         self, reader: CSVReader, context: ExecutionContext
@@ -344,7 +357,10 @@ class PhysicalCSVScan(PhysicalPlan):
     def file_rows(self) -> int:
         """About the rows of the files, judged by the first block."""
         assert self.key is not None
-        size = sum(map(os.path.getsize, source_files(self.key)))
+        if self.pieces is not None:
+            size = sum(part.size for part in self.pieces.parts)
+        else:
+            size = sum(map(file_size, source_files(self.key)))
         return int(size / self.widths()[0])
 
     def decoded_size(self) -> int:
@@ -418,8 +434,8 @@ class PhysicalCSVScan(PhysicalPlan):
         files are larger than a share of the machine's memory."""
         if self.limit is not None or self.n_rows is not None or self.pieces:
             return False
-        paths = resolve_paths(self.path)
-        if "://" in self.path:
+        paths = csv_files_at(self.path)
+        if is_url(self.path):
             return False
         budget = whole_read_budget()
         if budget is None:
@@ -431,7 +447,7 @@ class PhysicalCSVScan(PhysicalPlan):
         return size <= budget
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
-        paths = resolve_paths(self.path)
+        paths = csv_files_at(self.path)
         read_options = csv.ReadOptions(
             skip_rows=self.skip_rows, autogenerate_column_names=not self.header
         )

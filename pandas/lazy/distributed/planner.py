@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from pandas.lazy import cost
 from pandas.lazy.distributed.csv_files import with_csv_pieces
 from pandas.lazy.distributed.kept import KeptSource
+from pandas.lazy.distributed.keys_first import with_keys_first
 from pandas.lazy.distributed.placement import (
     ONE_WORKER,
     Placement,
@@ -109,6 +110,9 @@ def plan_distributed(
     raised ``ColumnHasNulls``.
     """
     nodes = with_csv_pieces(plan, null_columns or {})
+    if rows is None:
+        keyed = with_keys_first(nodes[id(plan)])
+        nodes = {i: keyed.get(id(node), node) for i, node in nodes.items()}
     rows = {id(nodes[node]): n for node, n in (rows or {}).items() if node in nodes}
     return Planner(nodes[id(plan)], rows, ordered=ordered, strict=strict).plan()
 
@@ -375,6 +379,8 @@ class Planner:
     def _concat(self, node: Concat) -> Step:
         # a partition has a run of rows of each input, one after the other
         inputs = tuple(self.step(child) for child in node.inputs)
+        # one that is on one worker is computed there, for the first partition
+        self._apart.update(step for step in inputs if not step.placement.split)
         return self._whole(node, inputs, Placement(True, in_order=False))
 
     def _aggregate(self, node: Aggregate) -> Step:

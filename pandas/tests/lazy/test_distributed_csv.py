@@ -19,10 +19,10 @@ pytest.importorskip("pyarrow")
 from pyarrow import csv
 
 from pandas.lazy.csv_pieces import (
-    ColumnHasNulls,
     CSVFormat,
     find_csv_pieces,
 )
+from pandas.lazy.backends.csv_reader import OtherTypesInPart
 from pandas.lazy.distributed import (
     LocalWorkers,
     plan_distributed,
@@ -150,11 +150,7 @@ def test_a_later_value_of_another_type(tmp_path, n, monkeypatch):
     if n == 1:
         # not cut, so read as the engine does
         monkeypatch.setattr(csv_pieces, "MIN_BYTES_TO_CUT", 1 << 20)
-        check(query, n)
-        return
-    with pytest.raises(NotImplementedError, match="cannot be read"):
-        check(query, n)
-    # a column that is not read does not matter
+    check(query, n)
     check(query.select("i", "text"), n)
 
 
@@ -249,10 +245,20 @@ def test_line_breaks_in_values(tmp_path, n, chunk, monkeypatch):
     assert results == {"refused", "same"}
 
 
+def test_values_that_start_inside_of_quotes(tmp_path):
+    # the parts after the cuts have numbers where the file has text
+    text = "9,9\n" * 400
+    (tmp_path / "t.csv").write_text(f'a,b\nx,"{text}"\ny,"z"\n')
+    query = scan(tmp_path / "t.csv")
+    with pytest.raises(NotImplementedError):
+        check(query, 4)
+    assert query.schema.names == ["a", "b"]
+    assert query.collect()["a"].tolist() == ["x", "y"]
+
+
 def test_a_quote_inside_of_a_value(tmp_path):
     (tmp_path / "t.csv").write_text('a,b\n1,5" pipe\n2,"x"\n3,y\n4,z\n')
-    with pytest.raises(NotImplementedError, match="a quote inside of a value"):
-        check(scan(tmp_path / "t.csv"), 2)
+    check(scan(tmp_path / "t.csv"), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -295,12 +301,13 @@ def test_starts_again_with_the_right_types(late_nulls, query):
     assert len(workers.plans) > 1
 
 
-def test_says_which_columns_have_missing_values(late_nulls):
+def test_says_which_types_the_columns_have(late_nulls):
     plan = plan_distributed(late_nulls._get_optimized_plan())
-    with pytest.raises(ColumnHasNulls, match="missing values in") as info:
+    with pytest.raises(OtherTypesInPart, match="other types") as info:
         simulate(plan, 1)
+    assert info.value.types.keys() <= {"i", "b"}
     copy = pickle.loads(pickle.dumps(info.value))
-    assert (copy.path, copy.columns) == (info.value.path, info.value.columns)
+    assert (copy.key, copy.types) == (info.value.key, info.value.types)
     assert str(copy) == str(info.value)
 
 

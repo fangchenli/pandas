@@ -74,6 +74,7 @@ from pandas.lazy.backends.parquet_files import (
     footer,
     has_missing,
     kept,
+    read_footers,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_PREFIX,
@@ -83,6 +84,14 @@ from pandas.lazy.csv_pieces import CSVFormat
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
+)
+from pandas.lazy.files import (
+    arrow_input,
+    csv_files_at,
+    file_size,
+    files_at,
+    is_url,
+    open_lines,
 )
 from pandas.lazy.ir import (
     Alias,
@@ -726,7 +735,8 @@ class ParquetSource(LogicalPlan):
         Path to Parquet file or directory. Supports:
         - Local paths: "/path/to/data.parquet"
         - Glob patterns: "/path/to/*.parquet"
-        - URLs: "s3://bucket/data.parquet", "gs://bucket/data.parquet"
+        - URLs of files, folders and globs: "s3://bucket/data.parquet",
+          "abfss://container@account.dfs.core.windows.net/data/*.parquet"
     columns : tuple[str, ...] | None
         Columns to read. None means all columns.
         Set by ProjectionPruning optimization pass.
@@ -819,6 +829,10 @@ class ParquetSource(LogicalPlan):
         return replace(self, _parquet_schema=schema)
 
     def _files(self) -> list[str]:
+        if is_url(self.path):
+            files = files_at(self.path)
+            read_footers(files)
+            return files
         if "*" in self.path:
             return glob.glob(self.path)
         if os.path.isdir(self.path):
@@ -834,7 +848,7 @@ class ParquetSource(LogicalPlan):
         """Read schema from Parquet file metadata without reading data."""
         path = self.path
         files = self._files()
-        if "*" in path:
+        if "*" in path or is_url(path):
             # Glob pattern: all matching files share a schema; read the first.
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
@@ -870,8 +884,8 @@ class ParquetSource(LogicalPlan):
         """Estimate row count from Parquet metadata."""
         try:
             path = self.path
-            if self.pieces is None and "*" in path:
-                files = glob.glob(path)
+            if self.pieces is None and ("*" in path or is_url(path)):
+                files = self._files()
                 if not files:
                     return None
                 # Sum row counts from all files
@@ -968,6 +982,7 @@ class CSVSource(LogicalPlan):
         - Local paths: "/path/to/data.csv"
         - Glob patterns: "/path/to/*.csv"
         - Compressed files: "/path/to/data.csv.gz"
+        - URLs of files, folders and globs
     columns : tuple[str, ...] | None
         Columns to read. None means all columns.
         Set by ProjectionPruning optimization pass.
@@ -999,7 +1014,7 @@ class CSVSource(LogicalPlan):
     # Cached schema from CSV header/inference
     _csv_schema: Schema | None = None
     # What it was made from: the types of all columns in the order of the file. None
-    # with ``pieces``, or if only Arrow can read the file.
+    # if only Arrow can read the file.
     _types: dict[str, ColumnType] | None = None
     # Whether later rows have contradicted types that the query was planned with
     _again: bool = False
@@ -1025,7 +1040,10 @@ class CSVSource(LogicalPlan):
 
     def part(self, pieces: CSVPieces) -> CSVSource:
         """This source restricted to some parts of its files, with the types
-        that ``pieces`` knows."""
+        that ``pieces`` knows if only Arrow can read them."""
+        self.resolve_schema()
+        if self._types is not None:
+            return replace(self, pieces=pieces)
         arrow_schema = eager_csv_nulls(pieces.first, self.dtype_backend)
         schema = _eager_scan_schema(
             arrow_schema, self.dtype_backend, pieces.null_columns
@@ -1063,7 +1081,7 @@ class CSVSource(LogicalPlan):
     def date_columns(self) -> frozenset[str]:
         """The columns that hold dates and are read as objects."""
         schema = self.resolve_schema()
-        if self.dtype_backend is not None or self._types is None or self.pieces:
+        if self.dtype_backend is not None or self._types is None:
             return frozenset()
         return frozenset(
             name
@@ -1085,12 +1103,8 @@ class CSVSource(LogicalPlan):
             return _csv_types_schema(types, self.dtype_backend)
         # Handle glob patterns
         path = self.path
-        if "*" in path:
-            # the first file the scan reads (it reads them sorted)
-            files = sorted(glob.glob(path))
-            if not files:
-                raise FileNotFoundError(f"No files match pattern: {path}")
-            path = files[0]
+        # the first file the scan reads (it reads them sorted)
+        path = csv_files_at(path)[0]
 
         # Configure CSV read options
         read_options = csv.ReadOptions(
@@ -1103,7 +1117,7 @@ class CSVSource(LogicalPlan):
         # Using block_size to limit how much data we read
         try:
             reader = csv.open_csv(
-                path,
+                arrow_input(path),
                 read_options=read_options,
                 parse_options=parse_options,
                 convert_options=csv_convert_options(),
@@ -1138,10 +1152,8 @@ class CSVSource(LogicalPlan):
         """
         try:
             path = self.path
-            if "*" in path:
-                files = glob.glob(path)
-                if not files:
-                    return None
+            files = csv_files_at(path)
+            if files != [path]:
                 # Sum estimated row counts from all files
                 total = 0
                 for f in files:
@@ -1157,30 +1169,28 @@ class CSVSource(LogicalPlan):
     def _estimate_single_file_rows(self, path: str) -> int | None:
         """Estimate row count for a single CSV file."""
         try:
-            file_size = os.path.getsize(path)
+            n_bytes = file_size(path)
 
             # For compressed files, estimate is less accurate
             if path.endswith(".gz"):
                 # Assume ~5x compression ratio
-                file_size *= 5
+                n_bytes *= 5
 
             # Sample first 64KB to estimate average row length
-            sample_size = min(65536, file_size)
-            with open(path, "rb") as f:
+            sample_size = min(65536, n_bytes)
+            with open_lines(path) as f:
                 sample = f.read(sample_size)
 
             # Handle gzip
             if path.endswith(".gz"):
                 import gzip
 
-                with gzip.open(path, "rb") as f:
+                with open_lines(path) as raw, gzip.open(raw, "rb") as f:
                     sample = f.read(sample_size)
                     # For gzip, use decompressed sample size ratio
                     decompressed_size = len(sample)
                     if decompressed_size > 0:
-                        file_size = int(
-                            file_size * (decompressed_size / sample_size) * 5
-                        )
+                        n_bytes = int(n_bytes * (decompressed_size / sample_size) * 5)
                     sample_size = decompressed_size
 
             # Count newlines in sample
@@ -1192,7 +1202,7 @@ class CSVSource(LogicalPlan):
             avg_row_len = sample_size / newlines
 
             # Estimate total rows
-            estimated_rows = int(file_size / avg_row_len)
+            estimated_rows = int(n_bytes / avg_row_len)
 
             # Subtract header row if present
             if self.header:

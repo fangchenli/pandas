@@ -23,11 +23,10 @@ from dataclasses import (
     dataclass,
     replace,
 )
-import glob
 import itertools
-import os
 from typing import (
     TYPE_CHECKING,
+    BinaryIO,
     TypeAlias,
 )
 
@@ -37,6 +36,16 @@ from pyarrow import csv
 
 from pandas.lazy.backends.convert import csv_convert_options
 from pandas.lazy.backends.csv_reader import COMPRESSED
+from pandas.lazy.files import (
+    arrow_input,
+    file_size,
+    csv_files_at,
+    filesystem_of,
+    is_file,
+    is_url,
+    open_lines,
+    read_range,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -77,10 +86,12 @@ class CSVFormat:
 
     def read(self, file: str, columns: Columns) -> Iterator[Rows]:
         """The rows of a whole file."""
-        if os.path.getsize(file) > MAX_BYTES_AT_ONCE:
-            yield from csv.open_csv(file, *self.options(columns, self.block_size))
+        if file_size(file) > MAX_BYTES_AT_ONCE:
+            yield from csv.open_csv(
+                arrow_input(file), *self.options(columns, self.block_size)
+            )
         else:
-            yield csv.read_csv(file, *self.options(columns))
+            yield csv.read_csv(arrow_input(file), *self.options(columns))
 
     def first_block(self, file: str) -> pa.Table:
         """The rows of the first block, with the types they give the file."""
@@ -91,7 +102,7 @@ class CSVFormat:
     ) -> tuple[int, pa.Table]:
         """The bytes of the first block, and its rows. Rows with too few or too many
         values are left out if ``uneven``, else they raise."""
-        with pa.input_stream(file) as stream:
+        with _stream(file) as stream:
             block = stream.read(self.block_size)
         if len(block) == self.block_size:
             block = block[: block.rfind(b"\n") + 1] or block
@@ -107,8 +118,19 @@ class CSVFormat:
         """The lines between two offsets. The first line of the file with
         values is not before them."""
         assert part.start is not None and part.stop is not None
-        line_breaks = _check_quotes(part.file, part.start, part.stop, self.sep)
         at_once = part.size <= MAX_BYTES_AT_ONCE
+        if at_once and is_url(part.file):
+            # (read once, although it is looked at twice)
+            data = read_range(part.file, part.start, part.stop)
+            line_breaks = _check_quotes(
+                part.file, pa.BufferReader(data), part.size, self.sep
+            )
+            stream = pa.BufferReader(data)
+        else:
+            with open_lines(part.file) as lines:
+                lines.seek(part.start)
+                line_breaks = _check_quotes(part.file, lines, part.size, self.sep)
+            stream = _bytes_of(part)
         read, parse, convert = self.options(
             columns, None if at_once else self.block_size
         )
@@ -117,7 +139,6 @@ class CSVFormat:
         read.autogenerate_column_names = False
         parse.newlines_in_values = line_breaks
         convert.column_types = schema
-        stream = pa.OSFile(part.file).get_stream(part.start, part.size)
         if at_once:
             yield csv.read_csv(stream, read, parse, convert)
         else:
@@ -138,7 +159,7 @@ class CSVFormat:
 
     def first_values(self, file: str) -> int:
         """The offset of the first line after the header."""
-        with open(file, "rb") as lines:
+        with open_lines(file) as lines:
             for _ in range(self.skip_rows):
                 lines.readline()
             if not self.header:
@@ -180,6 +201,15 @@ class CSVPieces:
     first_file: str
     null_columns: frozenset[str]
 
+    def ranges(self) -> list[tuple[str, int, int]]:
+        """The files with the offsets of the lines to read."""
+        return [
+            (part.file, self.format.first_values(part.file), part.size)
+            if part.start is None or part.stop is None
+            else (part.file, part.start, part.stop)
+            for part in self.parts
+        ]
+
     def split(self, n: int) -> list[CSVPieces]:
         """``n`` parts of about equal size, each a run of consecutive lines.
         A part is empty when there is too little to divide."""
@@ -203,7 +233,7 @@ class CSVPieces:
         """The number, start and stop of the parts of ``file``, where part
         ``i`` begins at the first line from ``wanted[i]`` on."""
         first = self.format.first_values(file)
-        with open(file, "rb") as lines:
+        with open_lines(file) as lines:
 
             def line_from(at: int) -> int:
                 if at <= first:
@@ -247,8 +277,11 @@ def find_csv_pieces(
 ) -> CSVPieces | None:
     """All of the CSV file or glob ``path``, in the order a scan reads it.
     None when it cannot be divided."""
-    files = sorted(glob.glob(path)) if "*" in path else [path]
-    if not files or not all(map(os.path.isfile, files)):
+    try:
+        files = csv_files_at(path)
+    except FileNotFoundError:
+        return None
+    if not all(map(is_file, files)):
         return None
     try:
         block = format.first_block(files[0])
@@ -259,7 +292,7 @@ def find_csv_pieces(
     if len(set(names)) < len(names) or any("\n" in name for name in names):
         return None
     null_columns |= columns_with_nulls(block)
-    parts = tuple(FilePart(file, os.path.getsize(file)) for file in files)
+    parts = tuple(FilePart(file, file_size(file)) for file in files)
     return CSVPieces(parts, format, block.schema, files[0], null_columns)
 
 
@@ -271,8 +304,28 @@ def columns_with_nulls(rows: Rows) -> frozenset[str]:
     )
 
 
-def _check_quotes(file: str, start: int, stop: int, sep: str) -> bool:
-    """Raise unless a quoted value that begins between two offsets ends there.
+def _stream(file: str) -> pa.NativeFile:
+    """The file from its start on, decompressed."""
+    if is_url(file):
+        filesystem, inside = filesystem_of(file)
+        return filesystem.open_input_stream(inside)
+    return pa.input_stream(file)
+
+
+def _bytes_of(part: FilePart) -> pa.NativeFile:
+    """The bytes of a part, as a stream."""
+    if is_url(part.file):
+        filesystem, inside = filesystem_of(part.file)
+        file = filesystem.open_input_file(inside)
+    else:
+        file = pa.OSFile(part.file)
+    return file.get_stream(part.start, part.size)
+
+
+def _check_quotes(
+    file: str, lines: BinaryIO | pa.NativeFile, size: int, sep: str
+) -> bool:
+    """Raise unless a quoted value that begins in the next ``size`` bytes ends there.
     Returns whether one has a line break in it.
 
     In lines that start outside of one, quotes alternate between opening and
@@ -285,26 +338,24 @@ def _check_quotes(file: str, start: int, stop: int, sep: str) -> bool:
     n_quotes = 0
     line_breaks = False
     last = b"\n"
-    with open(file, "rb") as lines:
-        lines.seek(start)
-        while start < stop and (chunk := lines.read(min(_CHUNK, stop - start))):
-            start += len(chunk)
-            if b'"' in chunk:
-                data = np.frombuffer(last + chunk, dtype=np.uint8)
-                quotes = np.flatnonzero(data[1:] == ord('"'))
-                opening = quotes[n_quotes % 2 :: 2]
-                if not starts_value[data[opening]].all():
-                    raise NotImplementedError(
-                        f"a quote inside of a value in {file}, which is read in parts"
-                    )
-                breaks = np.flatnonzero(data[1:] == ord("\n"))
-                before = np.searchsorted(quotes, breaks) + n_quotes
-                line_breaks |= bool((before % 2).any())
-                n_quotes += len(quotes)
-            else:
-                # a value may go on for more than a chunk
-                line_breaks |= bool(n_quotes % 2) and b"\n" in chunk
-            last = chunk[-1:]
+    while size and (chunk := lines.read(min(_CHUNK, size))):
+        size -= len(chunk)
+        if b'"' in chunk:
+            data = np.frombuffer(last + chunk, dtype=np.uint8)
+            quotes = np.flatnonzero(data[1:] == ord('"'))
+            opening = quotes[n_quotes % 2 :: 2]
+            if not starts_value[data[opening]].all():
+                raise NotImplementedError(
+                    f"a quote inside of a value in {file}, which is read in parts"
+                )
+            breaks = np.flatnonzero(data[1:] == ord("\n"))
+            before = np.searchsorted(quotes, breaks) + n_quotes
+            line_breaks |= bool((before % 2).any())
+            n_quotes += len(quotes)
+        else:
+            # a value may go on for more than a chunk
+            line_breaks |= bool(n_quotes % 2) and b"\n" in chunk
+        last = chunk[-1:]
     if n_quotes % 2:
         raise NotImplementedError(
             f"a line break inside of a value in {file} where it would be cut"

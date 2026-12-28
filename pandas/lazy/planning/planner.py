@@ -416,7 +416,7 @@ class PhysicalPlanner:
             dtype_backend=node.dtype_backend,
             pieces=node.pieces,
             key=node.key(),
-            types=node._types if node.pieces is None else None,
+            types=node._types,
             again=node._again,
         )
 

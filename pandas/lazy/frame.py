@@ -36,8 +36,10 @@ if TYPE_CHECKING:
         AggSpec,
         ArrayDict,
     )
+    from pandas.lazy.distributed.output import Output
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.parquet_sink import ParquetSink
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import (
         LazyDtype,
@@ -48,7 +50,6 @@ import glob
 from itertools import count
 import json
 
-import pyarrow.parquet as pq
 
 from pandas.lazy.backends.asof import (
     AsofSpec,
@@ -69,6 +70,7 @@ from pandas.lazy.backends.csv_reader import (
     OtherTypes,
     remember_types,
 )
+from pandas.lazy.backends.parquet_files import footer
 from pandas.lazy.backends.rolling_time import (
     ROLLING_FUNCTIONS,
     RollingClosed,
@@ -83,6 +85,10 @@ from pandas.lazy.expr import (
     extract_output_name,
     lit,
     normalize_exprs,
+)
+from pandas.lazy.files import (
+    files_at,
+    is_url,
 )
 from pandas.lazy.index_keys import group_keys_placed
 from pandas.lazy.ir import (
@@ -1729,7 +1735,8 @@ class LazyDataFrame:
             ``StrictModeError`` if strict=True).
             ``explain(distributed=True)`` shows which steps need every row on
             one worker. Always uses the physical planner. Cannot be combined
-            with ``streaming``, ``preserve_index`` or ``spill_config``.
+            with ``streaming``, ``preserve_index``, ``spill_config`` or
+            ``memory_budget``, which the workers take themselves.
         memory_budget : int, str or None, default None
             The memory the query's operators may hold at once, in bytes or
             as a size such as ``"2GB"`` or ``"512MiB"``. A group-by over a
@@ -1800,6 +1807,7 @@ class LazyDataFrame:
                 "streaming": streaming,
                 "preserve_index": preserve_index,
                 "spill_config": spill_config is not None,
+                "memory_budget (they take one themselves)": memory_budget is not None,
             }
             if names := [name for name, given in refused.items() if given]:
                 raise ValueError(f"workers cannot be combined with {', '.join(names)}")
@@ -1878,8 +1886,15 @@ class LazyDataFrame:
         from pandas.lazy.distributed.run import collect_on
 
         plan = self._get_optimized_plan() if optimize else self._plan
+        return self._unless_impossible(
+            lambda: collect_on(workers, plan, ordered, strict), strict
+        )
+
+    @staticmethod
+    def _unless_impossible[T](run: Callable[[], T | None], strict: bool) -> T | None:
+        """``run`` of a query on workers; None, noted as a fallback, if they cannot."""
         try:
-            return collect_on(workers, plan, ordered, strict)
+            return run()
         except NotImplementedError as error:
             message = f"lazy: the query cannot run on workers ({error})"
             if strict:
@@ -2068,6 +2083,8 @@ class LazyDataFrame:
         memory_budget: int | str | MemoryBudget | None = None,
         optimize: bool = True,
         strict: bool = False,
+        workers: Workers | None = None,
+        overwrite: bool = False,
     ) -> None:
         """
         Run the query and write its result to a Parquet file, batch by batch.
@@ -2083,7 +2100,7 @@ class LazyDataFrame:
         Parameters
         ----------
         path : str or path-like
-            The file to write.
+            The file to write, or with ``workers`` the folder. May be a URL.
         compression : str or None, default "snappy"
             Parquet compression codec (as ``pyarrow.parquet.ParquetWriter``).
         row_group_size : int, default 1,048,576
@@ -2094,6 +2111,17 @@ class LazyDataFrame:
             If True, apply query optimization passes before execution.
         strict : bool, default False
             If True, fail on backend fallbacks.
+        workers : LocalWorkers or RayWorkers, optional
+            Run the query on several processes or machines (see ``collect``),
+            each of which writes the rows it has to a file of its own in the
+            folder ``path``. After a sort, the files in the order of their
+            names have the rows in order. The files appear in the folder when
+            all are complete, and then an empty file ``_SUCCESS``. A query
+            that fails leaves the folder as it was. Cannot be combined with
+            ``memory_budget``.
+        overwrite : bool, default False
+            With ``workers``, replace the Parquet files in the folder. By
+            default a folder with files is an error.
 
         See Also
         --------
@@ -2114,18 +2142,83 @@ class LazyDataFrame:
         1  2
         2  3
         """
-        from pandas.lazy.parquet_sink import WiderTypes
-
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
-        query = self
+        if workers is None:
+            if overwrite:
+                raise ValueError("overwrite needs workers, which write a folder")
+            self._write_parquet(
+                path,
+                compression=compression,
+                row_group_size=row_group_size,
+                memory_budget=memory_budget,
+                optimize=optimize,
+                strict=strict,
+            )
+            return
+        if memory_budget is not None:
+            raise ValueError(
+                "workers cannot be combined with memory_budget, which they take "
+                "themselves"
+            )
+        if hasattr(path, "write"):
+            raise ValueError("workers write a folder, not a file object")
+        from pandas.lazy.distributed.output import Output
+
+        output = Output(os.fspath(path), compression, row_group_size, overwrite)
+        self._write_on(workers, output, optimize=optimize, strict=strict)
+
+    def _write_on(
+        self, workers: Workers, output: Output, optimize: bool, strict: bool
+    ) -> None:
+        """Write the folder ``output``, by this process if ``workers`` cannot."""
+        from pandas.lazy.distributed.kept import with_rows_here
+        from pandas.lazy.distributed.output import Written
+        from pandas.lazy.distributed.run import write_on
+
         plan = self._get_optimized_plan() if optimize else self._plan
-        types: pa.Schema | None = None
+        output.begin()
+        try:
+            written = self._unless_impossible(
+                lambda: write_on(workers, plan, output, strict), strict
+            )
+            if written is None:
+                path = output.path(0)
+                file = with_rows_here(self)._write_parquet(
+                    path,
+                    compression=output.compression,
+                    row_group_size=output.row_group_size,
+                    optimize=optimize,
+                    strict=strict,
+                )
+                written = [Written(path, file.rows, 0.0, file.schema)]
+            output.commit(written)
+        except BaseException:
+            output.discard()
+            raise
+
+    def _write_parquet(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        compression: str | None,
+        row_group_size: int,
+        memory_budget: int | str | MemoryBudget | None = None,
+        optimize: bool = False,
+        strict: bool = False,
+        types: pa.Schema | None = None,
+    ) -> ParquetSink:
+        """``sink_parquet`` to a file, in ``types`` or else those of the first rows.
+        Returns the finished sink."""
+        from pandas.lazy.parquet_sink import WiderTypes
+
+        query, wanted = self, types
+        plan = self._get_optimized_plan() if optimize else self._plan
         while True:
             budget = MemoryBudget.from_setting(memory_budget)
             try:
                 with _strict_scope(strict):
-                    _write_parquet(
+                    return _write_parquet(
                         plan,
                         path,
                         compression,
@@ -2133,9 +2226,7 @@ class LazyDataFrame:
                         budget,
                         strict,
                         types,
-                        arrow_dates=optimize,
                     )
-                return
             except WiderTypes as wider:
                 # the types of the first rows do not hold a later one
                 if hasattr(path, "write"):
@@ -2150,7 +2241,7 @@ class LazyDataFrame:
                     ) from error
                 query = query._with_types_of(error)
                 plan = query._get_optimized_plan() if optimize else query._plan
-                types = None
+                types = wanted
             finally:
                 if budget is not None and budget is not memory_budget:
                     budget.close()
@@ -2566,8 +2657,7 @@ def _write_parquet(
     budget: MemoryBudget | None,
     strict: bool,
     types: pa.Schema | None,
-    arrow_dates: bool,
-) -> None:
+) -> ParquetSink:
     """Run ``plan`` and write its result to ``path`` (``sink_parquet``), in
     ``types`` or else those of its first rows."""
     import pyarrow as pa
@@ -2577,9 +2667,7 @@ def _write_parquet(
         with_types_of,
     )
 
-    eager_types: dict[str, LazyDtype] = {}
-    if arrow_dates:
-        plan, eager_types = with_arrow_dates(plan)
+    plan, eager_types = with_arrow_dates(plan)
     physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
     with ParquetSink(
         path,
@@ -2617,6 +2705,7 @@ def _write_parquet(
             memory_budget=budget,
             types=eager_types,
         )
+    return sink
 
 
 def _get_parquet_row_group_stats(path: str) -> DataFrame:
@@ -2638,14 +2727,15 @@ def _get_parquet_row_group_stats(path: str) -> DataFrame:
     records: list[dict[Any, Any]] = []
 
     # Resolve glob patterns
-    if "*" in path or "?" in path:
+    if is_url(path):
+        files = files_at(path)
+    elif "*" in path or "?" in path:
         files = sorted(glob.glob(path))
     else:
         files = [path]
 
     for file_path in files:
-        pf = pq.ParquetFile(file_path)
-        metadata = pf.metadata
+        metadata = footer(file_path)
 
         for rg_idx in range(metadata.num_row_groups):
             rg = metadata.row_group(rg_idx)

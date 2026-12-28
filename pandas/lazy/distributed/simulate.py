@@ -23,9 +23,16 @@ from pandas.lazy.distributed.kept import (
 from pandas.lazy.distributed.run import Run
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
 
     from pandas import DataFrame
+    from pandas.lazy.distributed.output import (
+        Output,
+        Written,
+    )
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
@@ -60,6 +67,13 @@ def simulate_keep(plan: DistributedPlan, n_partitions: int) -> DataFrame | Kept:
     return Run(plan, n_partitions, _InTurn()).kept()
 
 
+def simulate_write(
+    plan: DistributedPlan, n_partitions: int, output: Output
+) -> list[Written]:
+    """The same, with the rows written to files."""
+    return Run(plan, n_partitions, _InTurn()).written(output)
+
+
 class _InTurn:
     """Every task in this process, when it is asked for."""
 
@@ -70,7 +84,11 @@ class _InTurn:
         pass
 
     def on_all(
-        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+        self,
+        tasks: Tasks,
+        task: str,
+        args: tuple[object, ...],
+        partitions: Sequence[int],
     ) -> list[object]:
         return [getattr(tasks, task)(*args, i) for i in partitions]
 
