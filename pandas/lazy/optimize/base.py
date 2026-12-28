@@ -345,14 +345,14 @@ class Optimizer:
             *([SemiJoinsLater()] if join_reorder_enabled else []),
             SemiJoinSides(),
             EagerCountAggregation(),
+            # the one row of a scalar subquery, joined to the groups
+            OneRowJoinsLater(),
             # aggregates with conditions: group before these, and before joins
             EarlyGroups(),
             # an aggregate without keys for each input of a union
             TotalsOfUnions(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),
-            # the one row of a scalar subquery, joined to the groups
-            OneRowJoinsLater(),
             # rows without a match in any of several left joins, before these
             MatchedFirst(),
             # Phase 4: Structural cleanups

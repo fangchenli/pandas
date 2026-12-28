@@ -94,6 +94,7 @@ from pandas.lazy.planning.kept_rows import (
 )
 from pandas.lazy.planning.one_read import filters_after_one_read
 from pandas.lazy.planning.repeated_subplans import share_repeats
+from pandas.lazy.planning.shared_right_sides import sides_for_rows_left
 from pandas.lazy.planning.totals_in_one import totals_in_one
 from pandas.lazy.walk import (
     each_node,
@@ -228,6 +229,8 @@ class PhysicalPlanner:
             logical_plan = share_repeats(
                 logical_plan, with_semi_joins=self.memory_budget is None
             )
+            if self.memory_budget is None:  # (it holds the rows that are left)
+                logical_plan = sides_for_rows_left(logical_plan)
         logical_plan = filters_after_one_read(
             logical_plan, self._parquet_scan, self.memory_budget
         )

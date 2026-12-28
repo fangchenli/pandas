@@ -19,10 +19,11 @@ the joins if they keep most rows::
           sales
         dates
 
-The same is done where a joined table gives keys that are texts: TPC-DS q11 adds up what
-each customer paid, by eight columns of the customer's. With one row for each customer
-and year these are looked up and compared once, not for each of ten million sales. So
-does a distinct (q38, q87).
+The same is done where a joined table gives keys: TPC-DS q11 adds up what each customer
+paid, by eight columns of the customer's. With one row for each customer and year these
+are looked up and compared once, not for each of ten million sales. So does a distinct
+of texts (q38, q87). Numbers are cheap to compare, but looking them up still takes more
+time than adding up by the number that the table is joined by (q23).
 
 A join may repeat the rows of a group: each of them counts as often as before. The
 groups come in the same order, that of their first rows. Sums of floats are added in
@@ -36,6 +37,7 @@ from dataclasses import (
     dataclass,
     replace,
 )
+from enum import Enum
 from functools import partial
 import math
 from typing import TYPE_CHECKING
@@ -66,6 +68,7 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.join_reorder import (
+    FILES,
     all_rows,
     rows_of_joins,
 )
@@ -104,20 +107,52 @@ if TYPE_CHECKING:
 
 # Rows times conditions that make a second group-by worth it
 _EARLY_MIN_ROWS = 100_000
-# The same where the reason are keys that are texts of a joined table: fewer are looked
-# up in less time than the second group-by takes
-_TEXTS_MIN_ROWS = 300_000
+# The same where the reason are keys of a joined table: fewer are looked up in less time
+# than the second group-by takes
+_KEYS_MIN_ROWS = 300_000
 # The same for a distinct, which compares the texts themselves
 _DISTINCT_MIN_ROWS = 20_000
 # Aggregates with a condition, of which there have to be several
 _MIN_CONDITIONS = 2
 # Rows for each of the first groups, or more
 _ROWS_PER_GROUP = 20
-# The same where the reason are keys that are texts of a joined table
+# The same where the reason are keys of a joined table that are texts
 _ROWS_PER_TEXT = 4
+# The same where they are numbers, which are looked up in less time, and the most groups
+# with so few rows
+_ROWS_PER_NUMBER = 8
+_MOST_FOR_NUMBERS = 1_000_000
+# The most groups by several numbers of a file, whose rows are grouped in batches: a
+# batch has to have more rows than there are groups
+_MOST_IN_BATCHES = 150_000
 # What it costs to group a row and to have one more group, in rows that a join reads
 _ROW_COST = 2
 _GROUP_COST = 4
+
+
+class _Reason(Enum):
+    """Why rows are grouped early."""
+
+    CONDITIONS = "conditions"
+    TEXTS = "texts that a joined table gives as keys"
+    NUMBERS = "other keys that it gives"
+
+    @property
+    def min_rows(self) -> int:
+        return _EARLY_MIN_ROWS if self is _Reason.CONDITIONS else _KEYS_MIN_ROWS
+
+    def is_worth(self, groups: float, rows: float) -> bool:
+        """Whether so many rows are to become so many groups."""
+        if self is _Reason.TEXTS:
+            return groups * _ROWS_PER_TEXT <= rows
+        if groups * _ROWS_PER_GROUP <= rows:
+            return True
+        return (
+            self is _Reason.NUMBERS
+            and groups <= _MOST_FOR_NUMBERS
+            and groups * _ROWS_PER_NUMBER <= rows
+        )
+
 
 # Larger expressions are not looked into
 _MOST_NODES = 500
@@ -148,14 +183,17 @@ def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
         return None
     keys, aggregates = found
     conditions = sum(a.has_condition for a in aggregates)
-    for_texts = conditions < _MIN_CONDITIONS
-    if for_texts and not (aggregates and _joins_texts(below, keys)):
-        return None
+    reason = _Reason.CONDITIONS
+    if conditions < _MIN_CONDITIONS:
+        if not aggregates or not _joins_keys(below, keys):
+            return None
+        reason = (
+            _Reason.TEXTS if _joins_keys(below, keys, texts=True) else _Reason.NUMBERS
+        )
     rows = rows_of_joins(below)
-    fewest = _TEXTS_MIN_ROWS if for_texts else _EARLY_MIN_ROWS
-    if rows is None or rows * max(conditions, 1) < fewest:
+    if rows is None or rows * max(conditions, 1) < reason.min_rows:
         return None
-    place = _best_place(below, keys, aggregates, for_texts)
+    place = _best_place(below, keys, aggregates, reason)
     out = None if place is None else _in_two(plan, below, keys, aggregates, place)
     return None if out is None else _of_types(out, plan.resolve_schema())
 
@@ -168,12 +206,12 @@ def _distinct_early(plan: Distinct) -> LogicalPlan | None:
     below, keys = computed or (plan, None)
     if keys is None or not all(map(is_row_wise, keys.values())):
         return None
-    if not _joins_texts(below, keys):
+    if not _joins_keys(below, keys, texts=True):
         return None
     rows = rows_of_joins(below)
     if rows is None or rows < _DISTINCT_MIN_ROWS:
         return None
-    place = _best_place(below, keys, [], for_texts=True)
+    place = _best_place(below, keys, [], _Reason.TEXTS)
     if place is None:
         return None
     names = sorted(_read_of(place, keys, []))
@@ -228,20 +266,24 @@ def _is_plain(dtype: LazyDtype) -> bool:
     return dtype.numpy_dtype is not None and np.dtype(dtype.numpy_dtype).kind in "iufmM"
 
 
-def _joins_texts(plan: LogicalPlan, keys: dict[str, IRNode]) -> bool:
-    """Whether the smaller table of a join on top of ``plan`` gives one of the ``keys``
-    that is a text."""
-    schema = plan.resolve_schema()
-    texts = {n for n in _columns_of(keys.values()) if schema[n].category == "string"}
-    while texts and isinstance(plan, Join) and plan.how == "inner":
+def _joins_keys(
+    plan: LogicalPlan, keys: dict[str, IRNode], texts: bool = False
+) -> bool:
+    """Whether the smaller table of a join on top of ``plan`` gives one of the ``keys``,
+    if ``texts`` one that is a text."""
+    names = _columns_of(keys.values())
+    if texts:
+        schema = plan.resolve_schema()
+        names = {name for name in names if schema[name].category == "string"}
+    while names and isinstance(plan, Join) and plan.how == "inner":
         origin = build_join_column_mapping(plan)
         larger, smaller = origin.left_columns, origin.right_columns
         left_is_larger = _largest_table(plan.left) >= _largest_table(plan.right)
         if not left_is_larger:
             larger, smaller = smaller, larger
-        if texts & smaller.keys():
+        if names & smaller.keys():
             return True
-        texts = {larger[name] for name in texts}
+        names = {larger[name] for name in names}
         plan = plan.left if left_is_larger else plan.right
     return False
 
@@ -421,16 +463,18 @@ def _best_place(
     below: LogicalPlan,
     keys: dict[str, IRNode],
     aggregates: list[_Aggregated],
-    for_texts: bool = False,
+    reason: _Reason,
 ) -> _Place | None:
     """The place that is estimated to cost least; None if there is none with few
-    groups, or none at which a group-by keeps the rows it has to. ``for_texts``: the
-    joins with the tables that have the texts are to come after it."""
+    groups, or none at which a group-by keeps the rows it has to. If joined tables that
+    give keys are the ``reason``, these joins are to come after it."""
     best, least = None, math.inf
-    fewest = _ROWS_PER_TEXT if for_texts else _ROWS_PER_GROUP
     for place in _places(below, keys, aggregates):
-        if for_texts and not (
-            _keep_all_rows(place) and not _joins_texts(place.node, _still(place, keys))
+        if reason is not _Reason.CONDITIONS and not (
+            _keep_all_rows(place)
+            and not _joins_keys(
+                place.node, _still(place, keys), texts=reason is _Reason.TEXTS
+            )
         ):
             continue
         rows = rows_of_joins(place.node)
@@ -438,10 +482,13 @@ def _best_place(
             continue
         read = _read_of(place, keys, aggregates)
         groups = _combinations(place.node, read)
-        if for_texts and (groups is None or groups * fewest > rows):
+        if reason is _Reason.TEXTS and not (groups and reason.is_worth(groups, rows)):
             groups = rows * share_of_different(place.node, read)
-        if groups is None or groups * fewest > rows:
+        if groups is None or not reason.is_worth(groups, rows):
             continue
+        if reason is _Reason.NUMBERS and groups > _MOST_IN_BATCHES and len(read) > 1:
+            if any(isinstance(node, FILES) for node in each_node(place.node)):
+                continue
         kept, _ = _group_columns(place, keys, aggregates)
         if aggregates and not all(kept.values()):
             continue

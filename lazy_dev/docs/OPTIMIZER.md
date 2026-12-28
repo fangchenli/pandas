@@ -43,7 +43,7 @@ name, or the one given).
 | 8b | `SemiJoinSides` (same file) | The right side of a semi or anti join above a chain of joins that is estimated to keep less than a 20th of the rows of a table there is computed for the keys of those rows alone (TPC-DS q95: 110 → 50 ms). A table of whose keys those rows may have more than half is left as it is. The same for a group-by that is inner joined to such a chain, if the rows have at most 1% of its keys: with 5% (TPC-H q21) the semi joins take longer than the group-bys |
 | 8c | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key), or a key that a filter below compares with one value → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 8d | `OneRowJoinsLater` (`optimize/one_row_joins.py`) | A group-by above a cross join with a table of one row (an aggregate without keys, SQL's scalar subquery) that takes only the `min` or `max` of that row's columns → the group-by without it, cross joined with the row: the value is the same in every row of a group. The join below then runs into the group-by (TPC-DS q23) |
-| 8e | `EarlyGroups` (`optimize/early_groups.py`) | A group-by of several aggregates with a condition (`sum(CASE WHEN day = 'Sunday' THEN price END)`, also `count`, `min`, `max`) → a first group-by without the conditions, by the keys and the columns that the conditions read, and one over its few groups, which picks by condition. The first goes where the rows of the joins and of the groups are estimated to cost least: above the inner joins, below some of them (by the join's key in place of the columns that it brings), or in each input of a union. A second sum tells of NaN in the first ones (`inf - inf`), which a sum of sums would leave out. Only from 100,000 rows times conditions, with 20 rows or more for each first group, and not for an expression of over 500 nodes. TPC-DS q59 490 → 93 ms, q2 244 → 75, q43 82 → 61. Also without conditions, and for a distinct, where a joined table gives keys that are texts: see "Texts of a Joined Table" |
+| 8e | `EarlyGroups` (`optimize/early_groups.py`) | A group-by of several aggregates with a condition (`sum(CASE WHEN day = 'Sunday' THEN price END)`, also `count`, `min`, `max`) → a first group-by without the conditions, by the keys and the columns that the conditions read, and one over its few groups, which picks by condition. The first goes where the rows of the joins and of the groups are estimated to cost least: above the inner joins, below some of them (by the join's key in place of the columns that it brings), or in each input of a union. A second sum tells of NaN in the first ones (`inf - inf`), which a sum of sums would leave out. Only from 100,000 rows times conditions, with 20 rows or more for each first group, and not for an expression of over 500 nodes. TPC-DS q59 490 → 93 ms, q2 244 → 75, q43 82 → 61. Also without conditions where a joined table gives keys, and for a distinct where these are texts: see "Keys of a Joined Table" |
 | 8f | `TotalsOfUnions` (`optimize/totals_of_unions.py`) | Sums, counts and means of numbers without group keys over a `UNION ALL` → the same of each input, inside its joins, and one over these rows. From 100,000 rows, when nothing else reads the union. A flag tells of a sum that is NaN because of infinities, which a sum of sums would leave out. The average over three sales channels in TPC-DS q14: NumPy 92 → 55 ms, Arrow 106 → 74 |
 | 8g | `MatchedFirst` (`optimize/matched_first.py`) | A filter above several left joins that asks for a match in any of them (`web > 0 OR catalog > 0`): the rows of the first table, below its group-by, are cut by a semi join to the keys that the others have, and those then to the keys that are left. From 100,000 rows, if at most 5% are expected to match when their keys are independent. Real keys often are not, so these joins may keep all rows (`Join.may_keep_more`): the engine samples how many match, and stops if it is more than half (measured: 13% slower instead of 86%). TPC-DS q78 at scale 10: 1,270 → 430 ms, with the hash tables of `physical/join/members.py` |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
@@ -202,10 +202,21 @@ number, so that two copies of a subquery are found by their numbers.
   joins leave few rows: each total asks for its condition in all of them. Conditions on
   the large table itself are not put together (q9 took four times as long).
 
+- `shared_right_sides.py`: a group-by that only semi or anti joins read, two or more of
+  them, for the rows that these are asked about. TPC-DS q23 counts how often each item was
+  sold on each day, 14 million groups, and asks for the items of 14 thousand catalog and
+  web sales. The semi joins come after the inner joins that drop rows, whatever they are
+  estimated to keep themselves, and the tables of the group-by are cut to the keys that
+  their left sides have then. The rules are those of `SemiJoinSides`: a 20th of the rows
+  of the table at most, and half of its keys. Not under a memory budget, for the left
+  sides are held. With the sums by customer done before the joins (`EarlyGroups`), q23
+  takes 850 ms instead of 1,700, and 1,550 instead of 2,680 from Parquet (DuckDB 1,430 on
+  its own tables).
+
 TPC-DS at scale 10 in memory, 4 threads, ms: q88 510 to 135, q65 920 to 595, q9 570 to
 440, q44 158 to 105, q90 68 to 50. The search takes 2% of the time to plan.
 
-### Texts of a Joined Table
+### Keys of a Joined Table
 
 TPC-DS q11 adds up what each customer paid, by eight columns of the customer. With a
 first group-by by the customer's number the texts are looked up and compared once for
@@ -218,7 +229,21 @@ before them in their block. That takes 1.5 to 3 ms once for each table. The join
 group-by have to be with whole tables: how many rows a filtered one drops is a guess
 (TPC-H q18 took 55 ms instead of 35).
 
-A distinct of such texts (TPC-DS q38, q87) is done by the customer's number first, from
+Keys that are numbers are cheap to compare, but looking them up for each row takes longer
+than adding up by the number that the table is joined by, which has a place of its own in
+an array. Here there have to be 20 rows for each first group, or 8 if there are at most a
+million groups; and from a file, whose rows are grouped in batches, at most 150,000
+groups by several numbers. Sums over the 28.8 million store sales of TPC-DS at scale 10,
+in memory and from Parquet, ms:
+
+| by | before | after | DuckDB | Parquet before | after |
+|---|---|---|---|---|---|
+| brand | 760 | 125 | 275 | 960 | 340 |
+| brand, class, category | 1,300 | 130 | 190 | 1,440 | 380 |
+| year | 300 | 116 | 197 | 470 | 300 |
+| birth year of the customer | 430 | 270 | | 610 | 460 |
+
+A distinct of texts (TPC-DS q38, q87) is done by the customer's number first, from
 20,000 rows. Dates and texts of the other small tables are left out there too: the rows
 are told apart by the key of the day, and the date is joined again to those that are
 left.

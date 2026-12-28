@@ -638,6 +638,19 @@ def _groups_below(plan: LogicalPlan) -> Aggregate | Distinct | None:
     return plan if isinstance(plan, (Aggregate, Distinct)) else None
 
 
+def reads_groups(plan: LogicalPlan) -> bool:
+    """Whether the rows of ``plan`` are those of a group-by or distinct."""
+    return _groups_below(plan) is not None
+
+
+def only_for_keys(
+    plan: LogicalPlan, name: str, keys: Project, key_rows: float
+) -> LogicalPlan | None:
+    """``plan`` without rows whose ``name`` is not in ``keys``, about ``key_rows``;
+    None if it does not read a large table for them, or the keys may be most of its."""
+    return _of_keys(plan, name, keys, key_rows, _MOST_KEYS)
+
+
 def _is_grouped(plan: LogicalPlan) -> bool:
     """Whether the rows of ``plan`` are groups of a table's rows, or of its joins, and
     no semi join has reduced that table yet."""
@@ -701,9 +714,14 @@ def _of_keys(
 def _joined_of_keys(
     plan: Join, name: str, below: Callable[[LogicalPlan, str], LogicalPlan | None]
 ) -> Join | None:
-    """``_of_keys`` for a join, whose rows are those of the left side with ``name``."""
+    """``_of_keys`` for a join, whose rows are those of the left side with ``name``, or
+    with the column that equals it."""
     origin = build_join_column_mapping(plan)
     source = origin.left_columns.get(name)
+    if source is None and plan.how == "inner":
+        there = origin.right_columns.get(name)
+        equal = (a for a, b in plan.key_pairs() if b == there)
+        source = next(equal, None)
     if source is None:
         return None
     left, right = below(plan.left, source), None

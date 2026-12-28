@@ -32,7 +32,7 @@ DAYS = ["Sun", "Mon", "Tue"]
 @pytest.fixture(autouse=True)
 def few_rows(monkeypatch):
     monkeypatch.setattr(early_groups, "_EARLY_MIN_ROWS", 0)
-    monkeypatch.setattr(early_groups, "_TEXTS_MIN_ROWS", 0)
+    monkeypatch.setattr(early_groups, "_KEYS_MIN_ROWS", 0)
     monkeypatch.setattr(early_groups, "_DISTINCT_MIN_ROWS", 0)
 
 
@@ -200,7 +200,7 @@ def test_rows_as_they_are(sales, dates, monkeypatch):
     rows = sales.lazy().join(dates.lazy(), left_on="date", right_on="d_date")
     sums = {"s": _by_day("sum", col("price"))}
     # one condition, many groups, an aggregate that does not follow from others
-    _check(_pivot(rows, ["week"], {"s": sums["s"][:1]}), n_groupbys=1)
+    _check(_pivot(rows, ["store"], {"s": sums["s"][:1]}), n_groupbys=1)
     _check(_pivot(rows, ["price"], sums), n_groupbys=1)
     medians = {"m": _by_day("median", col("price"))}
     _check(_pivot(rows, ["week"], {**sums, **medians}), n_groupbys=1)
@@ -291,6 +291,50 @@ def test_sums_by_texts_of_a_joined_table(orders, customers):
     assert isinstance(join.left, Aggregate)
 
 
+@pytest.mark.parametrize("key", ["town", "c_number"])
+def test_sums_by_numbers_of_a_joined_table(orders, customers, key, monkeypatch):
+    # (TPC-DS q23)
+    town = pd.Series(np.arange(200) % 7, dtype=customers["c_number"].dtype)
+    customers = customers.assign(town=town)
+    rows = orders.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
+    query = rows.group_by(key).agg(
+        col("price").sum().alias("s"), col("n").count().alias("c")
+    )
+    assert len(_check(query)) == (7 if key == "town" else 199)
+    (join,) = _nodes(query, Join)
+    assert isinstance(join.left, Aggregate)
+    # not where they may have few rows each, for looking them up takes little time
+    monkeypatch.setattr(early_groups, "_ROWS_PER_GROUP", 50)
+    monkeypatch.setattr(early_groups, "_ROWS_PER_NUMBER", 50)
+    _check(rows.group_by(key).agg(col("price").sum().alias("s")), n_groupbys=1)
+    monkeypatch.setattr(early_groups, "_ROWS_PER_NUMBER", 8)
+    monkeypatch.setattr(early_groups, "_MOST_FOR_NUMBERS", 100)
+    _check(rows.group_by(key).agg(col("price").sum().alias("s")), n_groupbys=1)
+
+
+@pytest.mark.parametrize("key", ["number", "both"])
+def test_sums_by_several_numbers_of_a_file(
+    orders, customers, key, tmp_path, monkeypatch
+):
+    # batches with a few rows of each group are not worth it
+    monkeypatch.setattr(early_groups, "_MOST_IN_BATCHES", 100)
+    monkeypatch.setattr(early_groups, "_ROWS_PER_GROUP", 1)
+    if orders["number"].dtype == float:
+        orders["number"] = orders["number"].astype("Int64")
+    orders.assign(day=1).to_parquet(tmp_path / "orders.parquet")
+    rows = scan(tmp_path / "orders.parquet").join(
+        customers.lazy(), left_on="number", right_on="c_number"
+    )
+    by = ["c_number"] if key == "number" else ["c_number", "day"]
+    query = rows.group_by(*by).agg(col("price").sum().alias("s"))
+    _check(query, n_groupbys=2 if key == "number" else 1)
+
+
+def test_number_of_the_large_table(orders, customers):
+    rows = orders.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
+    _check(rows.group_by("number").agg(col("price").sum().alias("s")), n_groupbys=1)
+
+
 def test_distinct_texts_of_a_joined_table(orders, customers):
     query = _named(orders, customers).select("k", "n", "no").distinct()
     assert len(_nodes(query, Distinct)) == 2
@@ -355,7 +399,7 @@ def test_texts_with_few_rows_each(orders, customers, monkeypatch):
     large = orders.assign(kind=pd.array(["a", "b"] * (len(orders) // 2), dtype="str"))
     rows = large.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
     _check(rows.group_by("kind").agg(*sums), n_groupbys=1)
-    monkeypatch.setattr(early_groups, "_TEXTS_MIN_ROWS", 10**6)
+    monkeypatch.setattr(early_groups, "_KEYS_MIN_ROWS", 10**6)
     _check(_named(orders, customers).group_by("k").agg(*sums), n_groupbys=1)
 
 

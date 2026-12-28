@@ -83,7 +83,7 @@ _KEEPS_ALL = 0.8
 # sample, and the best place for a join depends on it.
 _ANTI_KEEPS = 0.2
 
-_FILES = ParquetSource, CSVSource
+FILES = ParquetSource, CSVSource
 
 # The order that was written: a table, or the two sides of a join.
 _Tree: TypeAlias = "int | tuple[_Tree, _Tree]"
@@ -377,7 +377,7 @@ def _table_of(plan: LogicalPlan) -> LogicalPlan:
 def all_rows(plan: LogicalPlan) -> int:
     """The rows of ``plan`` before any filter, also one by a semi or anti join."""
     plan = _table_of(plan)
-    if isinstance(plan, _FILES) and plan.predicate is not None:
+    if isinstance(plan, FILES) and plan.predicate is not None:
         plan = replace(plan, predicate=None)
     return _rows(plan)
 
@@ -481,10 +481,17 @@ class SemiJoinsLater(PlanVisitor):
     def visit_join(self, plan: Join) -> LogicalPlan:
         visited = self.over_visited(plan)
         if visited.how in ("semi", "anti"):
-            if self._readers[id(plan)] > 1 or self._readers[id(plan.right)] > 1:
+            if self._readers[id(plan)] > 1 or not self.may_move(plan):
                 self._stay[id(visited)] = visited
             return visited
         return self._below(visited) if visited.how == "inner" else visited
+
+    def may_move(self, semi: Join) -> bool:
+        return self._readers[id(semi.right)] == 1
+
+    def goes_first(self, inner: Join, semi: Join) -> bool:
+        """Whether ``inner`` is done before ``semi``, which is on its left."""
+        return _keeps_fewer(inner, semi)
 
     def _below(self, inner: Join) -> LogicalPlan:
         """``inner`` below the semi and anti joins on its left that keep more rows, and
@@ -510,7 +517,7 @@ class SemiJoinsLater(PlanVisitor):
             inner.left.resolve_schema().names
         )
         renamed = kept & set(inner.right.resolve_schema().names)
-        if renamed - set(join_merged_keys(inner)) or not _keeps_fewer(inner, semi):
+        if renamed - set(join_merged_keys(inner)) or not self.goes_first(inner, semi):
             return inner
         plan: LogicalPlan = replace(
             semi, left=self._below(replace(inner, left=semi.left))
@@ -532,6 +539,12 @@ def _keeps_fewer(inner: Join, semi: Join) -> bool:
     if matched is None or found is None:
         return False
     return matched < _CONFIDENCE * found
+
+
+def drops_rows(left: LogicalPlan, join: Join) -> bool:
+    """Whether ``join`` would leave clearly fewer rows than ``left`` has."""
+    growth = growth_of_join(left, join)
+    return growth is not None and growth < _CONFIDENCE
 
 
 def growth_of_join(left: LogicalPlan, join: Join) -> float | None:

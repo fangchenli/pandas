@@ -31,7 +31,7 @@ Two execution paths exist:
 1. **Physical engine** — operates on raw arrays via backend kernels. The
    default of `collect()` since 2026-12-22. Supports streaming, spilling, and
    parallel execution. `planning/` finds repeated parts
-   (`repeated_subplans`, `totals_in_one`, `one_read`), makes the physical plan
+   (`repeated_subplans`, `totals_in_one`, `shared_right_sides`, `one_read`), makes the physical plan
    (`planner`), fuses operators (`fusion`), marks what join chains and sorts leave for later
    (`join_chains`, `kept_rows`, `group_filters`) and runs it (`run`); the
    operators are in `physical/`: `base`, `project_filter`, `fused`, `reshape`,
