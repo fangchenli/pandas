@@ -259,6 +259,7 @@ class Optimizer:
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.early_groups import EarlyGroups
         from pandas.lazy.optimize.equal_keys import EqualKeys
+        from pandas.lazy.optimize.few_keys_first import FewKeysFirst
         from pandas.lazy.optimize.filter_pushdown import (
             FilterFusion,
             PredicatePushdown,
@@ -359,6 +360,8 @@ class Optimizer:
             ConstantKeyRemoval(),
             # rows without a match in any of several left joins, before these
             MatchedFirst(),
+            # joins that leave few keys of a file, before it
+            *([FewKeysFirst()] if join_reorder_enabled else []),
             # a file that a join reads in part, before its other joins
             SkippedPartsFirst(),
             # Phase 4: Structural cleanups

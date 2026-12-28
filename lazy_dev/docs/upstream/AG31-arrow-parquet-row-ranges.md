@@ -54,8 +54,9 @@ Single runs move by 10 to 20%.
 - **Scattered rows cost a call each.** From the trial: about 170 ns for each run of wanted
   rows in each column, as much as decoding 50 values. So it pays below 1 to 2 rows in 100.
 - **DuckDB does not skip more in such a file:** all rows 350 ms on one thread, 1 in 100 by a
-  filter on another column 330 (46 of it for the filter). Its lead on q17 must come from
-  something else; not looked into.
+  filter on another column 330 (46 of it for the filter). Its lead on q17 came
+  from the order of the joins: 17 tickets are left before `store_sales` is read, and
+  they are in 13 of 236 row groups. Ours does the same now (`FewKeysFirst`).
 
 ## How big a fix is
 

@@ -89,6 +89,22 @@ def test_rows_without_a_match_are_not_kept(files, reads):
     assert reads == [(len(result), ["item", "day"])]
 
 
+def test_keys_cut_by_texts(files, reads):
+    # (TPC-DS q54, the counties of customers and stores)
+    items = pd.read_parquet(files["items"])
+    items["town"] = np.where(items["brand"] == 7, "here", "t" + items["i"].astype(str))
+    items.loc[items["brand"] == 8, "town"] = None
+    items.to_parquet(files["items"])
+    shops = pd.DataFrame({"place": ["here", "nowhere", None], "shop": [1, 2, 3]})
+
+    def query(sales, days, items):
+        joined = sales.join(items, left_on="item", right_on="i")
+        return joined.join(shops.lazy(), left_on="town", right_on="place")
+
+    result = both(query, files)
+    assert reads == [(len(result), ["item"])]
+
+
 def test_with_a_filter_of_its_own(files, reads):
     def query(sales, days, items):
         few = days.filter(col("month") == 3)

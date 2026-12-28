@@ -56,7 +56,7 @@ class SkippedPartsFirst(PlanVisitor):
             and plan.how == below.how == "inner"
             and _has_float_key(below)
             and _is_read_in_part(below.right, plan)
-            and _all_different(below.left, below.right, plan.right)
+            and all_different(below.left, below.right, plan.right)
         ):
             any_order = plan.any_order or below.any_order
             first = replace(plan, left=below.right, any_order=any_order)
@@ -86,7 +86,7 @@ def _before_semi_join(plan: Join) -> LogicalPlan | None:
             return None
         table = replace(selection, input=table)
         keys = [names[key] for key in keys]
-    if not (_is_read_in_part(table, plan) and _all_different(table, plan.right)):
+    if not (_is_read_in_part(table, plan) and all_different(table, plan.right)):
         return None
     return replace(
         below,
@@ -122,29 +122,33 @@ def _has_float_key(join: Join) -> bool:
 def _is_read_in_part(table: LogicalPlan, join: Join) -> bool:
     """Whether ``join`` is by a column of the file ``table`` whose row groups have
     ranges of their own, and keeps few rows of it."""
-    names = table.resolve_schema().fields
     pairs = join.key_pairs()
-    if len(pairs) != 1 or pairs[0][0] not in names:
-        return False
-    file, column = table, pairs[0][0]
-    while isinstance(file, (Filter, Project)):
-        if isinstance(file, Project):
-            expr = next(e for e in file.exprs if extract_output_name(e) == column)
-            node = unaliased(expr._ir)
-            if not isinstance(node, FieldRef):
-                return False
-            column = node.name
-        file = file.input
-    if not isinstance(file, ParquetSource):
-        return False
-    stats = file.column_statistics(column)
-    if stats is None or not stats.in_ranges or (stats.row_count or 0) < _FILE_MIN_ROWS:
+    if len(pairs) != 1 or not rows_of_file_with_ranges(table, pairs[0][0]):
         return False
     growth = growth_of_join(table, join)
     return growth is not None and growth <= _MOST_READ
 
 
-def _all_different(*tables: LogicalPlan) -> bool:
+def rows_of_file_with_ranges(table: LogicalPlan, name: str) -> int:
+    """The rows of the file ``table`` if it is long and its row groups have ranges of
+    their own of the column ``name``, else 0."""
+    file, column = table, name
+    while isinstance(file, (Filter, Project)):
+        if isinstance(file, Project):
+            given = (e for e in file.exprs if extract_output_name(e) == column)
+            node = next((unaliased(e._ir) for e in given), None)
+            if not isinstance(node, FieldRef):
+                return 0
+            column = node.name
+        file = file.input
+    if not isinstance(file, ParquetSource):
+        return 0
+    stats = file.column_statistics(column)
+    rows = 0 if stats is None or not stats.in_ranges else stats.row_count or 0
+    return rows if rows >= _FILE_MIN_ROWS else 0
+
+
+def all_different(*tables: LogicalPlan) -> bool:
     """Whether no two tables have a column of the same name (a join would rename it)."""
     names = [name for table in tables for name in table.resolve_schema().names]
     return len(set(names)) == len(names)

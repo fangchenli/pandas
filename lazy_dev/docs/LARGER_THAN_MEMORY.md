@@ -426,6 +426,9 @@ then dropped (December 27, 2026).
   days is cut by its row groups, and its days need not be looked up as well. A key that
   leaves out a tenth of the rows this way is always compared with the statistics; only
   what is left of its share counts for the rule above.
+- **Keys behind keys** (December 28). The keys of a table are first cut to its rows with a
+  match in the tables joined to it, by numbers or by texts: the customers of q54 by the
+  counties of the stores, 390 to 270 ms.
 - **A file named twice** is read once for both (`physical/scan/shared_reads.py`), but not
   by a join with a file at most a tenth as long whose keys leave less of the row groups
   than its part of that read: TPC-DS q32 at scale 10 needs 90 of 1,800 days in both, 155
@@ -440,9 +443,11 @@ q21 840 / 140 / 70, q22 1,130 / 530 / 540. All 99: 62.5 to 48.0 s, DuckDB 44.5. 
 that comes from the number of different texts (OPTIMIZER.md, "Estimates").
 
 Not done: Arrow cannot skip rows within a row group, so all rows of a column are decoded
-if one is kept. That is what is left of TPC-DS q17 and q25: 370 of 560 ms decode seven
-columns of 28.8 million sales, of which 2 in 100 are kept. DuckDB takes 500 ms to decode
-them all, but 175 for the whole query. A read shared by two tables, or rows with their labels, are read as before.
+if one is kept (`upstream/AG31-arrow-parquet-row-ranges.md`: skipping would save half of
+that at best, and nothing at 2 rows in 100). What DuckDB leaves out is mostly row groups,
+as we do; `dg.py` in the project folder shows both. For q17 and q25 it was the order of the joins
+(`FewKeysFirst` in OPTIMIZER.md). A read shared by two tables, or rows with their labels,
+are read as before.
 
 The same day, for all scans: numbers with missing values, texts and booleans go to the
 engine's arrays without a DataFrame in between. A filter that keeps nearly all rows

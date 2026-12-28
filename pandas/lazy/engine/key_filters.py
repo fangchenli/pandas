@@ -8,13 +8,17 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow.compute as pc
 
 from pandas.lazy.backends.join_keys import (
     int_values,
     is_number_key,
     whole_keys,
 )
-from pandas.lazy.backends.types import n_rows
+from pandas.lazy.backends.types import (
+    is_text,
+    n_rows,
+)
 from pandas.lazy.engine.batches import (
     chain_slot,
     streamed_sides,
@@ -65,6 +69,8 @@ _FEW = 0.002
 # Keys whose row groups have more of the rows are not compared with the statistics.
 _MOST_GROUPS = 0.9
 
+# Texts of a column are looked up among at most so many keys.
+_FEW_TEXTS = 10_000
 # A file this many times shorter than another may leave out most of its row groups.
 _SMALL_FILE = 10
 
@@ -274,6 +280,10 @@ def _rows_among(
 ) -> np.ndarray | None:
     """The ``rows`` (all: None) of ``column`` whose value is among ``keys``; ``rows``
     itself where that is not a quick test."""
+    if len(keys) <= _FEW_TEXTS and is_text(column) and is_text(keys):
+        values = pc.unique(keys).cast(column.type)
+        kept = pc.is_in(column, value_set=values).to_numpy(zero_copy_only=False)
+        return np.flatnonzero(kept) if rows is None else rows[kept[rows]]
     found = KeyFilter.of("", keys)
     whole = whole_keys(column) if found and is_number_key(column) else None
     if found is None or whole is None:
