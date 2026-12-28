@@ -266,13 +266,13 @@ def _range_selectivity(ir: Call, stats: StatsLookup | None) -> float:
     return below if side == "less" else 1.0 - below
 
 
-def _wanted_values(test: IRNode) -> tuple[str, set[object]] | None:
+def wanted_values(test: IRNode) -> tuple[str, set[object]] | None:
     """The column of a ``test`` that asks for some of its values, and these: ``x == 1``,
     ``x.isin([1, 2])`` or several such tests of one column with "or"."""
     if not isinstance(test, Call) or not test.args:
         return None
     if test.function == "or_":
-        parts = [part for arg in test.args if (part := _wanted_values(arg)) is not None]
+        parts = [part for arg in test.args if (part := wanted_values(arg)) is not None]
         names = {name for name, _ in parts}
         if len(parts) < len(test.args) or len(names) > 1:
             return None
@@ -311,7 +311,7 @@ def _all_selectivity(tests: list[IRNode], stats: StatsLookup | None) -> float:
     bounds: dict[str, tuple[float, float]] = {}
     wanted: dict[str, set[object]] = {}
     for test in tests:
-        asked = _wanted_values(test)
+        asked = wanted_values(test)
         if asked is not None:
             name, values = asked
             wanted[name] = wanted[name] & values if name in wanted else values
@@ -359,7 +359,7 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     # Boolean combinators recurse into their sub-predicates.
     if fn == "and_":
         return _all_selectivity(list(split_conjuncts(ir)), stats)
-    asked = _wanted_values(ir)
+    asked = wanted_values(ir)
     if asked is not None:
         return _share_of_values(asked[0], len(asked[1]), stats)
     if fn == "or_":
@@ -438,7 +438,7 @@ def _categorical_stats(
     )
 
 
-def _distinct_of_sample(distinct: int, size: int, rows: int) -> int:
+def distinct_of_sample(distinct: int, size: int, rows: int) -> int:
     """The number of distinct values of a column of ``rows``, of which a sample of
     ``size`` has ``distinct``.
 
@@ -515,7 +515,7 @@ def compute_column_stats(
     """Sampled ``ColumnStats`` for an in-memory pandas Series.
 
     NDV is from a random sample (exact for low cardinality, else what
-    ``_distinct_of_sample`` makes of it).
+    ``distinct_of_sample`` makes of it).
     So are the smallest and largest value, the histogram and the share of missing
     values. Times and dates count in seconds (``as_number``).
     """
@@ -549,7 +549,7 @@ def compute_column_stats(
     except (TypeError, ValueError, pa.ArrowNotImplementedError):
         return ColumnStats(row_count=n)
     if len(sample) < n:
-        ndv = _distinct_of_sample(ndv, len(sample), n)
+        ndv = distinct_of_sample(ndv, len(sample), n)
 
     min_val = max_val = None
     histogram = null_count = None

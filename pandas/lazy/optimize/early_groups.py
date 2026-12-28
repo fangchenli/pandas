@@ -54,6 +54,7 @@ from pandas.lazy.expr import (
 from pandas.lazy.expr_props import (
     child_nodes,
     is_row_wise,
+    split_conjuncts,
 )
 from pandas.lazy.ir import (
     Alias,
@@ -69,6 +70,7 @@ from pandas.lazy.naming import (
     renamed_column,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.cardinality import wanted_values
 from pandas.lazy.optimize.join_reorder import (
     FILES,
     all_rows,
@@ -76,6 +78,10 @@ from pandas.lazy.optimize.join_reorder import (
 )
 from pandas.lazy.optimize.key_sets import never_missing
 from pandas.lazy.optimize.repeats import share_of_different
+from pandas.lazy.optimize.tested_values import (
+    distinct_values,
+    tested_value,
+)
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     get_referenced_columns,
@@ -192,12 +198,35 @@ def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
         reason = (
             _Reason.TEXTS if _joins_keys(below, keys, texts=True) else _Reason.NUMBERS
         )
-    rows = rows_of_joins(below)
+    rows = rows_of_joins(below, counted=reason is _Reason.CONDITIONS)
     if rows is None or rows * max(conditions, 1) < reason.min_rows:
         return None
     place = _best_place(below, keys, aggregates, reason)
+    if place is None and reason is _Reason.CONDITIONS:
+        by_value = _by_tested_value(below, keys, aggregates)
+        if by_value is not None:
+            below, aggregates = by_value
+            place = _best_place(below, keys, aggregates, reason)
     out = None if place is None else _in_two(plan, below, keys, aggregates, place)
     return None if out is None else _of_types(out, plan.resolve_schema())
+
+
+def _by_tested_value(
+    below: LogicalPlan, keys: dict[str, IRNode], aggregates: list[_Aggregated]
+) -> tuple[LogicalPlan, list[_Aggregated]] | None:
+    """``tested_value`` for the conditions of ``aggregates``."""
+    conditions = [c for a in aggregates for c, _ in a.cases if c is not None]
+    kept = _columns_of(keys.values()).union(
+        *(_columns_of(a.values()) for a in aggregates)
+    )
+    found = tested_value(below, conditions, kept)
+    if found is None:
+        return None
+    below, tests = found[0], iter(found[1])
+    return below, [
+        replace(a, cases=tuple((c and next(tests), value) for c, value in a.cases))
+        for a in aggregates
+    ]
 
 
 def _averaged_late(plan: Aggregate) -> LogicalPlan | None:
@@ -530,6 +559,8 @@ def _best_place(
     groups, or none at which a group-by keeps the rows it has to. If joined tables that
     give keys are the ``reason``, these joins are to come after it."""
     best, least = None, math.inf
+    # (the limits for the other reasons were measured with the lower estimates)
+    counted = reason is _Reason.CONDITIONS
     for place in _places(below, keys, aggregates):
         if reason is not _Reason.CONDITIONS and not (
             _keep_all_rows(place)
@@ -540,11 +571,11 @@ def _best_place(
             continue
         if reason is _Reason.NUMBERS and isinstance(_below_rows(place.node), Join):
             continue  # (a chain of joins looks more numbers up in little time)
-        rows = rows_of_joins(place.node)
+        rows = rows_of_joins(place.node, counted)
         if rows is None:
             continue
         read = _read_of(place, keys, aggregates)
-        groups = _combinations(place.node, read)
+        groups = _combinations(place.node, read, counted)
         if reason is _Reason.TEXTS and not (groups and reason.is_worth(groups, rows)):
             groups = rows * share_of_different(place.node, read)
         if groups is None or not reason.is_worth(groups, rows):
@@ -674,17 +705,27 @@ def _rows_joined(plan: LogicalPlan) -> float:
     return total
 
 
-def _combinations(plan: LogicalPlan, names: set[str]) -> float | None:
+def _combinations(
+    plan: LogicalPlan, names: set[str], counted: bool = False
+) -> float | None:
     """The most combinations of values that columns can have, by the distinct values of
     each and the rows of the tables they are from; None if that is not known."""
     if not names:
         return 1.0
     found: float | None = None
     if isinstance(plan, Filter):
-        found = _combinations(plan.input, names)
+        wanted = map(wanted_values, split_conjuncts(plan.predicate._ir))
+        few = {n: len(values) for n, values in filter(None, wanted) if n in names}
+        found = _combinations(plan.input, names - few.keys(), counted)
+        if found is not None:
+            found *= math.prod(few.values())
     elif isinstance(plan, Project):
         sources = {extract_output_name(e): e._ir for e in plan.exprs}
-        found = _combinations(plan.input, _columns_of(sources[n] for n in names))
+        read, computed = _columns_and_values(
+            plan.input, [_value(sources[n]) for n in names]
+        )
+        found = _combinations(plan.input, read, counted)
+        found = None if found is None else found * computed
     elif isinstance(plan, Join) and plan.how in ("inner", "left", "semi", "anti"):
         origin = build_join_column_mapping(plan)
         found = 1.0
@@ -692,12 +733,13 @@ def _combinations(plan: LogicalPlan, names: set[str]) -> float | None:
             (plan.left, origin.left_columns),
             (plan.right, origin.right_columns),
         ):
-            part = _combinations(side, {columns[n] for n in names if n in columns})
+            read = {columns[n] for n in names if n in columns}
+            part = _combinations(side, read, counted)
             if part is None:
                 return None
             found *= part
     elif isinstance(plan, Concat):
-        parts = [_combinations(node, names) for node in plan.inputs]
+        parts = [_combinations(node, names, counted) for node in plan.inputs]
         known = [part for part in parts if part is not None]
         return sum(known) if len(known) == len(parts) else None
     else:
@@ -707,10 +749,30 @@ def _combinations(plan: LogicalPlan, names: set[str]) -> float | None:
             if stats is None or not stats.ndv:
                 return None
             found *= stats.ndv
-    # (the estimate of a join itself is that of its smaller side)
-    joined = isinstance(plan, Join)
-    rows = rows_of_joins(plan) if joined else plan.estimate_row_count()
+    # (what a join itself estimates is the rows of its smaller side)
+    rows = rows_of_joins(plan, counted)
     return found if rows is None or found is None else min(found, rows)
+
+
+def _columns_and_values(
+    plan: LogicalPlan, nodes: list[IRNode]
+) -> tuple[set[str], float]:
+    """The columns of ``plan`` that ``nodes`` read, but for numbers computed from
+    several of them (``tested_value``): the combinations of these."""
+    read: set[str] = set()
+    combinations = 1.0
+    for node in nodes:
+        columns = _columns_of([node])
+        if len(columns) > 1 and isinstance(node, Call):
+            if node.function == "is_null":
+                continue  # (it goes with the number, or few rows have it)
+            number = node.args[0] if node.function == "coalesce" else node
+            values = distinct_values(plan, number)
+            if values is not None:
+                combinations *= values
+                continue
+        read |= columns
+    return read, combinations
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.filtered_keys import rows_in_range
 from pandas.lazy.optimize.project_lift import selected_names
 from pandas.lazy.optimize.row_order import joins_in_any_order
 from pandas.lazy.optimize.utils import get_referenced_columns
@@ -177,8 +178,15 @@ class _Block:
 class _Estimates:
     """Rows and costs of the joins of a block."""
 
-    def __init__(self, block: _Block, rows: dict[int, float] | None = None) -> None:
+    def __init__(
+        self,
+        block: _Block,
+        rows: dict[int, float] | None = None,
+        counted: bool = False,
+    ) -> None:
         self.block = block
+        # whether the rows that a filter leaves of a small table are counted
+        self._counted = counted
         # those of tables, where they are known
         self._rows: dict[int, float] = rows or {}
         self._growths: dict[tuple[int, tuple[tuple[int, str], ...]], float] = {}
@@ -242,7 +250,7 @@ class _Estimates:
             a, b = self._distinct(i, other), self._distinct(table, name)
             in_a, in_b = self._shares_in_common(i, other, table, name)
             a, b = max(1, int(a * in_a)), max(1, int(b * in_b))
-            rows = min(rows, self._rows_in_range(table, name, in_b))
+            rows = min(rows, self._rows_in_range(i, other, table, name, in_b))
             most, here, there = max(most, a, b), here * b, there * a
             homes.add(i)
         if len(pairs) > 1:
@@ -279,13 +287,21 @@ class _Estimates:
             values *= max(1, stats.ndv)
         return min(1.0, values / self.rows(table))
 
-    def _rows_in_range(self, table: int, name: str, share: float) -> int:
+    def _rows_in_range(
+        self, i: int, other: str, table: int, name: str, share: float
+    ) -> int:
         """The rows of ``table`` whose key is among the ``share`` of its values that
-        the other side has too. If a filter leaves few rows, those may be spread over
-        all values or all be among them (the days of one year): the geometric mean of
-        both is taken."""
+        ``other`` of table ``i`` has too. If a filter leaves few rows, those may be
+        spread over all values or all be among them (the days of one year): the
+        geometric mean of both is taken, if they are not ``counted``."""
         everything = self._all_rows(table, name) * share
         rows = self.rows(table)
+        stats = self._statistics(i, other) if self._counted else None
+        low, high = (stats.min_val, stats.max_val) if stats else (None, None)
+        if low is not None and high is not None:
+            found = rows_in_range(self.block.tables[table], name, low, high)
+            if found is not None:
+                return max(1, found)
         return max(1, round(math.sqrt(min(rows, everything) * rows * share)))
 
     def _all_rows(self, table: int, name: str) -> int:
@@ -590,7 +606,9 @@ def drops_rows(left: LogicalPlan, join: Join) -> bool:
     return growth is not None and growth < _CONFIDENCE
 
 
-def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
+def growth_of_join(
+    left: LogicalPlan, join: Join, counted: bool = False
+) -> float | None:
     """The rows that ``join`` would give for each row of ``left``, if known."""
     block = _Block()
     block.add(left)
@@ -598,7 +616,7 @@ def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
     for a, b in join.key_pairs():
         if not block.equate([0], a, [1], b):
             return None
-    estimates = _Estimates(block)
+    estimates = _Estimates(block, counted=counted)
     growth = estimates.growth([0], 1)
     if growth is None or join.how not in ("semi", "anti"):
         return growth
@@ -606,18 +624,22 @@ def growth_of_join(left: LogicalPlan, join: Join) -> float | None:
     return matched if join.how == "semi" else max(_ANTI_KEEPS, 1.0 - matched)
 
 
-def rows_of_joins(plan: LogicalPlan) -> float | None:
+def rows_of_joins(plan: LogicalPlan, counted: bool = False) -> float | None:
     """The rows of a chain of joins, from the distinct keys of each; None if that is
-    not known. (``estimate_row_count`` takes the smaller side of an inner join.)"""
+    not known. (``estimate_row_count`` takes the smaller side of an inner join.)
+
+    With ``counted``, small filtered tables are asked how many of their rows match
+    (``rows_in_range``). Orders of joins do without: with all estimates six times too
+    low they are as good."""
     if isinstance(plan, (Filter, Project)):
-        rows = rows_of_joins(plan.input)
+        rows = rows_of_joins(plan.input, counted)
         return rows and rows * _rows(plan) / _rows(plan.input)
     if not isinstance(plan, Join):
         return _rows(plan)
     if plan.how not in ("inner", "semi", "anti"):
         return None
-    rows = rows_of_joins(plan.left)
-    growth = None if rows is None else growth_of_join(plan.left, plan)
+    rows = rows_of_joins(plan.left, counted)
+    growth = None if rows is None else growth_of_join(plan.left, plan, counted)
     if rows is None or growth is None:
         return None
     return max(1.0, rows * growth)

@@ -195,6 +195,8 @@ class LogicalPlan:
     _cached_hidden: tuple[Schema, bool] | None = None
     # (in a tuple, as None is an answer)
     _cached_rows: tuple[int | None] | None = None
+    # (optimize/filtered_keys.py) by a column and a range of its values
+    _cached_in_range: dict[tuple[str, float, float], int | None] | None = None
     # of a join: the schemas of both sides, and where its columns come from
     _cached_origins: tuple[Schema, Schema, JoinColumnMapping] | None = None
 
@@ -250,6 +252,7 @@ class LogicalPlan:
             self._cached_schema = None
         # (a frame may have other rows and values, whatever its types)
         self._cached_rows = None
+        self._cached_in_range = None
         seen[id(self)] = changed
         return changed
 

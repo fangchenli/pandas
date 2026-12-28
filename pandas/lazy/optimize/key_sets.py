@@ -34,6 +34,8 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+    IRNode,
+    Literal,
 )
 from pandas.lazy.naming import (
     extract_output_name,
@@ -58,6 +60,7 @@ from pandas.lazy.plan import (
     is_number_cast,
     with_fields,
 )
+from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.types import _cheap_has_nulls
 
 if TYPE_CHECKING:
@@ -356,7 +359,7 @@ def never_missing(plan: LogicalPlan, name: str) -> bool:
             if isinstance(node, Cast) and is_number_cast(node, plan.input):
                 node = node.arg
             if not isinstance(node, FieldRef):
-                return False
+                return _always_there(node, plan.input)
             plan, name = plan.input, node.name
         else:
             # the side the column is from, if the join adds no missing value to it
@@ -383,6 +386,27 @@ def never_missing(plan: LogicalPlan, name: str) -> bool:
             return True
     whole = dtype.numpy_dtype is not None and dtype.numpy_dtype.kind in "iub"
     return whole and not dtype.nullable and not plan.may_hide_missing()
+
+
+def _always_there(node: IRNode, plan: LogicalPlan) -> bool:
+    """``never_missing`` for a value computed from columns of ``plan``."""
+    if isinstance(node, Literal):
+        return node.value is not None and node.value == node.value
+    if isinstance(node, FieldRef):
+        return never_missing(plan, node.name)
+    if not isinstance(node, Call):
+        return False
+    if node.function in ("is_null", "is_not_null"):
+        return True
+    if node.function not in ("coalesce", "add", "subtract", "multiply"):
+        return False
+    dtype = infer_expr_dtype(node, plan.resolve_schema())
+    there = [_always_there(arg, plan) for arg in node.args]
+    if node.function == "coalesce":
+        # (NaN is a value for Arrow)
+        return any(there) and (dtype.arrow_type is None or not _is_floating(dtype))
+    # (a float may be the NaN of inf - inf)
+    return all(there) and dtype.is_numeric() and not _is_floating(dtype)
 
 
 def _keeps_present(predicate: Expr, name: str) -> bool:

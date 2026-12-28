@@ -9,7 +9,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.optimize.cardinality import (
-    _distinct_of_sample,
+    distinct_of_sample,
     estimate_selectivity,
 )
 from pandas.lazy.optimize.join_reorder import rows_of_joins
@@ -402,10 +402,10 @@ def test_distinct_values_from_a_sample():
     for distinct in (100, 30_000, 240_000):
         values = rng.integers(0, distinct, 1_000_000)
         sample = values[np.unique(rng.integers(0, len(values), 65_536))]
-        found = _distinct_of_sample(len(np.unique(sample)), len(sample), len(values))
+        found = distinct_of_sample(len(np.unique(sample)), len(sample), len(values))
         assert found == pytest.approx(distinct, rel=0.1)
     # hardly a value twice
-    assert _distinct_of_sample(999, 1_000, 50_000) == 50_000
+    assert distinct_of_sample(999, 1_000, 50_000) == 50_000
 
 
 def test_selectivity_of_a_list_of_values():

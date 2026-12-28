@@ -312,6 +312,8 @@ class Pipeline:
     decisions: PipelineDecisions | None = None
     # whether nothing sees the order of the rows it hands its sink
     hides_order: bool = False
+    # whether its operators can do without the order of its rows, once that is known
+    order_transparent: bool | None = None
 
     def describe(self) -> str:
         if self.source_node is not None:

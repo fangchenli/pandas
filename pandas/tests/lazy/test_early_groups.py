@@ -168,7 +168,7 @@ def test_keys_computed_of_missing_values(sales, dates):
 
 
 def test_condition_on_a_column_with_missing_values(sales):
-    # a group-by would leave out the rows that miss it, which are in no case
+    # a group-by would leave out the rows that miss it, so these have a key of their own
     cases = [(col("store") == 1), col("store").is_null()]
     inputs = {
         f"s{i}": when(c).then(col("price")).otherwise(1) for i, c in enumerate(cases)
@@ -179,7 +179,7 @@ def test_condition_on_a_column_with_missing_values(sales):
         .group_by("n")
         .agg(*(col(name).sum().alias(name) for name in inputs))
     )
-    _check(query, n_groupbys=1)
+    _check(query)
 
 
 def test_both_infinities(stored):

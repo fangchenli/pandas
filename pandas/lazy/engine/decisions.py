@@ -149,7 +149,6 @@ def _sort_cannot_tie(
 
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
-    from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
 
@@ -182,12 +181,6 @@ def _pipeline_output_schema(pipeline: Pipeline) -> Schema | None:
     return None
 
 
-def _expr_is_order_transparent(ir: IRNode) -> bool:
-    """True if evaluating this expression cannot observe row order."""
-
-    return is_order_transparent(ir)
-
-
 def _op_is_order_transparent(op: PhysicalPlan) -> bool:
     """True if this streaming operator neither observes nor depends on
     its input's row order (limits observe it; window/cumulative
@@ -197,23 +190,31 @@ def _op_is_order_transparent(op: PhysicalPlan) -> bool:
     if isinstance(op, PhysicalLimit):
         return False
     if isinstance(op, PhysicalFilter):
-        return _expr_is_order_transparent(op.predicate._ir)
+        return is_order_transparent(op.predicate._ir)
     if isinstance(op, PhysicalFusedPipeline):
         for fop in op.operations:
             if fop.op_type == "limit":
                 return False
-            if fop.op_type == "filter" and not _expr_is_order_transparent(
-                fop.filter_ir
-            ):
+            if fop.op_type == "filter" and not is_order_transparent(fop.filter_ir):
                 return False
             if fop.op_type == "project" and not all(
-                _expr_is_order_transparent(e._ir) for e in fop.projection
+                is_order_transparent(e._ir) for e in fop.projection
             ):
                 return False
         return True
     if isinstance(op, PhysicalProject):
-        return all(_expr_is_order_transparent(e._ir) for e in op.exprs)
+        return all(is_order_transparent(e._ir) for e in op.exprs)
     return False  # unknown operator: assume it observes order
+
+
+def _is_order_transparent(pipeline: Pipeline) -> bool:
+    """``_op_is_order_transparent`` for all operators of ``pipeline``, found once: the
+    walk from each join and group-by comes through the pipelines after it."""
+    if pipeline.order_transparent is None:
+        pipeline.order_transparent = all(
+            map(_op_is_order_transparent, pipeline.operators)
+        )
+    return pipeline.order_transparent
 
 
 def _plan_groupby_backend(node: PhysicalHashAggregate, input_schema: Schema) -> str:
@@ -449,9 +450,7 @@ def _aggregate_hides_order(
     first/last), but group order is first appearance, so that has to be
     unobservable downstream too. ``constant``: columns of its input that
     hold one value."""
-    if not all(
-        _expr_is_order_transparent(e._ir) for e in (*node.group_by, *node.agg_exprs)
-    ):
+    if not all(is_order_transparent(e._ir) for e in (*node.group_by, *node.agg_exprs)):
         return False
     keys = frozenset(extract_output_name(e) for e in node.group_by)
     if keys <= constant:
@@ -486,7 +485,7 @@ def output_order_unobservable(
     p = consumer_pipeline.get(id(sink))
     if p is None:
         return False  # no consumer pipeline (defensive): observable
-    if not all(_op_is_order_transparent(op) for op in p.operators):
+    if not _is_order_transparent(p):
         return False
     for op in p.operators:
         keys = _keys_through_op(keys, op)
@@ -527,7 +526,7 @@ def _sink_hides_order(
                 _constant_columns(p.operators),
             )
         if isinstance(node, _ORDER_FREE_SINKS):
-            if not all(_expr_is_order_transparent(e._ir) for e in node.by):
+            if not all(is_order_transparent(e._ir) for e in node.by):
                 return False  # a key like a running sum
             if _sort_cannot_tie(node, keys):
                 return True
@@ -544,7 +543,7 @@ def _sink_hides_order(
                 relaxed
                 and after is not None
                 and not isinstance(after.sink, NodeSink)
-                and all(_op_is_order_transparent(op) for op in after.operators)
+                and _is_order_transparent(after)
             )
         if (
             isinstance(node, PhysicalHashJoin)
