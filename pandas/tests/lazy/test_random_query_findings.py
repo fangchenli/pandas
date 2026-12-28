@@ -1305,7 +1305,7 @@ def test_range_of_narrow_join_keys(dtype):
 def test_unique_int8_key_wider_than_its_type():
     from pandas.lazy.physical.groupby.reduce import _source_key_unique
 
-    keys = np.array([-100, 100, 0, 5] + list(range(-90, -20)), dtype="int8")
+    keys = np.array([-100, 100, 0, 5, *range(-90, -20)], dtype="int8")
     assert _source_key_unique(pd.DataFrame({"k": keys}), "k")
     keys[1] = -100
     assert not _source_key_unique(pd.DataFrame({"k": keys}), "k")

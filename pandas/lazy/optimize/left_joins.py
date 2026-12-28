@@ -151,7 +151,8 @@ def _value_if_missing(node: IRNode, columns: dict[str, str]) -> float | None:
 
 def _as_inner(join: Join, read: set[str]) -> LogicalPlan | None:
     """A left join as an inner one that gives the columns ``read`` the same types (whole
-    numbers are floats after a left join, bools may be missing); None if that takes more than a cast."""
+    numbers are floats after a left join, bools may be missing); None if that takes
+    more than a cast."""
     inner = with_fields(join, how="inner")
     wanted, given = join.resolve_schema(), inner.resolve_schema()
     casts: dict[str, str] = {}

@@ -50,7 +50,6 @@ import glob
 from itertools import count
 import json
 
-
 from pandas.lazy.backends.asof import (
     AsofSpec,
     AsofStrategy,
