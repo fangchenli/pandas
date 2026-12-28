@@ -816,13 +816,13 @@ def test_reduced_below_other_joins(monkeypatch, how):
 
 
 @pytest.mark.parametrize("how", ["inner", "semi"])
-@pytest.mark.parametrize("sorted_file", [False, True])
-def test_reduced_scan_of_a_parquet_file(tmp_path, monkeypatch, how, sorted_file):
-    # not where the row groups hold ranges of the key: grouping is cheap there
+@pytest.mark.parametrize("sorted_file, sizes", [(False, 14), (True, 14), (True, 2)])
+def test_reduced_scan_of_a_parquet_file(tmp_path, monkeypatch, how, sorted_file, sizes):
+    # where the row groups hold ranges of the key grouping is cheap: only for few keys
     rng = np.random.default_rng(0)
     parts = pd.DataFrame({"p": np.arange(20_000), "size": np.arange(20_000) % 100})
     sales = pd.DataFrame(
-        {"lp": rng.integers(0, 20_000, 400_000), "day": rng.integers(0, 9, 400_000)}
+        {"lp": rng.integers(0, 20_000, 200_000), "day": rng.integers(0, 9, 200_000)}
     )
     if sorted_file:
         sales = sales.sort_values("lp", ignore_index=True)
@@ -832,7 +832,7 @@ def test_reduced_scan_of_a_parquet_file(tmp_path, monkeypatch, how, sorted_file)
         path = str(tmp_path / f"{name}.parquet")
         frame.to_parquet(path, row_group_size=50_000)
         scans.append(scan(path))
-    keys = scans[0].filter(col("size") < 2).select("p")
+    keys = scans[0].filter(col("size") < sizes).select("p")
     sold = (
         scans[1]
         .filter(col("day") > 3)
@@ -845,8 +845,8 @@ def test_reduced_scan_of_a_parquet_file(tmp_path, monkeypatch, how, sorted_file)
         .join(sold, left_on="sp", right_on="lp")
         .select("sp", "day")
     )
-    assert len(_semi_joins(query)) == (how == "semi") + (not sorted_file)
-    expected = stock[stock["sp"] % 100 < 2].merge(
+    assert len(_semi_joins(query)) == (how == "semi") + (sizes == 2 or not sorted_file)
+    expected = stock[stock["sp"] % 100 < sizes].merge(
         sales[sales["day"] > 3].groupby("lp", as_index=False)["day"].sum(),
         left_on="sp",
         right_on="lp",
@@ -993,6 +993,38 @@ def test_group_by_joined_to_a_chain_that_keeps_few_rows(
     query = few.join(places, left_on="order", right_on="o").filter(
         col("low") != col("place")
     )
+    kept = [
+        join
+        for join in _nodes(query._get_optimized_plan())
+        if isinstance(join, Join) and join.how == "semi"
+    ]
+    assert len(kept) == reduced
+    result = query.collect()
+    assert len(result)
+    tm.assert_frame_equal(result, _without(monkeypatch, SemiJoinSides, query))
+
+
+@pytest.mark.parametrize("days_kept, reduced", [(2, 1), (60, 0)])
+def test_groups_of_few_keys_of_a_sorted_file(tmp_path, monkeypatch, days_kept, reduced):
+    # (TPC-DS q16) the rows of a chain are a guess, so they must be fewer still where
+    # the row groups hold ranges of the key (TPC-H q21)
+    rng = np.random.default_rng(1)
+    n = 200_000
+    sales = pd.DataFrame(
+        {
+            "order": np.arange(n) // 4,
+            "day": rng.integers(0, 4_000, n),
+            "place": rng.integers(0, 9, n),
+        }
+    )
+    path = str(tmp_path / "sales.parquet")
+    sales.to_parquet(path, row_group_size=20_000)
+    days = pd.DataFrame({"d": range(4_000), "part": rng.permutation(4_000)})
+    few = scan(path).join(
+        days.lazy().filter(col("part") < days_kept), left_on="day", right_on="d"
+    )
+    places = scan(path).group_by("order").agg(col("place").max().alias("high"))
+    query = few.join(places, on="order").filter(col("high") != col("place"))
     kept = [
         join
         for join in _nodes(query._get_optimized_plan())

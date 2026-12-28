@@ -10,6 +10,7 @@ from pandas.lazy import (
     col,
     concat,
     lit,
+    scan,
 )
 from pandas.lazy.optimize import joins_of_unions
 from pandas.lazy.plan import (
@@ -95,25 +96,35 @@ def test_missing_keys_in_one_input(sales, returns, days):
 
 
 def _with_float_keys(days):
-    return days.lazy().with_columns(col("key").cast("float64").alias("key"))
+    return days.with_columns(col("key").cast("float64").alias("key"))
 
 
-def test_keys_made_floats_for_the_union(sales, returns, days):
+def _in_a_file(frame, tmp_path):
+    path = str(tmp_path / "days.parquet")
+    frame.to_parquet(path, row_group_size=200)
+    return scan(path)
+
+
+@pytest.mark.parametrize("file", [False, True])
+def test_keys_made_floats_for_the_union(sales, returns, days, file, tmp_path):
     # (as SQL does: the union has floats)
     returns["day"] = returns["day"].astype("float64").where(returns.index % 5 != 0)
     both = concat([sales.lazy(), returns.lazy()])
-    lf = _of_month(both.join(_with_float_keys(days), left_on="day", right_on="key"))
+    table = _in_a_file(days, tmp_path) if file else days.lazy()
+    lf = _of_month(both.join(_with_float_keys(table), left_on="day", right_on="key"))
     assert _joined_unions(lf) == (1, 0)
     result = lf.collect().sort_values("day", ignore_index=True)
     tm.assert_frame_equal(result, _expected(sales, returns, days))
 
 
+@pytest.mark.parametrize("file", [False, True])
 @pytest.mark.parametrize("floats", [False, True])
-def test_large_keys_that_floats_mix_up(sales, returns, days, floats):
+def test_large_keys_that_floats_mix_up(sales, returns, days, floats, file, tmp_path):
     # as floats, some of these keys are equal: only the union has them so
     returns["day"] = returns["day"].astype("float64").where(returns.index % 5 != 0)
     days["key"] += 1 << 53
-    right = _with_float_keys(days) if floats else days.lazy()
+    table = _in_a_file(days, tmp_path) if file else days.lazy()
+    right = _with_float_keys(table) if floats else table
     both = concat([sales.lazy(), returns.lazy()])
     lf = _of_month(both.join(right, left_on="day", right_on="key"))
     assert _joined_unions(lf) == (0, 1)
@@ -157,3 +168,22 @@ def test_zeros_for_the_union_are_made_after_the_joins(sales, returns, days):
     expected = query.collect(optimize=False, use_physical_planner=False)
     expected = expected.sort_values("day", ignore_index=True)
     tm.assert_frame_equal(result, expected)
+
+
+def test_below_the_union_after_another_join(sales, returns, days, monkeypatch):
+    # (TPC-DS q54) the first join leaves a guess of few rows, but the tables are read
+    # at the keys of both
+    monkeypatch.setattr(joins_of_unions, "_UNION_MIN_ROWS", 3500)
+    items = DataFrame({"item": np.arange(100), "kind": np.arange(100) % 50})
+    sales["thing"], returns["thing"] = sales["day"] % 100, returns["day"] % 100
+    both = concat([sales.lazy(), returns.lazy()])
+    joined = both.join(
+        items.lazy().filter(col("kind") == 3), left_on="thing", right_on="item"
+    ).join(days.lazy().filter(col("month") == 3), left_on="day", right_on="key")
+    query = joined.group_by("day").agg(col("price").sum().alias("price"))
+    assert _joined_unions(query) == (1, 0)
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    assert len(expected)
+    tm.assert_frame_equal(
+        query.sort("day").collect(), expected.sort_values("day", ignore_index=True)
+    )

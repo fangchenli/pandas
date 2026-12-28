@@ -27,7 +27,7 @@ rows whose key the left has can decide anything, so they are kept first and
 the right side's filters test only those (`_reduce_semi_right`).
 
 The tables are frames or Parquet files; a file whose row groups hold ranges of the key
-is left alone (``_can_filter``).
+is left alone, unless the keys are few (``_can_filter``).
 
 Only plain integer keys qualify: pd.merge matches missing keys to each other
 and a semi-join need not, and integers have none.
@@ -72,6 +72,8 @@ _TABLES = (DataFrameSource, ParquetSource)
 # the input it filters: a semi-join over every row costs a few percent of
 # grouping them, and estimates are rough.
 _RATIO = 4
+# ... or this much smaller than a file whose row groups hold ranges of the key
+_RATIO_IN_RANGES = 100
 # Below this the grouping is cheap anyway.
 _MIN_ROWS = 100_000
 # ... and only by a side that keeps at most this share of its table's keys:
@@ -128,10 +130,11 @@ def _key_sources(
                 _key_sources(plan.left, lk, out)
 
 
-def _can_filter(plan: LogicalPlan, name: str) -> bool:
-    """Whether a semi join on column ``name`` of a table may pay off: a plain integer,
-    and not one that the row groups of a file hold in ranges. Such a file is grouped a
-    piece at a time, about as fast as each row's key is looked up."""
+def _can_filter(plan: LogicalPlan, name: str, keys: float) -> bool:
+    """Whether a semi join on column ``name`` of a table to so many ``keys`` may pay
+    off: a plain integer, and only few keys if the row groups of a file hold ranges.
+    Such a file is grouped a piece at a time, about as fast as each row's key is looked
+    up."""
     if not is_plain_int_key(plan, name):
         return False
     node = plan
@@ -143,7 +146,9 @@ def _can_filter(plan: LogicalPlan, name: str) -> bool:
     if not isinstance(node, ParquetSource):
         return True
     stats = node.column_statistics(name)
-    return stats is None or not stats.in_ranges
+    if stats is None or not stats.in_ranges:
+        return True
+    return keys * _RATIO_IN_RANGES <= (stats.row_count or 0)
 
 
 def _kept_fraction(rel: LogicalPlan) -> float:
@@ -242,10 +247,12 @@ def _reduce(
         return None
     best = None
     for name, other in down.items():
-        if not _can_filter(target, name):
-            continue
         other_rows = other.estimate_row_count()
-        if other_rows is None or other_rows * _RATIO > rows:
+        if (
+            other_rows is None
+            or other_rows * _RATIO > rows
+            or not _can_filter(target, name, other_rows)
+        ):
             continue
         if best is None or other_rows < best[2]:
             best = (name, other, other_rows)
@@ -354,7 +361,7 @@ def _push_through_joins(
             rows < _MIN_ROWS
             or other_rows is None
             or other_rows * _RATIO > rows
-            or not _can_filter(plan, name)
+            or not _can_filter(plan, name, other_rows)
         ):
             return None
         new = _semi_below_filters(plan, name, other, set(plan.resolve_schema().names))
@@ -481,10 +488,14 @@ def _reduce_base(
     best = None
     for name, other in keys.items():
         rel = other.input  # Project(rel, key)
-        if id(rel) in direct or not _can_filter(dst, name):
+        if id(rel) in direct:
             continue
         other_rows = other.estimate_row_count()
-        if other_rows is None or other_rows * _RATIO > rows:
+        if (
+            other_rows is None
+            or other_rows * _RATIO > rows
+            or not _can_filter(dst, name, other_rows)
+        ):
             continue
         if best is None or other_rows < best[2]:
             best = (name, other, other_rows)
@@ -516,7 +527,7 @@ def _reduce_semi_right(plan: Join) -> LogicalPlan:
         return plan
     ((lk, rk),) = pairs
     left, right = plan.left, plan.right
-    if not (_is_table(right) and is_plain_int_key(left, lk) and _can_filter(right, rk)):
+    if not (_is_table(right) and is_plain_int_key(left, lk)):
         return plan
     rows = right.estimate_row_count() or 0
     if rows < _MIN_ROWS:
@@ -527,6 +538,7 @@ def _reduce_semi_right(plan: Join) -> LogicalPlan:
         other_rows is None
         or other_rows * _RATIO > rows
         or _kept_fraction(rel) > _MAX_KEPT
+        or not _can_filter(right, rk, other_rows)
     ):
         return plan
     reduced = _semi_below_filters(right, rk, Project(rel, (Expr(FieldRef(c)),)), {rk})
@@ -682,9 +694,8 @@ def _of_keys(
 
     if _is_table(plan):
         rows = plan.estimate_row_count() or 0
-        if rows < max(_CHAIN_RATIO * key_rows, _MIN_ROWS) or not _can_filter(
-            plan, name
-        ):
+        needed = _CHAIN_RATIO * key_rows
+        if rows < max(needed, _MIN_ROWS) or not _can_filter(plan, name, needed):
             return None
         stats = plan.column_statistics(name)
         if stats and stats.ndv and key_rows > most_keys * stats.ndv:

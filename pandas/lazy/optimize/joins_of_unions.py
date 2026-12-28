@@ -41,6 +41,7 @@ from pandas.lazy.plan import (
     DataFrameSource,
     Join,
     LogicalPlan,
+    ParquetSource,
     Project,
     with_fields,
 )
@@ -113,7 +114,7 @@ def _in_each_input(plan: Join) -> LogicalPlan | None:
         union = union.input  # type: ignore[attr-defined]
     if not isinstance(union, Concat):
         return None
-    rows, others = union.estimate_row_count(), plan.right.estimate_row_count()
+    rows, others = _rows_read(union), plan.right.estimate_row_count()
     if (
         rows is None
         or others is None
@@ -139,6 +140,22 @@ def _in_each_input(plan: Join) -> LogicalPlan | None:
     joined = Concat(tuple(joins))
     fields = plan.resolve_schema().fields
     return joined if joined.resolve_schema().fields == fields else None
+
+
+def _rows_read(union: Concat) -> int | None:
+    """The rows of ``union`` without the joins that this pass has put into each input: a
+    file is read once, at the keys of them all (TPC-DS q54, the items and the days)."""
+    total = 0
+    for part in union.inputs:
+        while isinstance(part, Project) or (
+            isinstance(part, Join) and part.how in ("inner", "semi")
+        ):
+            part = part.children()[0]
+        rows = part.estimate_row_count()
+        if rows is None:
+            return None
+        total += rows
+    return total
 
 
 def _early(join: Join) -> LogicalPlan:
@@ -172,6 +189,12 @@ def _exact_as_floats(plan: LogicalPlan, name: str) -> bool:
             and isinstance(node.arg, FieldRef)
             and _exact_as_floats(table.input, node.arg.name)
         )
+    if isinstance(table, ParquetSource):
+        stats = table.column_statistics(column)
+        if stats is None or not _is_whole_number(table.resolve_schema()[column]):
+            return False
+        low, high = stats.min_val, stats.max_val
+        return low is not None and high is not None and -_EXACT < low and high < _EXACT
     if not isinstance(table, DataFrameSource):
         return False
     values = table.df[column].to_numpy()
