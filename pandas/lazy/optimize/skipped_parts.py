@@ -12,7 +12,8 @@ q25)::
         catalog sales                         catalog sales
       days                                    days
 
-The rows and their order stay the same.
+The same for a semi or anti join of the file below the join to the days (q32: the sales
+of the items that are asked for). The rows and their order stay the same.
 """
 
 from __future__ import annotations
@@ -60,7 +61,52 @@ class SkippedPartsFirst(PlanVisitor):
             any_order = plan.any_order or below.any_order
             first = replace(plan, left=below.right, any_order=any_order)
             return replace(below, right=first, any_order=any_order)
-        return plan
+        return _before_semi_join(plan) or plan
+
+
+def _before_semi_join(plan: Join) -> LogicalPlan | None:
+    """The join ``plan`` of a file that a semi or anti join has cut before, done below
+    that one; None if this reads no less of the file."""
+    if plan.how != "inner":
+        return None
+    selections: list[tuple[Project, dict[str, str]]] = []
+    below = plan.left
+    while isinstance(below, Project):
+        names = _new_names(below)
+        if names is None:
+            return None
+        selections.append((below, names))
+        below = below.input
+    if not (isinstance(below, Join) and below.how in ("semi", "anti")):
+        return None
+    table, pairs = below.left, below.key_pairs()
+    keys = [key for key, _ in pairs]
+    for selection, names in reversed(selections):
+        if not all(key in names for key in keys):
+            return None
+        table = replace(selection, input=table)
+        keys = [names[key] for key in keys]
+    if not (_is_read_in_part(table, plan) and _all_different(table, plan.right)):
+        return None
+    return replace(
+        below,
+        left=replace(plan, left=table),
+        on=None,
+        left_on=tuple(keys),
+        right_on=tuple(key for _, key in pairs),
+        any_order=plan.any_order or below.any_order,
+    )
+
+
+def _new_names(selection: Project) -> dict[str, str] | None:
+    """The names that ``selection`` gives to columns; None if it computes any."""
+    names = {}
+    for expr in selection.exprs:
+        node = unaliased(expr._ir)
+        if not isinstance(node, FieldRef) or node.name == "*":
+            return None
+        names[node.name] = extract_output_name(expr)
+    return names
 
 
 def _has_float_key(join: Join) -> bool:

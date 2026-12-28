@@ -121,6 +121,52 @@ def test_row_groups_left_out_where_the_rows_are_not_looked_up(files, monkeypatch
     assert used == [[0, 1]]
 
 
+@pytest.mark.parametrize(
+    "months, rows_read",
+    [
+        # each reads the few row groups of its days, ...
+        ([1, 2], [500, 1000]),
+        # ... one reads all for the two others, or both read all at once
+        ([1, 11, 12], [500, ROWS]),
+        ([11, 12], [ROWS]),
+    ],
+)
+def test_a_file_named_twice(files, monkeypatch, months, rows_read):
+    # (TPC-DS q32)
+    read, seen = PhysicalParquetScan._read_whole, []
+
+    def noted(self, context):
+        arrays = read(self, context)
+        if "sales" in self.path:
+            groups = self.group_filters
+            seen.append(ROWS if not groups else sum(_groups_read(self)))
+        return arrays
+
+    monkeypatch.setattr(PhysicalParquetScan, "_read_whole", noted)
+
+    def query(sales, days, items):
+        parts = [
+            sales.join(days.filter(col("month") < m), left_on="day", right_on="d")
+            .group_by("item")
+            .agg(col("amount").sum().alias(f"sum{i}"))
+            for i, m in enumerate(months)
+        ]
+        joined = parts[0]
+        for part in parts[1:]:
+            joined = joined.join(part, on="item")
+        return joined.sort("item")
+
+    both(query, files)
+    assert sorted(seen) == rows_read
+
+
+def _groups_read(scan):
+    """The rows of the row groups that the group filters of ``scan`` leave."""
+    for rows, chunk in scan._number_chunks("day"):
+        if not any(test.rules_out(chunk) for test in scan.group_filters):
+            yield rows
+
+
 @pytest.mark.parametrize("budget", ["100KB", "1GB"])
 def test_a_file_read_in_batches(files, monkeypatch, budget):
     batches = []

@@ -426,6 +426,10 @@ then dropped (December 27, 2026).
   days is cut by its row groups, and its days need not be looked up as well. A key that
   leaves out a tenth of the rows this way is always compared with the statistics; only
   what is left of its share counts for the rule above.
+- **A file named twice** is read once for both (`physical/scan/shared_reads.py`), but not
+  by a join with a file at most a tenth as long whose keys leave less of the row groups
+  than its part of that read: TPC-DS q32 at scale 10 needs 90 of 1,800 days in both, 155
+  to 50 ms.
 - **A table that is read in batches** is cut too, unless another table is split by key.
   And the joins between the tables before it run once, not for every batch, where the
   morsels would not take them with it (`chain_batches`).
@@ -438,7 +442,7 @@ that comes from the number of different texts (OPTIMIZER.md, "Estimates").
 Not done: Arrow cannot skip rows within a row group, so all rows of a column are decoded
 if one is kept. That is what is left of TPC-DS q17 and q25: 370 of 560 ms decode seven
 columns of 28.8 million sales, of which 2 in 100 are kept. DuckDB takes 500 ms to decode
-them all, but 175 for the whole query. A shared read, or rows with their labels, are read as before.
+them all, but 175 for the whole query. A read shared by two tables, or rows with their labels, are read as before.
 
 The same day, for all scans: numbers with missing values, texts and booleans go to the
 engine's arrays without a DataFrame in between. A filter that keeps nearly all rows

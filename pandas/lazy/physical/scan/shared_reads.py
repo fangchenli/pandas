@@ -55,8 +55,7 @@ class SharedRead:
 
     def arrays(self, context: ExecutionContext) -> ArrayDict:
         """The columns of ``scan``, for one of the users."""
-        with context.subplan_lock:
-            held = context.subplan_cache.setdefault(("read", id(self)), _Held())
+        held = self._held(context)
         with held.lock:
             arrays = held.arrays
             if arrays is None:
@@ -64,6 +63,18 @@ class SharedRead:
             held.taken += 1
             held.arrays = arrays if held.taken < self.users else None
         return arrays
+
+    def leave(self, context: ExecutionContext) -> None:
+        """One of the users reads alone: nothing is held for it."""
+        held = self._held(context)
+        with held.lock:
+            held.taken += 1
+            if held.taken == self.users:
+                held.arrays = None
+
+    def _held(self, context: ExecutionContext) -> _Held:
+        with context.subplan_lock:
+            return context.subplan_cache.setdefault(("read", id(self)), _Held())
 
 
 @dataclass

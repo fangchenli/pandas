@@ -206,7 +206,7 @@ class PipelineExecutor:
             run_side_by_side([f for f in feeders if f not in last], ctx)
             for f in last:
                 assert isinstance(sink, NodeSink)
-                filter_by_keys(f, sink)
+                filter_by_keys(f, sink, ctx)
                 run_subtree(f, ctx.clone_for_subplan())
 
         def run_side_by_side(feeders: list[Pipeline], ctx: ExecutionContext) -> None:

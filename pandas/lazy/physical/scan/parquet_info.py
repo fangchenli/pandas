@@ -265,6 +265,17 @@ class ParquetInfo(PhysicalPlan):
             return None
         return min(low), max(high)
 
+    def has_ranges(self, column: str) -> bool:
+        """Whether a row group has only a part of the range of a column of numbers, at
+        most half of it on average."""
+        ends = [chunk.statistics for _, chunk in self._number_chunks(column)]
+        if not ends or not all(found and found.has_min_max for found in ends):
+            return False
+        whole = max(found.max for found in ends) - min(found.min for found in ends)
+        return bool(
+            2 * sum(found.max - found.min for found in ends) <= whole * len(ends)
+        )
+
     def share_of_groups(self, test: RowGroupTest) -> float:
         """The share of the rows in row groups that ``test`` does not rule out."""
         rows = left = 0

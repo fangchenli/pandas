@@ -101,3 +101,24 @@ def test_columns_of_the_same_name(files):
     asked = query(**tables)
     assert not joined_first(asked)
     tm.assert_frame_equal(asked.collect(), query(**frames_of(frames)).collect())
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("renamed", [False, True])
+@pytest.mark.parametrize("months", [1, 30])
+def test_before_a_semi_join(files, how, renamed, months):
+    # (TPC-DS q32)
+    def asked(sales, returns, days):
+        kept = sales.join(returns, left_on="customer", right_on="buyer", how=how)
+        if renamed:
+            kept = kept.select(col("customer").alias("who"), "price", "day")
+        few = days.filter(col("month") < months)
+        return kept.join(few, left_on="day", right_on="d")
+
+    frames, tables = files
+    found = asked(**tables)
+    lowest = [n for n in each_node(found._get_optimized_plan()) if isinstance(n, Join)]
+    assert lowest[-1].how == ("inner" if months == 1 else how)
+    result = found.collect()
+    assert len(result)
+    tm.assert_frame_equal(result, asked(**frames_of(frames)).collect())

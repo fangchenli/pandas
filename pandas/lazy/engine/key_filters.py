@@ -65,6 +65,9 @@ _FEW = 0.002
 # Keys whose row groups have more of the rows are not compared with the statistics.
 _MOST_GROUPS = 0.9
 
+# A file this many times shorter than another may leave out most of its row groups.
+_SMALL_FILE = 10
+
 
 def read_last(
     feeders: list[Pipeline], sink: Sink, context: ExecutionContext
@@ -78,7 +81,6 @@ def read_last(
         scan = feeder.source_node
         if (
             isinstance(scan, PhysicalParquetScan)
-            and scan.shared is None
             and scan.limit is None
             and not _is_split(feeder, context)
             and all(
@@ -86,10 +88,34 @@ def read_last(
                 for op in feeder.operators
             )
             and (rows := scan.file_rows()) >= _MIN_ROWS
-            and _probes(sink, feeder.sink_slot)
+            and (probes := _probes(sink, feeder.sink_slot))
+            and (scan.shared is None or _may_read_alone(feeder, scan, probes, feeders))
         ):
             found.append((rows, feeder.pid, feeder))
     return [feeder for _, _, feeder in sorted(found)]
+
+
+def _may_read_alone(
+    feeder: Pipeline,
+    scan: PhysicalParquetScan,
+    probes: dict[int, Probe],
+    feeders: list[Pipeline],
+) -> bool:
+    """Whether a scan that shares its read may need few row groups for itself: they hold
+    ranges of a key that it is joined by to a small file."""
+    small = {
+        other.sink_slot
+        for other in feeders
+        if isinstance(other.source_node, PhysicalParquetScan)
+        and other.source_node.file_rows() * _SMALL_FILE <= scan.file_rows()
+    }
+    columns = {
+        _column_of_file(feeder, name)
+        for slot, probe in probes.items()
+        if slot in small and probe.parent == feeder.sink_slot
+        for name in probe.parent_keys
+    }
+    return any(column and scan.has_ranges(column) for column in columns)
 
 
 def _is_split(feeder: Pipeline, context: ExecutionContext) -> bool:
@@ -109,9 +135,10 @@ def _is_split(feeder: Pipeline, context: ExecutionContext) -> bool:
     return bool(split_tables(chain, slot, context.memory_budget))
 
 
-def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
+def filter_by_keys(feeder: Pipeline, sink: NodeSink, context: ExecutionContext) -> None:
     """Let the scan of ``feeder`` leave out rows by the keys of the inputs that
-    ``sink`` has already."""
+    ``sink`` has already. One that shares its read with other scans only reads alone if
+    whole row groups are left out, so many that this is less than its part of a read."""
     scan = feeder.source_node
     assert isinstance(scan, PhysicalParquetScan)
     probes = _probes(sink, feeder.sink_slot)
@@ -125,6 +152,7 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
     kept: dict[str, tuple[float, KeyFilter]] = {}
     # ... and those that leave out whole row groups
     skipping = []
+    least_groups = 1.0
     for _, slot, probe in sorted(inputs, key=lambda found: found[0]):
         for name, key in zip(probe.parent_keys, probe.keys, strict=True):
             column = _column_of_file(feeder, name)
@@ -141,6 +169,7 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
             groups = scan.share_of_groups(found)
             if groups <= _MOST_GROUPS:
                 skipping.append(found)
+                least_groups = min(least_groups, groups)
                 share = min(share / groups, 1.0) if groups else 1.0
             if (
                 share <= _MOST_SHARE
@@ -150,12 +179,17 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink) -> None:
                 kept[column] = share, found
     if _share_kept(kept) > _MOST_KEPT:
         kept = {}
+    if scan.shared is not None:
+        if least_groups * scan.shared.users > 1:
+            return
+        scan.shared.leave(context)
     if kept or skipping:
         fewest_first = sorted(kept.values(), key=lambda pair: pair[0])
         feeder.source_node = dataclasses.replace(
             scan,
             key_filters=tuple(found for _, found in fewest_first),
             group_filters=tuple(skipping),
+            shared=None,
         )
 
 
