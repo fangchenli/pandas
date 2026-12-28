@@ -171,6 +171,7 @@ def _low_gates(mp):
     mp.setattr("pandas.lazy.backends.numpy.objects.REPEATED_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.backends.numpy.objects._SHARED_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
+    mp.setattr(njoin, "_FAR_PROBES_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.backends.numpy.words._MIN_ROWS", 50)
     mp.setattr("pandas.lazy.backends.numpy.words._PART_ROWS", 16)
     mp.setattr("pandas.lazy.physical.join.chain._IN_TWO_MIN_ROWS", 1)

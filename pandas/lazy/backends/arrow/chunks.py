@@ -11,10 +11,7 @@ copies).
 
 from __future__ import annotations
 
-from typing import (
-    TYPE_CHECKING,
-    TypeVar,
-)
+from typing import TYPE_CHECKING
 import weakref
 
 import numpy as np
@@ -33,8 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas.lazy.backends.types import ArrayDict
-
-T = TypeVar("T")
 
 # Below this many bytes one thread copies as fast.
 _PARALLEL_MIN_BYTES = 16 << 20
@@ -264,7 +259,7 @@ def _pieces(arr: pa.ChunkedArray) -> Pieces:
     return made
 
 
-def _on_threads(fn: Callable[[int], T], items: range) -> list[T]:
+def _on_threads[T](fn: Callable[[int], T], items: range) -> list[T]:
     if len(items) < 2 or on_elementwise_thread() or thread_count() < 2:
         return [fn(item) for item in items]
     return list(elementwise_pool().map(fn, items))

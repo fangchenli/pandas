@@ -292,6 +292,7 @@ def test_arrow_numbers_and_flags(k, down, small_gates):
         found = order.first_in_order(keys, (down, not down), k)
         expected = order.row_order(keys, (down, not down))[:k]
         assert np.asarray(found).tolist() == np.asarray(expected).tolist()
-        assert order._candidates([first], (down,), k) is None or len(
-            order._candidates([first], (down,), k)
-        ) >= k
+        assert (
+            order._candidates([first], (down,), k) is None
+            or len(order._candidates([first], (down,), k)) >= k
+        )

@@ -526,10 +526,14 @@ def inner_join_indexers_i8(
     return _probe_table(left_keys, (slot_key, slot_gid, counts, offsets, group_rows))
 
 
-def _probe_spans(n_left: int) -> list[tuple[int, int]]:
+def _probe_spans(n_left: int, n_right: int = 0) -> list[tuple[int, int]]:
     """The probe rows as one span per thread, or one span when the probe
-    is too short to split."""
-    n_threads = threads_for(n_left, PARALLEL_JOIN_MIN_ROWS)
+    is too short to split: sooner for a table of so many rows (``n_right``) that a
+    probe waits for memory."""
+    least = PARALLEL_JOIN_MIN_ROWS
+    if n_right >= _FAR_ROWS:
+        least = min(least, _FAR_PROBES_MIN_ROWS)
+    n_threads = threads_for(n_left, least)
     if n_threads == 1:
         return [(0, n_left)]
     bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
@@ -540,6 +544,12 @@ def _probe_spans(n_left: int) -> list[tuple[int, int]]:
     ]
 
 
+# A table of so many rows is not in a core's own cache, and the probes for which several
+# threads look there (TPC-DS q8 at scale 10: 250,000 rows in 14 ms on one thread)
+_FAR_ROWS = 100_000
+_FAR_PROBES_MIN_ROWS = 50_000
+
+
 # The most matches a row that buffers are cut for before a probe: a table of
 # few keys has many rows for each, which the probing rows may not hit at all
 # (then only the count is needed first).
@@ -547,12 +557,13 @@ _MOST_ASSUMED = 16.0
 
 
 def pairs_in_order(
-    probe: Callable[..., int], n_left: int, matches_per_row: float
+    probe: Callable[..., int], n_left: int, matches_per_row: float, n_right: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
     """The matches of ``n_left`` rows as (left rows, right rows), left rows
     in order. ``probe(lo, n, out_left, out_place, out_right)`` writes those
     of rows ``lo:lo + n`` and returns how many, or minus how many where the
-    buffers are too short; they are first cut for ``matches_per_row``."""
+    buffers are too short; they are first cut for ``matches_per_row``. ``n_right`` rows
+    are in the table."""
 
     def matches(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
         cap = int((hi - lo) * min(matches_per_row, _MOST_ASSUMED)) + 16
@@ -566,7 +577,7 @@ def pairs_in_order(
                 return out_l[:m], out_r[:m]
             cap = -m
 
-    spans = _probe_spans(n_left)
+    spans = _probe_spans(n_left, n_right)
     if len(spans) == 1:
         return matches(*spans[0])
     ex = join_pool()
@@ -588,7 +599,7 @@ def _probe_unique_table(
         n = probe_unique_chunk(lk, lo, hi, slot_key, out_l, out_r)
         return out_l[:n], out_r[:n]
 
-    spans = _probe_spans(len(left_keys))
+    spans = _probe_spans(len(left_keys), len(slot_key))
     if len(spans) == 1 and spans[0] == (0, len(left_keys)):
         return probe_unique(0, len(left_keys))
     ex = join_pool()
@@ -673,4 +684,4 @@ def _shared_build_join(
     if unique and info is not None:
         info["right_unique"] = True
     per_row = 1.0 if unique else len(right_keys) / len(counts)
-    return pairs_in_order(probe, n_left, per_row)
+    return pairs_in_order(probe, n_left, per_row, len(right_keys))

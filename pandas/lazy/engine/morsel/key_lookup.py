@@ -537,7 +537,7 @@ class Lookup:
             return self.probe(keys, None, lo, n, *out)
 
         per_row = 1.0 if self.unique else self.n / len(self.counts)
-        return pairs_in_order(probe, len(keys), per_row)
+        return pairs_in_order(probe, len(keys), per_row, self.n)
 
     def release(self) -> None:
         if self._scratch is not None:

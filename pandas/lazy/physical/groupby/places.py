@@ -25,6 +25,7 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.core import parallel_elementwise
 from pandas.lazy.backends.numpy.slices import (
     any_row,
     by_slices,
@@ -531,12 +532,16 @@ def _key_column(values: ArrayLike) -> _Column | None:
             values = values.view(np.int64)
         return _column(values)
     if pa.types.is_boolean(values.type):
-        values = values.cast(pa.uint8())
+        values = parallel_elementwise(_as_bytes, values)
     elif pa.types.is_date32(values.type):
         values = _seen_as(values, pa.int32())
     elif pa.types.is_timestamp(values.type) or pa.types.is_duration(values.type):
         values = _seen_as(values, pa.int64())
     return _column(values) if pa.types.is_integer(values.type) else None
+
+
+def _as_bytes(flags: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
+    return flags.cast(pa.uint8())
 
 
 def _seen_as(
