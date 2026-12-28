@@ -32,6 +32,7 @@ from pandas.lazy.expr import (
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Call,
+    Cast,
     FieldRef,
     IRNode,
     Literal,
@@ -46,6 +47,8 @@ from pandas.lazy.optimize.early_groups import (
     _is_number,
     _of_types,
     _value,
+    is_decimal,
+    is_float64,
 )
 from pandas.lazy.optimize.join_reorder import (
     rows_of_joins,
@@ -184,11 +187,11 @@ class _Parts:
             return None
         if function == "sum":
             return self._sum(value, dtype.numpy_dtype == np.float64)
-        if _is_decimal(dtype):
+        if is_decimal(dtype):
             return None  # (its mean is a decimal)
-        if not _is_float64(dtype):
+        if not is_float64(dtype):
             # (a sum of integers may not fit)
-            value = Expr(value).cast("float64")._ir
+            value = Cast(value, "float64", rounds=True)
         count = col(self._part("count", value))
         total = self._sum(value, True)
         return when(count > 0).then(total / count).otherwise(lit(None))
@@ -236,13 +239,3 @@ class _Parts:
 
 def _name_of(known: Mapping[str, IRNode], node: IRNode) -> str | None:
     return next((name for name, other in known.items() if other == node), None)
-
-
-def _is_decimal(dtype: LazyDtype) -> bool:
-    import pyarrow as pa
-
-    return dtype.arrow_type is not None and pa.types.is_decimal(dtype.arrow_type)
-
-
-def _is_float64(dtype: LazyDtype) -> bool:
-    return str(dtype.arrow_type or dtype.numpy_dtype) in ("float64", "double")

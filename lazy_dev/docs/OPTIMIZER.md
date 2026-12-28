@@ -233,12 +233,16 @@ Keys that are numbers are cheap to compare, but looking them up for each row tak
 than adding up by the number that the table is joined by, which has a place of its own in
 an array. Here there have to be 20 rows for each first group, or 8 if there are at most a
 million groups; and from a file, whose rows are grouped in batches, at most 150,000
-groups by several numbers. Sums over the 28.8 million store sales of TPC-DS at scale 10,
+groups by several numbers. Not where other joins come first: a chain looks one more key up
+in less time than the rows of the chain are grouped. A mean is made of a sum and a count,
+which are grouped early like others; integers are added as floats, rounded where they
+are too large for one (`Cast.rounds`: Arrow refuses to otherwise). Sums over the 28.8 million store sales of TPC-DS at scale 10,
 in memory and from Parquet, ms:
 
 | by | before | after | DuckDB | Parquet before | after |
 |---|---|---|---|---|---|
 | brand | 760 | 125 | 275 | 960 | 340 |
+| brand, the mean | 840 | 125 | 270 | | |
 | brand, class, category | 1,300 | 130 | 190 | 1,440 | 380 |
 | year | 300 | 116 | 197 | 470 | 300 |
 | birth year of the customer | 430 | 270 | | 610 | 460 |

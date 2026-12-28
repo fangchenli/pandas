@@ -341,6 +341,9 @@ class Evaluator:
                 from pandas import Series
 
                 result = Series(result, index=self._df.index)
+            if node.rounds and not isinstance(result.dtype, np.dtype):
+                floats = result.to_numpy(node.target_dtype, na_value=np.nan)
+                return self._column_of(result._constructor(floats, result.index))
             return self._column_of(result.astype(node.target_dtype))
 
         else:

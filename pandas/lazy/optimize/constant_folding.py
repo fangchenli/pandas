@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -215,7 +216,7 @@ class ConstantFolding(ExpressionPass):
                 except (ValueError, TypeError):
                     pass
             if new_arg is not node.arg:
-                return Cast(new_arg, node.target_dtype)
+                return replace(node, arg=new_arg)
             return node
 
         elif isinstance(node, Call):

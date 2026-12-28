@@ -1162,7 +1162,7 @@ class ArrayEvaluator:
                     result = pa.repeat(pa.scalar(result, pa.large_string()), length)
                 else:
                     result = broadcast_scalar(result, length, source)
-            return self._cast_array(result, node.target_dtype, source)
+            return self._cast_array(result, node.target_dtype, source, node.rounds)
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
@@ -1952,7 +1952,11 @@ class ArrayEvaluator:
             return self._eager_call(node, args, f"no {backend} kernel")
 
     def _cast_array(
-        self, arr: Any, target_dtype: Dtype, source: LazyDtype | None = None
+        self,
+        arr: Any,
+        target_dtype: Dtype,
+        source: LazyDtype | None = None,
+        rounds: bool = False,
     ) -> ArrayLike:
         """Cast array to target dtype.
 
@@ -1990,7 +1994,7 @@ class ArrayEvaluator:
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype
             if is_arrow_backed(arr):
-                return arr.cast(self._dtype_to_arrow(resolved))
+                return arr.cast(self._dtype_to_arrow(resolved), safe=not rounds)
             return arr.astype(resolved)
         to_arrow = _arrow_cast(arr, dtype)
         if to_arrow is not None:

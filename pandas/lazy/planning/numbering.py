@@ -316,7 +316,8 @@ class Numbering:
         if isinstance(node, Literal):
             return "literal", _constant(node.value), repr(node.dtype)
         if isinstance(node, Cast):
-            return "cast", self._expression(node.arg, columns), repr(node.target_dtype)
+            arg = self._expression(node.arg, columns)
+            return "cast", arg, repr(node.target_dtype), node.rounds
         if isinstance(node, Call):
             named = sorted(node.kwargs.items())
             return (

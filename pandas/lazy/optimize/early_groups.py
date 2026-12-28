@@ -43,6 +43,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy.expr import (
     Expr,
@@ -57,6 +58,7 @@ from pandas.lazy.expr_props import (
 from pandas.lazy.ir import (
     Alias,
     Call,
+    Cast,
     FieldRef,
     IRNode,
     Literal,
@@ -164,7 +166,7 @@ class EarlyGroups(PlanVisitor):
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
         plan = self.over_visited(plan)
-        return _grouped_early(plan) or plan
+        return _grouped_early(plan) or _averaged_late(plan) or plan
 
     def visit_distinct(self, plan: Distinct) -> LogicalPlan:
         plan = self.over_visited(plan)
@@ -196,6 +198,57 @@ def _grouped_early(plan: Aggregate) -> LogicalPlan | None:
     place = _best_place(below, keys, aggregates, reason)
     out = None if place is None else _in_two(plan, below, keys, aggregates, place)
     return None if out is None else _of_types(out, plan.resolve_schema())
+
+
+def _averaged_late(plan: Aggregate) -> LogicalPlan | None:
+    """``plan`` with its means from sums and counts, if these are grouped early."""
+    calls = {extract_output_name(e): _value(e._ir) for e in plan.agg_exprs}
+    means = {
+        name: call.args[0].name
+        for name, call in calls.items()
+        if isinstance(call, Call)
+        and call.function == "mean"
+        and not call.kwargs
+        and isinstance(call.args[0], FieldRef)
+    }
+    if not means:
+        return None
+    schema = plan.input.resolve_schema()
+    taken = {*schema.names, *plan.resolve_schema().names}
+    # what is added up of each column, and the names of its sum and count
+    added, parts = [], {}
+    for column in dict.fromkeys(means.values()):
+        if not _is_number(schema[column]) or is_decimal(schema[column]):
+            return None  # (the mean of decimals is one)
+        value, names = column, []
+        if not is_float64(schema[column]):
+            # (a sum of integers may not fit)
+            value = fresh_name("early float", taken)
+            rounded = Cast(FieldRef(column), "float64", rounds=True)
+            added.append(Expr(rounded).alias(value))
+            taken.add(value)
+        for function in ("sum", "count"):
+            names.append(fresh_name(f"mean {function}", taken))
+            taken.add(names[-1])
+        parts[column] = value, *names
+    exprs = [e for e in plan.agg_exprs if extract_output_name(e) not in means]
+    for column, (value, total, count) in parts.items():
+        exprs += [col(value).sum().alias(total), col(column).count().alias(count)]
+    source = plan.input
+    if added:
+        source = Project(source, (*map(col, schema.names), *added))
+    out = _grouped_early(Aggregate(source, plan.group_by, tuple(exprs)))
+    if out is None:
+        return None
+    wanted = list(plan.group_by)
+    for name in calls:
+        if name in means:
+            _, total, count = parts[means[name]]
+            mean = when(col(count) > 0).then(col(total) / col(count))
+            wanted.append(mean.otherwise(lit(None)).alias(name))
+        else:
+            wanted.append(col(name))
+    return _of_types(Project(out, tuple(wanted)), plan.resolve_schema())
 
 
 def _distinct_early(plan: Distinct) -> LogicalPlan | None:
@@ -437,6 +490,14 @@ def _is_number(dtype: LazyDtype) -> bool:
     return kind in "iu"
 
 
+def is_decimal(dtype: LazyDtype) -> bool:
+    return dtype.arrow_type is not None and pa.types.is_decimal(dtype.arrow_type)
+
+
+def is_float64(dtype: LazyDtype) -> bool:
+    return str(dtype.arrow_type or dtype.numpy_dtype) in ("float64", "double")
+
+
 def _columns_of(nodes: Iterable[IRNode]) -> set[str]:
     return {name for node in nodes for name in get_referenced_columns(Expr(node))}
 
@@ -477,6 +538,8 @@ def _best_place(
             )
         ):
             continue
+        if reason is _Reason.NUMBERS and isinstance(_below_rows(place.node), Join):
+            continue  # (a chain of joins looks more numbers up in little time)
         rows = rows_of_joins(place.node)
         if rows is None:
             continue
@@ -496,6 +559,13 @@ def _best_place(
         if cost < least:
             best, least = place, cost
     return best
+
+
+def _below_rows(plan: LogicalPlan) -> LogicalPlan:
+    """What the filters and projections on top of ``plan`` read."""
+    while isinstance(plan, (Filter, Project)):
+        plan = plan.input
+    return plan
 
 
 def _keep_all_rows(place: _Place) -> bool:

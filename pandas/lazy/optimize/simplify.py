@@ -98,7 +98,7 @@ class ExpressionSimplification(ExpressionPass):
         elif isinstance(node, Cast):
             new_arg = self.rewrite_ir(node.arg)
             if new_arg is not node.arg:
-                return Cast(new_arg, node.target_dtype)
+                return dataclasses.replace(node, arg=new_arg)
             return node
 
         elif isinstance(node, Call):
@@ -459,7 +459,8 @@ class ExpressionSimplification(ExpressionPass):
             return a.name == b.name and self._ir_equal(a.arg, b.arg)
 
         elif isinstance(a, Cast) and isinstance(b, Cast):
-            return a.target_dtype == b.target_dtype and self._ir_equal(a.arg, b.arg)
+            same = a.target_dtype == b.target_dtype and a.rounds == b.rounds
+            return same and self._ir_equal(a.arg, b.arg)
 
         elif isinstance(a, Call) and isinstance(b, Call):
             if (

@@ -106,6 +106,13 @@ def test_integers_too_large_for_a_sum():
     _check(query.agg(col("count").mean().alias("m"), col("count").sum().alias("s")))
 
 
+@pytest.mark.parametrize("dtype", ["Int64", "int64[pyarrow]"])
+def test_integers_that_arrow_casts_to_no_float(dtype):
+    parts = [pd.DataFrame({"n": pd.array([2**60, k], dtype=dtype)}) for k in (1, 4)]
+    query = concat([part.lazy() for part in parts]).agg(col("n").mean().alias("m"))
+    _check(query)
+
+
 @pytest.mark.parametrize(
     "aggregate",
     [

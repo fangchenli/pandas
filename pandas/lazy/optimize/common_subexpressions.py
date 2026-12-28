@@ -241,7 +241,7 @@ class CommonSubexpressionElimination(PlanVisitor):
                 f"Call({ir.function},[{args_fp}],{{{kwargs_fp}}},agg={ir.is_aggregate})"
             )
         elif isinstance(ir, Cast):
-            return f"Cast({self._fingerprint_ir(ir.arg)},{ir.target_dtype})"
+            return f"Cast({self._fingerprint_ir(ir.arg)},{ir.target_dtype},{ir.rounds})"
         else:
             return repr(ir)
 

@@ -94,6 +94,9 @@ class Cast(IRNode):
 
     arg: IRNode
     target_dtype: Any  # Can be LazyDtype or string
+    # integers that a float cannot hold are rounded, which Arrow refuses otherwise
+    rounds: bool = False
 
     def __repr__(self) -> str:
-        return f"Cast({self.arg!r}, {self.target_dtype!r})"
+        rounds = ", rounds=True" if self.rounds else ""
+        return f"Cast({self.arg!r}, {self.target_dtype!r}{rounds})"

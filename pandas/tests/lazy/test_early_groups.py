@@ -330,6 +330,61 @@ def test_sums_by_several_numbers_of_a_file(
     _check(query, n_groupbys=2 if key == "number" else 1)
 
 
+@pytest.mark.parametrize("key", ["name", "town"])
+def test_means_by_columns_of_a_joined_table(orders, customers, key):
+    town = pd.Series(np.arange(200) % 7, dtype=customers["c_number"].dtype)
+    # (one town without a price)
+    in_town = orders["number"].isin(range(3, 200, 7))
+    prices = orders["price"].mask(in_town) if key == "town" else orders["price"]
+    large = orders.assign(price=prices)
+    rows = large.lazy().join(
+        customers.assign(town=town).lazy(), left_on="number", right_on="c_number"
+    )
+    query = rows.group_by(key).agg(
+        col("price").mean().alias("mean"),
+        col("n").max().alias("most"),
+        col("price").sum().alias("sum"),
+        col("n").mean().alias("ones"),
+        col("price").mean().alias("again"),
+    )
+    expected = _check(query)
+    assert list(expected.columns[1:3]) == ["mean", "most"]
+    assert (expected["ones"] == 1).all()
+
+
+@pytest.mark.parametrize("dtype", ["int64", "Int64", "int64[pyarrow]", "int32"])
+def test_mean_of_integers_whose_sum_does_not_fit(orders, customers, dtype):
+    most = 2**30 if dtype == "int32" else 2**62
+    large = orders.assign(big=pd.array([most] * len(orders), dtype=dtype))
+    rows = large.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
+    query = rows.group_by("name").agg(col("big").mean().alias("m"))
+    assert (_check(query)["m"] == most).all()
+
+
+def test_means_with_conditions(sales, dates):
+    rows = sales.lazy().join(dates.lazy(), left_on="date", right_on="d_date")
+    _check(_pivot(rows, ["week"], {"m": _by_day("mean", col("price"))}))
+
+
+def test_mean_of_infinities(orders, customers):
+    orders.loc[0, "price"], orders.loc[1, "price"] = np.inf, -np.inf
+    query = _named(orders, customers).group_by("k").agg(col("price").mean().alias("m"))
+    _check(query)
+
+
+def test_number_after_another_join(orders, customers):
+    # a chain of joins looks more numbers up in little time
+    days = pd.DataFrame({"day": range(20), "week": np.arange(20) // 7})
+    orders = orders.assign(on=np.arange(len(orders)) % 25)
+    rows = (
+        orders.lazy()
+        .join(days.lazy().filter(col("week") > 0), left_on="on", right_on="day")
+        .join(customers.lazy(), left_on="number", right_on="c_number")
+    )
+    _check(rows.group_by("c_number").agg(col("price").sum().alias("s")), n_groupbys=1)
+    _check(rows.group_by("name").agg(col("price").sum().alias("s")))
+
+
 def test_number_of_the_large_table(orders, customers):
     rows = orders.lazy().join(customers.lazy(), left_on="number", right_on="c_number")
     _check(rows.group_by("number").agg(col("price").sum().alias("s")), n_groupbys=1)
