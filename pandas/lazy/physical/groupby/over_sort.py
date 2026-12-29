@@ -110,7 +110,6 @@ def over_sorts(plan: PhysicalPlan, context: ExecutionContext) -> PhysicalPlan:
 
     if (
         context.memory_budget is None
-        or context.spill_enabled
         or context.preserve_index
         or context.user_set_index
         or context.source_index_read

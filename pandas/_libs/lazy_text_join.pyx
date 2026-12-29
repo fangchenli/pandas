@@ -547,7 +547,8 @@ cdef class TextIds:
         missing, and -2 where it has none: see ``close``."""
         cdef:
             const Texts* rows = &column.texts
-            Py_ssize_t n = column.n, i, first[REGIONS + 1]
+            Py_ssize_t n = column.n, i
+            Py_ssize_t[REGIONS + 1] first
             uint64_t* hashes
             Py_ssize_t* order
             int64_t begin

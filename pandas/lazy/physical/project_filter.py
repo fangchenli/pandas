@@ -45,7 +45,6 @@ from pandas.lazy.physical.numbered_texts import (
 )
 from pandas.lazy.repeated_parts import repeated_parts
 from pandas.lazy.threads import (
-    LazyPool,
     shared_pool,
 )
 
@@ -69,6 +68,7 @@ if TYPE_CHECKING:
 # (ClickBench q30 projects 90 sums of a one-row aggregate: 15 ms on the
 # pool, 1 ms in turn).
 _PARALLEL_PROJECT_MIN_ROWS = 30_000
+_PARALLEL_PROJECT_MIN_EXPRS = 8
 
 
 @dataclass
@@ -159,7 +159,7 @@ class PhysicalProject(PhysicalUnary):
         n_exprs = len(self.exprs)
         n_rows = row_count(input_arrays)
         use_parallel = (
-            n_exprs >= context.parallel_threshold
+            n_exprs >= _PARALLEL_PROJECT_MIN_EXPRS
             and n_rows >= _PARALLEL_PROJECT_MIN_ROWS
         )
 
@@ -235,27 +235,12 @@ class PhysicalProject(PhysicalUnary):
                 value = broadcast_scalar(value, arr_len, self.schema.fields.get(name))
             return name, value
 
-        # Determine worker count
-
-        n_workers = context.n_workers
-        result: ArrayDict = {}
-        if n_workers is None:
-            # the engine's pool for expressions (leaf tasks: an expression
-            # waits on no other expression); a pool per call cost 0.45 ms
-            # of thread starts
-            shared = shared_pool("lazy-project", takes_turns=True)
-            futures = [shared.submit(evaluate_expr, expr) for expr in self.exprs]
-            for future in futures:
-                name, value = future.result()
-                result[name] = value
-            return result
-        with LazyPool(max_workers=n_workers) as executor:
-            futures = [executor.submit(evaluate_expr, expr) for expr in self.exprs]
-            for future in futures:
-                name, value = future.result()
-                result[name] = value
-
-        return result
+        # the engine's pool for expressions (leaf tasks: an expression
+        # waits on no other expression); a pool per call cost 0.45 ms
+        # of thread starts
+        shared = shared_pool("lazy-project", takes_turns=True)
+        futures = [shared.submit(evaluate_expr, expr) for expr in self.exprs]
+        return dict(future.result() for future in futures)
 
 
 # =============================================================================

@@ -26,6 +26,7 @@ import threading
 import time
 from typing import (
     TYPE_CHECKING,
+    Any,
     TypeVar,
 )
 import weakref
@@ -186,7 +187,7 @@ def budget_setting(value: float | str | None) -> float | str | None:
     """``value``, or the option when it is None, checked before it is sent to worker
     processes."""
     if value is None:
-        return _option_budget()
+        return _option("memory_budget")
     parse_size(value)
     return value
 
@@ -219,7 +220,7 @@ class MemoryBudget:
         self._used = 0
         self._peak = 0
         self._lock = threading.Lock()
-        self._spill_root: str | Path | None = None
+        self._spill_root: str | Path | None = _option("spill_dir")
         self._spill_dir: Path | None = None
         self.spilled_bytes = 0
         # choices made once a query for a plan node: (id, what) -> (node, value)
@@ -236,9 +237,9 @@ class MemoryBudget:
             return value
         if value is not None:
             return cls(parse_size(value))
-        value = _option_budget()
-        if value is not None:
-            return cls(max(parse_size(value) // _shared_by, 1))
+        option = _option("memory_budget")
+        if option is not None:
+            return cls(max(parse_size(option) // _shared_by, 1))
         free = available_memory()
         if free is None:
             return None
@@ -343,11 +344,11 @@ class MemoryBudget:
         return f"MemoryBudget(limit={self.limit:,}, used={self._used:,})"
 
 
-def _option_budget() -> int | float | str | None:
+def _option(name: str) -> Any:
     try:
         import pandas as pd
 
-        return pd.get_option("compute.lazy.memory_budget")
+        return pd.get_option(f"compute.lazy.{name}")
     except (ImportError, KeyError, OSError):
         return None
 
@@ -392,9 +393,7 @@ def trim_heap() -> None:
 
 def arrays_nbytes(arrays: ArrayDict) -> int:
     """Bytes held by the buffers of ``arrays``."""
-    from pandas.lazy.backends.spill import get_array_bytes
-
-    return sum(get_array_bytes(arr) for arr in arrays.values())
+    return sum(arr.nbytes for arr in arrays.values())
 
 
 class HeldMemory:

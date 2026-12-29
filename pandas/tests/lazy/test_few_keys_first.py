@@ -132,6 +132,7 @@ def test_few_row_groups_are_read(files, monkeypatch):
 
 def test_columns_keep_their_order(files):
     # (SQL promises no order of rows)
+    pytest.importorskip("sqlglot")
     frames, tables = files
     text = """
         select * from sales, returns, items, orders

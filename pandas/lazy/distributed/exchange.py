@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas._libs import lib
 from pandas._libs.lazy_groupby import hash_string_col
@@ -20,9 +21,12 @@ from pandas.core.dtypes.dtypes import CategoricalDtype
 
 import pandas as pd
 from pandas.core.util.hashing import hash_array
-from pandas.lazy.backends.convert import extract_array
-from pandas.lazy.backends.spill import canonical_hash_input
+from pandas.lazy.backends.convert import (
+    extract_array,
+    selection_to_numpy,
+)
 from pandas.lazy.backends.types import (
+    is_arrow,
     is_text,
 )
 from pandas.lazy.distributed.frames import together
@@ -32,6 +36,10 @@ if TYPE_CHECKING:
         DataFrame,
         Series,
     )
+    from pandas.lazy.backends.types import ArrayLike
+
+# nanoseconds per unit; 10**9 // _NS_PER[unit] is units per second
+_NS_PER = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 # how many rows of a partition decide where the ranges end
 _SAMPLE = 1024
@@ -80,7 +88,7 @@ def _hash_key(column: Series) -> np.ndarray:
         of_category = _hash_key(categories.to_series())
         return np.append(of_category, _MISSING)[column.cat.codes.to_numpy()]
     values = extract_array(column)
-    numbers = canonical_hash_input(values)
+    numbers = _as_hashed_numbers(values)
     if numbers is not None:
         return hash_array(numbers)
     if is_text(values):
@@ -219,3 +227,49 @@ def by_position(
         cuts.append(low)
     cuts += [len(frame)] * (n + 1 - len(cuts))
     return [frame[a:b] for a, b in itertools.pairwise(cuts)]
+
+
+def _as_hashed_numbers(arr: ArrayLike) -> np.ndarray | None:
+    """A NumPy hash input on which merge-equal keys are equal, or None to hash
+    the key as is (strings, objects).
+
+    Numbers (int, uint, float, bool, NumPy or Arrow) become float64 with one
+    NaN for every missing value and +0.0 for -0.0; datetimes become int64
+    whole seconds since the epoch (floor), so ns and us keys of the same
+    instant agree. Distinct values may collide; partitions only need equal
+    keys together.
+    """
+    if is_arrow(arr):
+        t = arr.type
+        if pa.types.is_dictionary(t):
+            return None
+        if pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t):
+            f = pc.cast(arr, pa.float64(), safe=False).fill_null(np.nan)
+            vals = selection_to_numpy(f).astype(np.float64, copy=False)
+            out = vals + 0.0
+            out[np.isnan(out)] = np.nan
+            return out
+        if pa.types.is_timestamp(t):
+            ints = pc.cast(arr, pa.int64())
+            nat = selection_to_numpy(pc.is_null(ints))
+            vals = selection_to_numpy(ints.fill_null(0)).astype(np.int64, copy=False)
+            out = np.floor_divide(vals, 10**9 // _NS_PER[t.unit])
+            out[nat] = np.iinfo(np.int64).min
+            return out
+        return None
+    if not isinstance(arr, np.ndarray):
+        return None
+    kind = arr.dtype.kind
+    if kind in "iubf":
+        out = arr.astype(np.float64) + 0.0
+        out[np.isnan(out)] = np.nan
+        return out
+    if kind == "M":
+        unit = np.datetime_data(arr.dtype)[0]
+        if unit not in _NS_PER:
+            return None
+        vals = arr.view(np.int64)
+        out = np.floor_divide(vals, 10**9 // _NS_PER[unit])
+        out[np.isnat(arr)] = np.iinfo(np.int64).min
+        return out
+    return None

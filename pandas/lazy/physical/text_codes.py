@@ -83,7 +83,7 @@ class TextCodes:
             name: kind for name, kind in types.items() if pa.types.is_dictionary(kind)
         }
         self.values = {
-            name: pa.array([], kind.value_type if name in self.categoricals else kind)
+            name: pa.nulls(0, kind.value_type if name in self.categoricals else kind)
             for name, kind in types.items()
         }
 

@@ -423,7 +423,10 @@ def test_string_view_parquet(tmp_path, mode):
             "v": [1, 2, 3, 4],
         }
     )
-    pq.write_table(table, path)
+    try:
+        pq.write_table(table, path)
+    except pa.ArrowNotImplementedError:
+        pytest.skip("this version of Arrow does not write them")
     eager = pd.read_parquet(path)
     for build, expected in (
         (lambda f: f.filter(col("v") > 1), eager[eager["v"] > 1]),
@@ -569,3 +572,17 @@ def test_value_of_no_rows_keeps_planned_type(mode, func, dtype):
     assert len(result) == 0
     assert result["n"].dtype == query.schema["n"].to_pandas_dtype()
     assert result["j"].dtype == df["j"].dtype
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int16", "uint8", "uint16"])
+def test_numexpr_is_not_given_small_integers(dtype):
+    # (it computes them in 32 bits, where NumPy's wrap around)
+    from pandas.lazy.backends.numexpr_fusion import can_fuse_expression
+    from pandas.lazy.ir import (
+        Call,
+        FieldRef,
+    )
+
+    arrays = {"a": np.full(200_000, 100, dtype), "b": np.full(200_000, 2, dtype)}
+    product = Call("multiply", (FieldRef("a"), FieldRef("b")))
+    assert not can_fuse_expression(product, arrays)

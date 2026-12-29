@@ -8,6 +8,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
+
+pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
+
 from pandas.lazy import (
     col,
     scan,
@@ -174,6 +178,9 @@ def test_an_error_gives_the_budget_back(
 @pytest.mark.parametrize("function", ["cum_max", "cum_min"])
 def test_running_extreme_of_a_real_infinity(function, dtype, planned):
     # the start value of a running extreme is infinite too
+    lowest = pa.array([-np.inf])
+    if dtype != "float64" and pc.cumulative_max(lowest).to_pylist() != [-np.inf]:
+        pytest.skip("a bug of this version of Arrow, in eager pandas too")
     eager = function.replace("_", "")
     values = [np.nan, -np.inf, np.inf, 1.0, np.nan, 2.0, -np.inf]
     for part in (values, values[::-1]):

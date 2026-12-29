@@ -176,6 +176,7 @@ def test_group_by_of_a_frame(ranged):
 
 
 def test_groups_read_twice_in_any_order(ranged):
+    pytest.importorskip("sqlglot")
     sales = pd.DataFrame(_frame(5)).dropna().astype({"a": "int64"})
     shops = pd.DataFrame({"shop": np.arange(0, 80, 2), "city": np.arange(40) % 7})
     text = """

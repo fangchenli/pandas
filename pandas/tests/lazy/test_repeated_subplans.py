@@ -205,6 +205,7 @@ def test_copies_keep_their_index(frame, monkeypatch):
 
 
 def test_sql_subquery_twice(frame, monkeypatch):
+    pytest.importorskip("sqlglot")
     query = sql(
         """
         SELECT a.k, total, mean

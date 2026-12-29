@@ -447,11 +447,10 @@ def fused_filter_group_aggs(
     cdef cnp.ndarray[cnp.float64_t, ndim=2] out_v = out
     cdef cnp.ndarray[cnp.int64_t, ndim=2] cnt_v = counts
     cdef cnp.ndarray[cnp.float64_t, ndim=3] acc_v = acc
-    cdef cnp.ndarray[cnp.float64_t, ndim=3] lost_v
-    cdef double* losts = NULL
-    if exact:
-        lost_v = np.zeros_like(acc)
-        losts = <double*>lost_v.data
+    cdef cnp.ndarray[cnp.float64_t, ndim=3] lost_v = np.zeros_like(
+        acc if exact else acc[:0]
+    )
+    cdef double* losts = <double*>lost_v.data if exact else NULL
     first = np.full(n_groups + 1, -1, dtype=np.int64)
     cdef cnp.ndarray[cnp.int64_t, ndim=1] first_v = first
     try:

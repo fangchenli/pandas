@@ -198,7 +198,7 @@ def _windows_by_parts(
         if isinstance(node, PhysicalParquetScan):
             rows = stream_rows(ctx.memory_budget, node.output_schema)
             node = dataclasses.replace(node, stream_rows=rows)
-        batches = read_ahead(node.execute_batches(ctx))
+        batches: Iterator[ArrayDict] = read_ahead(node.execute_batches(ctx))
     else:
         source = pipeline.source_sink
         assert isinstance(source, NodeSink)

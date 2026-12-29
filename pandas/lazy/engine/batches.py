@@ -205,8 +205,8 @@ def streamed_sides(
 
 def _joins_in_batches(ctx: ExecutionContext) -> bool:
     """Whether joins may take a table in batches: not when an index goes
-    through them, or they spill as a whole."""
-    return not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
+    through them."""
+    return not (ctx.preserve_index or ctx.user_set_index)
 
 
 def _reads_scan_alone(pipeline: Pipeline) -> bool:

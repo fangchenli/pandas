@@ -271,22 +271,15 @@ class PipelineExecutor:
 def _concurrent_pipelines_enabled(
     graph: PipelineGraph, context: ExecutionContext
 ) -> bool:
-    """Run independent pipeline subtrees concurrently? Off for spilling
-    (the spill manager is not thread-safe) and for index preservation
-    (index metadata flows through the shared context)."""
+    """Run independent pipeline subtrees concurrently? Off for index
+    preservation (index metadata flows through the shared context)."""
     try:
         import pandas as pd
 
         enabled = pd.get_option("compute.lazy.concurrent_pipelines")
     except (ImportError, KeyError, OSError):
         enabled = True
-    return (
-        bool(enabled)
-        and len(graph.pipelines) > 2
-        and not context.preserve_index
-        and context._spill_config is None
-        and context._spill_manager is None
-    )
+    return bool(enabled) and len(graph.pipelines) > 2 and not context.preserve_index
 
 
 def write_as_pipelines(

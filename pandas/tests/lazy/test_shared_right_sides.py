@@ -69,6 +69,7 @@ def _semi_joins(plan):
 
 def _check(text, tables, cut=True):
     """The same as without the change; whether the group-by reads fewer sales."""
+    pytest.importorskip("sqlglot")
     query = sql(text, tables)
     plan = _optimized(query)
     changed = shared_right_sides.sides_for_rows_left(plan)
@@ -130,6 +131,7 @@ def test_rows_without_a_match(tables):
 
 @pytest.mark.parametrize("empty", [["web"], ["web", "catalog"], ["store"]])
 def test_no_rows(tables, empty):
+    pytest.importorskip("sqlglot")
     for name in empty:
         tables[name] = tables[name].iloc[:0]
     text = f"{OFTEN} {WEB} UNION ALL {CATALOG}".format(test=IN)
@@ -164,6 +166,7 @@ def test_key_that_may_be_missing(tables):
 
 def test_memory_budget(tables):
     # the rows that are left would be held for both readers
+    pytest.importorskip("sqlglot")
     text = f"{OFTEN} {WEB} UNION ALL {CATALOG}".format(test=IN)
     query = sql(text, tables)
     expected = sql(text, tables).collect()

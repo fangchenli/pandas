@@ -65,6 +65,7 @@ def test_long_column():
 
 
 def test_decimals():
+    pytest.importorskip("sqlglot")
     values = pa.array([Decimal("0.125"), Decimal("-2.500"), None])
     df = pd.DataFrame({"x": pd.arrays.ArrowExtensionArray(values)})
     result = sql("select round(x, 2) as two, round(x) as whole from df", {"df": df})

@@ -94,7 +94,6 @@ scripts and review found a tie-order bug the scripts could not see.
 |-----------|------|-------------|
 | Planning Phases | `bench_planning_phases.py` | **Critical** - Breaks down lazy overhead into plan construction, optimization passes, and physical planning |
 | Optimizer Quality | `bench_optimizer_quality.py` | **Critical** - Measures plan quality (nodes reduced, filters fused, etc.) for regression detection |
-| Cache Effects | `bench_cache_effects.py` | **Critical** - Cold vs warm cache for interactive use (query, file I/O, spill) |
 | Selectivity | `bench_selectivity.py` | **Critical** - Performance at 1%, 10%, 50%, 90% selectivity |
 | Join Edge Cases | `bench_join_edge_cases.py` | **Critical** - Skew, cardinality mismatch, wrong-side build |
 
@@ -133,7 +132,6 @@ scripts and review found a tie-order bug the scripts could not see.
 | H2O db-benchmark | `bench_h2o.py` | Standard group-by + join benchmark vs Polars (single-op) | `pip install polars` |
 | TPC-H / PDS-H | `bench_tpch.py` | Full analytical pipelines; data + reference results from DuckDB, each query validated vs `PRAGMA tpch(n)` | `pip install polars duckdb` |
 | NYC Taxi | `bench_nyc_taxi.py` | Real-world dataset benchmark | NYC Taxi parquet files |
-| 1TB Transactions | `bench_1tb_transactions.py` | Larger-than-memory workloads | S3 access or generated data |
 
 ## Benchmark Infrastructure
 
@@ -329,25 +327,6 @@ Query                      Metric              Expected   Actual   Status
 filter_fusion_3            filters_fused              2        2     PASS
 sort_limit_topk            sort_limit_to_topk      True     True     PASS
 ```
-
-## Cold vs Warm Cache Effects
-
-The `bench_cache_effects.py` benchmark measures interactive performance:
-
-| Scenario | Cold | Warm | Speedup |
-|----------|------|------|---------|
-| Repeated query | 19 ms | 6 ms | 3.1x |
-| Parquet read | 34 ms | 10 ms | 3.5x |
-| Spill/reload | 1 ms | 0.01 ms | 100x+ |
-| Streaming | 22 ms | 11 ms | 2.0x |
-
-### Key Recommendations
-
-1. **Reuse LazyDataFrame objects** - don't recreate for same query
-   (the optimized plan is cached on the object)
-2. **Convert to Arrow once** at load time
-3. **Keep frequently accessed data in memory**
-4. **Parquet benefits from OS file cache** on repeated reads
 
 ## Selectivity Analysis
 

@@ -8,7 +8,6 @@ Over whole tables in memory:
 - ``chain`` -- a chain of inner joins as one operator.
 - ``pairs`` -- which rows match, and those that do not.
 - ``composite`` -- joined rows as row numbers of tables left in place.
-- ``grace`` -- both tables split on disk, under a ``SpillConfig``.
 
 Over batches, within a memory budget (lazy_dev/docs/LARGER_THAN_MEMORY.md):
 

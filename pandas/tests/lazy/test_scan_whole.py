@@ -186,12 +186,11 @@ class TestWhenTheScanReadsWhole:
         assert len(batches[0]["id"]) == len(frame)
         assert not isinstance(batches[0]["text"], pa.ChunkedArray)
 
-    def test_a_limit_above_asks_for_batches(self, one_file):
+    def test_a_limit_above_asks_for_batches(self, one_file, frame):
         node, _ = _scan_node(one_file)
-        context = ExecutionContext(batch_size=256)
-        context.stop_early = True
+        context = ExecutionContext(stop_early=True)
         first = next(iter(node.execute_batches(context)))
-        assert len(first["id"]) <= 256
+        assert len(first["id"]) < len(frame)
 
     def test_the_batch_api_keeps_batches(self, one_file, frame):
         batches = list(
