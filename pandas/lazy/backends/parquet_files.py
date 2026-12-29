@@ -139,6 +139,13 @@ def arrow_schema(path: str) -> pa.Schema:
     return kept("schema", [path], lambda: parquet_file(path, footer(path)).schema_arrow)
 
 
+def reads_as_codes(chunk: pq.ColumnChunkMetaData) -> bool:
+    """Whether Arrow can give the texts of a column chunk as dictionary codes: it raises
+    for the delta encodings, which files of version 2 have beside or after pages with a
+    dictionary."""
+    return not any(encoding.startswith("DELTA") for encoding in chunk.encodings)
+
+
 def distinct_texts(files: Sequence[str], name: str) -> tuple[int, int] | None:
     """How many texts the column ``name`` has in a row group of the ``files``, the most
     of a few, and the rows of that. From the lists of values that the file has; None if
@@ -158,6 +165,8 @@ def distinct_texts(files: Sequence[str], name: str) -> tuple[int, int] | None:
             chunks = map(group.column, range(place, group.num_columns))
             chunk = next((c for c in chunks if c.path_in_schema == name), None)
             if chunk is None or not chunk.has_dictionary_page:
+                return None
+            if not reads_as_codes(chunk):
                 return None
             if chunk.data_page_offset - chunk.dictionary_page_offset > _LONG_LIST:
                 return None
