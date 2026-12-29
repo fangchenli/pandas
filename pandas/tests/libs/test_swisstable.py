@@ -780,7 +780,7 @@ class TestUnique:
         uniques = table.unique(values)
 
         # Should preserve order of first occurrence
-        tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2, 4], dtype=np.intp))
+        tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2, 4], dtype=np.int64))
 
     def test_int64_with_inverse(self):
         """Test unique with return_inverse"""
@@ -788,7 +788,7 @@ class TestUnique:
         values = np.array([3, 1, 2, 1, 3, 4, 2], dtype=np.int64)
         uniques, labels = table.unique(values, return_inverse=True)
 
-        tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2, 4], dtype=np.intp))
+        tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2, 4], dtype=np.int64))
         expected_labels = np.array([0, 1, 2, 1, 0, 3, 2], dtype=np.intp)
         tm.assert_numpy_array_equal(labels, expected_labels)
 
@@ -806,7 +806,7 @@ class TestUnique:
         values = np.array([42, 42, 42, 42], dtype=np.int64)
         uniques = table.unique(values)
 
-        tm.assert_numpy_array_equal(uniques, np.array([42], dtype=np.intp))
+        tm.assert_numpy_array_equal(uniques, np.array([42], dtype=np.int64))
 
     def test_int64_empty(self):
         """Test unique with empty array"""
@@ -838,7 +838,7 @@ class TestFactorize:
         values = np.array([10, 20, 10, 30, 20], dtype=np.int64)
         uniques, labels = table.factorize(values)
 
-        tm.assert_numpy_array_equal(uniques, np.array([10, 20, 30], dtype=np.intp))
+        tm.assert_numpy_array_equal(uniques, np.array([10, 20, 30], dtype=np.int64))
         tm.assert_numpy_array_equal(labels, np.array([0, 1, 0, 2, 1], dtype=np.intp))
 
     def test_int64_single_value(self):
@@ -847,7 +847,7 @@ class TestFactorize:
         values = np.array([42, 42, 42], dtype=np.int64)
         uniques, labels = table.factorize(values)
 
-        tm.assert_numpy_array_equal(uniques, np.array([42], dtype=np.intp))
+        tm.assert_numpy_array_equal(uniques, np.array([42], dtype=np.int64))
         tm.assert_numpy_array_equal(labels, np.array([0, 0, 0], dtype=np.intp))
 
     def test_float64_with_nan_ignore(self):
@@ -976,6 +976,11 @@ class TestDuplicated:
 
         tm.assert_numpy_array_equal(result, np.array([True, True, True, True]))
 
+    def test_keep_numpy_false(self):
+        values = np.array([1, 2, 1], dtype=np.int64)
+        result = swisstable.duplicated_int64(values, keep=np.False_)
+        tm.assert_numpy_array_equal(result, np.array([True, False, True]))
+
     def test_invalid_keep_value(self):
         """Test duplicated with invalid keep value"""
         values = np.array([1, 2, 3], dtype=np.int64)
@@ -997,11 +1002,11 @@ class TestGrowth:
     def test_no_key_lost_when_growing(self, n):
         # keys whose probe wrapped around the end were overwritten on rehash
         table = swisstable.SwissInt64Map()
-        values = np.arange(n)
+        values = np.arange(n, dtype=np.int64)
         for value in values:
             table[value] = value
         assert len(table) == n
-        tm.assert_numpy_array_equal(table.lookup(values), values)
+        tm.assert_numpy_array_equal(table.lookup(values), values.astype(np.intp))
 
     @pytest.mark.parametrize("dtype", DTYPES)
     def test_sized_for_all_values(self, dtype):
@@ -1051,12 +1056,12 @@ class TestGrowth:
     @pytest.mark.parametrize("repeats", [1, 2, 10])
     def test_spreads_out_when_estimate_is_wrong(self, repeats):
         # sorted values look as if there were few distinct ones
-        values = np.repeat(np.arange(200_000), repeats)
+        values = np.repeat(np.arange(200_000, dtype=np.int64), repeats)
         mask = np.arange(len(values)) % 4 == 0
         table = swisstable.SwissInt64Map(len(values))
         uniques, codes = table.factorize(values)
-        tm.assert_numpy_array_equal(uniques, np.arange(200_000))
-        tm.assert_numpy_array_equal(codes, values)
+        tm.assert_numpy_array_equal(uniques, np.arange(200_000, dtype=np.int64))
+        tm.assert_numpy_array_equal(codes, values.astype(np.intp))
 
         table = swisstable.SwissInt64Map(len(values))
         uniques, codes = table.factorize(values, mask=mask)
@@ -1069,7 +1074,7 @@ class TestGrowth:
     )
     def test_keys_with_common_factor(self, factor):
         # such keys can share many bits of the hash
-        values = np.arange(50_000) * factor
+        values = np.arange(50_000, dtype=np.int64) * factor
         uniques, codes = swisstable.SwissInt64Map().factorize(np.tile(values, 2))
         tm.assert_numpy_array_equal(uniques, values)
         tm.assert_numpy_array_equal(codes, np.tile(np.arange(50_000), 2))

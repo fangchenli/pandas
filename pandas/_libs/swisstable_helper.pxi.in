@@ -313,6 +313,7 @@ cdef class Swiss{{name}}Map:
             {{c_type}} val, na_value2 = 0
             bint uses_mask = mask is not None
             bint uses_na_value = na_value is not None and ignore_na and not uses_mask
+            bint equals_na_value
             const uint8_t[:] mask_values
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
             intp_t[::1] labels = np.empty(n, dtype=np.intp)
@@ -325,6 +326,7 @@ cdef class Swiss{{name}}Map:
         with nogil:
             for i in range(n):
                 val = values[i]
+                equals_na_value = val == na_value2
                 if uses_mask:
                     if mask_values[i]:
                         na_count += 1
@@ -345,7 +347,7 @@ cdef class Swiss{{name}}Map:
                 {{endif}}
                 # & instead of `and`: else the compiler may test val == 0 first,
                 # which is hard to predict for booleans
-                elif uses_na_value & (val == na_value2):
+                elif uses_na_value & equals_na_value:
                     na_count += 1
                     labels[i] = na_sentinel
                     continue
@@ -499,7 +501,7 @@ def duplicated_{{dtype}}(
         Py_ssize_t i, j, n = len(values), first_na = -1, na_count = 0
         size_t idx = 0
         int ret
-        bint keep_last = keep == "last", mark_first = keep is False
+        bint keep_last = keep == "last", mark_first = keep not in ("first", "last")
         bint uses_mask = mask is not None
         SwissTable_{{dtype}} *table
         uint8_t[::1] result = np.empty(n, dtype=np.uint8)
