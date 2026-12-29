@@ -3,6 +3,8 @@
 ``file://`` URLs go the way of any store's: through Arrow's filesystem of the URL.
 """
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -139,7 +141,8 @@ def test_files_listed_as_glob_lists_them(tmp_path):
             path for path in files.files_at(f"{tmp_path}/{pattern}") if ".csv" in path
         ]
         urls = files.files_at(f"{tmp_path.as_uri()}/{pattern}")
-        assert [files.filesystem_of(url)[1] for url in urls] == local
+        paths = [Path(files.filesystem_of(url)[1]) for url in urls]
+        assert paths == [Path(path) for path in local]
 
 
 def test_long_ranges(tmp_path, monkeypatch):

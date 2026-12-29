@@ -1,26 +1,31 @@
-# pandas.lazy — experimental lazy execution prototype
+# Lazy pandas
 
-Opt-in lazy query execution for pandas: logical plans, a rule-based
-optimizer, and an array-native physical engine with streaming and
-spill-to-disk.
-
-- **Design proposal (start here):** [docs/PROPOSAL.md](docs/PROPOSAL.md)
-- **Runnable tour:** `python lazy_dev/docs/examples.py`
-- **Full documentation:** [docs/README.md](docs/README.md)
+A prototype of lazy execution for pandas: a query is written with expressions, SQL or
+ordinary eager code, optimized as a whole, and run on all cores by an engine for NumPy and
+Arrow columns, also if the data does not fit in memory.
 
 ```python
-import pandas as pd
 from pandas.lazy import col, scan
 
-result = (
+(
     scan("events/*.parquet")
     .filter(col("value") > 100)
     .group_by("region")
     .agg(col("value").sum().alias("total"))
-    .sort("total", descending=True)
     .collect()
 )
 ```
 
-This module is an experimental prototype circulated for design feedback —
-see the proposal's open questions before relying on any API.
+| To | Go to |
+|---|---|
+| see what it is and what it could become | [docs/PROPOSAL.md](docs/PROPOSAL.md) |
+| try it | `python lazy_dev/docs/examples.py` |
+| read the code | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), then `pandas/lazy/` |
+| find a topic | [docs/README.md](docs/README.md) |
+| measure it | [benchmarks/README.md](benchmarks/README.md) |
+
+The folders here are not part of a pandas release: `docs`, `benchmarks`, `capture` and
+`sql_export` (checks of these two parts on public code), `etl` (the workers on machines in
+the cloud).
+
+An experiment: names and behaviour change without notice.
