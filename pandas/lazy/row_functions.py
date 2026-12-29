@@ -19,6 +19,7 @@ from pandas import (
     Series,
     Timedelta,
 )
+from pandas.lazy.backends.arrow.core import arrow_nan_to_null
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,9 +38,12 @@ _OF_ARROW = {
 }
 
 
-def _by_arrow(values: Series, func: Callable[[pa.ChunkedArray], object]) -> Series:
+def _by_arrow(
+    values: Series, func: Callable[[pa.ChunkedArray], pa.ChunkedArray]
+) -> Series:
     array = values.array
-    out = type(array)(func(array._pa_array))  # type: ignore[attr-defined, call-arg]
+    result = arrow_nan_to_null(func(array._pa_array))  # type: ignore[attr-defined]
+    out = type(array)(result)  # type: ignore[call-arg]
     return Series(out, index=values.index, name=values.name)
 
 

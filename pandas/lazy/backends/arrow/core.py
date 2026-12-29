@@ -24,6 +24,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._config import is_nan_na
+
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -126,6 +128,20 @@ def _fill_dictionary_nulls(arr: pa.DictionaryArray, value: Any) -> pa.Array:
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
 # (a text takes longer than a number; the parts of so few rows are joined again)
 _PARALLEL_TEXTS_MIN_ROWS = 50_000
+
+
+def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
+    """Make a float NaN in an Arrow arithmetic result null.
+
+    With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
+    replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
+    """
+    if not is_arrow(result) or not pa.types.is_floating(result.type) or not is_nan_na():
+        return result
+    nan = pc.is_nan(result)
+    if not pc.any(nan).as_py():
+        return result
+    return pc.if_else(nan, pa.scalar(None, type=result.type), result)
 
 
 def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArray:

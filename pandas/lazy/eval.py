@@ -193,7 +193,12 @@ def _convert_series_to_nullable(
 
 
 # Window functions (the inner call of ``.over()``) by how they are computed.
-_WINDOW_AGGREGATES = frozenset({"sum", "mean", "min", "max", "count", "std", "var"})
+_WINDOW_AGGREGATES = {
+    **{name: name for name in ("sum", "mean", "min", "max", "count", "std", "var")},
+    "product": "prod",
+    "any": "any",
+    "all": "all",
+}
 # summaries of a partition broadcast to its rows, as the aggregate without
 # ``over()`` computes them (first / last skip missing values, n_unique counts
 # -0.0 and 0.0 once)
@@ -365,6 +370,9 @@ class Evaluator:
         """Evaluate a Call node."""
         if node.function in ("fill_null", "coalesce"):
             node = filled_in_common_type(node, self._columns())
+        if node.function == "window":
+            # (the function inside is computed for each partition, not on all rows)
+            return self._evaluate_window(node)
         args = [self.evaluate(arg) for arg in node.args]
         if node.function in _WIDENED_ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
@@ -605,7 +613,8 @@ class Evaluator:
 
         func_name = inner_node.function
         if func_name in _WINDOW_AGGREGATES:
-            agg_value = getattr(col_series, func_name)(**_ddof_of(inner_node))
+            aggregate = getattr(col_series, _WINDOW_AGGREGATES[func_name])
+            agg_value = aggregate(**_ddof_of(inner_node))
             return self._repeated(node, agg_value)
         if func_name in _WINDOW_SUMMARIES:
             # one partition of every row: the types of the partitioned form
@@ -736,7 +745,9 @@ class Evaluator:
 
         if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
-            return column_groups().transform(func_name, **_ddof_of(inner_node))
+            return column_groups().transform(
+                _WINDOW_AGGREGATES[func_name], **_ddof_of(inner_node)
+            )
         if func_name in _WINDOW_SUMMARIES:
             return self._partition_summary(inner_node, col_series, partition_cols)
         if func_name in _WINDOW_RANKS:
@@ -1446,7 +1457,6 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "bfill": _call_ffill,
     "interpolate_linear": lambda ev, node, args: args[0].interpolate(method="linear"),
     # Window functions
-    "window": lambda ev, node, args: ev._evaluate_window(node),
     "rank": lambda ev, node, args: args[0].rank(
         method=node.kwargs.get("method", "min"),
         ascending=node.kwargs.get("ascending", True),

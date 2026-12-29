@@ -30,8 +30,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas._config import is_nan_na
-
 from pandas.lazy.backends import (
     KernelUnavailable,
     get_kernel,
@@ -42,7 +40,10 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     spread,
 )
-from pandas.lazy.backends.arrow.core import parallel_elementwise
+from pandas.lazy.backends.arrow.core import (
+    arrow_nan_to_null,
+    parallel_elementwise,
+)
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     arrow_times,
@@ -562,6 +563,18 @@ def _in_column_type(value: Any, t: pa.DataType) -> pa.Scalar | None:
     return None
 
 
+def _to_plain_integers(arr: PyArrowArray, to: pa.DataType) -> PyArrowArray:
+    """An Arrow column cast to a NumPy integer type as NumPy does it: without the
+    fractions, and wrapped around. (A float that no such integer is near raises.)"""
+    if pa.types.is_floating(arr.type):
+        arr = pc.trunc(arr)
+    elif pa.types.is_integer(arr.type):
+        return pc.cast(
+            arr, options=pc.CastOptions(target_type=to, allow_int_overflow=True)
+        )
+    return arr.cast(to)
+
+
 def _is_number(arg: object) -> bool:
     """Whether an operand is an Arrow column of numbers or bools, or a number."""
     if isinstance(arg, pa.Scalar) or is_arrow(arg):
@@ -605,20 +618,6 @@ def _eager_string_column(arr: PyArrowArray) -> bool:
     if isinstance(arr, np.ndarray):
         return arr.dtype == object
     return is_arrow(arr) and pa.types.is_dictionary(arr.type)
-
-
-def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
-    """Make a float NaN in an Arrow arithmetic result null.
-
-    With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
-    replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
-    """
-    if not is_arrow(result) or not pa.types.is_floating(result.type) or not is_nan_na():
-        return result
-    nan = pc.is_nan(result)
-    if not pc.any(nan).as_py():
-        return result
-    return pc.if_else(nan, pa.scalar(None, type=result.type), result)
 
 
 def _all_boolean(args: list[Any]) -> bool:
@@ -690,6 +689,48 @@ def _is_one_value(arg: object) -> bool:
     if is_arrow(arg):
         return False  # (``np.ndim`` would convert the column to NumPy)
     return isinstance(arg, pa.Scalar) or np.ndim(arg) == 0  # type: ignore[arg-type]
+
+
+def _type_of_mixed_numbers(
+    planned: LazyDtype | None, values: list[object]
+) -> pa.DataType | None:
+    """The Arrow type for the branches of a ``when`` that are Arrow numbers beside NumPy
+    ones or bools; None for any other branches."""
+    if (
+        planned is None
+        or planned.numpy_dtype is None
+        or planned.numpy_dtype.kind not in "iuf"
+        or not any(map(is_arrow, values))
+        or not all(_is_missing(value) or _is_plain(value) for value in values)
+        or not any(_is_bool(v) or isinstance(v, np.ndarray) for v in values)
+    ):
+        return None
+    return pa.from_numpy_dtype(planned.numpy_dtype)
+
+
+def _is_plain(value: object) -> bool:
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind in "biuf"
+    return _is_number(value)
+
+
+def _is_bool(value: object) -> bool:
+    if is_arrow(value) or isinstance(value, pa.Scalar):
+        return bool(pa.types.is_boolean(value.type))
+    return getattr(value, "dtype", type(value)) in (bool, np.dtype(bool))
+
+
+def _as_numbers(value: Any, to: pa.DataType) -> Any:
+    """A branch of a ``when`` as numbers of the type ``to``, True as 1."""
+    if _is_missing(value):
+        return value
+    if isinstance(value, np.ndarray):
+        value = pa.array(value, from_pandas=True)
+    if is_arrow(value) or isinstance(value, pa.Scalar):
+        if pa.types.is_boolean(value.type):
+            value = value.cast(pa.uint8())
+        return value.cast(to, safe=False)
+    return pa.array(np.asarray([value]).astype(to.to_pandas_dtype()))[0]
 
 
 def _is_missing(value: object) -> bool:
@@ -1808,6 +1849,8 @@ class ArrayEvaluator:
         if func in ("fill_null", "coalesce") and self._schema is not None:
             node = filled_in_common_type(node, self._schema)
         args = [self.evaluate(arg) for arg in node.args]
+        if func == "fill_null":
+            self._check_category(node, args[1])
         missing = _beside_missing(func, args)
         if missing is not None:
             return missing
@@ -1880,6 +1923,22 @@ class ArrayEvaluator:
             # element-wise, and a categorical's on its categories
             return self._eager_call(node, args, "object or categorical strings")
         return self._run_kernel(node, args, backend, kwargs)
+
+    def _check_category(self, node: Call, value: object) -> None:
+        """Refuse to fill a categorical with a value that is none of its categories
+        (which would leave the rows missing)."""
+        dtype = self._node_dtype(node.args[0])
+        kind = None if dtype is None else dtype.categorical
+        if (
+            kind is not None
+            and isinstance(value, (str, int, float))
+            and value == value  # (not NaN)
+            and value not in kind.categories
+        ):
+            raise TypeError(
+                f"fill_null: {value!r} is not a category of the column, add it to the "
+                "categories first"
+            )
 
     def _computed_by_pandas(self, node: Call, args: list[Any]) -> str | None:
         """Why pandas computes this call whatever the storage of its
@@ -2147,7 +2206,10 @@ class ArrayEvaluator:
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype
             if is_arrow_backed(arr):
-                return arr.cast(self._dtype_to_arrow(resolved), safe=not rounds)
+                to = self._dtype_to_arrow(resolved)
+                if kind in "iu" and not rounds:
+                    return _to_plain_integers(arr, to)
+                return arr.cast(to, safe=not rounds)
             numbers = arr.dtype.kind in "iufb" and kind in "iufb"
             if numbers and isinstance(dtype, np.dtype):
                 return by_slices(len(arr), dtype, lambda lo, hi: arr[lo:hi])
@@ -2205,6 +2267,12 @@ class ArrayEvaluator:
         ]
 
         planned = self._node_dtype(node)
+        numbers = _type_of_mixed_numbers(
+            planned, [otherwise, *(v for _, v in evaluated)]
+        )
+        if numbers is not None:
+            otherwise = _as_numbers(otherwise, numbers)
+            evaluated = [(c, _as_numbers(v, numbers)) for c, v in evaluated]
         times = arrow_type_of_times(planned)
         if times is not None:
             otherwise = _as_planned_time(otherwise, times)

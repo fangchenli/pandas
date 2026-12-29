@@ -10,8 +10,8 @@ import pyarrow as pa
 
 from pandas._libs.tslibs import iNaT
 
-from pandas.lazy.backends.array_eval import arrow_nan_to_null
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.core import arrow_nan_to_null
 from pandas.lazy.backends.convert import (
     concat_parts,
     eager_source_columns,
