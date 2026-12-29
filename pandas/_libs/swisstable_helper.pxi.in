@@ -59,6 +59,7 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     int swiss_{{dtype}}_insert_key_only(SwissTable_{{dtype}} *table, {{key_t}} key)
     int swiss_{{dtype}}_insert_if_absent(
         SwissTable_{{dtype}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
+    int swiss_{{dtype}}_increment(SwissTable_{{dtype}} *table, {{key_t}} key)
     bint swiss_{{dtype}}_spread_out(
         SwissTable_{{dtype}} *table, size_t seen, size_t n)
     bint swiss_{{dtype}}_get(
@@ -397,20 +398,36 @@ def ismember_{{dtype}}(
 
 
 def value_count_{{dtype}}(
-    const {{c_type}}[:] values, bint dropna=True
-) -> tuple[ndarray, ndarray]:
+    const {{c_type}}[:] values, bint dropna=True, const uint8_t[:] mask=None
+) -> tuple[ndarray, ndarray, int]:
     """
-    Count each unique value, in order of appearance with NaN last.
+    Count each unique value, in order of appearance, NaNs being equal.
+
+    Parameters
+    ----------
+    values : ndarray[{{dtype}}]
+    dropna : bool, default True
+        Whether to leave out missing values: those that are masked, or NaN if
+        there is no mask.
+    mask : ndarray[uint8], optional
+        True where a value is missing. Missing values are equal.
+
+    Returns
+    -------
+    keys : ndarray[{{dtype}}]
+    counts : ndarray[int64]
+    na_pos : int
+        Position in keys of the masked values, -1 if there are none.
     """
     cdef:
-        Py_ssize_t i, n = len(values), count = 0
-        size_t idx = 0
+        Py_ssize_t i, n = len(values), count = 0, na_pos = -1, na_count = 0
+        size_t key_count = 0
         int ret
-        Py_ssize_t na_count = 0
+        bint uses_mask = mask is not None
         {{c_type}} val
         SwissTable_{{dtype}} *table
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
-        int64_t[::1] counts = np.empty(n, dtype=np.int64)
+        int64_t[::1] counts
 
     table = swiss_{{dtype}}_init_with_hint(n, True)
     if table == NULL:
@@ -420,37 +437,44 @@ def value_count_{{dtype}}(
         with nogil:
             for i in range(n):
                 val = values[i]
+                if uses_mask and mask[i]:
+                    na_count += 1
+                    if dropna:
+                        continue
+                    if na_pos < 0:
+                        na_pos = count
+                        keys[count] = val
+                        count += 1
+                    continue
                 {{if isna}}
-                if {{isna}}:
+                if dropna and not uses_mask and {{isna}}:
                     na_count += 1
                     continue
                 {{endif}}
-                ret = swiss_{{dtype}}_insert_if_absent(
-                    table, {{to_key}}(val), count, &idx)
+
+                ret = swiss_{{dtype}}_increment(table, {{to_key}}(val))
                 if ret < 0:
                     raise MemoryError()
                 if ret:
                     keys[count] = val
-                    counts[count] = 1
                     count += 1
                     if not swiss_{{dtype}}_spread_out(
                         table, i + 1 - na_count, n - na_count
                     ):
                         raise MemoryError()
+
+        counts = np.empty(count, dtype=np.int64)
+        with nogil:
+            for i in range(count):
+                if i == na_pos:
+                    counts[i] = na_count
                 else:
-                    counts[idx] += 1
+                    swiss_{{dtype}}_get(table, {{to_key}}(keys[i]), &key_count)
+                    counts[i] = key_count
     finally:
         swiss_{{dtype}}_destroy(table)
 
-    {{if isna}}
-    if na_count and not dropna:
-        # the NaN was not put in keys, so there is room for it
-        keys.base[count] = np.nan
-        counts[count] = na_count
-        count += 1
-
-    {{endif}}
-    return keys.base[:count].copy(), counts.base[:count].copy()
+    return keys.base[:count].copy(), counts.base, na_pos
 
 
 def duplicated_{{dtype}}(

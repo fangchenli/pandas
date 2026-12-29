@@ -866,47 +866,61 @@ class TestValueCount:
     def test_int64_basic(self):
         """Test basic value_count functionality"""
         values = np.array([1, 2, 1, 3, 2, 1], dtype=np.int64)
-        keys, counts = swisstable.value_count_int64(values)
+        keys, counts, na_pos = swisstable.value_count_int64(values)
 
         # Order should be by first occurrence
-        tm.assert_numpy_array_equal(keys, np.array([1, 2, 3], dtype=np.intp))
-        tm.assert_numpy_array_equal(counts, np.array([3, 2, 1], dtype=np.intp))
+        tm.assert_numpy_array_equal(keys, np.array([1, 2, 3], dtype=np.int64))
+        tm.assert_numpy_array_equal(counts, np.array([3, 2, 1], dtype=np.int64))
 
     def test_int64_all_same(self):
         """Test value_count with all same values"""
         values = np.array([42, 42, 42, 42, 42], dtype=np.int64)
-        keys, counts = swisstable.value_count_int64(values)
+        keys, counts, na_pos = swisstable.value_count_int64(values)
 
-        tm.assert_numpy_array_equal(keys, np.array([42], dtype=np.intp))
-        tm.assert_numpy_array_equal(counts, np.array([5], dtype=np.intp))
+        tm.assert_numpy_array_equal(keys, np.array([42], dtype=np.int64))
+        tm.assert_numpy_array_equal(counts, np.array([5], dtype=np.int64))
 
     def test_int64_all_unique(self):
         """Test value_count with all unique values"""
         values = np.array([1, 2, 3, 4, 5], dtype=np.int64)
-        keys, counts = swisstable.value_count_int64(values)
+        keys, counts, na_pos = swisstable.value_count_int64(values)
 
-        tm.assert_numpy_array_equal(keys, np.array([1, 2, 3, 4, 5], dtype=np.intp))
-        tm.assert_numpy_array_equal(counts, np.array([1, 1, 1, 1, 1], dtype=np.intp))
+        tm.assert_numpy_array_equal(keys, np.array([1, 2, 3, 4, 5], dtype=np.int64))
+        tm.assert_numpy_array_equal(counts, np.array([1, 1, 1, 1, 1], dtype=np.int64))
 
     def test_float64_with_nan_dropna_true(self):
         """Test value_count with NaN values (dropna=True)"""
         values = np.array([1.0, np.nan, 1.0, np.nan, 2.0], dtype=np.float64)
-        keys, counts = swisstable.value_count_float64(values, dropna=True)
+        keys, counts, na_pos = swisstable.value_count_float64(values, dropna=True)
 
         tm.assert_numpy_array_equal(keys, np.array([1.0, 2.0], dtype=np.float64))
-        tm.assert_numpy_array_equal(counts, np.array([2, 1], dtype=np.intp))
+        tm.assert_numpy_array_equal(counts, np.array([2, 1], dtype=np.int64))
 
     def test_float64_with_nan_dropna_false(self):
         """Test value_count with NaN values (dropna=False)"""
         values = np.array([1.0, np.nan, 1.0, np.nan, 2.0], dtype=np.float64)
-        keys, counts = swisstable.value_count_float64(values, dropna=False)
+        keys, counts, na_pos = swisstable.value_count_float64(values, dropna=False)
 
-        # NaN is appended at the end
-        assert len(keys) == 3
-        assert keys[0] == 1.0
-        assert keys[1] == 2.0
-        assert np.isnan(keys[2])
-        tm.assert_numpy_array_equal(counts, np.array([2, 1, 2], dtype=np.intp))
+        expected = np.array([1.0, np.nan, 2.0], dtype=np.float64)
+        tm.assert_numpy_array_equal(keys, expected)
+        tm.assert_numpy_array_equal(counts, np.array([2, 2, 1], dtype=np.int64))
+        # only for masked values
+        assert na_pos == -1
+
+    @pytest.mark.parametrize("dropna", [True, False])
+    def test_mask(self, dropna):
+        # the values under the mask do not matter, and NaN is not missing
+        values = np.array([1.0, 7.0, np.nan, 1.0, 1.0], dtype=np.float64)
+        mask = np.array([False, True, False, False, True])
+        keys, counts, na_pos = swisstable.value_count_float64(values, dropna, mask)
+
+        if dropna:
+            expected_keys, expected_counts = [1.0, np.nan], [2, 1]
+        else:
+            expected_keys, expected_counts = [1.0, 7.0, np.nan], [2, 2, 1]
+        tm.assert_numpy_array_equal(keys, np.array(expected_keys))
+        tm.assert_numpy_array_equal(counts, np.array(expected_counts, dtype=np.int64))
+        assert na_pos == (-1 if dropna else 1)
 
 
 class TestDuplicated:
@@ -1085,6 +1099,11 @@ def test_every_small_integer(dtype):
     tm.assert_numpy_array_equal(result, np.arange(len(values)) % 3 == 0)
 
 
+def _value_counts(values, dropna, mask=None):
+    keys, counts, na_pos = algos.value_counts_arraylike(values, dropna, mask=mask)
+    return np.asarray(keys), counts, np.array(na_pos)
+
+
 @pytest.mark.parametrize("dtype", [*DTYPES, "M8[ns]", "m8[ns]"])
 class TestMatchesKhash:
     """The option must not change any result."""
@@ -1110,6 +1129,10 @@ class TestMatchesKhash:
             lambda x: algos.duplicated(x, keep=False),
             lambda x: algos.isin(x, x[:30]),
             lambda x: algos.isin(x[:30], x[20:]),
+            lambda x: _value_counts(x, True),
+            lambda x: _value_counts(x, False),
+            lambda x: _value_counts(x, True, np.arange(len(x)) % 5 == 0),
+            lambda x: _value_counts(x, False, np.arange(len(x)) % 5 == 0),
         ]
     )
     def func(self, request):

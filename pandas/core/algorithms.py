@@ -1226,7 +1226,8 @@ def value_counts_arraylike(
     original = values
     values = _ensure_data(values)
 
-    keys, counts, na_pos = htable.value_count(values, dropna, mask=mask)
+    func = _get_swisstable_func("value_count", values.dtype) or htable.value_count
+    keys, counts, na_pos = func(values, dropna, mask=mask)
 
     if needs_i8_conversion(original.dtype):
         # datetime, timedelta, or period

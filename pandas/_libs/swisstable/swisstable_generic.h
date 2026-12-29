@@ -292,6 +292,14 @@ static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent( \
     return ret; \
 } \
  \
+/* Add 1 to the value of a key, which starts at 0. Returns as find_or_insert. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
+    size_t slot = 0; \
+    int ret = swiss_##name##_find_or_insert(table, key, &slot); \
+    if (ret >= 0) table->vals[slot] = ret ? 1 : table->vals[slot] + 1; \
+    return ret; \
+} \
+ \
 static SWISS_ALWAYS_INLINE bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
     size_t slot = 0; \
     return table->capacity != 0 && swiss_##name##_probe( \
@@ -420,6 +428,14 @@ static inline int swiss_##name##_insert_if_absent( \
         return 0; \
     } \
     return swiss_##name##_insert(table, key, new_val); \
+} \
+ \
+static inline int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
+    if (table->used[(ukey_t)key]) { \
+        table->vals[(ukey_t)key]++; \
+        return 0; \
+    } \
+    return swiss_##name##_insert(table, key, 1); \
 } \
  \
 static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
