@@ -1134,6 +1134,9 @@ class TestMatchesKhash:
             lambda x: algos.factorize_array(x, use_na_sentinel=False),
             lambda x: algos.factorize_array(x, size_hint=1),
             lambda x: algos.factorize_array(x, mask=np.arange(len(x)) % 5 == 0),
+            lambda x: algos.factorize_array(
+                x, use_na_sentinel=False, mask=np.arange(len(x)) % 5 == 0
+            ),
             algos.unique,
             algos.duplicated,
             lambda x: algos.duplicated(x, keep="last"),
@@ -1213,3 +1216,14 @@ def test_range_of_integers(dtype, end, width):
             result, expected = (result,), (expected,)
         for left, right in zip(result, expected, strict=True):
             tm.assert_numpy_array_equal(left, right)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_range_of_integers_far_values(dtype):
+    # Values 2**32 away from the range must not be found where size_t has 32 bits
+    values = np.array([3, 4, 5, 6], dtype=dtype)
+    arr = np.array([5, 5 + 2**32, 4 + 2**33, 3 + 2**62, 2**32, 7], dtype=dtype)
+    expected = np.array([True, False, False, False, False, False])
+    for option in (False, True):
+        with pd.option_context("compute.use_swisstable", option):
+            tm.assert_numpy_array_equal(algos.isin(arr, values), expected)
