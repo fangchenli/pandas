@@ -418,3 +418,29 @@ class TestOneRead:
 
         both(query, files)
         assert (ROWS, []) not in reads
+
+    @pytest.mark.parametrize(
+        "how, empty", [("inner", "items"), ("inner", "days"), ("semi", "items")]
+    )
+    def test_no_read_if_another_table_has_no_rows(
+        self, files, reads, how, empty, monkeypatch
+    ):
+        # (TPC-DS q61: no store in that time zone)
+        monkeypatch.setattr(key_filters, "_MIN_ROWS", 1_000)
+        monkeypatch.setattr(key_filters, "_may_read_alone", lambda *args: False)
+
+        def query(sales, days, items):
+            if empty == "items":
+                items = items.filter(col("brand") > 99)
+            else:
+                days = days.filter(col("month") > 99)
+            joined = sales.join(items, left_on="item", right_on="i", how=how)
+            joined = joined.join(days, left_on="day", right_on="d", how=how)
+            totals = joined.agg(col("amount").count().alias("n"))
+            some = sales.join(items, left_on="item", right_on="i", how=how)
+            some = some.join(days, left_on="day", right_on="d", how=how)
+            days_sold = some.agg(col("day").n_unique().alias("days"))
+            return totals.join(days_sold, how="cross")
+
+        both(query, files)
+        assert reads and all(rows == 0 for rows, _ in reads)

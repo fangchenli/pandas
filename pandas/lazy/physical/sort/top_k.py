@@ -58,6 +58,7 @@ class PhysicalTopK(PhysicalUnary):
     by: tuple[Expr, ...]
     descending: tuple[bool, ...]
     schema: Schema
+    any_ties: bool = False  # as ``PhysicalSort.any_ties``
     # Set by the decision layer when the order of the input was not kept
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie that decide
     # which rows are kept or their order

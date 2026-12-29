@@ -87,6 +87,8 @@ class PhysicalSort(PhysicalUnary):
     descending: tuple[bool, ...]
     schema: Schema
     algorithm: Literal["quicksort", "mergesort", "heapsort", "stable"] = "quicksort"
+    # Whether rows that tie may come in any order (``Sort.any_ties``)
+    any_ties: bool = False
     # Set by the decision layer when the order of the input was not kept
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie
     check_ties: bool = False

@@ -103,6 +103,7 @@ class SortLimitToTopK(PlanVisitor):
                 plan.n,
                 new_input.by,
                 new_input.descending,
+                new_input.any_ties,
             )
 
         return with_fields(plan, input=new_input)

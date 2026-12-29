@@ -24,7 +24,9 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
+from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.ir import FieldRef
+from pandas.lazy.plan import Sort
 from pandas.lazy.sql_frontend.aggregates import share_of
 from pandas.lazy.sql_frontend.binder import parts_of
 from pandas.lazy.sql_frontend.errors import (
@@ -88,6 +90,15 @@ def sort_key(node: exp.Expr) -> SortKey:
     return SortKey(
         node.this, bool(node.args.get("desc")), bool(node.args.get("nulls_first"))
     )
+
+
+def in_order(
+    frame: LazyDataFrame, names: list[str], descending: list[bool]
+) -> LazyDataFrame:
+    """``frame`` in the order of ``names``. SQL promises none for rows that tie."""
+    plan = frame.sort(*names, descending=descending)._plan
+    assert isinstance(plan, Sort)
+    return LazyDataFrame(replace(plan, any_ties=True), frame._schema)
 
 
 def add_sort_keys(
@@ -233,10 +244,10 @@ class Windows:
         names, descending = add_sort_keys(values, by)
         relation = values.relation
         if self._partitions or names:
-            relation.frame = relation.frame.sort(
-                *self._partitions,
-                *names,
-                descending=[False] * len(self._partitions) + descending,
+            relation.frame = in_order(
+                relation.frame,
+                [*self._partitions, *names],
+                [False] * len(self._partitions) + descending,
             )
 
     # ----------------------------------------------------------------------

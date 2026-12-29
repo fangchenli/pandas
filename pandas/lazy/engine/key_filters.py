@@ -75,6 +75,40 @@ _FEW_TEXTS = 10_000
 _SMALL_FILE = 10
 
 
+def read_first(
+    feeders: list[Pipeline], sink: Sink, context: ExecutionContext
+) -> list[Pipeline]:
+    """The small files of a join beside a large one that shares its read with other
+    scans: if one of them has no rows, the large one is not read (``read_last``)."""
+    if not isinstance(sink, NodeSink) or context.source_index_read:
+        return []
+    slots: set[int] = set()
+    for feeder in feeders:
+        scan = feeder.source_node
+        if (
+            isinstance(scan, PhysicalParquetScan)
+            and scan.shared is not None
+            and scan.file_rows() >= _MIN_ROWS
+        ):
+            slots |= _probes(sink, feeder.sink_slot).keys()
+    return [
+        feeder
+        for feeder in feeders
+        if feeder.sink_slot in slots
+        and isinstance(feeder.source_node, PhysicalParquetScan)
+        and _is_plain_scan(feeder, feeder.source_node)
+        and feeder.source_node.file_rows() < _MIN_ROWS
+        and not streams_into_join(feeder, context)
+    ]
+
+
+def _is_plain_scan(feeder: Pipeline, scan: PhysicalParquetScan) -> bool:
+    return scan.limit is None and all(
+        isinstance(op, (PhysicalMaterialize, PhysicalProject, PhysicalFilter))
+        for op in feeder.operators
+    )
+
+
 def read_last(
     feeders: list[Pipeline], sink: Sink, context: ExecutionContext
 ) -> list[Pipeline]:
@@ -87,15 +121,15 @@ def read_last(
         scan = feeder.source_node
         if (
             isinstance(scan, PhysicalParquetScan)
-            and scan.limit is None
+            and _is_plain_scan(feeder, scan)
             and not _is_split(feeder, context)
-            and all(
-                isinstance(op, (PhysicalMaterialize, PhysicalProject, PhysicalFilter))
-                for op in feeder.operators
-            )
             and (rows := scan.file_rows()) >= _MIN_ROWS
             and (probes := _probes(sink, feeder.sink_slot))
-            and (scan.shared is None or _may_read_alone(feeder, scan, probes, feeders))
+            and (
+                scan.shared is None
+                or any(_rows_of(sink, slot) == 0 for slot in probes)
+                or _may_read_alone(feeder, scan, probes, feeders)
+            )
         ):
             found.append((rows, feeder.pid, feeder))
     return [feeder for _, _, feeder in sorted(found)]

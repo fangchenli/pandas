@@ -496,6 +496,7 @@ class PhysicalPlanner:
             descending=node.descending,
             schema=node.resolve_schema(),
             algorithm="quicksort",
+            any_ties=node.any_ties,
         )
 
     def _plan_topk(self, node: TopK) -> PhysicalTopK:
@@ -518,6 +519,7 @@ class PhysicalPlanner:
             by=node.by,
             descending=node.descending,
             schema=node.resolve_schema(),
+            any_ties=node.any_ties,
         )
 
     def _plan_limit(self, node: Limit) -> PhysicalLimit:

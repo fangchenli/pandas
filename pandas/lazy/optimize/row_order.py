@@ -4,7 +4,8 @@ Which joins and other steps may give their rows in any order, since no result sh
 The order of rows shows in the result, in what a limit or a distinct on some columns
 keeps, and in functions such as ``first`` or ``shift``. It does not show below a sort
 on all keys of a group-by, below an aggregate of the whole frame, or in the right side
-of a semi or anti join. SQL promises no order at all (``Join.any_order``).
+of a semi or anti join. SQL promises no order at all (``Join.any_order``,
+``Sort.any_ties``).
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ def _inputs(node: LogicalPlan, shown: bool) -> list[tuple[LogicalPlan, bool]]:
         columns = [renamed_column(key) for key in node.by]
         keys = frozenset(column[1] for column in columns if column is not None)
         without_ties = unique_on(node.input, keys)
-        ties_seen = shown or isinstance(node, TopK)
+        ties_seen = (shown or isinstance(node, TopK)) and not node.any_ties
         return [(node.input, ties_seen and not without_ties)]
     if isinstance(node, Distinct) and node.subset is None:
         return [(node.input, shown)]

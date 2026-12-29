@@ -25,6 +25,7 @@ from pandas.lazy.engine.graph import (
 )
 from pandas.lazy.engine.key_filters import (
     filter_by_keys,
+    read_first,
     read_last,
 )
 from pandas.lazy.engine.run import run_pipeline
@@ -202,8 +203,11 @@ class PipelineExecutor:
                 for f in feeders:
                     run_subtree(f, ctx)
                 return
+            first = read_first(feeders, sink, ctx)
+            for f in first:
+                run_subtree(f, ctx.clone_for_subplan())
             last = read_last(feeders, sink, ctx)
-            run_side_by_side([f for f in feeders if f not in last], ctx)
+            run_side_by_side([f for f in feeders if f not in first + last], ctx)
             for f in last:
                 assert isinstance(sink, NodeSink)
                 filter_by_keys(f, sink, ctx)

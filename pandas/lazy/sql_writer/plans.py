@@ -502,7 +502,7 @@ class PlanWriter:
         below, apart = self._apart(node.input, irs)
         if below is not node.input:
             by = tuple(map(Expr, apart))
-            made = Sort(below, by, node.descending)
+            made = Sort(below, by, node.descending, node.any_ties)
             return self._project(Project(made, _all_of(node.input)))
         block = self._visit(node.input)
         plain = all(sum(1 for _ in fields(ir)) == 1 for ir in irs)

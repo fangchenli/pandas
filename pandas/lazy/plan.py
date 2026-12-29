@@ -1427,6 +1427,9 @@ class Sort(LogicalPlan):
     input: LogicalPlan
     by: tuple[Expr, ...]  # Sort keys
     descending: tuple[bool, ...]  # Descending flags for each key
+    # Whether rows that tie may come in any order, as in SQL. Otherwise they keep
+    # that of the input.
+    any_ties: bool = False
 
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()
@@ -1531,6 +1534,7 @@ class TopK(LogicalPlan):
     k: int  # Number of rows to return
     by: tuple[Expr, ...]  # Sort keys
     descending: tuple[bool, ...]  # Descending flags for each key
+    any_ties: bool = False  # As in Sort: any of the rows that tie may be kept
 
     def _resolve_schema_impl(self) -> Schema:
         return self.input.resolve_schema()

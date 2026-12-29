@@ -438,6 +438,8 @@ then dropped (December 27, 2026).
   by a join with a file at most a tenth as long whose keys leave less of the row groups
   than its part of that read: TPC-DS q32 at scale 10 needs 90 of 1,800 days in both, 155
   to 50 ms.
+- **A table without rows** (December 29). The small files next to a shared one run first.
+  If one has no rows left, nothing of the large file is read: q61 545 to 70 ms.
 - **A table that is read in batches** is cut too, unless another table is split by key.
   And the joins between the tables before it run once, not for every batch, where the
   morsels would not take them with it (`chain_batches`).

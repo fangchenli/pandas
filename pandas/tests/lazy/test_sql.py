@@ -610,3 +610,41 @@ class TestObjectColumns:
         t = pd.DataFrame({"b": [True, None, False], "x": [1, 2, 3]})
         assert rows("SELECT x FROM t WHERE NOT b", t=t) == [(3,)]
         assert rows("SELECT x FROM t WHERE b IS NULL", t=t) == [(2,)]
+
+
+@pytest.mark.parametrize("limit", ["", " LIMIT 100"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT x, y, z FROM a, b, c WHERE a.k = b.k AND a.j = c.j ORDER BY x",
+        "SELECT x, y, count(*) FROM a, b, c WHERE a.k = b.k AND a.j = c.j "
+        "GROUP BY x, y ORDER BY x",
+    ],
+)
+def test_rows_that_tie_run_once(query, limit, monkeypatch):
+    # (a sort of lazy frames that finds ties below a join runs again in order)
+    from pandas.lazy.engine import pipeline
+
+    again = []
+    keep_orders = pipeline._keep_orders
+    monkeypatch.setattr(
+        pipeline, "_keep_orders", lambda plan: (again.append(plan), keep_orders(plan))
+    )
+    rng = np.random.default_rng(0)
+    a = pd.DataFrame(rng.integers(0, 50, (4000, 3)), columns=["k", "j", "x"])
+    b = pd.DataFrame({"k": np.arange(50), "y": np.arange(50) % 7})
+    c = pd.DataFrame({"j": np.arange(50), "z": np.arange(50) % 3})
+    joined = a.merge(b, on="k").merge(c, on="j")
+    expected = joined[["x", "y", "z"]]
+    if "count" in query:
+        expected = joined.groupby(["x", "y"], as_index=False).size()
+    expected = sorted(expected.itertuples(index=False, name=None))
+
+    result = rows(query + limit, a=a, b=b, c=c)
+    assert not again
+    keys = [row[0] for row in expected]
+    assert [row[0] for row in result] == (keys[:100] if limit else keys)
+    if limit:
+        assert set(result) <= set(expected)
+    else:
+        assert sorted(result) == expected

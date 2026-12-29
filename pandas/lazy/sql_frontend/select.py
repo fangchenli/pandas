@@ -77,6 +77,7 @@ from pandas.lazy.sql_frontend.windows import (
     Windows,
     add_sort_keys,
     group_columns,
+    in_order,
     named,
     named_like,
     sort_key,
@@ -760,9 +761,8 @@ class SelectBuilder:
             names, descending = add_sort_keys(values, by)
             if names:
                 needed = self._needed(values)
-                values.relation.frame = values.relation.frame.select(
-                    *dict.fromkeys([*needed, *names])
-                ).sort(*names, descending=descending)
+                frame = values.relation.frame.select(*dict.fromkeys([*needed, *names]))
+                values.relation.frame = in_order(frame, names, descending)
             values.relation.frame = self.limit.of(values.relation.frame)
             output = self._project(values)
         output.always_a_row = always
@@ -1065,7 +1065,7 @@ def _sorted_output(
     )
     frame = relation.frame
     if names:
-        frame = frame.sort(*names, descending=descending)
+        frame = in_order(frame, names, descending)
     frame = limit.of(frame)
     if keys:
         frame = frame.select(*(name for _, name in output.columns))

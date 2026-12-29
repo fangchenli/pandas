@@ -194,7 +194,8 @@ class Numbering:
             return self._number("limit", rows, plan.n, plan.offset), columns
         by = tuple(self._value(expr._ir, rows, columns) for expr in plan.by)
         most = plan.k if isinstance(plan, TopK) else None
-        return self._number("sort", rows, by, plan.descending, most), columns
+        order = by, plan.descending, plan.any_ties
+        return self._number("sort", rows, order, most), columns
 
     def _of_source(
         self, plan: DataFrameSource | ParquetSource

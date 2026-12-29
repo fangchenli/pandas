@@ -166,7 +166,10 @@ The package is `pandas/lazy/sql_frontend/`:
 
 Rows have no order in SQL, so the inner joins are marked as free in order
 (`Join.any_order`), and the optimizer puts them in the order that costs least
-([OPTIMIZER.md](OPTIMIZER.md), "Join Order"). Tables that no equality ties together are
+([OPTIMIZER.md](OPTIMIZER.md), "Join Order"). Nor is there one for rows that tie in an
+`ORDER BY` (`Sort.any_ties`). A sort of a lazy frame keeps the order of its input for
+them: a join or group-by below that gave it up runs again when the sort finds ties. That
+doubled the time of TPC-DS q34, q49 and q71. Tables that no equality ties together are
 joined last. The coarser sets of a `ROLLUP` are made from the groups of the finer ones where the aggregates
 allow it (sums, counts, means, smallest and largest values).
 

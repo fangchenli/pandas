@@ -205,7 +205,7 @@ class PredicatePushdown(PlanVisitor):
             if not all(is_row_wise(e._ir) for e in input_plan.by):
                 return Filter(input_plan, predicate)
             new_input = self._push_filter(input_plan.input, predicate)
-            return Sort(new_input, input_plan.by, input_plan.descending)
+            return with_fields(input_plan, input=new_input)
 
         if isinstance(input_plan, Distinct) and input_plan.subset is None:
             # A filter commutes with a full-row distinct, but NOT with a subset

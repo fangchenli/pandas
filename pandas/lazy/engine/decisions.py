@@ -528,7 +528,7 @@ def _sink_hides_order(
         if isinstance(node, _ORDER_FREE_SINKS):
             if not all(is_order_transparent(e._ir) for e in node.by):
                 return False  # a key like a running sum
-            if _sort_cannot_tie(node, keys):
+            if node.any_ties or _sort_cannot_tie(node, keys):
                 return True
             # (the check computes the keys from the rows given)
             if ties is not None and all(is_row_wise(e._ir) for e in node.by):
