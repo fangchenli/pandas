@@ -33,6 +33,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 | AG1 | Arrow: `take` crashes on more than 2 GB of text | arrow #25822 (open) |
 | AG30 | Arrow: `take` and `filter` give wrong rows for a slice of a fixed-size list of fixed-size lists | arrow #56338 (open) |
 | AG31 | Arrow: the Parquet reader decodes all rows of a row group, no matter how few are wanted (TPC-DS q17 lost 370 of 560 ms so, until the joins came in another order); skipping would save half of that at best | arrow #38865 (open), arrow #56296 (open), arrow #50453 (open) |
+| DK1 | DuckDB (2.0.1; also the 2.0.2 build of 2026-12-24): with `PARQUET_VERSION V2`, 32-bit integer columns whose neighbours differ by more than 2**31 are written with 33-bit deltas, which the Parquet format forbids; Arrow refuses the file (`InitBlock EOF`), Polars reads it. ClickBench: `ClientIP`, `RemoteIP` | duckdb #27454 (closed), fixed by duckdb #30106 (merged); right in the 2.1.0 build of 2026-12-21 |
 | AG9 | Arrow: `string_view` kernels, the umbrella; selection | arrow #44336 (open), arrow #50164 (open) |
 | AG20 | DataFusion: Substrait aggregates have no phase | datafusion #25100 (open) |
 | AG26 | NumPy: `np.unique` of integers is slow | numpy #31969 (open), numpy #32873 (open) |
@@ -66,6 +67,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
 | AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
+| AG33 | Arrow (27.0.0 and `main` of 2026-12-28): `read_dictionary` raises "Not yet implemented" for text in `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` pages, which DuckDB writes in V2 files; without it they read (searched 2026-12-28) | missing |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
 | AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
