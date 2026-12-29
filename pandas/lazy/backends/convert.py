@@ -1566,13 +1566,11 @@ def _contract_masked(
             # lose integer precision above 2**53.
             try:
                 return _masked_array(chunked, target)
-            except OverflowError:
-                # an integer divided by a masked zero is inf: eager's
-                # result is Float64 where the plan said an integer
-                if not pa.types.is_floating(chunked.type):
-                    raise
-                return pd.arrays.ArrowExtensionArray(chunked).astype("Float64")
-            except (TypeError, ValueError):
+            except (OverflowError, TypeError, ValueError):
+                if pa.types.is_floating(chunked.type) and target.kind in "iu":
+                    # an integer divided by a masked zero is inf: eager's
+                    # result is Float64 where the plan said an integer
+                    return pd.arrays.ArrowExtensionArray(chunked).astype("Float64")
                 record_conversion("output", "arrow->numpy", len(chunked))
                 values = chunked.to_numpy(zero_copy_only=False)
     else:

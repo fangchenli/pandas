@@ -13,6 +13,8 @@ from typing import (
     Literal as OneOf,
 )
 
+import numpy as np
+
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -36,6 +38,24 @@ def _to_expr(value: Any) -> Expr:
     if isinstance(value, Expr):
         return value
     return Expr(Literal(value))
+
+
+def _arithmetic(function: str, left: Any, right: Any) -> Expr:
+    return Expr(Call(function, (_operand(left), _operand(right))))
+
+
+def _operand(value: Any) -> IRNode:
+    """An operand of arithmetic. A NumPy number counts as the Python one, as in eager
+    pandas: it does not widen the column it meets."""
+    node = _to_expr(value)._ir
+    if (
+        isinstance(node, Literal)
+        and node.dtype is None
+        and isinstance(node.value, (np.integer, np.floating))
+        and not isinstance(node.value, np.timedelta64)
+    ):
+        return Literal(node.value.item())
+    return node
 
 
 def col(name: str) -> Expr:
@@ -160,59 +180,59 @@ class Expr:
 
     def __add__(self, other: Any) -> Expr:
         """Add two expressions: col("a") + col("b") or col("a") + 1"""
-        return Expr(Call("add", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("add", self, other)
 
     def __radd__(self, other: Any) -> Expr:
         """Reverse add: 1 + col("a")"""
-        return Expr(Call("add", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("add", other, self)
 
     def __sub__(self, other: Any) -> Expr:
         """Subtract: col("a") - col("b") or col("a") - 1"""
-        return Expr(Call("subtract", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("subtract", self, other)
 
     def __rsub__(self, other: Any) -> Expr:
         """Reverse subtract: 1 - col("a")"""
-        return Expr(Call("subtract", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("subtract", other, self)
 
     def __mul__(self, other: Any) -> Expr:
         """Multiply: col("a") * col("b") or col("a") * 2"""
-        return Expr(Call("multiply", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("multiply", self, other)
 
     def __rmul__(self, other: Any) -> Expr:
         """Reverse multiply: 2 * col("a")"""
-        return Expr(Call("multiply", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("multiply", other, self)
 
     def __truediv__(self, other: Any) -> Expr:
         """Divide: col("a") / col("b") or col("a") / 2"""
-        return Expr(Call("divide", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("divide", self, other)
 
     def __rtruediv__(self, other: Any) -> Expr:
         """Reverse divide: 1 / col("a")"""
-        return Expr(Call("divide", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("divide", other, self)
 
     def __floordiv__(self, other: Any) -> Expr:
         """Floor divide: col("a") // col("b") or col("a") // 2"""
-        return Expr(Call("floor_divide", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("floor_divide", self, other)
 
     def __rfloordiv__(self, other: Any) -> Expr:
         """Reverse floor divide: 10 // col("a")"""
-        return Expr(Call("floor_divide", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("floor_divide", other, self)
 
     def __mod__(self, other: Any) -> Expr:
         """Modulo: col("a") % col("b") or col("a") % 2"""
-        return Expr(Call("modulo", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("modulo", self, other)
 
     def __rmod__(self, other: Any) -> Expr:
         """Reverse modulo: 10 % col("a")"""
-        return Expr(Call("modulo", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("modulo", other, self)
 
     def __pow__(self, other: Any) -> Expr:
         """Power: col("a") ** 2"""
-        return Expr(Call("power", (self._ir, _to_expr(other)._ir)))
+        return _arithmetic("power", self, other)
 
     def __rpow__(self, other: Any) -> Expr:
         """Reverse power: 2 ** col("a")"""
-        return Expr(Call("power", (_to_expr(other)._ir, self._ir)))
+        return _arithmetic("power", other, self)
 
     # -------------------------------------------------------------------------
     # Unary operators

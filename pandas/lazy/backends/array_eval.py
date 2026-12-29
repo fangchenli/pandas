@@ -540,18 +540,64 @@ _TWO_VALUED_FUNCS = frozenset(
 )
 
 
-def _masked_power(base: PyArrowArray, exponent: Any) -> pa.Array:
-    """``base ** exponent`` as pandas' masked arrays compute it: ``NA ** 0``
-    and ``1 ** NA`` are 1 (Arrow's power propagates the null)."""
-    result = pc.power(base, exponent)
-    is_one = pc.equal(base, 1) if not isinstance(base, (int, float)) else base == 1
-    is_zero = (
-        pc.equal(exponent, 0)
-        if not isinstance(exponent, (int, float))
-        else exponent == 0
+_MASKED_ARITHMETIC = {
+    "add": operator.add,
+    "subtract": operator.sub,
+    "multiply": operator.mul,
+    "divide": operator.truediv,
+    "floor_divide": operator.floordiv,
+    "modulo": operator.mod,
+    "power": operator.pow,
+}
+
+
+def _in_column_type(value: Any, t: pa.DataType) -> pa.Scalar | None:
+    """A Python number in the type ``t`` of the nullable column beside it, as NumPy
+    takes it; None when it is no such number."""
+    if type(value) is int and pa.types.is_integer(t):
+        kind = np.dtype(t.to_pandas_dtype())
+        return pa.scalar(int(np.array(value, dtype=kind)), t)
+    if type(value) in (int, float) and pa.types.is_floating(t):
+        return pa.scalar(float(value), t)
+    return None
+
+
+def _is_number(arg: object) -> bool:
+    """Whether an operand is an Arrow column of numbers or bools, or a number."""
+    if isinstance(arg, pa.Scalar) or is_arrow(arg):
+        t = arg.type
+        return bool(
+            pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t)
+        )
+    return isinstance(arg, (int, float, np.number)) and not isinstance(
+        arg, np.timedelta64
     )
-    known = pc.fill_null(pc.or_kleene(is_one, is_zero), False)
-    return pc.if_else(known, pa.scalar(1, result.type), result)
+
+
+def _beside_single_precision(args: list[object]) -> list[object]:
+    """The operands of a comparison, a Python float in single precision beside a
+    ``Float32`` column, as NumPy compares them."""
+    if not any(is_arrow(arg) and pa.types.is_float32(arg.type) for arg in args):
+        return args
+    return [pa.scalar(a, pa.float32()) if type(a) is float else a for a in args]
+
+
+def _masked_operands(func: str, args: list[object]) -> list[object] | None:
+    """The operands of an arithmetic call on nullable columns for Arrow's kernel,
+    where that gives what NumPy does; None elsewhere."""
+    types = {arg.type for arg in args if is_arrow(arg)}
+    if func not in ("add", "subtract", "multiply", "divide") or not all(
+        pa.types.is_integer(t) or pa.types.is_floating(t) for t in types
+    ):
+        return None
+    if len(types) > 1:
+        # (Arrow computes a float32 beside a wider number in float32)
+        return None if any(map(pa.types.is_floating, types)) else args
+    (t,) = types
+    if func == "divide" and pa.types.is_integer(t):
+        return args
+    out = [arg if is_arrow(arg) else _in_column_type(arg, t) for arg in args]
+    return None if any(arg is None for arg in out) else out
 
 
 def _eager_string_column(arr: PyArrowArray) -> bool:
@@ -651,6 +697,26 @@ def _is_missing(value: object) -> bool:
     import pandas as pd
 
     return value is None or value is pd.NA
+
+
+def _beside_missing(func: str, args: list[object]) -> ArrayLike | None:
+    """A column computed with the constant None or ``pd.NA``, as eager gives it:
+    arithmetic is missing in an Arrow (or nullable, or text) column, and a comparison
+    of a NumPy column is false. None for any other call."""
+    if len(args) != 2 or not (_is_missing(args[0]) or _is_missing(args[1])):
+        return None
+    column = args[0] if _is_missing(args[1]) else args[1]
+    if is_arrow(column) and (
+        (func in _ARITHMETIC and _is_number(column))
+        or (func == "add" and is_text_type(column.type))
+    ):
+        t = column.type
+        whole = func == "divide" and not pa.types.is_floating(t)
+        return pa.nulls(len(column), pa.float64() if whole else t)
+    if isinstance(column, np.ndarray) and func in _PREDICATE_COMPARISONS:
+        if column.dtype.kind in "biuf":
+            return np.full(len(column), func == "not_equal")
+    return None
 
 
 def _as_planned_time(value: object, planned: pa.DataType) -> object:
@@ -911,19 +977,6 @@ def _is_numpy_integer(value: Any) -> bool:
     if isinstance(value, np.ndarray):
         return value.dtype.kind in "iub"
     return isinstance(value, (int, np.integer, np.bool_))
-
-
-def _has_zero(divisor: Any) -> bool:
-    """Whether an Arrow array or a scalar divisor holds a zero."""
-    if is_arrow(divisor):
-        if not (
-            pa.types.is_integer(divisor.type) or pa.types.is_floating(divisor.type)
-        ):
-            return False
-        return bool(pc.any(pc.equal(divisor, 0)).as_py())
-    if isinstance(divisor, pa.Scalar):
-        divisor = divisor.as_py()
-    return isinstance(divisor, (int, float, np.number)) and divisor == 0
 
 
 def _objects_as_bools(args: Sequence[object]) -> list[object]:
@@ -1267,13 +1320,13 @@ class ArrayEvaluator:
         )
 
     def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
-        """Narrow NumPy integer columns of an arithmetic call with a scalar
+        """Narrow NumPy or nullable integer columns of an arithmetic call with a scalar
         operand cast to the planned integer type first: beside a Python int
         (a whole-column count, n_unique or sum) NumPy keeps the column's
         width, so ``int32 + n_unique`` wrapped around although planned
         int64, and ``int32 + sum`` raised when the sum left int32."""
         if not any(
-            isinstance(a, (int, np.integer)) and not isinstance(a, (bool, np.bool_))
+            isinstance(a, (int, np.integer, pa.Scalar)) and not isinstance(a, bool)
             for a in args
         ):
             return args
@@ -1286,6 +1339,16 @@ class ArrayEvaluator:
         ):
             return args
         target = planned.numpy_dtype
+        if planned.na_semantics == "na":
+            wide = pa.from_numpy_dtype(target)
+            args = [
+                a.cast(wide)
+                if is_arrow(a)
+                and pa.types.is_integer(a.type)
+                and a.type.bit_width < wide.bit_width
+                else a
+                for a in args
+            ]
         return [
             a.astype(target)
             if isinstance(a, np.ndarray)
@@ -1745,6 +1808,9 @@ class ArrayEvaluator:
         if func in ("fill_null", "coalesce") and self._schema is not None:
             node = filled_in_common_type(node, self._schema)
         args = [self.evaluate(arg) for arg in node.args]
+        missing = _beside_missing(func, args)
+        if missing is not None:
+            return missing
         if func in _ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
         if func in _MASK_COMBINATORS or func == "invert":
@@ -1778,6 +1844,11 @@ class ArrayEvaluator:
         reason = self._refused_on_backend(node, args, backend)
         if reason is not None:
             return self._eager_call(node, args, reason)
+        if backend == "arrow" and self._masked_binary(node, args):
+            if func in _ARITHMETIC and all(map(_is_number, args)):
+                return self._masked_arithmetic(node, args)
+            if func in _PREDICATE_COMPARISONS:
+                args = _beside_single_precision(args)
 
         kwargs = node.kwargs
         if func in _TWO_VALUED_FUNCS and backend == "arrow":
@@ -1792,9 +1863,6 @@ class ArrayEvaluator:
             and self._python_regex(node)
         ):
             kwargs = {**kwargs, "python_regex": True}
-
-        if func == "power" and backend == "arrow" and self._masked_binary(node, args):
-            return _masked_power(*args)
 
         # Some functions have special kwargs structure and need custom handling
         # rather than direct kernel dispatch
@@ -1917,6 +1985,23 @@ class ArrayEvaluator:
             for d in map(self._node_dtype, node.args)
         )
 
+    def _masked_arithmetic(self, node: Call, args: list[object]) -> PyArrowArray:
+        """Arithmetic on nullable columns with eager's result: by Arrow's kernel or
+        by pandas' masked arrays, which compute in NumPy."""
+        operands = _masked_operands(node.function, args)
+        if operands is not None:
+            kernel = get_kernel(node.function, "arrow")
+            assert kernel is not None
+            return arrow_nan_to_null(kernel(*operands))
+        sides = [
+            array_to_pandas(arg, self._node_dtype(of))
+            if is_arrow(arg)
+            else (arg.as_py() if isinstance(arg, pa.Scalar) else arg)
+            for of, arg in zip(node.args, args, strict=True)
+        ]
+        result = _MASKED_ARITHMETIC[node.function](*sides)
+        return arrow_nan_to_null(result.__arrow_array__())
+
     def _refused_on_backend(
         self, node: Call, args: list[Any], backend: Literal["arrow", "numpy"]
     ) -> str | None:
@@ -1940,15 +2025,6 @@ class ArrayEvaluator:
                 # string[python] holds pd.NA in an object array, which the
                 # NumPy kernels cannot compare; eager's results are Kleene
                 return "string[python] comparison"
-        if (
-            func in _ZERO_DIVISION_OPS
-            and backend == "arrow"
-            and self._masked_binary(node, args)
-            and _has_zero(args[1])
-        ):
-            # A masked integer divided by zero is 0 in eager pandas (and a
-            # scalar divided by a masked zero is inf); Arrow raises.
-            return "masked division by zero"
         return None
 
     def _run_kernel(
@@ -1977,7 +2053,7 @@ class ArrayEvaluator:
             for arg in args
         ]
         arrow_arith = backend == "arrow" and func in _ARITHMETIC
-        if arrow_arith:
+        if arrow_arith and func != "divide":
             converted_args = _arrow_bool_scalars(converted_args)
         try:
             result = kernel(*converted_args, **kwargs)

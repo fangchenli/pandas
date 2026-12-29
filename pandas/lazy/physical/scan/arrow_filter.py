@@ -209,11 +209,22 @@ class ArrowFilter:
         left, right = map(self._converted, args)
         if left is None or right is None:
             return None
+        if any(map(self._is_masked_single, args)):
+            # a Python float beside a ``Float32`` column is one of single precision
+            left, right = (
+                pa.scalar(side, pa.float32()) if type(side) is float else side
+                for side in (left, right)
+            )
         if not isinstance(left, pc.Expression):
             if not isinstance(right, pc.Expression):
                 return None
             left = pc.scalar(left)  # (Arrow looks at the first one only)
         return _ARROW_COMPARISONS[func](left, right)
+
+    def _is_masked_single(self, ir: IRNode) -> bool:
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        kind = None if dt is None else masked_arrow_type(dt)
+        return kind is not None and pa.types.is_float32(kind)
 
     def _time_test(self, ir: Call, left: IRNode, right: IRNode) -> pc.Expression | None:
         """The comparison ``ir`` with a constant time, exact in a column of any
