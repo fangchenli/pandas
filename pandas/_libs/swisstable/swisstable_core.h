@@ -8,7 +8,8 @@
  *
  * Key features:
  * - Control bytes store 7-bit hash fragments (h2)
- * - SIMD compares 16 control bytes in parallel (SSE2 on x86, NEON on ARM)
+ * - SIMD compares 16 control bytes in parallel (SSE2 on x86, NEON on ARM,
+ *   through xsimd, so this needs a C++ compiler)
  * - Load factor: 81.25% (vs khash's 77%)
  * - Cache-efficient metadata scanning
  *
@@ -30,17 +31,11 @@
 #include <intrin.h>
 #endif
 
-// SIMD support - detect architecture
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-    #define SWISSTABLE_SIMD_SSE2
-    #include <emmintrin.h>  // SSE2
-#elif defined(__aarch64__)
-    // AArch64 only - vqtbl1q_u8 not available on 32-bit ARM NEON
-    #define SWISSTABLE_SIMD_NEON
-    #include <arm_neon.h>
-#else
-    // Fallback to portable implementation (includes 32-bit ARM)
-    #define SWISSTABLE_SIMD_PORTABLE
+// SSE2 or NEON through xsimd, like pandas/simd; other CPUs compare in a loop
+#include "pandas_simd_config.h"
+#if defined(PANDAS_HAVE_SSE2) || defined(PANDAS_HAVE_NEON)
+    #define SWISSTABLE_SIMD
+    #include "xsimd/xsimd.hpp"
 #endif
 
 // Control byte values
@@ -83,73 +78,37 @@ static inline int8_t swiss_h2(uint64_t hash) {
 #endif
 
 // Group: GROUP_WIDTH control bytes, compared at once
+#ifdef SWISSTABLE_SIMD
+    #ifdef PANDAS_HAVE_SSE2
+typedef xsimd::batch<int8_t, xsimd::sse2> Group;
+    #else
+typedef xsimd::batch<int8_t, xsimd::neon64> Group;
+    #endif
+static_assert(Group::size == GROUP_WIDTH, "one control byte per lane");
+#else
 typedef struct {
-#ifdef SWISSTABLE_SIMD_SSE2
-    __m128i ctrl;
-#elif defined(SWISSTABLE_SIMD_NEON)
-    int8x16_t ctrl;
-#else
-    int8_t ctrl[16];
-#endif
+    int8_t ctrl[GROUP_WIDTH];
 } Group;
+#endif
 
-// Load 16 control bytes into SIMD register
 static inline Group group_load(const int8_t *ctrl) {
-    Group g;
-#ifdef SWISSTABLE_SIMD_SSE2
-    g.ctrl = _mm_loadu_si128((const __m128i*)ctrl);
-#elif defined(SWISSTABLE_SIMD_NEON)
-    g.ctrl = vld1q_s8(ctrl);
+#ifdef SWISSTABLE_SIMD
+    return Group::load_unaligned(ctrl);
 #else
-    memcpy(g.ctrl, ctrl, 16);
-#endif
+    Group g;
+    memcpy(g.ctrl, ctrl, GROUP_WIDTH);
     return g;
-}
-
-// Helper function to convert NEON comparison result to bitmask
-// Optimized for AArch64 using 64-bit multiply pack approach
-#ifdef SWISSTABLE_SIMD_NEON
-static inline uint16_t neon_movemask(uint8x16_t v) {
-    // v is 0xFF/0x00 per byte. Extract MSB -> 0x01/0x00 per byte.
-    uint8x16_t msb = vshrq_n_u8(v, 7);
-
-    // Two 64-bit lanes, each lane holds 8 bytes (little-endian on AArch64).
-    uint64x2_t lanes = vreinterpretq_u64_u8(msb);
-    uint64_t lo = vgetq_lane_u64(lanes, 0);
-    uint64_t hi = vgetq_lane_u64(lanes, 1);
-
-    // Pack 8 bytes into an 8-bit mask using magic multiply.
-    // Magic constant 0x0102040810204080 packs bits correctly for little-endian.
-    // Each byte position i in the 64-bit word gets multiplied and shifted
-    // such that bit i ends up in the high byte.
-    const uint64_t magic = 0x0102040810204080ULL;
-    uint8_t mask_lo = (uint8_t)((lo * magic) >> 56);
-    uint8_t mask_hi = (uint8_t)((hi * magic) >> 56);
-
-    return (uint16_t)mask_lo | ((uint16_t)mask_hi << 8);
-}
 #endif
+}
 
 // Match control bytes against h2, returns bitmask
 static inline uint16_t group_match(Group g, int8_t h2) {
-#ifdef SWISSTABLE_SIMD_SSE2
-    __m128i target = _mm_set1_epi8(h2);
-    __m128i matches = _mm_cmpeq_epi8(g.ctrl, target);
-    return (uint16_t)_mm_movemask_epi8(matches);
-#elif defined(SWISSTABLE_SIMD_NEON)
-    int8x16_t target = vdupq_n_s8(h2);
-    uint8x16_t matches = vceqq_s8(g.ctrl, target);
-    // Fast-reject: if no 0xFF bytes, skip expensive movemask
-    if (vmaxvq_u8(matches) == 0) {
-        return 0;
-    }
-    return neon_movemask(matches);
+#ifdef SWISSTABLE_SIMD
+    return (uint16_t)(g == Group(h2)).mask();
 #else
     uint16_t mask = 0;
-    for (int i = 0; i < 16; i++) {
-        if (g.ctrl[i] == h2) {
-            mask |= (1 << i);
-        }
+    for (size_t i = 0; i < GROUP_WIDTH; i++) {
+        mask |= (uint16_t)((g.ctrl[i] == h2) << i);
     }
     return mask;
 #endif
@@ -220,6 +179,10 @@ static inline size_t swiss_capacity_hint(size_t n) {
     size_t capacity = n < limit ? swiss_capacity_for(n) : limit;
     return capacity < limit ? capacity : limit;
 }
+
+// Tables up to this capacity count as small, see single_slot_first: with 8-byte
+// keys, about what fits in the second level cache
+#define SWISS_CACHED_CAPACITY ((size_t)1 << 17)
 
 // Largest part of a table that is used at first if there may be many
 // duplicates, and the number of keys it is used for. Half full: the first keys

@@ -158,6 +158,9 @@ libs_sources = {
     'writers': {'sources': ['writers.pyx']},
     'swisstable': {
         'sources': ['swisstable.pyx', pxi['swisstable_helper']],
+        'deps': [m_dep, swisstable_simd_dep],
+        'cpp_args': cython_cpp_args,
+        'override_options': ['cython_language=cpp'],
     },
 }
 
@@ -169,9 +172,11 @@ foreach ext_name, ext_dict : libs_sources
         ext_dict.get('sources'),
         cython_args: cython_args,
         c_args: ext_dict.get('c_args', []),
+        cpp_args: ext_dict.get('cpp_args', []),
         include_directories: [inc_pd],
         dependencies: ext_dict.get('deps', []),
         subdir: 'pandas/_libs',
+        override_options: ext_dict.get('override_options', []),
         install: true,
     )
 endforeach

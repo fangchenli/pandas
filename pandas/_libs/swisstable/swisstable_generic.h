@@ -142,18 +142,23 @@ static inline void swiss_##name##_set_ctrl(SwissTable_##name *table, size_t slot
 /* Find the slot of a key, or else the EMPTY slot to insert it in. */ \
 /* Returns whether the key was found. The capacity must not be 0. */ \
 static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
-        const SwissTable_##name *table, key_t key, uint64_t hash, size_t *slot) { \
+        const SwissTable_##name *table, key_t key, uint64_t hash, size_t *slot, \
+        bool single_slot_first) { \
     int8_t h2 = swiss_h2(hash); \
     size_t offset = swiss_home_slot(hash, table->shift); \
-    int8_t ctrl = table->ctrl[offset]; \
-    /* Most keys are settled by their first slot, without loading a group */ \
-    if (ctrl == CTRL_EMPTY) { \
-        *slot = offset; \
-        return false; \
-    } \
-    if (ctrl == h2 && equal_fn(table->keys[offset], key)) { \
-        *slot = offset; \
-        return true; \
+    /* In a table that is large or mostly empty, the first slot settles most */ \
+    /* keys. The CPU guesses so and loads the key early. In a small, full */ \
+    /* table the wrong guesses cost more than comparing a group at once. */ \
+    if (single_slot_first) { \
+        int8_t ctrl = table->ctrl[offset]; \
+        if (ctrl == CTRL_EMPTY) { \
+            *slot = offset; \
+            return false; \
+        } \
+        if (ctrl == h2 && equal_fn(table->keys[offset], key)) { \
+            *slot = offset; \
+            return true; \
+        } \
     } \
     /* First the next group, likely in the same cache line, then far away */ \
     for (size_t step = GROUP_WIDTH;; step = swiss_far_step(hash)) { \
@@ -245,12 +250,12 @@ static inline bool swiss_##name##_spread_out( \
 static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
         SwissTable_##name *table, key_t key, size_t *slot) { \
     uint64_t hash = hash_fn(key); \
-    if (table->capacity != 0 && swiss_##name##_probe(table, key, hash, slot)) { \
+    if (table->capacity != 0 && swiss_##name##_probe(table, key, hash, slot, true)) { \
         return 0; \
     } \
     if (table->growth_left == 0) { \
         if (!swiss_##name##_grow(table)) return -1; \
-        swiss_##name##_probe(table, key, hash, slot); \
+        swiss_##name##_probe(table, key, hash, slot, true); \
     } \
     swiss_##name##_set_ctrl(table, *slot, swiss_h2(hash)); \
     table->keys[*slot] = key; \
@@ -289,13 +294,15 @@ static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent( \
  \
 static SWISS_ALWAYS_INLINE bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
     size_t slot = 0; \
-    return table->capacity != 0 && swiss_##name##_probe(table, key, hash_fn(key), &slot); \
+    return table->capacity != 0 && swiss_##name##_probe( \
+        table, key, hash_fn(key), &slot, table->capacity > SWISS_CACHED_CAPACITY); \
 } \
  \
 /* Write the value of a key to *val_out. Returns whether it was found. */ \
 static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key, val_t *val_out) { \
     size_t slot = 0; \
-    if (table->capacity == 0 || !swiss_##name##_probe(table, key, hash_fn(key), &slot)) { \
+    if (table->capacity == 0 || !swiss_##name##_probe( \
+        table, key, hash_fn(key), &slot, table->capacity > SWISS_CACHED_CAPACITY)) { \
         return false; \
     } \
     *val_out = table->vals[slot]; \
@@ -305,7 +312,8 @@ static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key,
 /* Remove a key. Returns whether it was found. */ \
 static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
     size_t slot = 0; \
-    if (table->capacity == 0 || !swiss_##name##_probe(table, key, hash_fn(key), &slot)) { \
+    if (table->capacity == 0 || !swiss_##name##_probe( \
+        table, key, hash_fn(key), &slot, table->capacity > SWISS_CACHED_CAPACITY)) { \
         return false; \
     } \
     /* Not EMPTY, which would end the probes of other keys. The slot is not */ \

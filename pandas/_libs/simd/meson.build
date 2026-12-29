@@ -38,3 +38,8 @@ moments_simd_dep = declare_dependency(
     link_with: moments_lib,
     include_directories: [inc_pd],
 )
+
+swisstable_simd_dep = declare_dependency(
+    include_directories: [simd_config_inc],
+    dependencies: moments_deps,
+)
