@@ -22,6 +22,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 |---|---|---|---|
 | AG29 | Arrow: a take of a few rows joins all chunks first (20 ms where 0.7 is enough), and fails if the chunks have more than 2 GB of text together | arrow #25822 (open, "needs champion"); arrow #39565 (closed); an earlier try, arrow #41700 (closed), was given up | fork branch `perf-take-few-from-chunks`; on hold (user, 2026-12-26) until arrow #56281 (open) merges |
 | AG29 | Arrow: booleans go to NumPy bit by bit (10.6 ms where 1.3 is enough) | no | fork branch `perf-bool-to-numpy` |
+| AG32 | Arrow: a Parquet column read as a dictionary (`read_dictionary`) hashes every text of it (562 ms, 185 with the fix), and gets **wrong values** or an error if a file's dictionary holds a value twice | no; arrow #47151 (open) is about the function behind it | fork branch `perf-parquet-read-dictionary` |
 | SG1 | sqlglot: a percentile inside the order key of another is written to DuckDB as `QUANTILE_CONT(a, a ORDER BY a)` | no | `SG1-sqlglot-nested-percentile.md` |
 | P52 | pandas, **new on `main`, not in 3.1.2**: `var`, `std` and `sem` of a group, or of rows (`axis=1`), with `inf` are `inf` or `NaN` by the order of the values (since pandas #66302 (merged), for 3.2) | no | fork branch `fix-groupby-var-inf`; submit it before 3.2 |
 
@@ -65,7 +66,6 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
 | AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
-| AG32 | Arrow: reading a Parquet column as a dictionary hashes every text of it (472 ms, about 140 is enough) | speed |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
 | AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
