@@ -15,6 +15,8 @@ Quixote
 
 from __future__ import annotations
 
+import warnings
+
 import duckdb
 
 try:
@@ -34,7 +36,11 @@ def duckdb_connection(threads: int) -> duckdb.DuckDBPyConnection:
 
 
 def run_duckdb(con: duckdb.DuckDBPyConnection, text: str):
-    return con.execute(text).to_arrow_table()
+    with warnings.catch_warnings():
+        # DuckDB copies these rows once more than those of a relation, which
+        # costs less than the second plan: the answers here are small
+        warnings.filterwarnings("ignore", "Arrow output on a DB-API result")
+        return con.execute(text).to_arrow_table()
 
 
 def quixote_session(threads: int):
