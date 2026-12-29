@@ -7,8 +7,8 @@ the same build and are switched with the option compute.use_swisstable.
     python bench_swisstable.py OUT.csv [shapes|dtypes|sizes|isin|memory ...]
 
 Each case alternates between the two tables. The time is the fastest of at
-least 5 samples (3 if slow), a sample being a loop of at least 1 ms. Run it several times:
-rows are appended, with the number of the run. memory needs Linux: it gives the
+least 5 samples (3 if slow), a sample being a loop of at least 1 ms. Run it
+several times: rows are appended, with the number of the run. memory needs Linux: it gives the
 peak in MB above that of the input, in the columns for the times.
 """
 
