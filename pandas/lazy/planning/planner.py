@@ -165,13 +165,9 @@ class PhysicalPlanner:
 
     def __init__(
         self,
-        keys_as_columns: frozenset[int] = frozenset(),
         memory_budget: int | str | MemoryBudget | None = None,
         preserve_index: bool = False,
     ) -> None:
-        # ids of the logical Aggregate nodes whose keys stay columns when the
-        # index is preserved (pandas/lazy/index_keys.py)
-        self.keys_as_columns = keys_as_columns
         # what the query will run under (see ``collect``)
         self.memory_budget = memory_budget
         self._parquet_scans: list[PhysicalParquetScan] = []
@@ -225,7 +221,7 @@ class PhysicalPlanner:
         PhysicalPlan
             The physical execution plan.
         """
-        if not self.preserve_index:  # (a copy may have its keys as the index)
+        if not self.preserve_index:  # (a pass may change what the rows are called)
             logical_plan = totals_in_one(logical_plan)
             logical_plan = share_repeats(
                 logical_plan, with_semi_joins=self.memory_budget is None
@@ -466,7 +462,6 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
             dependent_keys=dependent,
             fd_guards=guards,
-            keys_as_columns=id(node) in self.keys_as_columns,
         )
         source = node.input
         if (

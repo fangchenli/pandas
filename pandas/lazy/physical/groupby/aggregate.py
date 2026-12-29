@@ -38,10 +38,8 @@ from pandas.lazy.backends.grouped import (
 )
 from pandas.lazy.backends.numpy.reductions import sliced_reduce
 from pandas.lazy.backends.types import (
-    INDEX_COL_NAME,
     AggSpec,
     ArrayDict,
-    index_col_name,
     is_arrow,
     is_index_col,
     is_text,
@@ -250,9 +248,6 @@ class PhysicalHashAggregate(PhysicalUnary):
     # other keys and these are gathered at each group's first row, once the
     # ``fd_guards`` (source frame, column) pairs check out as unique.
     dependent_keys: tuple[str, ...] = ()
-    # Keep the group keys as columns even when the index is preserved:
-    # something above reads them (pandas/lazy/index_keys.py)
-    keys_as_columns: bool = False
     fd_guards: tuple[Any, ...] = ()
     # The join chain below leaves the dependent keys ungathered (see
     # PhysicalJoinChain.deferred); they arrive via the context.
@@ -419,7 +414,7 @@ class PhysicalHashAggregate(PhysicalUnary):
         result: ArrayDict = {group_cols[0]: keys}
         if counts is not None:
             result[out_name] = counts
-        return _GroupsFiltered(self._place_group_keys(result, group_cols, context))
+        return _GroupsFiltered(result)
 
     def _keys_and_specs(self) -> tuple[list[str], list[AggSpec]]:
         """The group columns, and ``(output, input column, aggregate)`` of
@@ -519,7 +514,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             {get_array_backend(input_arrays[c]) for c in present}
         )
 
-        if self.dependent_keys and not context.preserve_index:
+        if self.dependent_keys:
             reduced = self._execute_dependent_keys(
                 input_arrays, group_cols, agg_specs, selection, deferred
             )
@@ -538,12 +533,10 @@ class PhysicalHashAggregate(PhysicalUnary):
         )
 
     def _takes_numbers(self, arrays: ArrayDict, context: ExecutionContext) -> bool:
-        """Whether keys may be numbers of texts for now: nothing reads the texts, and
-        the keys stay columns."""
+        """Whether keys may be numbers of texts for now: nothing reads the texts."""
         return (
             isinstance(arrays, LateColumns)
             and self.top_groups is None
-            and not context.preserve_index
             and not self._agg_arguments()
             and (
                 self.having is None
@@ -693,9 +686,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             },
             reps,
         )
-        return self._place_group_keys(
-            _keys_beside_values(keys, values), group_cols, context
-        )
+        return _keys_beside_values(keys, values)
 
     def takes_selection(self) -> bool:
         """Whether a shared filter may hand this aggregate its kept rows
@@ -715,11 +706,7 @@ class PhysicalHashAggregate(PhysicalUnary):
         """Group the rows a shared filter kept without gathering the
         columns first: one sorted int key (``_sorted_key_aggs``). None when
         that shape does not apply."""
-        if (
-            len(group_cols) != 1
-            or self.deferred_keys
-            or (self.dependent_keys and not context.preserve_index)
-        ):
+        if len(group_cols) != 1 or self.deferred_keys or self.dependent_keys:
             return None
         relevant = self._relevant_columns(group_cols, agg_specs)
         if not all(isinstance(selected.get(c), np.ndarray) for c in relevant):
@@ -953,10 +940,6 @@ class PhysicalHashAggregate(PhysicalUnary):
         - Zero-copy aggregation (no conversion overhead)
         - Multi-threaded execution
         - Efficient SIMD operations from Arrow's C++ backend
-
-        When preserve_index is enabled in context, group keys are stored
-        as index columns (using __index__ naming convention) rather than
-        as regular data columns, mimicking pandas groupby behavior.
         """
 
         quantiles = self._quantiles()
@@ -1006,7 +989,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
             da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             if da is not None:
-                return self._place_group_keys(da, group_cols, context)
+                return da
         coded = _coded_grouped_arrays(
             input_arrays,
             group_cols,
@@ -1046,7 +1029,7 @@ class PhysicalHashAggregate(PhysicalUnary):
                 input_arrays, group_cols, agg_specs, selection=selection
             )
             if da is not None:
-                return self._place_group_keys(da, group_cols, context)
+                return da
         if backend == "arrow":
             placed = grouped_by_place(
                 input_arrays,
@@ -1143,7 +1126,7 @@ class PhysicalHashAggregate(PhysicalUnary):
         """A sorted-key group-by's values beside its key at ``reps``."""
         values, reps = fast
         keys = {group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)}
-        return self._place_group_keys({**keys, **values}, group_cols, context)
+        return {**keys, **values}
 
     def _coded_result(
         self,
@@ -1165,28 +1148,7 @@ class PhysicalHashAggregate(PhysicalUnary):
         keys = take_all_columns(
             {k: dict.get(input_arrays, k) for k in group_cols}, reps
         )
-        return self._place_group_keys(
-            _keys_beside_values(keys, values), group_cols, context
-        )
-
-    def _place_group_keys(
-        self, result: ArrayDict, group_cols: list[str], context: ExecutionContext
-    ) -> ArrayDict:
-        """Move group-key columns to index slots when the index is preserved,
-        unless something above reads them as columns (``keys_as_columns``, see
-        pandas/lazy/index_keys.py)."""
-        if not context.preserve_index or self.keys_as_columns:
-            return result
-        is_multi = len(group_cols) > 1
-        out: ArrayDict = {}
-        for i, col in enumerate(group_cols):
-            out[index_col_name(i) if is_multi else INDEX_COL_NAME] = result[col]
-        context.index_names = list(group_cols)
-        context.index_is_multi = is_multi
-        for name, arr in result.items():
-            if name not in group_cols:
-                out[name] = arr
-        return out
+        return _keys_beside_values(keys, values)
 
     def _keeps_order(self) -> bool:
         """Whether the groups must come in the order of their first rows."""
@@ -1296,7 +1258,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             ):
                 values = values.cast(wanted)  # every group is missing
             result[output_name] = values
-        return self._place_group_keys(result, group_cols, context)
+        return result
 
     @property
     def output_schema(self) -> Schema:

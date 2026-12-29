@@ -154,7 +154,7 @@ def group_batches(
     if not tables:
         empty = empty_schema_arrays(node.schema)
         result = {n: empty[n] for n in [*group_cols, *(out for out, _, _ in agg_specs)]}
-        return node._place_group_keys(result, group_cols, context)
+        return result
     filled = [t for t in tables if n_rows(t)]
     groups = (filled or tables)[0]
     if len(filled) > 1:
@@ -173,7 +173,7 @@ def group_batches(
             result[out] = _arrow_sum_in_eager_type(groups[out], types[col])
         else:
             result[out] = mask_nan_to_null(groups[out])
-    return node._place_group_keys(result, group_cols, context)
+    return result
 
 
 def _grouped(

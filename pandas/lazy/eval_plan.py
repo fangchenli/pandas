@@ -79,7 +79,6 @@ def evaluate_plan(
     plan: LogicalPlan,
     *,
     preserve_index: bool = False,
-    keys_as_columns: frozenset[int] = frozenset(),
 ) -> DataFrame:
     """
     The plan's result, computed with pandas operations.
@@ -88,7 +87,7 @@ def evaluate_plan(
     keeps the source's index labels and the default is a RangeIndex (as the
     physical planner returns).
     """
-    interpreter = _PlanInterpreter(preserve_index, keys_as_columns)
+    interpreter = _PlanInterpreter(preserve_index)
     result = interpreter.evaluate(plan)
     if not interpreter.user_set_index and not preserve_index:
         result = result.reset_index(drop=True)
@@ -126,13 +125,8 @@ def _empty_as_planned(result: DataFrame, schema: Schema) -> DataFrame:
 class _PlanInterpreter:
     """One evaluation of a logical plan."""
 
-    def __init__(
-        self, preserve_index: bool, keys_as_columns: frozenset[int] = frozenset()
-    ) -> None:
+    def __init__(self, preserve_index: bool) -> None:
         self.preserve_index = preserve_index
-        # ids of the Aggregate nodes whose keys stay columns when the index
-        # is preserved (pandas/lazy/index_keys.py)
-        self.keys_as_columns = keys_as_columns
         # whether the plan's last index operation was an explicit set_index
         # (mirrors ExecutionContext.user_set_index in the physical planner)
         self.user_set_index = False
@@ -191,11 +185,7 @@ class _PlanInterpreter:
         return input_df.loc[mask]
 
     def _aggregate(self, plan: Aggregate) -> DataFrame:
-        return _evaluate_aggregate(
-            self.evaluate(plan.input),
-            plan,
-            preserve_index=self.preserve_index and id(plan) not in self.keys_as_columns,
-        )
+        return _evaluate_aggregate(self.evaluate(plan.input), plan)
 
     def _sort(self, plan: Sort) -> DataFrame:
         return _evaluate_sort(self.evaluate(plan.input), plan)
@@ -318,11 +308,8 @@ _PANDAS_AGGREGATES = {
 }
 
 
-def _evaluate_aggregate(
-    df: DataFrame, plan: Aggregate, *, preserve_index: bool = False
-) -> DataFrame:
-    """The result of an ``Aggregate`` node over ``df``. With ``preserve_index`` the
-    group keys are its index instead of columns."""
+def _evaluate_aggregate(df: DataFrame, plan: Aggregate) -> DataFrame:
+    """The result of an ``Aggregate`` node over ``df``."""
     if not plan.group_by:
         return _evaluate_totals(df, plan)
     keys = [extract_output_name(e) for e in plan.group_by]
@@ -350,8 +337,6 @@ def _evaluate_aggregate(
         # any / all of an Arrow duration: pandas hands back a NumPy bool
         if fields[name].arrow_type is not None and aggregated[name].dtype == bool:
             aggregated[name] = aggregated[name].astype(planned[name])
-    if preserve_index:
-        return aggregated[outputs]
     return aggregated.reset_index()[keys + outputs]
 
 

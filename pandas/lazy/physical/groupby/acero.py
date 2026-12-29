@@ -122,7 +122,7 @@ def group_table(
     if any(func in _CODED_DISTINCT_AGGS for _, _, func in agg_specs):
         counted = _with_distinct_counts(input_arrays, group_cols, agg_specs)
         if counted is not None:
-            return node._place_group_keys(counted, group_cols, context)
+            return counted
 
     # Only the relevant columns enter the table.
     columns = {
@@ -144,7 +144,7 @@ def group_table(
         result[out_name] = _as_eager(
             result[out_name], func, table.schema.field(in_col).type
         )
-    return node._place_group_keys(result, group_cols, context)
+    return result
 
 
 def _as_eager(values: PyArrowArray, func: str, kind: pa.DataType) -> PyArrowArray:

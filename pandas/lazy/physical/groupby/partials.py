@@ -290,7 +290,7 @@ def shaped(
         if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
             out[name] = arr.chunk(0)
     if plan.group_cols:
-        return node._place_group_keys(with_late(out), plan.group_cols, context)
+        return with_late(out)
     return out
 
 
