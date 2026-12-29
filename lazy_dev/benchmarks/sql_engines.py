@@ -9,12 +9,13 @@ DuckDB
     of files it has read, and Quixote those of its open scans.
 Quixote
     ``pip install quixote-engine`` (MIT; PyPI's ``quixote`` is an unrelated web
-    framework). A query may use as much memory as the engine as a whole,
-    as in DuckDB; its default is a quarter of that.
+    framework). A query may use three quarters of the engine's memory; the
+    default is a quarter. All of it is refused while a result is held.
 """
 
 from __future__ import annotations
 
+import re
 import warnings
 
 import duckdb
@@ -45,10 +46,13 @@ def run_duckdb(con: duckdb.DuckDBPyConnection, text: str):
 
 def quixote_session(threads: int):
     runtime = quixote.Runtime(cpu_threads=threads)
-    return quixote.Session(runtime, query_memory_limit=runtime.memory_limit)
+    return quixote.Session(runtime, query_memory_limit=runtime.memory_limit * 3 // 4)
 
 
 def run_quixote(session, text: str):
+    # TPC-DS names some outputs AS 'order count', which Quixote wants in
+    # double quotes, as the SQL standard does
+    text = re.sub(r"(?i)\bas\s+'([^']*)'", r'AS "\1"', text)
     return session.execute(text).to_arrow()
 
 

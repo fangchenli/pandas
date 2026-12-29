@@ -60,6 +60,7 @@ def duckdb_query(number: int, data: str):
     import duckdb
 
     con = duckdb.connect()
+    con.execute("SET parquet_metadata_cache = true")  # as the engine keeps footers
     if files.is_url(data) and not data.startswith("file://"):
         account = data.split("@")[1].split(".", maxsplit=1)[0]
         con.execute("LOAD azure")
@@ -71,7 +72,7 @@ def duckdb_query(number: int, data: str):
         pattern = files.joined(data.removeprefix("file://"), f"{name}/*.parquet")
         con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{pattern}')")
     text = (BENCHMARKS / "tpch_sql" / f"q{number:02d}.sql").read_text()
-    return lambda: con.sql(text).df()
+    return lambda: con.execute(text).df()
 
 
 def one_here(args: argparse.Namespace, number: int) -> None:

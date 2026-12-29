@@ -1,4 +1,108 @@
-# Lazy pandas, Polars and DuckDB on three benchmarks (2026-12-27)
+# Lazy pandas, Polars, DuckDB and Quixote on three benchmarks
+
+Two sets of runs: Parquet files on 4 threads (2026-12-29, with Quixote and fair
+settings for DuckDB), then all threads and tables in memory (2026-12-27).
+
+## Parquet files, 4 threads (2026-12-29)
+
+After Wes McKinney's post on [Quixote 0.6.0](https://kenn.io/blog/quixote-0-6-0/),
+which names two ways to time DuckDB unfairly. Our scripts had both.
+
+- **Machine:** a 4-core cloud container; its speed drifts by up to 10% between runs.
+- **Versions:** lazy pandas at `d76b62555e` (ClickBench V2 and the last pass on
+  V1 files: `7d42dd7076`, which changes only V2 files),
+  Polars 2.2.0, DuckDB 2.0.1, Quixote 0.6.0 (alpha, MIT), PyArrow 27.0.0, Python 3.13.
+- **Files:** written by DuckDB, the same for all engines, in the page cache.
+  V1 and V2 are its two sets of Parquet encodings; V2 stores numbers as
+  differences (`DELTA_BINARY_PACKED`) and texts by their lengths.
+- **Times:** least of all runs of a query, then added up.
+
+Total (ms), lower is better:
+
+| benchmark | files | lazy pandas | Polars | DuckDB | Quixote |
+|---|---|---:|---:|---:|---:|
+| TPC-H, scale 10 | V1 | 19,165 | 16,694 | 12,453 | **9,205** |
+| TPC-H, scale 10 | V2 | 12,254 | 16,660 | 8,881 | **5,224** |
+| ClickBench, 10M rows | V1 | 10,602 | 7,944 | 9,039 | **5,685** |
+| ClickBench, 10M rows | V2 | 11,776 | 8,818 | 8,677 | **5,145** |
+| TPC-DS, scale 1 | V1 * | 11,002 | 6,233 | **5,799** | 7,333 |
+| TPC-DS, scale 1 | V2 | 10,141 | 5,968 | **5,345** | 6,646 |
+| TPC-DS, scale 10 | V1 * | 54,364 | 46,666 | **37,724** | 61,433 |
+
+The typical query (geometric mean, ms):
+
+| benchmark | files | lazy pandas | Polars | DuckDB | Quixote |
+|---|---|---:|---:|---:|---:|
+| TPC-H, scale 10 | V1 | 681.1 | 541.3 | 467.3 | **327.2** |
+| TPC-H, scale 10 | V2 | 447.2 | 519.5 | 326.0 | **164.4** |
+| ClickBench, 10M rows | V1 | 104.4 | 66.8 | 77.6 | **43.3** |
+| ClickBench, 10M rows | V2 | 110.6 | 73.5 | 73.5 | **41.3** |
+| TPC-DS, scale 1 | V1 * | 93.1 | 46.0 | 47.0 | **37.9** |
+| TPC-DS, scale 1 | V2 | 86.0 | 43.1 | 42.5 | **31.8** |
+| TPC-DS, scale 10 | V1 * | 384.4 | 260.0 | **236.9** | 251.8 |
+
+Queries on which each engine is the fastest:
+
+| benchmark | files | lazy pandas | Polars | DuckDB | Quixote |
+|---|---|---:|---:|---:|---:|
+| TPC-H, scale 10 | V1 | 1 | 0 | 1 | **20** |
+| TPC-H, scale 10 | V2 | 1 | 0 | 1 | **20** |
+| ClickBench, 10M rows | V1 | 1 | 5 | 2 | **35** |
+| ClickBench, 10M rows | V2 | 0 | 5 | 3 | **35** |
+| TPC-DS, scale 1 | V1 * | 0 | 20 | 19 | **60** |
+| TPC-DS, scale 1 | V2 | 0 | 16 | 19 | **64** |
+| TPC-DS, scale 10 | V1 * | 1 | 32 | 23 | **43** |
+
+A star marks a single pass.
+
+- **Quixote is the fastest on TPC-H and ClickBench.** On TPC-DS its typical query is
+  near the best, but a few queries are slow (scale 10: q22 6.7 s against 0.6 for
+  DuckDB, q67 6.7 against 2.9, q23 5.2 against 2.7), and its total at scale 10 is the highest.
+- **Lazy pandas is the slowest on the typical query everywhere but TPC-H from V2 files**,
+  where Polars is. Arrow does its reading. Furthest behind DuckDB, which
+  runs the same SQL text, on TPC-DS at scale 10: q61 685 against 102 ms (in a
+  repeat; 1,579 in the pass above), q34 636 against 186, q71 1,003 against 309.
+- **V2 files help on TPC-H**: lazy pandas 36% less in total, DuckDB 29%, Quixote
+  43%, Polars none. On TPC-DS the gain is small, on ClickBench it is within the noise
+  between runs.
+- **Answers:** TPC-H 22 of 22 and ClickBench 43 of 43 agree on all engines. TPC-DS runs
+  99 of 99, and differs only in q30 (Polars) and q78 (rounding), as explained under
+  "Answers" below.
+
+### What was unfair to DuckDB
+
+- `con.sql(text).to_arrow_table()` plans every query twice. `con.execute(text)` plans once.
+- With views on Parquet files each plan reads the files' footers again.
+  `parquet_metadata_cache`, off by default, keeps them. Lazy pandas and Quixote keep theirs.
+
+DuckDB alone, total and typical query (ms):
+
+| benchmark | old call | planned once | and footers kept | same, V2 files |
+|---|---:|---:|---:|---:|
+| TPC-DS, scale 1, Parquet | 7,020 / 57.9 | 6,345 / 51.3 | 6,066 / 48.8 | 5,785 / 46.1 |
+| ClickBench, 10M rows, Parquet | 9,813 / 99.7 | 9,498 / 88.6 | 9,409 / 80.4 | 9,240 / 76.7 |
+| TPC-H, scale 10, Parquet | 14,093 / 536 | 13,611 / 515 | 13,470 / 507 | 9,411 / 348 |
+| TPC-DS, scale 1, in memory | 3,559 / 25.9 | 3,399 / 24.2 | | |
+| ClickBench, 10M rows, in memory | 5,344 / 33.8 | 5,361 / 32.7 | | |
+| TPC-H, scale 10, in memory | 11,999 / 348 | 11,138 / 334 | | |
+
+It matters most for short queries. Two totals from 2026-12-27 are close enough to turn
+in DuckDB's favour: TPC-DS at scale 1 from Parquet (Polars 3,474, DuckDB 3,685) and
+ClickBench with 10M rows in memory on 16 threads (Polars 1,424, DuckDB 1,500).
+
+### Problems with V2 files
+
+- DuckDB 2.0.1 writes 32-bit numbers that lie far apart in a way the format does not allow,
+  and Arrow cannot read them (ClientIP and RemoteIP of ClickBench). DuckDB 2.1 fixes it
+  (note DK1 in `docs/upstream`). The ClickBench V2 file was therefore written by
+  the build 2.1.0.dev2612211253. The TPC files are not affected.
+- Lazy pandas failed on texts stored by their lengths (note AG33); fixed in `5f72687fab`.
+
+# In memory and on 16 threads (2026-12-27)
+
+**DuckDB's times in this part are a little too high.** They were taken before the
+correction described above, and have not been taken again, as that needs a rented
+machine.
 
 TPC-H, ClickBench and TPC-DS on one machine, on lazy-pandas at `6c385d9c4b`.
 "Before" is `cbb089ed75`, without the work on many cores and small queries, run in
@@ -150,5 +254,10 @@ At scale 10, lazy pandas and DuckDB agree on all but 2 rows of q78, for that rea
     python lazy_dev/benchmarks/bench_clickbench.py --data DIR --sql DIR --files 10 \
         --threads 16 --engines "lazy pandas,Polars,DuckDB"
     python lazy_dev/benchmarks/bench_tpcds_engines.py --data DIR --cudf DIR --threads 16
+
+For files, with Quixote (`pip install quixote-engine`, not `quixote`), add
+`--source parquet --parquet-version V1` or `V2` to each. ClickBench needs
+`"lazy pandas,Polars,DuckDB,Quixote"` as its engines. `sql_engines.py` holds the
+settings of DuckDB and Quixote.
 
 The docstring of each script says where its data and queries come from.
