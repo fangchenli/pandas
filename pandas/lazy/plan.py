@@ -30,6 +30,8 @@ if TYPE_CHECKING:
         Iterable,
     )
 
+    from pandas._typing import DtypeObj
+
     from pandas import DataFrame
     from pandas.lazy.backends.asof import AsofSpec
     from pandas.lazy.backends.rolling_time import TimeRollingSpec
@@ -56,6 +58,11 @@ from pandas._config import (
 )
 
 from pandas.errors import MergeError
+
+from pandas.core.dtypes.dtypes import (
+    ArrowDtype,
+    BaseMaskedDtype,
+)
 
 from pandas.lazy.backends.convert import (
     csv_convert_options,
@@ -1585,6 +1592,32 @@ def _merged_key_dtype(left: LazyDtype, right: LazyDtype) -> LazyDtype:
     return replace(left, numpy_dtype=np.promote_types(a, b))
 
 
+def number_type_of_both(left: LazyDtype, right: LazyDtype) -> DtypeObj | None:
+    """The type that holds the values of two columns of numbers or booleans that differ
+    in type; None if they do not, or are of something else. It holds missing values as
+    Arrow's or the masked types do if either column does, or as the left's floats do."""
+    types = left.to_pandas_dtype(), right.to_pandas_dtype()
+    numbers = [
+        t if isinstance(t, np.dtype) else t.numpy_dtype
+        for t in types
+        if isinstance(t, (np.dtype, BaseMaskedDtype, ArrowDtype))
+    ]
+    if types[0] == types[1] or len(numbers) < 2:
+        return None
+    if any(number.kind not in "biuf" for number in numbers):
+        return None
+    common = np.promote_types(*numbers)
+    if common == types[0]:
+        if common.kind == "f" or isinstance(types[1], np.dtype):
+            return common
+    for side in types:  # (the left's kind if both are of one)
+        if isinstance(side, ArrowDtype):
+            return ArrowDtype(pa.from_numpy_dtype(common))
+        if isinstance(side, BaseMaskedDtype):
+            return BaseMaskedDtype.from_numpy_dtype(common)
+    return common
+
+
 def join_key_pairs(
     on: tuple[str, ...] | None,
     left_on: tuple[str, ...] | None,
@@ -1678,7 +1711,11 @@ class Join(LogicalPlan):
             if name in merged_keys:
                 # a collapsed key holds the key of whichever side has the
                 # row: no join leaves it missing
-                dtype = _merged_key_dtype(dtype, right_schema[name])
+                other = right_schema[name]
+                if self.how == "right" and number_type_of_both(dtype, other):
+                    dtype = other  # (every value is one of the right side)
+                else:
+                    dtype = _merged_key_dtype(dtype, other)
             elif left_becomes_nullable:
                 dtype = dtype.after_introducing_nulls()
             _add_joined(

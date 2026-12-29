@@ -6,6 +6,8 @@ import re
 import numpy as np
 import pytest
 
+from pandas.compat import PY314
+
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import Capture
@@ -131,7 +133,11 @@ def many_ways(x):
         ("i", lambda x: 0 < x < 5),
         ("i", lambda x: not x),
         ("i", lambda x: x and 5),
-        ("i", lambda x: any(x == i for i in (1, 2))),
+        pytest.param(
+            "i",
+            lambda x: any(x == i for i in (1, 2)),
+            marks=pytest.mark.skipif(PY314, reason="any() is a loop in its bytecode"),
+        ),
         ("i", lambda x: 0 if x < 0 else x * 0.5),
         ("i", lambda x: int(x / 3) + round(x / 7, 2)),
         ("i", lambda x: isinstance(x, int)),

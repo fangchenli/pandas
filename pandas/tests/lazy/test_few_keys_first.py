@@ -1,5 +1,7 @@
 """Joins that leave few keys of a file, done before it (optimize/few_keys_first.py)."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -96,7 +98,7 @@ def joined_to_the_sales(frame):
             and "sales" in node.left.path
         ):
             return [
-                source.path.split("/")[-1].split(".")[0]
+                Path(source.path).stem
                 for source in each_node(node.right)
                 if isinstance(source, ParquetSource)
             ]

@@ -404,7 +404,7 @@ def test_fused_predicate_matches_eager(case, n):
                 **kw,
             )
             got_sum = float(got["s"].iloc[0]) if len(got) else 0.0
-            assert got_sum == want_sum, what
+            assert got_sum == want_sum, (what, got_sum, want_sum)
             # filter + ungrouped aggregate
             got = _collect(
                 df.lazy()

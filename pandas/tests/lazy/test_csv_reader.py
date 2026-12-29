@@ -201,7 +201,7 @@ def test_parts_that_do_not_reach_a_column(tmp_path, monkeypatch, columns, size, 
 
 def test_line_breaks_in_the_first_row_without_header(tmp_path):
     path = tmp_path / "t.csv"
-    path.write_text('"a\n\nb",1\nc,2\n')
+    path.write_text('"a\n\nb",1\nc,2\n', newline="")
     result = scan(path, header=False).collect()
     assert result.iloc[:, 0].tolist() == ["a\n\nb", "c"]
     assert result.iloc[:, 1].tolist() == [1, 2]

@@ -174,6 +174,8 @@ def tables(request):
 @pytest.mark.parametrize(
     "query", [*(f"SELECT r, {v} FROM t" for v in VALUES), *QUERIES]
 )
+# (pyarrow 24 asks for them in a group-by of eager pandas)
+@pytest.mark.filterwarnings("ignore:Series.values returning")
 def test_same_as_duckdb(tables, storage, query):
     frame, connection = tables
     expected = rows_of(connection.execute(query).fetchall())

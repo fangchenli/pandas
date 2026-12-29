@@ -73,8 +73,7 @@ class PhysicalSort(PhysicalUnary):
     """The rows in the order of ``by``: a stable sort, missing values last.
 
     Batches of a file (``StreamedBatches``) are sorted within the memory budget
-    (sort/stream.py); under a ``SpillConfig`` runs of a set size are sorted, written to
-    disk and merged."""
+    (sort/stream.py)."""
 
     is_pipeline_breaker: ClassVar[bool] = True
 

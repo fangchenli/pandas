@@ -65,6 +65,7 @@ from pandas.lazy.plan import (
     Sort,
     TimeRolling,
     TopK,
+    join_merged_keys,
 )
 from pandas.lazy.type_inference import zone_of_type
 
@@ -625,6 +626,10 @@ def _evaluate_join(
             if name in fields and needs_room_for_missing(
                 result[name].dtype, fields[name]
             ):
+                result[name] = result[name].astype(fields[name].to_pandas_dtype())
+    if plan.how == "right":
+        for name in join_merged_keys(plan):  # (the values are those of the right)
+            if fields[name].is_numeric() or fields[name].is_boolean():
                 result[name] = result[name].astype(fields[name].to_pandas_dtype())
 
     if preserve_index:

@@ -132,6 +132,8 @@ def dense_unique_join(
     left-row-major exactly like the hash kernel.
     """
     n_right = len(right_keys)
+    if not n_right:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
     kmin, kmax = min_max(right_keys)
     span = kmax - kmin + 1
     limit = min(

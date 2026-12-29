@@ -113,3 +113,41 @@ def test_types_do_not_depend_on_matches():
         assert got["k"].dtype == "int64"
         assert got["n"].dtype == "float64"
         assert got["flag"].dtype == "boolean"
+
+
+@pytest.mark.parametrize("dtype", ["Int64", "int64[pyarrow]"])
+@pytest.mark.parametrize("how", ["right", "outer"])
+@pytest.mark.parametrize("mode", MODES)
+def test_large_integer_keys_of_two_types(dtype, how, mode):
+    # (they went through float64, which has 53 bits)
+    big = 2**53 + 1
+    left = pd.DataFrame({"k": [big, 2]})
+    right = pd.DataFrame({"k": pd.array([big + 2, None], dtype=dtype), "n": [1, 2]})
+    query = left.lazy().join(right.lazy(), on="k", how=how)
+    result = query.collect(**MODES[mode])
+    values = [big + 2, None] if how == "right" else [2, big, big + 2, None]
+    expected = pd.Series(pd.array(values, dtype=dtype), name="k")
+    tm.assert_series_equal(result["k"], expected)
+    assert query.schema["k"].to_pandas_dtype() == expected.dtype
+
+
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        ("int32", "int64", "int64"),
+        ("bool", "boolean", "boolean"),
+        ("boolean", "int64", "Int64"),
+        ("float64", "Int64", "float64"),
+        ("int64", "Float64", "Float64"),
+        ("Int64", "int32[pyarrow]", "Int64"),
+    ],
+)
+@pytest.mark.parametrize("mode", MODES)
+def test_key_type_holds_the_values_of_both_sides(left, right, expected, mode):
+    ones = pd.DataFrame({"k": pd.array([1], dtype=left)})
+    more = pd.DataFrame({"k": pd.array([1, 0], dtype=right)})
+    result = ones.lazy().join(more.lazy(), on="k", how="outer")
+    assert str(result.collect(**MODES[mode])["k"].dtype) == expected
+    if "physical" in mode:  # an inner join has the values of the left
+        result = ones.lazy().join(more.lazy(), on="k").collect(**MODES[mode])
+        assert str(result["k"].dtype) == left

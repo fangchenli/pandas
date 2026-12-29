@@ -80,6 +80,7 @@ def test_copies_and_other_processes(session, df):
         assert type(copy.deepcopy(one)) is type(one)
 
 
+@pytest.mark.filterwarnings("ignore:.*deprecated:DeprecationWarning")  # (matplotlib's)
 def test_plots_by_kind(session, df):
     pytest.importorskip("matplotlib").use("Agg")
     frame = session.frame(df)

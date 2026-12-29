@@ -62,6 +62,8 @@ class FirstRows(PlanVisitor):
 
     def visit_filter(self, plan: Filter) -> LogicalPlan:
         plan = self.over_visited(plan)
+        if not is_row_wise(plan.predicate._ir):
+            return plan
         projects: list[Project] = []
         below = plan.input
         while isinstance(below, Project):

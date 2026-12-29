@@ -44,8 +44,10 @@ def pytest_collection_modifyitems(items):
     ignore = pytest.mark.filterwarnings(
         "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
     )
-    for item in items:
-        item.add_marker(ignore)
+    here = os.path.dirname(__file__)
+    for item in items:  # (of the whole run, not of this folder alone)
+        if str(item.path).startswith(here):
+            item.add_marker(ignore)
 
 
 @pytest.fixture(autouse=True)

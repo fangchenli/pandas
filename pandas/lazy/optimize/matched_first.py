@@ -139,6 +139,8 @@ def _cut(plan: Filter, readers: Counter[int]) -> LogicalPlan | None:
     while isinstance(node, Join) and node.how == "left" and readers[id(node)] == 1:
         joins.append(node)
         node = node.left
+    if not joins or not is_row_wise(plan.predicate._ir):
+        return None
     asked = _asked(plan, joins)
     if len(asked) < 2 or readers[id(node)] != 1:
         return None
