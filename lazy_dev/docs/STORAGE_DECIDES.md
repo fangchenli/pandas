@@ -88,6 +88,11 @@ it, so the remaining direct calls were audited by hand (see below).
     aggregation, the group codes below are computed in Arrow; `nunique` comes
     from (group, value-code) pairs and the other aggregations run in acero
     keyed by the group id.
+  - All Arrow, where every key and value is a column of integers, floats or times in
+    one chunk with no missing value: the kernels for NumPy columns read its memory
+    (`backends/arrow/views.py`, `physical/groupby/in_place.py`). No column is copied or
+    changes format, and the result is handed back in the Arrow types that acero gives.
+    Float keys and columns with a missing value or several chunks go the ways above.
   - acero gets `large_string` keys as `string` (new offsets, the same text), which its
     fast way to find groups needs, and gives them back as `large_string`.
   - All NumPy: the direct-address kernel for a dense single-int key.
