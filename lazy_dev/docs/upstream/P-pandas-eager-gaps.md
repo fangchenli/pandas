@@ -92,6 +92,9 @@ NumPy 2.5.3.
 | P55 | `merge` of a NumPy `bool` key with a `bool[pyarrow]` key that has a missing value raises `ArrowInvalid: Could not convert 1 with type int`. It works without missing values, with the two sides swapped, and with `boolean`. The same in 3.1.2 | error | 3 | searched 2026-12-29, none found |
 | P56 | Comparing a `timestamp[ns][pyarrow]` or `duration[ns][pyarrow]` column with a `Timestamp` or `Timedelta` beyond the range of ns: `ser < pd.Timestamp("3000-01-01")` is `[False]` for 2020 with NumPy 2.4 (NumPy wraps), and raises `OverflowError` with 2.5 and 2.6. The NumPy column gives `[True]`. With `datetime(3000, 1, 1)` it raises `TypeError`. 3.1.2 and `main` | wrong value or error | 2 | searched 2026-12-29, none found |
 | P57 | `isin` of a NumPy `datetime64[ns]` or `timedelta64[ns]` column with a value beyond the range of ns raises `OutOfBoundsDatetime` or `OutOfBoundsTimedelta`; `==` gives `False`. `duration[ns][pyarrow]` raises too, `timestamp[ns][pyarrow]` does not. 3.1.2 and `main` | error | 3 | searched 2026-12-29, none found |
+| P58 | `int64[pyarrow]` with a value above 2**53: `* 0.5`, `+ 0.5` and `/ 2.0` raise `ArrowInvalid: Integer value ... not in range`; `/ 2`, `> 0.5` and `Int64` work (rounded). 3.1.2 and `main` | error | 2 | searched 2026-12-29: #56645 (closed) was the division by a whole number; #72568 (open) is `describe` with the same error |
+| P59 | `isin` of 32-bit floats compares in another width than `==`: `pd.Series([0.1], dtype=d).isin([0.1])` is `False` for `Float32` and `float32`, where `== 0.1` is `True`; for `float32[pyarrow]` it is the other way round. 3.1.2 and `main` | wrong value | 3 | searched 2026-12-29, none found |
+| P60 | `str.repeat` and `str.replace` of a categorical of `str` give `str`; `str.upper`, `str.strip` and `str.slice` give object. 3.1.2 and `main` | result dtype | 3 | searched 2026-12-29, none found |
 
 ### Output
 
