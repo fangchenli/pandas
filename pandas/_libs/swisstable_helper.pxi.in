@@ -59,6 +59,8 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     int swiss_{{dtype}}_insert_key_only(SwissTable_{{dtype}} *table, {{key_t}} key)
     int swiss_{{dtype}}_insert_if_absent(
         SwissTable_{{dtype}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
+    bint swiss_{{dtype}}_spread_out(
+        SwissTable_{{dtype}} *table, size_t seen, size_t n)
     bint swiss_{{dtype}}_get(
         const SwissTable_{{dtype}} *table, {{key_t}} key, size_t *val_out)
     bint swiss_{{dtype}}_contains(const SwissTable_{{dtype}} *table, {{key_t}} key)
@@ -224,7 +226,7 @@ cdef class Swiss{{name}}Map:
             True for the missing value in the uniques.
         """
         cdef:
-            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
             size_t idx = 0
             int ret
             bint uses_mask = mask is not None
@@ -240,6 +242,7 @@ cdef class Swiss{{name}}Map:
         with nogil:
             for i in range(n):
                 if uses_mask and mask_values[i]:
+                    na_count += 1
                     ret = na_idx < 0
                     if ret:
                         na_idx = count
@@ -257,6 +260,10 @@ cdef class Swiss{{name}}Map:
                     uniques[count] = values[i]
                     idx = count
                     count += 1
+                    if not swiss_{{dtype}}_spread_out(
+                        self.table, i + 1 - na_count, n - na_count
+                    ):
+                        raise MemoryError()
                 if return_inverse:
                     labels[i] = idx
 
@@ -299,7 +306,7 @@ cdef class Swiss{{name}}Map:
         labels : ndarray[intp]
         """
         cdef:
-            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
             size_t idx = 0
             int ret
             {{c_type}} val, na_value2 = 0
@@ -319,6 +326,7 @@ cdef class Swiss{{name}}Map:
                 val = values[i]
                 if uses_mask:
                     if mask_values[i]:
+                        na_count += 1
                         if ignore_na:
                             labels[i] = na_sentinel
                             continue
@@ -330,12 +338,14 @@ cdef class Swiss{{name}}Map:
                         continue
                 {{if isna}}
                 elif ignore_na and {{isna}}:
+                    na_count += 1
                     labels[i] = na_sentinel
                     continue
                 {{endif}}
                 # & instead of `and`: else the compiler may test val == 0 first,
                 # which is hard to predict for booleans
                 elif uses_na_value & (val == na_value2):
+                    na_count += 1
                     labels[i] = na_sentinel
                     continue
 
@@ -347,6 +357,10 @@ cdef class Swiss{{name}}Map:
                     uniques[count] = val
                     labels[i] = count
                     count += 1
+                    if not swiss_{{dtype}}_spread_out(
+                        self.table, i + 1 - na_count, n - na_count
+                    ):
+                        raise MemoryError()
                 else:
                     labels[i] = idx
 
@@ -392,9 +406,7 @@ def value_count_{{dtype}}(
         Py_ssize_t i, n = len(values), count = 0
         size_t idx = 0
         int ret
-        {{if isna}}
         Py_ssize_t na_count = 0
-        {{endif}}
         {{c_type}} val
         SwissTable_{{dtype}} *table
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
@@ -421,6 +433,10 @@ def value_count_{{dtype}}(
                     keys[count] = val
                     counts[count] = 1
                     count += 1
+                    if not swiss_{{dtype}}_spread_out(
+                        table, i + 1 - na_count, n - na_count
+                    ):
+                        raise MemoryError()
                 else:
                     counts[idx] += 1
     finally:
@@ -456,7 +472,7 @@ def duplicated_{{dtype}}(
     ndarray[bool]
     """
     cdef:
-        Py_ssize_t i, j, n = len(values), first_na = -1
+        Py_ssize_t i, j, n = len(values), first_na = -1, na_count = 0
         size_t idx = 0
         int ret
         bint keep_last = keep == "last", mark_first = keep is False
@@ -476,6 +492,7 @@ def duplicated_{{dtype}}(
             for j in range(n):
                 i = n - 1 - j if keep_last else j
                 if uses_mask and mask[i]:
+                    na_count += 1
                     ret = first_na < 0
                     if ret:
                         first_na = i
@@ -487,6 +504,10 @@ def duplicated_{{dtype}}(
                     ret = swiss_{{dtype}}_insert_key_only(table, {{to_key}}(values[i]))
 
                 if ret < 0:
+                    raise MemoryError()
+                if ret and not swiss_{{dtype}}_spread_out(
+                    table, j + 1 - na_count, n - na_count
+                ):
                     raise MemoryError()
                 result[i] = not ret
                 if mark_first and not ret:

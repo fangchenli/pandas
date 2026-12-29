@@ -213,6 +213,21 @@ static inline size_t swiss_capacity_hint(size_t n) {
 #define SWISS_START_CAPACITY ((size_t)1 << 16)
 #define SWISS_START_GROWTH (SWISS_START_CAPACITY / 2)
 
+// Capacity to spread out to, after a part of n values had size distinct ones.
+// The fewer duplicates so far, the more distinct values there must be. For
+// values drawn at random from d distinct ones, seen of them have
+// d * (1 - exp(-seen / d)) distinct ones; this solves the first terms for d.
+static inline size_t swiss_estimated_capacity(size_t size, size_t seen, size_t n) {
+    double duplicates = seen > size ? 1.0 - (double)size / (double)seen : 0.0;
+    double seen_per_distinct = 2.0 * duplicates * (1.0 + 2.0 / 3.0 * duplicates);
+    double distinct = (double)n;
+    if (seen_per_distinct * distinct > (double)seen) {
+        distinct = (double)seen / seen_per_distinct;
+    }
+    // Aim for at most half full, so an estimate that is too low still fits
+    return normalize_capacity((size_t)(2.0 * distinct));
+}
+
 // Capacity to rehash to when no slot is left: the same one if tombstones
 // used up at least half of the slots, else double
 static inline size_t swiss_grown_capacity(size_t capacity, size_t size) {

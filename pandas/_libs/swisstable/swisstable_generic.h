@@ -174,10 +174,9 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
     } \
 } \
  \
-/* Make room for more keys; drops the slots of deleted keys. */ \
+/* Rehash to another capacity; drops the slots of deleted keys. */ \
 /* Returns false if out of memory, leaving the table as it was. */ \
-static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
-    size_t capacity = swiss_grown_capacity(table->capacity, table->size); \
+static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_t capacity) { \
     bool in_place = capacity <= table->allocated; \
     /* Either a copy of this table, or the arrays that it gets */ \
     SwissTable_##name *other = swiss_##name##_init_with_capacity( \
@@ -188,7 +187,7 @@ static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
         memcpy(other->keys, table->keys, table->capacity * sizeof(key_t)); \
         if (table->uses_vals) memcpy(other->vals, table->vals, table->capacity * sizeof(val_t)); \
         other->size = table->size; \
-        swiss_##name##_reset(table, table->allocated); \
+        swiss_##name##_reset(table, capacity); \
     } else { \
         SwissTable_##name grown = *other; \
         *other = *table; \
@@ -217,6 +216,26 @@ static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
     swiss_##name##_destroy(other); \
     return true; \
 } \
+/* Make room for more keys */ \
+static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
+    size_t capacity = swiss_grown_capacity(table->capacity, table->size); \
+    return swiss_##name##_rehash( \
+        table, capacity > table->allocated ? capacity : table->allocated); \
+} \
+ \
+/* If only a part of the arrays is used and it is full, use as much as the */ \
+/* keys seen so far suggest. To call after inserting one of n keys. Without */ \
+/* it, the next insert uses all of the arrays. Returns false if out of memory. */ \
+static inline bool swiss_##name##_spread_out( \
+        SwissTable_##name *table, size_t seen, size_t n) { \
+    if (table->growth_left != 0 || table->capacity >= table->allocated) return true; \
+    size_t capacity = swiss_estimated_capacity(table->size, seen, n); \
+    /* At least 4 times larger, so that there are few rehashes */ \
+    if (capacity < 4 * table->capacity) capacity = 4 * table->capacity; \
+    if (capacity > table->allocated) capacity = table->allocated; \
+    return swiss_##name##_rehash(table, capacity); \
+} \
+ \
 /* Find the slot of a key, inserting the key if it is absent. */ \
 /* Returns 1 if inserted, 0 if the key was there, -1 if out of memory. */ \
 /* The caller sets the value of an inserted key. */ \
@@ -350,6 +369,13 @@ static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
  \
 static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool uses_vals) { \
     return swiss_##name##_init_with_capacity(n, uses_vals); \
+} \
+ \
+/* There is always room */ \
+static inline bool swiss_##name##_spread_out( \
+        SwissTable_##name *table, size_t seen, size_t n) { \
+    (void)table; (void)seen; (void)n; \
+    return true; \
 } \
  \
 static inline void swiss_##name##_clear(SwissTable_##name *table) { \

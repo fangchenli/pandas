@@ -1016,14 +1016,14 @@ class TestGrowth:
         assert table.capacity <= 256
 
     @pytest.mark.parametrize("dtype", ["int64", "uint32", "float64", "complex128"])
-    @pytest.mark.parametrize("n", [32_768, 32_769, 60_000])
+    @pytest.mark.parametrize("n", [32_767, 32_768, 60_000])
     def test_spreads_out_when_many_distinct(self, dtype, n):
         # a table with room for many values only uses a part of it at first
         values = np.tile(np.arange(n), 3).astype(dtype)
         table = _map_class(dtype)(len(values))
         capacity = table.capacity
         uniques, codes = table.factorize(values)
-        assert (table.capacity > capacity) == (n > 32_768)
+        assert (table.capacity > capacity) == (n >= 32_768)
         tm.assert_numpy_array_equal(uniques, values[:n])
         tm.assert_numpy_array_equal(codes, np.tile(np.arange(n), 3))
 
@@ -1033,6 +1033,22 @@ class TestGrowth:
         result = duplicated(values, keep="last")
         tm.assert_numpy_array_equal(result, np.arange(3 * n) < 2 * n)
         assert duplicated(values, keep=False).all()
+
+    @pytest.mark.parametrize("repeats", [1, 2, 10])
+    def test_spreads_out_when_estimate_is_wrong(self, repeats):
+        # sorted values look as if there were few distinct ones
+        values = np.repeat(np.arange(200_000), repeats)
+        mask = np.arange(len(values)) % 4 == 0
+        table = swisstable.SwissInt64Map(len(values))
+        uniques, codes = table.factorize(values)
+        tm.assert_numpy_array_equal(uniques, np.arange(200_000))
+        tm.assert_numpy_array_equal(codes, values)
+
+        table = swisstable.SwissInt64Map(len(values))
+        uniques, codes = table.factorize(values, mask=mask)
+        tm.assert_numpy_array_equal(uniques, np.unique(values[~mask]))
+        tm.assert_numpy_array_equal(uniques[codes[~mask]], values[~mask])
+        assert (codes[mask] == -1).all()
 
     def test_spreads_out_after_deletes(self):
         table = swisstable.SwissInt64Map(200_000)
