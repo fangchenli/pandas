@@ -13,6 +13,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    cast,
 )
 import warnings
 
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
         DataFrame,
         Timedelta,
     )
-    from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
@@ -60,7 +60,6 @@ from pandas.lazy.backends.convert import (
     LazyFallbackWarning,
     StrictModeError,
     active_ledgers,
-    arrays_to_dataframe,
     conversion_ledger,
     fallback_warnings,
     record_fallback,
@@ -75,7 +74,6 @@ from pandas.lazy.backends.rolling_time import (
     RollingClosed,
     TimeRollingSpec,
 )
-from pandas.lazy.backends.types import n_rows
 from pandas.lazy.engine import render_pipelines
 from pandas.lazy.eval_plan import evaluate_plan
 from pandas.lazy.expr import (
@@ -101,10 +99,8 @@ from pandas.lazy.optimize import Optimizer
 from pandas.lazy.optimize.arrow_dates import with_arrow_dates
 from pandas.lazy.optimize.find_missing import WithTypes
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.physical import (
-    ExecutionContext,
-    PhysicalMaterialize,
-)
+from pandas.lazy.physical import PhysicalMaterialize
+from pandas.lazy.physical.batching import given_by
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -127,10 +123,10 @@ from pandas.lazy.plan import (
 from pandas.lazy.planning import (
     PhysicalPlanner,
     execute_physical_plan,
+    stream_physical_plan,
     write_physical_plan,
 )
 from pandas.lazy.planning.first_groups import FirstGroups
-from pandas.lazy.planning.run import result_schema
 from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.walk import each_node
 
@@ -179,6 +175,9 @@ def _strict_scope(strict: bool) -> Iterator[None]:
             f"lazy: {event.direction} data conversion at {event.site}"
         )
 
+
+# How many DataFrames ``collect(streaming=True)`` makes before they are asked for
+_FRAMES_AHEAD = 2
 
 # The rows on their way to a Parquet file take at most this share of the budget
 _SINK_SHARE = 0.15
@@ -1666,7 +1665,6 @@ class LazyDataFrame:
         batch_size: int = 65536,
         preserve_index: bool = False,
         order: Literal["stable", "relaxed"] = "stable",
-        spill_config: SpillConfig | None = None,
         workers: Workers | None = None,
         memory_budget: int | str | MemoryBudget | None = None,
     ) -> DataFrame | Iterator[DataFrame]:
@@ -1695,17 +1693,14 @@ class LazyDataFrame:
             engine is tested against); it cannot stream, spill or relax the
             row order, and reads files through the physical planner anyway.
         streaming : bool, default False
-            If True, return an iterator of DataFrames (one per batch).
-            This enables memory-efficient processing of large datasets.
-            Not with use_physical_planner=False.
-
-            Streaming execution is useful for:
-            - Processing data larger than available RAM
-            - Early termination with head()/limit() operations
-            - Better cache locality with batch-by-batch processing
+            If True, return an iterator over the rows of the result as
+            DataFrames, for a result that does not fit in memory. The query
+            runs a little ahead of the caller, and stops when the iterator is
+            closed. A result without rows is one DataFrame without rows. With
+            a RangeIndex, that of each DataFrame starts at 0. Not with
+            use_physical_planner=False.
         batch_size : int, default 65536
-            Batch size for streaming execution. Default is 64K rows
-            which is typically L3 cache-friendly.
+            With ``streaming``, the most rows of a DataFrame.
         preserve_index : bool, default False
             If True, reconstruct the original DataFrame index from the
             source data. If False (default), return DataFrame with
@@ -1723,24 +1718,6 @@ class LazyDataFrame:
             keys in any order (a top-k may keep any of the rows that tie at
             its cut-off). Not with use_physical_planner=False; ignored when
             preserve_index=True.
-        spill_config : SpillConfig or None, default None
-            Configuration for disk spilling when memory pressure is detected.
-            When enabled, intermediate results from memory-intensive operations
-            (sort, join, groupby) can be spilled to disk. This allows processing
-            datasets larger than available RAM. Not with use_physical_planner=False.
-
-            Example::
-
-                from pandas.lazy.backends.spill import SpillConfig
-
-                config = SpillConfig(
-                    enabled=True,
-                    threshold_mb=2048,  # Spill when >2GB tracked
-                    operator_budget_mb=512,  # Per-operator budget
-                    spill_dir="/tmp/spill",  # Optional custom directory
-                )
-                result = ldf.collect(spill_config=config)
-
         workers : LocalWorkers or RayWorkers, optional
             Run the query on several processes of this machine, or on a Ray
             cluster (both in ``pandas.lazy.distributed``). The result is the
@@ -1751,7 +1728,7 @@ class LazyDataFrame:
             ``StrictModeError`` if strict=True).
             ``explain(distributed=True)`` shows which steps need every row on
             one worker. Always uses the physical planner. Cannot be combined
-            with ``streaming``, ``preserve_index``, ``spill_config`` or
+            with ``streaming``, ``preserve_index`` or
             ``memory_budget``, which the workers take themselves.
         memory_budget : int, str or None, default None
             The memory the query's operators may hold at once, in bytes or
@@ -1780,7 +1757,7 @@ class LazyDataFrame:
         DataFrame or Iterator[DataFrame]
             If streaming=False, returns the materialized result as a
             single DataFrame. If streaming=True, returns an iterator
-            yielding DataFrames (one per batch).
+            over DataFrames.
 
         Raises
         ------
@@ -1788,8 +1765,8 @@ class LazyDataFrame:
             If strict=True and an eager fallback or a data conversion
             was required.
         ValueError
-            If streaming=True, spill_config or order="relaxed" is given with
-            use_physical_planner=False.
+            If streaming=True or order="relaxed" is given with
+            use_physical_planner=False, or batch_size is not positive.
             If workers is combined with an option it does not support.
 
         Examples
@@ -1808,10 +1785,8 @@ class LazyDataFrame:
         >>> # Preserve original index
         >>> result = ldf.collect(preserve_index=True)
 
-        >>> # Out-of-core processing with disk spilling
-        >>> from pandas.lazy.backends.spill import SpillConfig
-        >>> config = SpillConfig(enabled=True, threshold_mb=2048)
-        >>> result = ldf.collect(spill_config=config)
+        >>> # At most about 2 GB for the query's operators; the rest goes to disk
+        >>> result = ldf.collect(memory_budget="2GB")
 
         >>> # On four processes, which can run any number of queries
         >>> from pandas.lazy.distributed import LocalWorkers
@@ -1822,7 +1797,6 @@ class LazyDataFrame:
             refused = {
                 "streaming": streaming,
                 "preserve_index": preserve_index,
-                "spill_config": spill_config is not None,
                 "memory_budget (they take one themselves)": memory_budget is not None,
             }
             if names := [name for name, given in refused.items() if given]:
@@ -1830,10 +1804,6 @@ class LazyDataFrame:
             use_physical_planner = True
         if use_physical_planner is None:
             use_physical_planner = True
-
-        # Validate spill_config requires physical planner
-        if spill_config is not None and not use_physical_planner:
-            raise ValueError("spill_config needs the physical planner")
 
         if order not in ("stable", "relaxed"):
             raise ValueError(f"order must be 'stable' or 'relaxed', got {order!r}")
@@ -1843,12 +1813,15 @@ class LazyDataFrame:
         if streaming:
             if not use_physical_planner:
                 raise ValueError("streaming=True needs the physical planner")
+            if batch_size < 1:
+                raise ValueError("batch_size must be positive")
             return self._collect_streaming(
                 optimize=optimize,
                 strict=strict,
                 batch_size=batch_size,
                 preserve_index=preserve_index,
-                spill_config=spill_config,
+                order_relaxed=order == "relaxed",
+                memory_budget=memory_budget,
             )
 
         # Trivial-plan fast path: head()/tail()/slice over pure column
@@ -1889,7 +1862,6 @@ class LazyDataFrame:
                 strict=strict,
                 preserve_index=preserve_index,
                 order_relaxed=order == "relaxed",
-                spill_config=spill_config,
                 memory_budget=memory_budget,
             )
         else:
@@ -2011,7 +1983,6 @@ class LazyDataFrame:
         strict: bool = False,
         preserve_index: bool = False,
         order_relaxed: bool = False,
-        spill_config: SpillConfig | None = None,
         memory_budget: int | str | MemoryBudget | None = None,
     ) -> DataFrame:
         """
@@ -2032,8 +2003,6 @@ class LazyDataFrame:
         order_relaxed : bool, default False
             If True, leave the final output row order unspecified so
             no operator has to put its rows back in order (see ``collect``).
-        spill_config : SpillConfig or None, default None
-            Configuration for disk spilling under memory pressure.
         memory_budget : int, str, MemoryBudget or None, default None
             The bytes the query's operators may hold (see ``collect``).
 
@@ -2066,7 +2035,6 @@ class LazyDataFrame:
                     strict=strict,
                     preserve_index=preserve_index,
                     order_relaxed=order_relaxed,
-                    spill_config=spill_config,
                     memory_budget=memory_budget,
                     types=types,
                 )
@@ -2077,7 +2045,6 @@ class LazyDataFrame:
             strict=strict,
             preserve_index=preserve_index,
             order_relaxed=order_relaxed,
-            spill_config=spill_config,
             memory_budget=memory_budget,
         )
 
@@ -2262,99 +2229,76 @@ class LazyDataFrame:
 
     def _collect_streaming(
         self,
-        optimize: bool = True,
-        strict: bool = False,
-        batch_size: int = 65536,
-        preserve_index: bool = False,
-        spill_config: SpillConfig | None = None,
+        optimize: bool,
+        strict: bool,
+        batch_size: int,
+        preserve_index: bool,
+        order_relaxed: bool,
+        memory_budget: int | str | MemoryBudget | None,
         skip: int = 0,
     ) -> Iterator[DataFrame]:
-        """
-        Execute the query and stream results as batches of DataFrames.
+        """``collect(streaming=True)``. ``skip``: the first rows not to yield, which
+        came before a later one did not fit the types of a CSV file, and the query
+        began anew."""
+        if _plan_reads_pandas_categories(self._plan):
+            whole = cast(
+                "DataFrame",
+                self.collect(
+                    optimize=optimize, strict=strict, preserve_index=preserve_index
+                ),
+            )
+            for start in range(0, max(len(whole), 1), batch_size):
+                part = whole.iloc[start : start + batch_size]
+                yield part if preserve_index else part.reset_index(drop=True)
+            return
 
-        This method yields DataFrames one batch at a time, enabling
-        memory-efficient processing of large datasets. The streaming
-        execution also supports early termination for head()/limit()
-        operations.
-
-        Parameters
-        ----------
-        optimize : bool, default True
-            If True, apply query optimization passes before execution.
-        strict : bool, default False
-            If True, fail on backend fallbacks.
-        batch_size : int, default 65536
-            Number of rows per batch.
-        preserve_index : bool, default False
-            If True, preserve the original DataFrame index.
-        spill_config : SpillConfig or None, default None
-            Configuration for disk spilling under memory pressure.
-
-        skip : int, default 0
-            The first rows not to yield: those that came before a later one did not fit
-            the types of a CSV file, and the query began anew.
-
-        Yields
-        ------
-        DataFrame
-            DataFrames, one per batch from the execution.
-        """
-
-        # Apply optimization if requested
         plan = self._plan
         types: dict[str, LazyDtype] = {}
         if preserve_index:
             plan = self._plan_with_index(optimize)
         elif optimize:
             plan, types = with_arrow_dates(self._get_optimized_plan())
-        # Convert logical plan to physical plan
-        planner = PhysicalPlanner(preserve_index=preserve_index)
+            plan = FirstGroups().optimize(plan)
+        budget = MemoryBudget.from_setting(memory_budget)
+        planner = PhysicalPlanner(memory_budget=budget, preserve_index=preserve_index)
         physical_plan = planner.plan(plan)
 
-        # Create execution context with streaming configuration
-        context = ExecutionContext(
-            strict=strict,
-            batch_size=batch_size,
-            streaming_enabled=True,
-            _spill_config=spill_config,
-        )
+        def run(give: Callable[[DataFrame], None]) -> None:
+            with _strict_scope(strict):
+                stream_physical_plan(
+                    physical_plan,
+                    give,
+                    batch_size,
+                    strict=strict,
+                    preserve_index=preserve_index,
+                    order_relaxed=order_relaxed,
+                    memory_budget=budget,
+                    types=types,
+                )
 
-        # Stream batches. The strict scope covers each batch's execution only,
-        # not the caller's code between batches.
-        output_schema = result_schema(physical_plan, types)
-        done = skip
-        batches = physical_plan.execute_batches(context)
-        while True:
-            try:
-                with _strict_scope(strict):
-                    batch = next(batches, None)
-            except OtherTypes as error:
-                other = error
-                break
-            if batch is None:
-                return
-            n = n_rows(batch)
-            if skip and n <= skip:
-                skip -= n
-                continue
-            if skip:
-                batch = {name: arr[skip:] for name, arr in batch.items()}
-            done += n - skip
-            skip = 0
-            yield arrays_to_dataframe(
-                batch,
-                index_names=context.index_names,
-                index_is_multi=context.index_is_multi,
-                preserve_index=preserve_index,
-                schema=output_schema,
-            )
+        done = 0
+        batches = given_by(run, _FRAMES_AHEAD)
+        try:
+            for batch in batches:
+                done += len(batch)
+                if done > skip or not len(batch):
+                    new = min(done - skip, len(batch))
+                    yield batch if new == len(batch) else batch.iloc[-new:]
+            return
+        except OtherTypes as error:
+            other = error
+        finally:
+            batches.close()
+            if budget is not None and budget is not memory_budget:
+                budget.close()
         yield from self._with_types_of(other)._collect_streaming(
             optimize=optimize,
             strict=strict,
             batch_size=batch_size,
             preserve_index=preserve_index,
-            spill_config=spill_config,
-            skip=done,
+            order_relaxed=order_relaxed,
+            memory_budget=memory_budget,
+            skip=max(done, skip),
         )
 
     def explain(

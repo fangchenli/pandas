@@ -197,7 +197,7 @@ def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     # Convert values list to Arrow array for is_in
     # an empty list has no type of its own (Arrow infers null, which is_in
     # refuses against a typed column)
-    value_set = pa.array(values) if len(values) else pa.array([], type=arr.type)
+    value_set = pa.array(values) if len(values) else pa.nulls(0, arr.type)
     if pa.types.is_timestamp(value_set.type) and pa.types.is_timestamp(arr.type):
         if any(getattr(value, "nanosecond", 0) for value in values):
             value_set = _to_the_nanosecond(values, arr.type, value_set)

@@ -82,6 +82,7 @@ LATE = {
 
 @pytest.mark.parametrize("dtype_backend", [None, "pyarrow", "numpy_nullable"])
 @pytest.mark.parametrize("name", LATE)
+@pytest.mark.filterwarnings("ignore:Series.values returning")  # (Arrow 16)
 def test_types_of_later_rows(tmp_path, small_parts, name, dtype_backend):
     path = written(tmp_path, LATE[name])
     options = {} if dtype_backend is None else {"dtype_backend": dtype_backend}

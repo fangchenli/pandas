@@ -193,6 +193,7 @@ def test_ranks_of_more_texts_than_rows():
 
 def test_rollup(frames):
     # (TPC-DS q67)
+    pytest.importorskip("sqlglot")
     query = """
         SELECT * FROM (
             SELECT kind, name, month, total,
@@ -326,6 +327,7 @@ def test_rows_in_order_are_not_moved():
 @pytest.fixture
 def months(frames):
     """Sums by a kind that some items do not have and a month, as SQL has it."""
+    pytest.importorskip("sqlglot")
     return sql(
         "SELECT kind, name, month, sum(paid) total FROM sales, items"
         " WHERE sold = item GROUP BY kind, name, month",

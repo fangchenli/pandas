@@ -9,7 +9,7 @@ from pandas.lazy.csv_pieces import (
     CSVFormat,
     find_csv_pieces,
 )
-from pandas.lazy.physical.base import ExecutionContext
+from pandas.lazy.physical.scan.csv import BLOCK_BYTES
 from pandas.lazy.plan import (
     CSVSource,
     LogicalPlan,
@@ -41,8 +41,7 @@ def with_csv_pieces(root: LogicalPlan, nulls: NullColumns) -> dict[int, LogicalP
             source.sep,
             source.header,
             source.skip_rows,
-            # as PhysicalCSVScan
-            ExecutionContext.batch_size * 1024,
+            BLOCK_BYTES,
         )
         known = nulls.get(source.path, frozenset())
         pieces = find_csv_pieces(source.path, csv_format, known)

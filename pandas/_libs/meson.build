@@ -181,12 +181,22 @@ libs_sources = {
 
 cython_args = ['--include-dir', meson.current_build_dir()]
 
+# The kernels of pandas.lazy subtract keys that may be far apart, and count on the
+# result to wrap around; and they read the bytes of a column by more than one type
+lazy_c_args = meson.get_compiler('c').get_supported_arguments(
+    '-fwrapv',
+    '-fno-strict-aliasing',
+)
+
 foreach ext_name, ext_dict : libs_sources
     py.extension_module(
         ext_name,
         ext_dict.get('sources'),
         cython_args: cython_args,
-        c_args: ext_dict.get('c_args', []),
+        c_args: ext_dict.get(
+            'c_args',
+            ext_name.startswith('lazy_') ? lazy_c_args : [],
+        ),
         include_directories: [inc_pd],
         dependencies: ext_dict.get('deps', []),
         subdir: 'pandas/_libs',
@@ -209,6 +219,19 @@ sources_to_install = [
     'interval.pyi',
     'join.pyi',
     '_ujson.pyi',
+    'lazy_filter.pyi',
+    'lazy_fused_agg.pyi',
+    'lazy_groupby.pyi',
+    'lazy_join.pyi',
+    'lazy_memory.pyi',
+    'lazy_morsel.pyi',
+    'lazy_pieces.pyi',
+    'lazy_radix.pyi',
+    'lazy_rows.pyi',
+    'lazy_string.pyi',
+    'lazy_text_join.pyi',
+    'lazy_words.pyi',
+    'lazy_zones.pyi',
     'lib.pyi',
     'missing.pyi',
     'ops.pyi',

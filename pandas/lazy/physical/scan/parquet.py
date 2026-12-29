@@ -54,6 +54,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.parquet_pieces import has_view_types
 from pandas.lazy.physical.base import SELECTION_COL
+from pandas.lazy.physical.batching import MIN_STREAM_ROWS
 from pandas.lazy.physical.late import (
     raw_items,
     with_late,
@@ -206,7 +207,7 @@ class PhysicalParquetScan(ParquetInfo):
     first_rows: FirstRows | None = None
     # Rows per batch when a group-by takes the batches as they are read
     # (set by the pipeline engine, physical/groupby/stream.py): such a scan
-    # is never read in one piece. None reads context.batch_size rows.
+    # is never read in one piece. None reads ``MIN_STREAM_ROWS``.
     stream_rows: int | None = None
     # Row-wise operators run on each batch on the thread that read it, for
     # a scan whose batches a group-by takes (set by the pipeline engine)
@@ -350,12 +351,7 @@ class PhysicalParquetScan(ParquetInfo):
         if context.source_index_read and self.predicate is not None:
             yield from self._numbered_batches(context)
             return
-        if (
-            not context.stop_early
-            and not context.streaming_enabled
-            and self.stream_rows is None
-            and self.reads_whole()
-        ):
+        if not context.stop_early and self.stream_rows is None and self.reads_whole():
             yield self._read_or_share(context)
             return
 
@@ -371,7 +367,7 @@ class PhysicalParquetScan(ParquetInfo):
         if (
             self.predicate is None
             and self.limit is not None
-            and self.limit <= context.batch_size
+            and self.limit <= MIN_STREAM_ROWS
         ):
             yield from self._execute_small_limit_batches(context)
             return
@@ -386,7 +382,7 @@ class PhysicalParquetScan(ParquetInfo):
                 return
 
         scanner, fallback_predicate = self._dataset_scanner(
-            dataset, self.stream_rows or context.batch_size
+            dataset, self.stream_rows or MIN_STREAM_ROWS
         )
         rows_yielded = 0
         row_offset = 0  # Track row offset for index generation
@@ -866,9 +862,7 @@ class PhysicalParquetScan(ParquetInfo):
             return arrays
         scanner, left_over = self._dataset_scanner(
             dataset,
-            context.batch_size
-            if self.predicate is not None
-            else max(context.batch_size, _WHOLE_BATCH_ROWS),
+            MIN_STREAM_ROWS if self.predicate is not None else _WHOLE_BATCH_ROWS,
         )
         table = scanner.to_table()
         if left_over is not None and table.num_rows:

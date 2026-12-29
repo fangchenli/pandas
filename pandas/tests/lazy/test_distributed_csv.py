@@ -18,18 +18,17 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 from pyarrow import csv
 
+from pandas.lazy.backends.csv_reader import OtherTypesInPart
 from pandas.lazy.csv_pieces import (
     CSVFormat,
     find_csv_pieces,
 )
-from pandas.lazy.backends.csv_reader import OtherTypesInPart
 from pandas.lazy.distributed import (
     LocalWorkers,
     plan_distributed,
 )
 from pandas.lazy.distributed.run import collect_on
 from pandas.lazy.distributed.simulate import simulate
-from pandas.lazy.physical.base import ExecutionContext
 from pandas.tests.lazy.distributed_cases import Simulated
 
 
@@ -145,7 +144,8 @@ def test_types_are_those_of_the_first_block(tmp_path, block_size, suffix):
 def test_a_later_value_of_another_type(tmp_path, n, monkeypatch):
     lines = ["i,x,text", *(f"{i},{i},t" for i in range(200)), "200,1.5,t", ""]
     (tmp_path / "t.csv").write_text("\n".join(lines))
-    monkeypatch.setattr(ExecutionContext, "batch_size", 1)
+    monkeypatch.setattr("pandas.lazy.physical.scan.csv.BLOCK_BYTES", 1024)
+    monkeypatch.setattr("pandas.lazy.distributed.csv_files.BLOCK_BYTES", 1024)
     query = scan(tmp_path / "t.csv")
     if n == 1:
         # not cut, so read as the engine does

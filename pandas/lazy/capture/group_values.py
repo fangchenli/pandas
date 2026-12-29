@@ -359,7 +359,7 @@ class Value(Stand):
             if ufunc is np.sqrt:
                 self._numbers("if?")
                 kind = "?" if self._kind == "?" else "f"
-                return self._new(self._expr ** lit(0.5), kind, python=False)
+                return self._new(self._expr.sqrt(), kind, python=False)
             if ufunc is np.absolute:
                 return abs(self)
             if ufunc is np.isnan and self._kind == "f":

@@ -230,11 +230,7 @@ class PhysicalJoinChain(PhysicalPlan):
         """The chain over its bases' arrays. With ``batch``, the arrays of
         one base are a batch of its rows, streamed through the others'
         lookups kept from batch to batch (physical/join/stream.py)."""
-        compose_ok = (
-            not context.spill_enabled
-            and not context.preserve_index
-            and not context.user_set_index
-        )
+        compose_ok = not context.preserve_index and not context.user_set_index
         # one join has no rows to compose if the morsels do not take it (but not batch
         # by batch: it would build its lookup for each)
         alone = len(self.steps) == 1 and batch is None

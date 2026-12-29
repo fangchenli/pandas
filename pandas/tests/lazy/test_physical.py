@@ -348,7 +348,7 @@ class TestExecutionContext:
         """Test default execution context."""
         context = ExecutionContext()
         assert context.strict is False
-        assert context.cache == {}
+        assert context.subplan_cache == {}
 
     def test_custom_context(self):
         """Test custom execution context."""

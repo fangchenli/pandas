@@ -130,7 +130,12 @@ class LocalWorkers:
             n_workers,
             mp_context=_process_context(),
             initializer=_start_worker,
-            initargs=(self.threads, n_workers, budget_setting(memory_budget)),
+            initargs=(
+                self.threads,
+                n_workers,
+                budget_setting(memory_budget),
+                pd.get_option("compute.lazy.spill_dir"),
+            ),
         )
 
     def __enter__(self) -> Self:
@@ -275,11 +280,14 @@ def _results[T](futures: Iterable[Future[T]]) -> list[T]:
 _current: tuple[Path, Tasks] | None = None
 
 
-def _start_worker(threads: int, n_workers: int, memory: float | str | None) -> None:
+def _start_worker(
+    threads: int, n_workers: int, memory: float | str | None, spill_dir: str | None
+) -> None:
     threading.Thread(target=_end_with_the_caller, daemon=True).start()
     pd.set_option("compute.lazy.threads", threads)
     pa.set_cpu_count(threads)
     pd.set_option("compute.lazy.memory_budget", memory)
+    pd.set_option("compute.lazy.spill_dir", spill_dir)
     share_budget(n_workers)
 
 

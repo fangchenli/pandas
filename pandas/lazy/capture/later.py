@@ -178,7 +178,7 @@ def _variables(instruction: dis.Instruction) -> tuple[str, ...]:
     name, value = instruction.opname, instruction.argval
     if name.startswith("STORE_FAST_LOAD_FAST"):
         return (value[1],)
-    if name.startswith(("LOAD_FAST", "LOAD_DEREF")):
+    if name.startswith(("LOAD_FAST", "LOAD_DEREF", "LOAD_CLOSURE")):
         return value if isinstance(value, tuple) else (value,)
     return ()
 

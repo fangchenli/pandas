@@ -68,7 +68,6 @@ from pandas.lazy.physical.gather import (
     take_or_missing,
     takes_missing,
 )
-from pandas.lazy.physical.join import grace
 from pandas.lazy.physical.join.composite import _selected
 from pandas.lazy.physical.join.members import (
     rows_among,
@@ -150,7 +149,7 @@ def _chunked(arr: ArrayLike) -> pa.ChunkedArray:
     of none)."""
     if not isinstance(arr, pa.ChunkedArray):
         return pa.chunked_array([arr])
-    return arr if arr.num_chunks else pa.chunked_array([pa.array([], type=arr.type)])
+    return arr if arr.num_chunks else pa.chunked_array([pa.nulls(0, arr.type)])
 
 
 def _in_planned_arrow(arrays: ArrayDict, schema: Schema | None) -> ArrayDict:
@@ -184,8 +183,8 @@ class PhysicalHashJoin(PhysicalPlan):
     Over whole tables (``_join_arrays``), joins on integer or text keys run on
     the kernels of ``pandas._libs.lazy_join``: the lookup is built on the
     smaller table where that pays, and the rows are put back in order. Other
-    keys go to ``pd.merge``. Under a ``SpillConfig``, an inner join of tables
-    larger than an operator may hold runs through parts on disk (grace.py).
+    keys go to ``pd.merge``. Tables that do not fit the memory budget are joined part
+    by part (split.py).
 
     Where a side comes in batches (``execute_batches``): side.py.
     """
@@ -299,16 +298,6 @@ class PhysicalHashJoin(PhysicalPlan):
             # (counts are held in NumPy, which has no missing integer)
             left_arrays = _in_planned_arrow(left_arrays, self.left.output_schema)
             right_arrays = _in_planned_arrow(right_arrays, self.right.output_schema)
-        # Only inner joins spill: an outer one needs the rows of a part that
-        # has no counterpart filled up with missing values.
-        if (
-            self.how == "inner"
-            and self.key_pairs()
-            and grace.exceeds_operator_budget(context, left_arrays, right_arrays)
-        ):
-            return self._reorder_columns(
-                grace.grace_hash_join(self, context, left_arrays, right_arrays)
-            )
         # The left table's index rides along as one of its columns where it is
         # observed downstream (else a RangeIndex is made at output). Not
         # through Arrow's join: its threads hand back the chunks of a chunked
@@ -938,11 +927,9 @@ class PhysicalHashJoin(PhysicalPlan):
     ) -> ArrayDict:
         """Execute cross join (Cartesian product)."""
 
-        left_df = grace.zero_copy_frame(left_data)
-        right_df = grace.zero_copy_frame(right_data)
-        return grace.data_columns(
-            left_df.merge(right_df, how="cross", suffixes=self.suffix)
-        )
+        left_df = _zero_copy_frame(left_data)
+        right_df = _zero_copy_frame(right_data)
+        return _data_columns(left_df.merge(right_df, how="cross", suffixes=self.suffix))
 
     def _execute_sides_parallel(
         self, context: ExecutionContext
@@ -1002,3 +989,16 @@ def _payload(arrays: ArrayDict) -> ArrayDict:
         if isinstance(arr, LateColumn) and type(arr) not in (LateColumn, NumberedText):
             out[name]  # (reading a late column gathers it)
     return out
+
+
+def _zero_copy_frame(arrays: ArrayDict) -> DataFrame:
+    """Data columns as a DataFrame, each wrapped zero-copy in its storage."""
+    return frame_of_arrays(
+        {n: array_to_pandas(a) for n, a in arrays.items() if not is_index_col(n)}
+    )
+
+
+def _data_columns(df: DataFrame) -> ArrayDict:
+    """The columns of ``df`` without its index."""
+    arrays, _, _ = dataframe_to_arrays(df)
+    return {n: a for n, a in arrays.items() if not is_index_col(n)}

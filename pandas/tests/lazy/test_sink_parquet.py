@@ -14,7 +14,7 @@ from pandas.lazy.backends.budget import (
     MemoryBudget,
     parse_size,
 )
-from pandas.lazy.backends.spill import _spill_table
+from pandas.lazy.backends.stored_tables import to_table
 from pandas.lazy.physical.sort import stream as sort_stream
 
 pa = pytest.importorskip("pyarrow")
@@ -169,7 +169,7 @@ class TestMerge:
         """A column that some runs have as integers, some as floats, and codes
         of different widths."""
         schemas = [
-            _spill_table({"a": a, "c": c, "t": pa.array(["x"])}).schema
+            to_table({"a": a, "c": c, "t": pa.array(["x"])}).schema
             for a, c in [
                 (np.zeros(1, "i8"), np.zeros(1, "i1")),
                 (np.zeros(1, "f8"), np.zeros(1, "i2")),

@@ -249,7 +249,9 @@ class TestGroupedStringKeyFusion:
         def flags(choices):
             return pd.Series(
                 pd.arrays.ArrowExtensionArray(
-                    pa.array(rng.choice(choices, n), type=getattr(pa, string_type)())
+                    pa.array(
+                        rng.choice(choices, n).tolist(), type=getattr(pa, string_type)()
+                    )
                 )
             )
 

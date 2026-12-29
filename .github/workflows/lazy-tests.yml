@@ -49,6 +49,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # pyarrow asks for the version of pandas, which is counted from upstream's tag. A
+      # fork does not have it.
+      - name: Fetch the tag of the version in development
+        run: |
+          tag=$(git ls-remote --refs --tags https://github.com/pandas-dev/pandas.git 'v*.dev0' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          git fetch --no-tags https://github.com/pandas-dev/pandas.git "refs/tags/$tag:refs/tags/$tag"
+
       # (the versions of pixi and its action are upstream's, so that they stay in step
       # with pixi.toml)
       - name: Create virtual environment with Pixi
@@ -57,7 +64,7 @@ jobs:
           environment: ${{ matrix.environment }}
 
       - name: Build pandas
-        run: pixi run --environment ${{ matrix.environment }} build-pandas false
+        run: pixi run --environment ${{ matrix.environment }} build-pandas
 
       - name: Install what the SQL tests need
         if: ${{ matrix.sql }}
@@ -66,4 +73,5 @@ jobs:
       - name: Run lazy test suite
         run: >-
           pixi run --environment ${{ matrix.environment }}
-          python -m pytest pandas/tests/lazy -q -n auto --maxfail=200
+          python -m pytest pandas/tests/lazy pandas/tests/frame/methods/test_lazy.py
+          -q -n auto --maxfail=200

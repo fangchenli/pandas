@@ -11,7 +11,13 @@ From an optimized logical plan to its result.
 from pandas.lazy.planning.planner import PhysicalPlanner
 from pandas.lazy.planning.run import (
     execute_physical_plan,
+    stream_physical_plan,
     write_physical_plan,
 )
 
-__all__ = ["PhysicalPlanner", "execute_physical_plan", "write_physical_plan"]
+__all__ = [
+    "PhysicalPlanner",
+    "execute_physical_plan",
+    "stream_physical_plan",
+    "write_physical_plan",
+]

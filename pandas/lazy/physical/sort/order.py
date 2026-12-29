@@ -25,6 +25,7 @@ from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.codes import index_codes
+from pandas.lazy.backends.arrow.sort import row_numbers
 from pandas.lazy.backends.arrow.text_sort import text_ranks
 from pandas.lazy.backends.convert import (
     get_array_backend,
@@ -151,12 +152,13 @@ def _arrow_order(keys: list[ArrayLike], descending: tuple[bool, ...]) -> Any:
     names = [str(i) for i in range(len(keys))]
     directions = ["descending" if down else "ascending" for down in descending]
     try:
-        return pc.sort_indices(
+        rows = pc.sort_indices(
             pa.table(dict(zip(names, keys, strict=True))),
             sort_keys=list(zip(names, directions, strict=True)),
         )
     except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
         return None
+    return row_numbers(rows)
 
 
 # -- keys as numbers ---------------------------------------------------------
@@ -287,6 +289,8 @@ def _arrow_ranks(arr: PyArrowArray, descending: bool) -> np.ndarray:
     order = "descending" if descending else "ascending"
 
     def ranks(values: PyArrowArray) -> np.ndarray:
+        if not len(values):  # (Arrow 16 fails for no chunks)
+            return np.empty(0, np.int64)
         found = pc.rank(values, sort_keys=order, tiebreaker="dense")
         return selection_to_numpy(found).astype(np.int64, copy=False)
 

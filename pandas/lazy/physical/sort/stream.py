@@ -41,10 +41,10 @@ from pandas.lazy.backends.budget import (
     trim_heap,
 )
 from pandas.lazy.backends.convert import _arrow_common_type
-from pandas.lazy.backends.spill import (
-    _STORAGE_KEY,
-    _spill_table,
-    _unspill_table,
+from pandas.lazy.backends.stored_tables import (
+    STORAGE_KEY,
+    from_table,
+    to_table,
 )
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.physical.base import concat_batches
@@ -126,7 +126,7 @@ class _Run:
     ) -> None:
         self.path = path
         # (a file holds one dictionary a categorical)
-        table = _spill_table(arrays).unify_dictionaries()
+        table = to_table(arrays).unify_dictionaries()
         rows = block_bytes * table.num_rows // max(table.nbytes, 1)
         rows = min(max(rows, _MIN_BLOCK_ROWS), _MAX_BLOCK_ROWS)
         # (a chunk's end cuts a block short)
@@ -293,7 +293,7 @@ def _common_schema(schemas: list[pa.Schema]) -> pa.Schema:
     first = schemas[0]
     if all(schema.equals(first, check_metadata=True) for schema in schemas):
         return first
-    dtypes = [json.loads(schema.metadata[_STORAGE_KEY]) for schema in schemas]
+    dtypes = [json.loads(schema.metadata[STORAGE_KEY]) for schema in schemas]
     fields = []
     storage = {}
     for name in first.names:
@@ -315,7 +315,7 @@ def _common_schema(schemas: list[pa.Schema]) -> pa.Schema:
         if kind is None:
             raise TypeError(f"batches of column {name!r} have types {kinds}")
         fields.append(pa.field(name, kind))
-    return pa.schema(fields, {_STORAGE_KEY: json.dumps(storage).encode()})
+    return pa.schema(fields, {STORAGE_KEY: json.dumps(storage).encode()})
 
 
 def _merge(
@@ -382,5 +382,5 @@ def _arrays_of(table: pa.Table) -> ArrayDict:
     """The arrays of a spill table, its columns joined side by side."""
     names = table.column_names
     pool = shared_pool("lazy-sort")
-    parts = pool.map(lambda name: _unspill_table(table.select([name])), names)
+    parts = pool.map(lambda name: from_table(table.select([name])), names)
     return {name: part[name] for name, part in zip(names, parts, strict=True)}

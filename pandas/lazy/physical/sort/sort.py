@@ -13,12 +13,7 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
-from pandas.lazy.backends.spill import ExternalSorter
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import (
-    FieldRef,
-    unaliased,
-)
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -144,24 +139,6 @@ class PhysicalSort(PhysicalUnary):
             yield part if codes is None else codes.decode(part, self.codes_out)
 
     def _execute(self, context: ExecutionContext) -> ArrayDict:
-        irs = [unaliased(expr._ir) for expr in self.by]
-        names = [ir.name for ir in irs if isinstance(ir, FieldRef)]
-        if (
-            context.spill_enabled
-            and context.spill_manager is not None
-            and context._spill_config is not None
-            and len(names) == len(irs)
-        ):
-            sorter = ExternalSorter(
-                spill_manager=context.spill_manager,
-                name="sort",
-                run_size_mb=context._spill_config.operator_budget_mb,
-                descending=tuple(self.descending),
-                order=row_order,
-            )
-            for batch in self.input.execute_batches(context):
-                sorter.add_batch(batch, sort_keys=names)
-            return sorter.finish(sort_keys=names)
         arrays = self.input.execute(context)
         return take_all_columns(arrays, self._order(arrays))
 

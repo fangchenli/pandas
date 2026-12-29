@@ -42,8 +42,8 @@ from pandas.lazy.csv_pieces import (
 )
 from pandas.lazy.files import (
     arrow_input,
-    file_size,
     csv_files_at,
+    file_size,
     is_url,
 )
 from pandas.lazy.physical.base import (
@@ -75,6 +75,8 @@ if TYPE_CHECKING:
 
 # A text of a CSV file is given as codes with at most so many values for each row
 _CODED_VALUES = 0.25
+# How much text Arrow parses at a time
+BLOCK_BYTES = 1 << 26
 
 
 @dataclass
@@ -168,11 +170,7 @@ class PhysicalCSVScan(PhysicalPlan):
         if self.pieces is not None:
             yield from self._piece_batches(self.pieces, context)
             return
-        if (
-            not context.stop_early
-            and not context.streaming_enabled
-            and self.reads_whole()
-        ):
+        if not context.stop_early and self.reads_whole():
             yield index_if_read(self._read_whole(context), context)
             return
 
@@ -182,7 +180,7 @@ class PhysicalCSVScan(PhysicalPlan):
         read_options = csv.ReadOptions(
             skip_rows=self.skip_rows,
             autogenerate_column_names=not self.header,
-            block_size=context.batch_size * 1024,  # Approximate bytes per batch
+            block_size=BLOCK_BYTES,
         )
         parse_options = csv.ParseOptions(delimiter=self.sep)
 
