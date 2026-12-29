@@ -151,7 +151,7 @@ class PipelineExecutor:
     Children close before parents during compilation, so graph order is
     topological: every pipeline's source sink is finalized before the
     pipeline runs. ``execute`` runs the graph either in that order on one
-    thread, or (parallel-engine phase 1) by walking dependencies from the
+    thread, or by walking dependencies from the
     collect sink and running the independent input subtrees of each
     multi-input sink (join sides, concat parts) on their own threads.
     """

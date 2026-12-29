@@ -53,7 +53,7 @@ nullable too.
 
 ### What each eager dtype becomes
 
-Read from `Schema.from_dataframe` on the current tree; the last column is
+Read from `Schema.from_dataframe`; the last column is
 the dtype a query that passes the column through returns.
 
 | eager dtype | category | numpy | arrow | nullable | na | returned as |
@@ -128,7 +128,7 @@ Two details that exist because eager pandas has them:
   (q19's predicate: 6,300 inferences down to 28), and so does each pass of the
   optimizer.
 
-Checked against eager on the current tree:
+Checked against eager pandas:
 
 | expression | result dtype (lazy = eager) |
 |---|---|
@@ -195,9 +195,9 @@ pass no schema and keep the engine's representation.
 
 ## Known gaps
 
-- Timezone-aware datetimes, intervals, periods and sparse columns fall
-  into `"object"`: they work through generic paths and get no fast
-  kernels. Times with a zone are held in Arrow (STORAGE_DECIDES.md).
+- Intervals, periods and sparse columns are of category `"object"`: they work, but on
+  Python objects or in eager pandas. Times with a zone have that category too, but the
+  engine holds them in Arrow and has kernels for them.
 - A dictionary type maps back to `object` in `to_pandas_dtype`; code that
   needs the categorical must look at the array.
 - `nullable` for NumPy floats is always True, so rewrites that need "no

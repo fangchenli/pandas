@@ -191,7 +191,7 @@ knowledge of SQL.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
 - `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.
-  All give its answer. At scale 1 they take about seven times as long.
+  All give its answer. Times are in [THREE_ENGINES.md](../benchmarks/THREE_ENGINES.md).
 - `lazy_dev/benchmarks/sql_suites.py`: public SQL test suites (SQLite's, DuckDB's
   and DataFusion's), each query against DuckDB on the same tables. Its text says
   where to get them; they are not part of the repository.

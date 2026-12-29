@@ -53,10 +53,9 @@ name, or the one given).
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated expressions of a projection (folding/simplification first maximize exact matches). What several of them have as a part, such as the difference that each `CASE` of TPC-DS q99 tests, is not a column of the plan: the evaluator computes it once (`repeated_parts.py`) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind), `Distinct` over rows that are known to differ (`unique_on`). A second distinct above joins of rows made distinct early goes: on the right of a semi or anti join altogether, on the left it runs after the join (TPC-DS q38 at scale 10: 430 to 297 ms, q87 475 to 373) |
 | 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics. A CSV source gets the types that an earlier read found (`WithTypes` gives them to a query that starts again) |
-All are in the default order (`Optimizer._default_passes`). The former
-`EngineSelection` / `ConversionElimination` passes and `Convert` nodes were
-removed: storage decides, so the optimizer makes no backend decisions (see
-[STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
+
+All are in the default order (`Optimizer._default_passes`). None chooses between NumPy
+and Arrow: the storage of the columns does ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
 
 ### Why This Order
 
@@ -328,7 +327,7 @@ What the estimates must get right, each found by a query that became slow:
   geometric mean of both is taken.
 - Joins on several keys: no more combinations than a side has rows.
 - The groups of a chain of joins: from the rows of the chain, which may be many more than
-  its smallest table has (`_rows_of_table`; TPC-DS q65 expected 359 groups of 2.3
+  its smallest table has (`join_reorder.rows_of_joins`; TPC-DS q65 expected 359 groups of 2.3
   million). `SemiJoinsLater` still takes the lower number, as with the right one TPC-DS
   q23 computes a group-by twice that two semi joins could share.
 - An OR above several joins implies a filter for each table. It is only added once, or
@@ -391,15 +390,6 @@ which no other allocator or setting of Arrow's changed. Filters on texts were th
 to save: columns are coded faster now (`codes_of_texts`), and six queries (q7, q26, q27,
 q48, q85, q91) take 15 to 32% less the first time. The total stays within the noise.
 
-### Backends
-
-The optimizer makes no backend decisions. At execution each column runs on
-the kernels of its storage, and mixed-storage operations go to eager pandas.
-See [STORAGE_DECIDES.md](STORAGE_DECIDES.md). The former `optimize/engine.py`
-(`BackendRequirements`, `EngineSelection`, `Convert` nodes) is removed, and so
-are the routing thresholds (`filter_arrow_threshold`, the adaptive
-group-by/filter thresholds) and their calibration scripts.
-
 ## explain()
 
 ```python
@@ -414,7 +404,7 @@ materialization boundaries and chosen backends.
 
 ## Testing
 
-- Per-pass unit tests: `tests/lazy/test_optimize.py` (~165 cases)
+- Per-pass unit tests: `tests/lazy/test_optimize.py` (175 cases)
 - **Equivalence tests**: `tests/lazy/test_optimizer_equivalence.py` runs
   query corpora with optimization on/off and physical planner on/off and
   asserts identical results — including NaN/NA semantics and column order.
