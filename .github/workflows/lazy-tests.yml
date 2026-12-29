@@ -57,7 +57,7 @@ jobs:
           environment: ${{ matrix.environment }}
 
       - name: Build pandas
-        run: pixi run --environment ${{ matrix.environment }} build-pandas
+        run: pixi run --environment ${{ matrix.environment }} build-pandas false
 
       - name: Install what the SQL tests need
         if: ${{ matrix.sql }}
