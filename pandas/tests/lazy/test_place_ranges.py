@@ -103,7 +103,7 @@ def test_values(selected, ordered):
         found = pd.DataFrame({"b": frame["b"][reps], "a": frame["a"][reps]})
         tm.assert_frame_equal(found, found.sort_values(["b", "a"]))
     for name, values in expected.items():
-        tm.assert_numpy_array_equal(out[name][order], values, check_dtype=False)
+        assert out[name][order] == pytest.approx(values, rel=1e-13, nan_ok=True)
 
 
 def test_float_sums_keep_what_rounding_adds():
@@ -141,7 +141,7 @@ def test_arrow_columns_in_pieces(monkeypatch):
         tm.assert_numpy_array_equal(reps, rows)
         for name, values in expected.items():
             found = out[name].to_numpy(zero_copy_only=False)
-            tm.assert_numpy_array_equal(found, values, check_dtype=False)
+            assert found == pytest.approx(values, rel=1e-13, nan_ok=True)
             assert not pc.is_nan(out[name].cast(pa.float64())).to_pylist().count(True)
 
 

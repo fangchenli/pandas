@@ -547,6 +547,8 @@ class Planner:
         by = node.spec.by
         if not by:
             return self._on_one(node, "a time window without by")
+        if self._observed[id(node)]:
+            return self._on_one(node, "a time window whose row order counts")
         source: Step | Exchange = self.step(node.input)
         if not placed_within(source.placement, by):
             assert isinstance(source, Step)

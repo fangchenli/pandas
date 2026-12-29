@@ -32,10 +32,6 @@ _TOTALS = {
     "count": pc.count,
     "std": partial(pc.stddev, ddof=1),
     "var": partial(pc.variance, ddof=1),
-    "product": pc.product,
-    # (eager's answers without a value: False and True)
-    "any": partial(pc.any, min_count=0),
-    "all": partial(pc.all, min_count=0),
 }
 
 
@@ -80,13 +76,6 @@ def arrow_median(arr: PyArrowArray) -> float:
     if not result or result[0] is None:
         return float("nan")
     return float(result[0])
-
-
-@register_kernel("quantile", "arrow")
-def arrow_quantile(
-    arr: PyArrowArray, q: float = 0.5, interpolation: str = "linear"
-) -> Any:
-    return pc.quantile(arr, q=q, interpolation=interpolation)[0].as_py()
 
 
 @register_kernel("first", "arrow")

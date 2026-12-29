@@ -80,10 +80,3 @@ def arrow_rank(
 def arrow_dense_rank(arr: PyArrowArray) -> PyArrowArray:
     """Dense rank (no gaps) as eager ``Series.rank(method="dense")``."""
     return arrow_rank(arr, method="dense")
-
-
-@register_kernel("top_k", "arrow")
-def arrow_top_k(arr: PyArrowArray, k: int, descending: bool = False) -> PyArrowArray:
-    """The first ``k`` rows of ``arrow_sort_indices``."""
-    order = "descending" if descending else "ascending"
-    return pc.array_sort_indices(arr, order=order)[:k]

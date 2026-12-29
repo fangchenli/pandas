@@ -9,6 +9,8 @@ import warnings
 import numpy as np
 import pytest
 
+from pandas.compat import is_platform_windows
+
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
@@ -728,7 +730,10 @@ class TestSplitChain:
             self._totals(self._joined(**tables), "g").collect(memory_budget="200KB")
         [(folder, n_files)] = folders
         assert n_files > 0
-        assert not folder.exists()
+        if (
+            not is_platform_windows()
+        ):  # (there it goes with the last file that the error holds open)
+            assert not folder.exists()
 
     @pytest.mark.parametrize("last", [100, 60])
     @pytest.mark.parametrize("swapped", [False, True])

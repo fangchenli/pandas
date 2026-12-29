@@ -31,7 +31,8 @@ def test_option_rejects(bad):
         pd.set_option("compute.lazy.threads", bad)
 
 
-def test_shared_pool_follows_the_option():
+def test_shared_pool_follows_the_option(monkeypatch):
+    monkeypatch.setattr(threads, "usable_cores", lambda: 8)
     try:
         with pd.option_context("compute.lazy.threads", 2):
             pool = threads.shared_pool("lazy-test")

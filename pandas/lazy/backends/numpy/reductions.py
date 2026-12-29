@@ -289,39 +289,6 @@ def _parted_n_unique(arr: np.ndarray) -> int | None:
     )
 
 
-@register_kernel("median", "numpy")
-def numpy_median(arr: np.ndarray) -> Any:
-    """Median of array elements (ignoring NaN)."""
-    if use_bottleneck() and arr.dtype.kind == "f":
-        return bn.nanmedian(arr) if _has_nan(arr) else np.median(arr)
-    return np.nanmedian(arr)
-
-
-@register_kernel("any", "numpy")
-def numpy_any(arr: np.ndarray) -> bool:
-    """Check if any element is True/truthy; NaN is skipped, as in eager
-    (``np.any`` counts it true)."""
-    if arr.dtype.kind == "f":
-        return bool(np.any((arr != 0) & ~np.isnan(arr)))
-    return bool(np.any(arr))
-
-
-@register_kernel("all", "numpy")
-def numpy_all(arr: np.ndarray) -> bool:
-    """Check if all elements are True/truthy."""
-    return bool(np.all(arr))
-
-
-@register_kernel("quantile", "numpy")
-def numpy_quantile(
-    arr: np.ndarray, q: float = 0.5, interpolation: str = "linear"
-) -> Any:
-    """Compute quantile of array elements."""
-    if arr.dtype.kind in "mM":
-        return _temporal_quantile(arr, q, interpolation)
-    return np.nanquantile(arr, q, method=interpolation)  # type: ignore[call-overload]
-
-
 def _temporal_quantile(arr: np.ndarray, q: float, interpolation: str) -> np.generic:
     """The quantile of a datetime / timedelta column by eager's own code
     (exact on the ticks; NumPy's quantile of datetimes rounds through
@@ -333,12 +300,6 @@ def _temporal_quantile(arr: np.ndarray, q: float, interpolation: str) -> np.gene
         arr, np.isnat(arr), nat, np.array([q], dtype=np.float64), interpolation
     )
     return found[0]
-
-
-@register_kernel("product", "numpy")
-def numpy_product(arr: np.ndarray) -> Any:
-    """Product of array elements (ignoring NaN)."""
-    return np.nanprod(arr)
 
 
 def _first_value(arr: np.ndarray) -> object:

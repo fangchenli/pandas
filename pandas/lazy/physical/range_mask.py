@@ -33,6 +33,10 @@ from pandas.lazy.backends.convert import (
     unpacked_bits,
     valid_bits,
 )
+from pandas.lazy.backends.times import (
+    as_time,
+    ticks_in_unit,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -199,18 +203,8 @@ def int_bounds(lo: tuple[float, bool], hi: tuple[int, bool]) -> tuple[int, int] 
 def datetime_value(value: Any, unit: str) -> int | None:
     """A tz-naive datetime literal as an integer in ``unit``, when it
     converts exactly."""
-    from pandas import Timestamp
-
-    if isinstance(value, Timestamp):
-        if value.tz is not None:
-            return None
-        value = value.to_datetime64()
-    if not isinstance(value, np.datetime64) or np.isnat(value):
-        return None
-    lit = value.astype(f"datetime64[{unit}]")
-    if lit.astype(value.dtype) != value:
-        return None
-    return int(lit.astype(np.int64))
+    time = as_time(value, "M")
+    return None if time is None else ticks_in_unit(time, unit)
 
 
 def range_spec(arrays: ArrayDict, node: IRNode) -> tuple[Any, ...] | None:

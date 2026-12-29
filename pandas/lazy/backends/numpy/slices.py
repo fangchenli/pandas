@@ -13,6 +13,7 @@ import numpy as np
 from pandas._libs.lazy_filter import choose
 
 from pandas.lazy import threads
+from pandas.lazy.backends.times import times_as
 from pandas.lazy.threads import (
     in_parts,
     in_slices,
@@ -154,6 +155,8 @@ def where(condition: np.ndarray, value: Any, other: Any) -> np.ndarray:
 
     # (the type that NumPy gives them)
     like = np.where(condition[:0], rows(value, 0, 0), rows(other, 0, 0)).dtype
+    if like.kind in "mM":
+        value, other = (times_as(np.asarray(v), like) for v in (value, other))
     chosen = _chosen(condition, value, other, like)
     if chosen is not None:
         return chosen

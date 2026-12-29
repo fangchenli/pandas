@@ -236,51 +236,6 @@ class TestShiftLagLead:
         assert result[1] == 1.0
         assert result[2] == 2.0
 
-    def test_lag(self):
-        """Test lag function."""
-        from pandas.lazy.backends.numpy.neighbors import numpy_lag
-
-        arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = numpy_lag(arr, periods=2)
-
-        assert np.isnan(result[0])
-        assert np.isnan(result[1])
-        assert result[2] == 1.0
-        assert result[3] == 2.0
-
-    def test_lead(self):
-        """Test lead function."""
-        from pandas.lazy.backends.numpy.neighbors import numpy_lead
-
-        arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = numpy_lead(arr, periods=2)
-
-        assert result[0] == 3.0
-        assert result[1] == 4.0
-        assert result[2] == 5.0
-        assert np.isnan(result[3])
-
-    def test_lag_with_fill_value(self):
-        """Test lag with fill value."""
-        from pandas.lazy.backends.numpy.neighbors import numpy_lag
-
-        arr = np.array([1.0, 2.0, 3.0])
-        result = numpy_lag(arr, periods=1, fill_value=-1)
-
-        assert result[0] == -1.0
-        assert result[1] == 1.0
-
-    def test_lead_with_fill_value(self):
-        """Test lead with fill value."""
-        from pandas.lazy.backends.numpy.neighbors import numpy_lead
-
-        arr = np.array([1.0, 2.0, 3.0])
-        result = numpy_lead(arr, periods=1, fill_value=-1)
-
-        assert result[0] == 2.0
-        assert result[1] == 3.0
-        assert result[2] == -1.0
-
 
 class TestFfill:
     """Tests for forward fill operation."""

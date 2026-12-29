@@ -14,7 +14,8 @@ cdef extern from *:
     #if defined(_MSC_VER) && !defined(__clang__)
     #define LAZY_BITS_INLINE static __inline
     #else
-    #define LAZY_BITS_INLINE static inline
+    /* (clang warns of those that a module does not use) */
+    #define LAZY_BITS_INLINE static inline __attribute__((unused))
     #endif
     LAZY_BITS_INLINE uint64_t lazy_eight_bytes(const void *p) {
         uint64_t x;

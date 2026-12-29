@@ -18,7 +18,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import split_conjuncts
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -54,6 +57,8 @@ def _as_anti_join(plan: Filter, used: set[str]) -> LogicalPlan | None:
     and ``used`` (the columns read above) are all left columns."""
     join = plan.input
     if not (isinstance(join, Join) and join.how == "left"):
+        return None
+    if not is_row_wise(plan.predicate._ir):
         return None
     columns = build_join_column_mapping(join)
     # (a suffix is gone with the other column of the same name)

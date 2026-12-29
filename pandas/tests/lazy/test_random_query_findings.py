@@ -1076,7 +1076,8 @@ def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
 @pytest.mark.parametrize("filtered", [False, True])
 def test_grouped_spread_on_group_codes(function, column, filtered):
     # grouped std / var went to eager pandas (4x a grouped mean); they run
-    # in the engine now, with eager's values exactly
+    # in the engine now, with eager's values (but for the last digit where the
+    # compiler fuses a product and a sum, as on ARM)
     rng = np.random.default_rng(3)
     n = 20_000
     k = rng.integers(0, 1500, n).astype(float)
@@ -1100,7 +1101,7 @@ def test_grouped_spread_on_group_codes(function, column, filtered):
     source = df[df["i"] > 0] if filtered else df
     expected = getattr(source.groupby("k", sort=False)[column], function)()
     tm.assert_series_equal(
-        result.set_index("k")["x"], expected, check_names=False, check_exact=True
+        result.set_index("k")["x"], expected, check_names=False, rtol=1e-13
     )
     tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
 

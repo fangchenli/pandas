@@ -81,6 +81,8 @@ class InnerForLeft(PlanVisitor):
         join = plan.input
         if not isinstance(join, Join) or join.how != "left":
             return plan
+        if not is_row_wise(plan.predicate._ir):  # (reads the rows it would lose)
+            return plan
         filled = build_join_column_mapping(join).right_columns
         parts = split_conjuncts(plan.predicate._ir)
         if not any(fails_if_missing(part, filled) for part in parts):

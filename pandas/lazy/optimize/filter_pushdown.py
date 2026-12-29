@@ -280,7 +280,8 @@ class PredicatePushdown(PlanVisitor):
                 stays.append(part)
             else:
                 goes.append(below)
-        if not goes:
+        if not goes or (stays and not is_row_wise(predicate._ir)):
+            # (what stays must see the rows that the others would drop)
             return Filter(input_plan, predicate)
         pushed = folded(all_of(goes)._ir)
         below_plan = input_plan.input

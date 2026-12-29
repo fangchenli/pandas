@@ -19,10 +19,10 @@ from fnmatch import fnmatchcase
 import glob
 import io
 import os
+from pathlib import Path
 import shutil
 import threading
 import time
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     BinaryIO,
@@ -72,6 +72,8 @@ def filesystem_of(url: str) -> tuple[pafs.FileSystem, str]:
     """The filesystem of ``url``, one for all URLs of a store, and the path in it."""
     parts = urlsplit(url, allow_fragments=False)
     path = unquote(parts.path).rstrip("/")
+    if parts.scheme == "file" and path[2:3] == ":":  # (/C:/folder of Windows)
+        path = path[1:]
     key = (parts.scheme, parts.netloc, parts.query)
     with _lock:
         found = _filesystems.get(key)

@@ -234,8 +234,9 @@ def test_line_breaks_in_values(tmp_path, n, chunk, monkeypatch):
     for seed in range(30):
         rng = np.random.default_rng(seed)
         frame = pd.DataFrame({"a": range(12), "b": rng.choice(texts, 12)})
-        frame.to_csv(tmp_path / "t.csv", index=False)
-        query = scan(tmp_path / "t.csv")
+        path = tmp_path / f"{seed}.csv"
+        frame.to_csv(path, index=False)
+        query = scan(path)
         try:
             check(query, n)
         except NotImplementedError:

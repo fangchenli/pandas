@@ -66,6 +66,7 @@ from pandas.lazy.backends.numpy.slices import (
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
+from pandas.lazy.backends.times import held_by
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -197,18 +198,10 @@ def _comparable(left: object, right: object) -> tuple[object, object] | None:
             sides.append(side)
             continue
         if temporal is not None:
-            value = getattr(side, "to_datetime64", lambda: side)()
-            if not isinstance(value, np.datetime64) or np.isnat(value):
+            value = held_by(side, temporal)
+            if value is None:
                 return None
-            if getattr(side, "tz", None) is not None:
-                return None
-            try:
-                exact = value.astype(temporal)
-            except (OverflowError, ValueError):
-                return None
-            if exact.astype(value.dtype) != value:
-                return None
-            sides.append(exact)
+            sides.append(value)
             continue
         if isinstance(side, bool) or not isinstance(side, (int, float)):
             return None
@@ -2488,25 +2481,17 @@ class ArrayEvaluator:
             conv = []
             for a in numpy_args:
                 if isinstance(a, (np.datetime64, _Timestamp())):
-                    if isinstance(a, _Timestamp()):
-                        if a.tz is not None:
-                            return None
-                        a = a.to_datetime64()
-                    if np.isnat(a):
-                        return None
-                    try:
-                        lit = a.astype(f"datetime64[{dt_unit}]")
-                    except OverflowError:
-                        # outside the column unit's range: left to the
-                        # general comparison
-                        return None
-                    if lit.astype(a.dtype) != a:
-                        return None
-                    a = lit
+                    a = held_by(a, np.dtype(f"M8[{dt_unit}]"))
+                    if a is None:
+                        return None  # left to the general comparison
                 conv.append(a)
             numpy_args = conv
 
         if size is None:
+            return None
+        times = {a.dtype for a in numpy_args if getattr(a, "dtype", None) is not None}
+        if len(times) > 1 and func in self._BOOLEAN_OPS and dt_unit is not None:
+            # of different units: NumPy may not hold one in the unit of the other
             return None
 
         # Determine output dtype

@@ -36,6 +36,7 @@ from pandas.lazy.backends.grouped import (
     float32_as_float64,
     one_zero,
 )
+from pandas.lazy.backends.times import as_time
 from pandas.lazy.equivalents import (
     filled_in_common_type,
     shifted_in_groups,
@@ -881,22 +882,12 @@ def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
 
 
 def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    import pandas as pd
 
     values = node.kwargs.get("values", [])
     dtype = getattr(args[0], "dtype", None)
-    if (
-        isinstance(dtype, pd.ArrowDtype)
-        and dtype.kind == "M"
-        and all(isinstance(value, pd.Timestamp) for value in values)
-    ):
-        # (eager drops the nanoseconds of a Timestamp)
-        from pandas.lazy.backends.arrow.core import arrow_isin
-
-        found = arrow_isin(args[0].array._pa_array, values=list(values))
-        return pd.Series(
-            pd.array(found, dtype="bool[pyarrow]"), args[0].index, name=args[0].name
-        )
+    found = _of_times("isin", args[0], values=list(values))
+    if found is not None:
+        return found
     result = args[0].isin(values)
     if getattr(dtype, "kind", None) == "f" and any(
         isinstance(value, (int, float, np.number)) and value == 0 for value in values
@@ -925,7 +916,40 @@ def _text_truth(function: str) -> Callable[..., Any]:
     return call
 
 
+def _of_times(name: str, column: pd.Series, **kwargs: object) -> pd.Series | None:
+    """The kernel ``name`` on a column of times or of spans of time; None for other
+    types. (Eager drops the nanoseconds of a constant beside an Arrow column, and
+    raises for one that the column's unit cannot hold.)"""
+    import pandas as pd
+
+    dtype = column.dtype
+    if getattr(dtype, "kind", None) not in ("M", "m"):
+        return None
+    if isinstance(dtype, pd.ArrowDtype):
+        from pandas.lazy.backends.arrow import core as arrow_core
+
+        found = getattr(arrow_core, f"arrow_{name}")(
+            column.array._pa_array,  # type: ignore[attr-defined]
+            **kwargs,
+        )
+        return pd.Series(
+            pd.array(found, dtype="bool[pyarrow]"), column.index, name=column.name
+        )
+    if not isinstance(dtype, np.dtype):
+        return None
+    from pandas.lazy.backends.numpy import core as numpy_core
+
+    found = getattr(numpy_core, f"numpy_{name}")(column.to_numpy(), **kwargs)
+    return pd.Series(found, column.index, name=column.name)
+
+
 def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    kind = getattr(args[0].dtype, "kind", None)
+    bounds = (node.kwargs["left"], node.kwargs["right"])
+    if kind in ("M", "m") and all(as_time(bound, kind) is not None for bound in bounds):
+        found = _of_times("between", args[0], **node.kwargs)
+        if found is not None:
+            return found
     return args[0].between(
         node.kwargs["left"],
         node.kwargs["right"],

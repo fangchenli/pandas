@@ -444,7 +444,7 @@ def test_nothing_below_imports_the_distributed_planner():
     allowed = {"frame.py"}
     importers = set()
     for path in root.rglob("*.py"):
-        name = str(path.relative_to(root))
+        name = path.relative_to(root).as_posix()
         # captured code calls the engine from above, like a user
         if name.startswith(("distributed/", "capture/")):
             continue

@@ -394,8 +394,10 @@ def _read_rows(path: str) -> Stored:
 
 def _read(path: Path) -> object:
     with open(path, "rb") as file:
-        # changes stay in this process: a kernel may want to write
-        mapped = memoryview(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY))
+        if os.name == "nt":  # (which cannot remove a file that is mapped)
+            mapped = memoryview(bytearray(file.read()))
+        else:  # (changes stay in this process: a kernel may want to write)
+            mapped = memoryview(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY))
     at = 8 + int.from_bytes(mapped[:8], "little")
     parts = []
     for size in pickle.loads(mapped[8:at]):

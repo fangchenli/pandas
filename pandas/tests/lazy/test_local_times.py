@@ -19,6 +19,7 @@ import pandas._testing as tm
 from pandas.lazy import col
 
 pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
 
 from pandas._libs.lazy_zones import zone_periods
 
@@ -71,7 +72,13 @@ def _in_storage(times: pd.Series, storage: str) -> pd.Series:
     times = times[~(times.dt.year >= 2037)].reset_index(drop=True)
     unit = times.dt.unit
     kind = pa.timestamp(unit, str(times.dt.tz)) if times.dt.tz else pa.timestamp(unit)
-    return times.astype(pd.ArrowDtype(kind))
+    held = times.astype(pd.ArrowDtype(kind))
+    if times.dt.tz:
+        # (Arrow may read another version of the time zone database than Python)
+        local = pd.Series(pc.local_timestamp(held.array._pa_array).to_pandas())
+        if not local.equals(times.dt.tz_localize(None).rename(None)):
+            pytest.skip("Arrow and Python have other rules for this time zone")
+    return held
 
 
 def _outcome(function):

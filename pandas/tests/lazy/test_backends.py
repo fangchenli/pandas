@@ -606,61 +606,6 @@ class TestTakeKernels:
         tm.assert_numpy_array_equal(result, np.array([10, 30, 50]))
 
 
-class TestUniqueKernels:
-    """Tests for unique/distinct kernels."""
-
-    def test_arrow_unique(self):
-        """Test Arrow unique kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([1, 2, 2, 3, 3, 3])
-        result = dispatch_kernel("unique", "arrow", arr)
-        assert sorted(result.to_pylist()) == [1, 2, 3]
-
-    def test_numpy_unique(self):
-        """Test NumPy unique kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1, 2, 2, 3, 3, 3])
-        result = dispatch_kernel("unique", "numpy", arr)
-        tm.assert_numpy_array_equal(result, np.array([1, 2, 3]))
-
-
-class TestTopKKernels:
-    """Tests for TopK selection kernels."""
-
-    def test_arrow_top_k(self):
-        """Test Arrow top_k kernel."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([3, 1, 4, 1, 5, 9, 2, 6])
-        # Get indices of 3 smallest
-        result = dispatch_kernel("top_k", "arrow", arr, 3)
-        # Values at these indices should be [1, 1, 2]
-        values = pa.array([arr[i].as_py() for i in result.to_pylist()])
-        assert sorted(values.to_pylist()) == [1, 1, 2]
-
-    def test_numpy_top_k_ascending(self):
-        """Test NumPy top_k with ascending order."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel("top_k", "numpy", arr, 3, descending=False)
-        # Should give indices of 3 smallest, sorted by value
-        values = arr[result]
-        tm.assert_numpy_array_equal(np.sort(values), np.array([1, 1, 2]))
-
-    def test_numpy_top_k_descending(self):
-        """Test NumPy top_k with descending order."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([3, 1, 4, 1, 5, 9, 2, 6])
-        result = dispatch_kernel("top_k", "numpy", arr, 3, descending=True)
-        # Should give indices of 3 largest
-        values = arr[result]
-        tm.assert_numpy_array_equal(np.sort(values), np.array([5, 6, 9]))
-
-
 class TestGroupByTableKernels:
     """Tests for Arrow table-based groupby kernel."""
 
@@ -1271,48 +1216,6 @@ class TestShiftKernels:
         assert result[1] == 0.0
         assert result[2] == 1.0
 
-    def test_arrow_lag(self):
-        """Test Arrow lag function."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("lag", "arrow", arr, periods=1)
-        result_list = result.to_pylist()
-        assert result_list[0] is None or np.isnan(result_list[0])
-        assert result_list[1] == 1.0
-        assert result_list[2] == 2.0
-
-    def test_numpy_lag(self):
-        """Test NumPy lag function."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("lag", "numpy", arr, periods=1)
-        assert np.isnan(result[0])
-        assert result[1] == 1.0
-        assert result[2] == 2.0
-
-    def test_arrow_lead(self):
-        """Test Arrow lead function."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("lead", "arrow", arr, periods=1)
-        result_list = result.to_pylist()
-        assert result_list[0] == 2.0
-        assert result_list[1] == 3.0
-        assert result_list[4] is None or np.isnan(result_list[4])
-
-    def test_numpy_lead(self):
-        """Test NumPy lead function."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("lead", "numpy", arr, periods=1)
-        assert result[0] == 2.0
-        assert result[1] == 3.0
-        assert np.isnan(result[4])
-
 
 class TestFillNAKernels:
     """Tests for fill NA variant kernels."""
@@ -1435,33 +1338,6 @@ class TestFillNAKernels:
         assert result[2] == 4.0  # filled
         assert result[3] == 4.0
         assert np.isnan(result[4])
-
-    def test_numpy_interpolate_linear(self):
-        """Test NumPy linear interpolation."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([1.0, np.nan, np.nan, 4.0, np.nan])
-        result = dispatch_kernel("interpolate_linear", "numpy", arr)
-        assert result[0] == 1.0
-        assert result[1] == 2.0  # interpolated
-        assert result[2] == 3.0  # interpolated
-        assert result[3] == 4.0
-        # Trailing NaN is forward-filled with the last valid value, matching
-        # pandas' default limit_direction="forward".
-        assert result[4] == 4.0
-
-    def test_numpy_interpolate_leading_nan(self):
-        """Test NumPy interpolation preserves leading NaN."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = np.array([np.nan, np.nan, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("interpolate_linear", "numpy", arr)
-        # Leading NaN should remain NaN
-        assert np.isnan(result[0])
-        assert np.isnan(result[1])
-        assert result[2] == 3.0
-        assert result[3] == 4.0
-        assert result[4] == 5.0
 
 
 class TestArrowStringConcatenation:
@@ -1661,7 +1537,7 @@ class TestKeyEncodingCache:
 
 
 class TestBottleneckReductionRouting:
-    """The NumPy reduction kernels route sum/mean/std/var/median to Bottleneck
+    """The NumPy reduction kernels route sum/mean/std/var to Bottleneck
     (NaN-gated) but must stay numerically identical to np.nan* with Bottleneck
     on or off, and must never route min/max to Bottleneck."""
 
@@ -1683,7 +1559,6 @@ class TestBottleneckReductionRouting:
         "mean": (np.nanmean, {}),
         "std": (np.nanstd, {"ddof": 1}),
         "var": (np.nanvar, {"ddof": 1}),
-        "median": (np.nanmedian, {}),
     }
 
     # All-NaN reductions legitimately warn (numpy and pandas both do); the
@@ -1810,3 +1685,16 @@ class TestArrowArithmeticAndDatetime:
             np.array(["2020-01-15", "2021-06-30"], dtype="datetime64[ns]")
         )
         tm.assert_numpy_array_equal(got, np.array([2020, 2021], dtype="int32"))
+
+
+@pytest.mark.parametrize("dtype", ["double[pyarrow]", "float[pyarrow]", "float64"])
+def test_running_extremes_of_infinities(dtype):
+    # (Arrow before version 26 began with the largest finite float)
+    from pandas.lazy import col
+
+    frame = pd.DataFrame({"v": pd.array([-np.inf, -np.inf, 1.0], dtype=dtype)})
+    result = frame.lazy().select(
+        col("v").cum_max().alias("max"), (-col("v")).cum_min().alias("min")
+    )
+    assert result.collect()["max"].tolist() == [-np.inf, -np.inf, 1.0]
+    assert result.collect()["min"].tolist() == [np.inf, np.inf, -1.0]

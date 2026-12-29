@@ -119,6 +119,8 @@ from pandas.lazy.plan import (
     SetIndex,
     Sort,
     TimeRolling,
+    join_key_pairs,
+    number_type_of_both,
 )
 from pandas.lazy.planning import (
     PhysicalPlanner,
@@ -181,6 +183,20 @@ _FRAMES_AHEAD = 2
 
 # The rows on their way to a Parquet file take at most this share of the budget
 _SINK_SHARE = 0.15
+
+
+def _with_keys_of_one_type(
+    left: LazyDataFrame, right: LazyDataFrame, names: list[str]
+) -> tuple[LazyDataFrame, LazyDataFrame]:
+    """The sides of an outer join, with the numbers and booleans that
+    are keys on both in a type that holds those of either side."""
+    for name in names:
+        if name in left.schema and name in right.schema:
+            common = number_type_of_both(left.schema[name], right.schema[name])
+            if common is not None:
+                key = col(name).cast(common).alias(name)
+                left, right = left.with_columns(key), right.with_columns(key)
+    return left, right
 
 
 class LazyDataFrame:
@@ -1535,9 +1551,14 @@ class LazyDataFrame:
                 "(unless how='cross')"
             )
 
+        left, right = self, other
+        if how == "outer":
+            pairs = join_key_pairs(on_tuple, left_on_tuple, right_on_tuple)
+            both = [name for name, other_name in pairs if name == other_name]
+            left, right = _with_keys_of_one_type(left, right, both)
         new_plan = Join(
-            self._plan,
-            other._plan,
+            left._plan,
+            right._plan,
             on=on_tuple,
             left_on=left_on_tuple,
             right_on=right_on_tuple,

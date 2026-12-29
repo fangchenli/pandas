@@ -29,10 +29,6 @@ if TYPE_CHECKING:
     )
 
     from pandas import DataFrame
-    from pandas.lazy.distributed.output import (
-        Output,
-        Written,
-    )
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
@@ -65,13 +61,6 @@ def simulate(plan: DistributedPlan, n_partitions: int, adapt: bool = True) -> Da
 def simulate_keep(plan: DistributedPlan, n_partitions: int) -> DataFrame | Kept:
     """The same, with rows on several workers kept for another query."""
     return Run(plan, n_partitions, _InTurn()).kept()
-
-
-def simulate_write(
-    plan: DistributedPlan, n_partitions: int, output: Output
-) -> list[Written]:
-    """The same, with the rows written to files."""
-    return Run(plan, n_partitions, _InTurn()).written(output)
 
 
 class _InTurn:

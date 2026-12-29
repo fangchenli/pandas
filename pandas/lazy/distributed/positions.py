@@ -147,8 +147,7 @@ def _one_input(step: Step, source: Rows, carry: bool) -> Rows:
     if isinstance(node, (Filter, GroupByHead, Limit, Sort, TopK)):
         return Rows(replace(node, input=plan), positions)
     if isinstance(node, TimeRolling):
-        if positions:
-            raise NotImplementedError("the row order of a time window")
+        assert not carry, "the planner keeps such a window on one worker"
         return Rows(replace(node, input=plan))
     raise NotImplementedError(f"the inputs of {type(node).__name__}")
 

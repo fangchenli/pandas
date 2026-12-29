@@ -24,14 +24,14 @@ from typing import (
 import numpy as np
 
 from pandas._libs.missing import NA
-from pandas._libs.tslibs import NaT
+from pandas._libs.tslibs import (
+    NaT,
+    iNaT,
+)
 
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
-)
-from pandas.lazy.backends.numpy.distinct import (
-    sorted_distinct,
 )
 from pandas.lazy.backends.numpy.objects import (
     codes_of_objects,
@@ -43,13 +43,21 @@ from pandas.lazy.backends.numpy.slices import (
     taken,
     where,
 )
+from pandas.lazy.backends.times import (
+    as_time,
+    members_in_unit,
+    ticks_in_unit,
+    times_as,
+)
 from pandas.lazy.threads import (
     in_parts,
     in_slices,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+    )
 
     from pandas.lazy.backends.types import ArrayLike
 
@@ -130,18 +138,31 @@ def _compare(op: Callable[..., Any], left: ArrayLike, right: Any) -> np.ndarray:
         op = _REFLECTED[op]
         found = compared_dates(op, right, left)
         return np.asarray(comparison_op(right, left, op)) if found is None else found
-    try:
-        return op(left, right)
-    except OverflowError:
-        # a datetime literal outside the range of the column's unit: NumPy
-        # cannot convert it; eager's datetime comparison can order the two
+    if _units_differ(left, right):
+        # NumPy brings the two to the finer unit. A value that does not fit
+        # it raises, and before NumPy 2.5 it wrapped around.
         from pandas import Series
 
-        if isinstance(left, np.ndarray) and left.dtype.kind == "M":
+        if isinstance(left, np.ndarray):
             return np.asarray(op(Series(left, copy=False), right), dtype=bool)
-        if isinstance(right, np.ndarray) and right.dtype.kind == "M":
-            return np.asarray(op(left, Series(right, copy=False)), dtype=bool)
-        raise
+        return np.asarray(op(left, Series(right, copy=False)), dtype=bool)
+    return op(left, right)
+
+
+def _units_differ(left: object, right: object) -> bool:
+    """Whether both are times, or both spans of time, of different units."""
+    units = []
+    for side in (left, right):
+        kind = getattr(getattr(side, "dtype", None), "kind", None)
+        if kind not in ("M", "m"):
+            for name in ("to_datetime64", "to_timedelta64"):
+                if hasattr(side, name):
+                    side = getattr(side, name)()
+        dtype = getattr(side, "dtype", None)
+        if not isinstance(dtype, np.dtype) or dtype.kind not in "mM":
+            return False
+        units.append(dtype)
+    return units[0].kind == units[1].kind and units[0] != units[1]
 
 
 for _name, _op in {
@@ -224,22 +245,6 @@ def numpy_is_not_null(arr: np.ndarray) -> np.ndarray:
     return ~numpy_is_null(arr)
 
 
-def _time_scalar(value: object, kind: str) -> np.datetime64 | np.timedelta64 | None:
-    """A datetime (``kind`` "M") or timedelta ("m") fill value as NumPy's
-    scalar in its own unit; None for NaT or any other value."""
-    to_numpy = getattr(
-        value, "to_datetime64" if kind == "M" else "to_timedelta64", None
-    )
-    scalar = to_numpy() if callable(to_numpy) else value
-    if (
-        isinstance(scalar, (np.datetime64, np.timedelta64))
-        and scalar.dtype.kind == kind
-        and not np.isnat(scalar)
-    ):
-        return scalar
-    return None
-
-
 @register_kernel("fill_null", "numpy")
 def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
     """Fill null values with a scalar or array.
@@ -249,11 +254,14 @@ def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
     ``datetime64[s]`` with half a second must not drop the half second.
     """
     if arr.dtype.kind in "mM" and not isinstance(fill_value, np.ndarray):
-        value = _time_scalar(fill_value, arr.dtype.kind)
+        value = as_time(fill_value, arr.dtype.kind)
         if value is not None:
-            if value.astype(arr.dtype) != value:
-                arr = arr.astype(np.result_type(arr.dtype, value.dtype))
-            fill_value = value.astype(arr.dtype)
+            if ticks_in_unit(value, np.datetime_data(arr.dtype)[0]) is None:
+                arr = times_as(arr, np.result_type(arr.dtype, value.dtype))
+            fill_value = times_as(np.array([value]), arr.dtype)[0]
+    elif arr.dtype.kind in "mM" and fill_value.dtype.kind == arr.dtype.kind:
+        arr = times_as(arr, np.result_type(arr, fill_value))
+        fill_value = times_as(fill_value, arr.dtype)
     result = np.empty_like(arr)
 
     def fill(lo: int, hi: int) -> None:
@@ -272,6 +280,16 @@ def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
 @register_kernel("isin", "numpy")
 def numpy_isin(arr: np.ndarray, *, values: list[Any]) -> np.ndarray:
     """Whether each value is one of ``values``."""
+    if arr.dtype.kind in "mM":
+        unit = np.datetime_data(arr.dtype)[0]
+        members = members_in_unit(values, arr.dtype.kind, unit)
+        if None in members and not any(
+            value is NaT or as_time(value, arr.dtype.kind) is not None
+            for value in values
+        ):
+            # as eager, which takes None for a missing time only beside a time
+            members = [m for m in members if m is not None]
+        arr, values = arr.view("int64"), [iNaT if m is None else m for m in members]
     table = _small_int_isin(arr, values)
     if table is not None:
         return table
@@ -429,9 +447,6 @@ def numpy_take(
     return np.take(arr, indices)
 
 
-register_kernel("unique", "numpy")(sorted_distinct)
-
-
 @register_kernel("round_away", "numpy")
 def numpy_round_away(arr: np.ndarray, decimals: int) -> np.ndarray:
     """Numbers to a number of decimals, halves away from zero."""
@@ -473,4 +488,4 @@ def numpy_between(
 ) -> np.ndarray:
     above = operator.ge if inclusive in ("both", "left") else operator.gt
     below = operator.le if inclusive in ("both", "right") else operator.lt
-    return above(arr, left) & below(arr, right)
+    return _compare(above, arr, left) & _compare(below, arr, right)

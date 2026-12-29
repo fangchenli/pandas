@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import (
     dataclass,
 )
+from datetime import (
+    datetime,
+    timedelta,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,11 +21,18 @@ import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
 
-from pandas.lazy.backends.arrow.core import with_both_zeros
+from pandas.core.dtypes.dtypes import DatetimeTZDtype
+
+from pandas.lazy.backends.arrow.core import (
+    time_set,
+    time_test,
+    with_both_zeros,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal as IRLiteral,
+    unaliased,
 )
 from pandas.lazy.physical.scan.arrays import (
     masked_arrow_type,
@@ -81,17 +92,15 @@ class ArrowFilter:
 
         func = ir.function
         if func in _ARROW_COMPARISONS and len(ir.args) == 2:
-            left = self._converted(ir.args[0])
-            right = self._converted(ir.args[1])
-            if left is None or right is None:
+            sides = [unaliased(arg) for arg in ir.args]
+            if any(map(_is_time, sides)):
+                expr = self._time_test(ir, sides[0], sides[1])
+            elif len({kind for kind in map(self._time_type, sides) if kind}) > 1:
+                return None  # (Arrow may not hold one in the unit of the other)
+            else:
+                expr = self._comparison(func, *ir.args)
+            if expr is None:
                 return None
-            if not isinstance(left, pc.Expression) and not isinstance(
-                right, pc.Expression
-            ):
-                return None
-            if not isinstance(left, pc.Expression):
-                left = pc.scalar(left)  # (Arrow looks at the first one only)
-            expr = _ARROW_COMPARISONS[func](left, right)
             nan_fields = self._nan_fields(ir)
             if nan_fields and func == "not_equal":
                 for name in nan_fields:
@@ -140,15 +149,17 @@ class ArrowFilter:
             values: Any = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
             if col is None or values is None:
                 return None
-            try:
-                if isinstance(values, (list, tuple)):
-                    value_set = pa.array(values)
-                else:
-                    value_set = pa.array(list(values))
-            except (TypeError, pa.ArrowInvalid):
-                # Cannot convert values to Arrow, fall back
-                return None
             target = ir.args[0]
+            stored = self._time_type(target)
+            value_set = None if stored is None else time_set(list(values), stored)
+            if value_set is None:
+                if any(map(_has_nanoseconds, values)):
+                    return None
+                try:
+                    value_set = pa.array(list(values))
+                except (TypeError, ValueError):
+                    # Cannot convert values to Arrow, fall back
+                    return None
             if not isinstance(target, FieldRef):
                 if any(value == 0 for value in value_set.to_pylist()):
                     return None  # (0.0 and -0.0, see with_both_zeros)
@@ -193,6 +204,49 @@ class ArrowFilter:
 
         # Cannot convert this expression
         return None
+
+    def _comparison(self, func: str, *args: IRNode) -> pc.Expression | None:
+        left, right = map(self._converted, args)
+        if left is None or right is None:
+            return None
+        if not isinstance(left, pc.Expression):
+            if not isinstance(right, pc.Expression):
+                return None
+            left = pc.scalar(left)  # (Arrow looks at the first one only)
+        return _ARROW_COMPARISONS[func](left, right)
+
+    def _time_test(self, ir: Call, left: IRNode, right: IRNode) -> pc.Expression | None:
+        """The comparison ``ir`` with a constant time, exact in a column of any
+        unit."""
+        first = isinstance(right, IRLiteral)
+        column, time = (left, right) if first else (right, left)
+        assert isinstance(time, IRLiteral)
+        stored = self._time_type(column)
+        found = None
+        if stored is not None:
+            found = time_test(ir.function, stored, time.value, first)
+        if found is not None:
+            return _ARROW_COMPARISONS[found[0]](self._converted(column), found[1])
+        # (Arrow takes a Timestamp by its microseconds)
+        if _has_nanoseconds(time.value):
+            return None
+        return self._comparison(ir.function, left, right)
+
+    def _time_type(self, ir: IRNode) -> pa.DataType | None:
+        """The Arrow type of a column of times or of spans of time."""
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        if dt is None:
+            return None
+        if dt.arrow_type is not None:
+            kind = dt.arrow_type
+        elif isinstance(dt.pandas_dtype, DatetimeTZDtype):
+            return pa.timestamp(dt.pandas_dtype.unit, "UTC")
+        elif dt.numpy_dtype is not None and dt.numpy_dtype.kind in "mM":
+            kind = pa.from_numpy_dtype(dt.numpy_dtype)
+        else:
+            return None
+        is_time = pa.types.is_timestamp(kind) or pa.types.is_duration(kind)
+        return kind if is_time else None
 
     def _two_valued(self, expr: Any, ir: Call, negated: bool) -> Any:
         """``expr`` with a missing value as False where eager has no null.
@@ -257,3 +311,13 @@ class ArrowFilter:
             and dt.numpy_dtype is not None
             and np.dtype(dt.numpy_dtype).kind == "f"
         )
+
+
+def _is_time(ir: IRNode) -> bool:
+    return isinstance(ir, IRLiteral) and isinstance(
+        ir.value, (datetime, timedelta, np.datetime64, np.timedelta64)
+    )
+
+
+def _has_nanoseconds(value: object) -> bool:
+    return bool(getattr(value, "nanosecond", 0) or getattr(value, "nanoseconds", 0))

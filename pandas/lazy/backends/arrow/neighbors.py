@@ -37,22 +37,6 @@ def arrow_shift(
     return pa.concat_arrays([arr.slice(k), pad])
 
 
-@register_kernel("lag", "arrow")
-def arrow_lag(
-    arr: PyArrowArray, periods: int = 1, fill_value: Any = None
-) -> PyArrowArray:
-    """The values ``periods`` rows before."""
-    return arrow_shift(arr, abs(periods), fill_value)
-
-
-@register_kernel("lead", "arrow")
-def arrow_lead(
-    arr: PyArrowArray, periods: int = 1, fill_value: Any = None
-) -> PyArrowArray:
-    """The values ``periods`` rows after."""
-    return arrow_shift(arr, -abs(periods), fill_value)
-
-
 @register_kernel("ffill", "arrow")
 def arrow_ffill(arr: PyArrowArray, limit: int | None = None) -> PyArrowArray:
     """Forward fill missing values."""

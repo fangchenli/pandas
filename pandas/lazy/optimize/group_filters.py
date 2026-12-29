@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
     is_cheap,
+    is_row_wise,
     split_conjuncts,
 )
 from pandas.lazy.ir import (
@@ -82,7 +83,11 @@ class GroupFilters(PlanVisitor):
                 filters = [
                     f for f in readers.get(id(node), []) if isinstance(f, Filter)
                 ]
-                if node.group_by and len(filters) == len(readers.get(id(node), [])) > 0:
+                if (
+                    node.group_by
+                    and len(filters) == len(readers.get(id(node), [])) > 0
+                    and all(is_row_wise(f.predicate._ir) for f in filters)
+                ):
                     self._split(node, filters)
 
     def _split(self, plan: Aggregate, filters: list[Filter]) -> None:

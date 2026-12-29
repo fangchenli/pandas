@@ -57,18 +57,6 @@ def numpy_shift(
     return result
 
 
-@register_kernel("lag", "numpy")
-def numpy_lag(arr: np.ndarray, periods: int = 1, fill_value: Any = None) -> np.ndarray:
-    """The values ``periods`` rows before."""
-    return numpy_shift(arr, abs(periods), fill_value)
-
-
-@register_kernel("lead", "numpy")
-def numpy_lead(arr: np.ndarray, periods: int = 1, fill_value: Any = None) -> np.ndarray:
-    """The values ``periods`` rows after."""
-    return numpy_shift(arr, -abs(periods), fill_value)
-
-
 @register_kernel("diff", "numpy")
 def numpy_diff(arr: np.ndarray, periods: int = 1) -> np.ndarray:
     """Calculate the difference between consecutive values."""
@@ -202,31 +190,3 @@ def numpy_ffill(arr: np.ndarray, limit: int | None = None) -> np.ndarray:
 def numpy_bfill(arr: np.ndarray, limit: int | None = None) -> np.ndarray:
     """``ffill`` from the last row to the first."""
     return numpy_ffill(arr[::-1], limit)[::-1].copy()
-
-
-@register_kernel("interpolate_linear", "numpy")
-def numpy_interpolate_linear(arr: np.ndarray) -> np.ndarray:
-    """Linearly interpolate missing values."""
-    result = arr.copy().astype(float)
-    n = len(result)
-
-    # Find indices of valid values
-    mask = ~np.isnan(result)
-    if not mask.any():
-        return result
-
-    valid_indices = np.where(mask)[0]
-    valid_values = result[valid_indices]
-
-    # Interpolate
-    all_indices = np.arange(n)
-    result = np.interp(all_indices, valid_indices, valid_values)
-
-    # Leading NaNs stay NaN (pandas' default limit_direction="forward" cannot
-    # fill before the first valid value). Trailing NaNs are forward-filled with
-    # the last valid value -- which np.interp's edge-clamp already produced, so
-    # they are intentionally NOT re-masked here.
-    if valid_indices[0] > 0:
-        result[: valid_indices[0]] = np.nan
-
-    return result
