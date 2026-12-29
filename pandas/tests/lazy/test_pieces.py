@@ -300,3 +300,13 @@ def test_a_column_larger_than_the_cache(sizes, chunked, monkeypatch):
     assert found.equals(pa.chunked_array([expected]) if chunked else expected)
     with pytest.raises((pa.ArrowIndexError, IndexError)):
         arrow_take(column.combine_chunks() if chunked else column, rows - 1)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_no_rows_of_a_column_larger_than_the_cache(chunked, monkeypatch):
+    monkeypatch.setattr(chunks, "_BIG_SOURCE", 1000)
+    column = _column(np.random.default_rng(0), pa.int64(), [5000, 5000])
+    column = column if chunked else column.combine_chunks()
+    found = take_numbers(column, np.array([], dtype="int64"))
+    assert len(found) == 0
+    assert found.type == pa.int64()

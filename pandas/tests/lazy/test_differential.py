@@ -143,7 +143,7 @@ def _low_gates(mp):
         reduce as gb_reduce,
     )
 
-    mp.setattr(chunks, "_TAKE_MIN_ROWS", 1)
+    mp.setattr(chunks, "_TAKE_MIN_ROWS", 0)
     mp.setattr(chunks, "_BIG_SOURCE", 0)
     mp.setattr(chunks, "_TAKE_ROWS_OF_BIG", 7)
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)

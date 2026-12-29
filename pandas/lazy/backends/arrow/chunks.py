@@ -284,7 +284,7 @@ def worth_taking(arr: pa.ChunkedArray | pa.Array, n: int) -> bool:
 
 
 def _rows_for_a_thread(arr: pa.ChunkedArray | pa.Array, n: int) -> int:
-    if n >= _TAKE_ROWS or len(arr) * (arr.type.bit_width // 8) < _BIG_SOURCE:
+    if n == 0 or n >= _TAKE_ROWS or len(arr) * (arr.type.bit_width // 8) < _BIG_SOURCE:
         return _TAKE_ROWS
     # (whole bytes of the bits that tell which values are missing)
     return -(-n // threads_for(n, _TAKE_ROWS_OF_BIG) // 8) * 8
