@@ -188,9 +188,11 @@ def answer_in_python(
         return result
     at = np.flatnonzero(mask)
     taken = _values_at(arr, at).to_pylist()
-    answers = pa.array([per_row(s) for s in taken], type=result.type)
+    answers = [per_row(s) for s in taken]
     if not isinstance(result, pa.ChunkedArray):
-        return pc.replace_with_mask(result, pa.array(mask), answers)
+        return pc.replace_with_mask(
+            result, pa.array(mask), pa.array(answers, type=result.type)
+        )
     # only the chunks that hold such a row are built again (the column is
     # often millions of rows, and a few rows need Python)
     chunks = []
@@ -199,9 +201,9 @@ def answer_in_python(
         stop = start + len(chunk)
         lo, hi = np.searchsorted(at, [start, stop])
         if hi > lo:
-            chunk = pc.replace_with_mask(
-                chunk, pa.array(mask[start:stop]), answers.slice(lo, hi - lo)
-            )
+            # (not a slice of all: Arrow 16 reads one from its start)
+            some = pa.array(answers[lo:hi], type=result.type)
+            chunk = pc.replace_with_mask(chunk, pa.array(mask[start:stop]), some)
         chunks.append(chunk)
         start = stop
     return pa.chunked_array(chunks, type=result.type)
@@ -221,7 +223,7 @@ def _values_at(arr: PyArrowArray, at: np.ndarray) -> pa.Array:
             parts.append(chunk.take(pa.array(at[lo:hi] - start)))
         start = stop
     if not parts:
-        return pa.array([], type=arr.type)
+        return pa.nulls(0, arr.type)
     return pa.concat_arrays(parts)
 
 

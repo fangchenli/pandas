@@ -250,9 +250,11 @@ class TestScanDtypes:
 
 
 class TestSpillKeepsStorage:
-    @pytest.mark.parametrize("fmt", ["ipc", "parquet"])
-    def test_round_trip(self, tmp_path, fmt):
-        from pandas.lazy.backends import spill
+    def test_round_trip(self):
+        from pandas.lazy.backends.stored_tables import (
+            from_table,
+            to_table,
+        )
 
         arrays = {
             "f": np.array([1.0, np.nan, 3.0]),
@@ -260,18 +262,13 @@ class TestSpillKeepsStorage:
             "o": np.array(["x", None, "z"], dtype=object),
             "s": pa.chunked_array([pa.array(["a", None, "c"])]),
         }
-        writer = getattr(spill, f"spill_arrays_{fmt}")
-        reader = getattr(spill, f"reload_arrays_{fmt}")
-        path = tmp_path / f"part.{fmt}"
         with conversion_ledger() as ledger:
-            writer(arrays, path)
-            back = reader(path)
+            back = from_table(to_table(arrays))
         assert ledger.data == []
         assert {e.kind for e in ledger.events} == {"spill"}
         tm.assert_numpy_array_equal(back["f"], arrays["f"])
         tm.assert_numpy_array_equal(back["i"], arrays["i"])
         tm.assert_numpy_array_equal(back["o"], arrays["o"])
-        assert isinstance(back["s"], pa.Array)
         assert back["s"].to_pylist() == ["a", None, "c"]
 
 
@@ -442,76 +439,6 @@ class TestAuditRegressions:
         got = df.lazy().select(col("a").pct_change().alias("p"))
         got = got.collect(use_physical_planner=True)["p"]
         tm.assert_series_equal(got, s.pct_change(fill_method=None).rename("p"))
-
-    @pytest.mark.parametrize(
-        "left_key",
-        [
-            np.arange(2000, dtype=float) % 500,
-            (np.arange(2000) % 500 - 250).astype(np.int32),
-            pd.array([*list(np.arange(1999) % 500), None], dtype="int64[pyarrow]"),
-        ],
-        ids=["float", "int32-neg", "arrow-null"],
-    )
-    def test_grace_join_partitions_equal_keys_together(self, left_key):
-        # SA-08: partitions came from dtype-specific hashes and dropped rows
-        from pandas.lazy.backends.spill import SpillConfig
-
-        left = pd.DataFrame({"k": left_key, "v": np.arange(2000)})
-        keys = np.arange(500)
-        if left["k"].dtype == np.int32:
-            keys = keys - 250
-        right = pd.DataFrame({"k": keys, "g": np.arange(500)})
-        got = (
-            left.lazy()
-            .join(right.lazy(), on="k")
-            .collect(
-                use_physical_planner=True,
-                spill_config=SpillConfig(enabled=True, operator_budget_mb=0.02),
-            )
-        )
-        assert len(got) == len(left.merge(right, on="k"))
-
-    def test_grace_join_keeps_storage(self):
-        # SA-25: partitions went through the legacy dtype conversion
-        from pandas.lazy.backends.spill import SpillConfig
-
-        n = 2000
-        f = np.arange(n, dtype=float)
-        f[::7] = np.nan
-        left = pd.DataFrame(
-            {
-                "k": np.arange(n) % 500,
-                "f": f,
-                "ai": pd.array(np.arange(n), dtype="int64[pyarrow]"),
-            }
-        )
-        right = pd.DataFrame({"k": np.arange(500), "g": np.arange(500) % 3})
-        q = left.lazy().join(right.lazy(), on="k")
-        cfg = SpillConfig(enabled=True, operator_budget_mb=0.02)
-        got = q.collect(use_physical_planner=True, spill_config=cfg)
-        assert got["f"].dtype == np.float64
-        assert got["ai"].dtype == "int64[pyarrow]"
-        agg = q.group_by("g").agg(col("f").sum().alias("s"))
-        assert len(agg.collect(use_physical_planner=True, spill_config=cfg)) == 3
-
-    def test_sort_merge_fallback_matches_every_key(self):
-        # SA-09: the pathological-grace fallback merged on the first key only
-        from pandas.lazy.backends.spill import SpillConfig
-
-        cfg = SpillConfig(enabled=True, operator_budget_mb=1e-6)
-        left = pd.DataFrame({"k": [1, 1, 2], "j": [10, 20, 10], "a": [0, 1, 2]})
-        right = pd.DataFrame({"k": [1, 2], "j": [20, 99], "b": [5, 6]})
-        q = left.lazy().join(right.lazy(), on=["k", "j"])
-        with tm.assert_produces_warning(
-            RuntimeWarning,
-            match="pathological",
-            raise_on_extra_warnings=False,
-            check_stacklevel=False,
-        ):
-            got = q.collect(use_physical_planner=True, spill_config=cfg)
-        tm.assert_frame_equal(
-            got.reset_index(drop=True), left.merge(right, on=["k", "j"])
-        )
 
     def test_mixed_key_join_keeps_index(self):
         # SA-14: keys in different formats lost preserve_index

@@ -76,14 +76,23 @@ cdef extern from *:
         if (found == MAP_FAILED) return NULL;
     #ifdef MADV_HUGEPAGE
         if (huge) madvise(found, size, MADV_HUGEPAGE);
+    #else
+        (void)huge;
     #endif
         return found;
     }
     static void lazy_memory_unmap(void *ptr, size_t size) { munmap(ptr, size); }
     #else
     #define LAZY_MEMORY_KEPT 0
-    static void *lazy_memory_map(size_t size, int huge) { return NULL; }
-    static void lazy_memory_unmap(void *ptr, size_t size) {}
+    static void *lazy_memory_map(size_t size, int huge) {
+        (void)size;
+        (void)huge;
+        return NULL;
+    }
+    static void lazy_memory_unmap(void *ptr, size_t size) {
+        (void)ptr;
+        (void)size;
+    }
     #endif
     """
     int LAZY_MEMORY_KEPT

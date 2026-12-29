@@ -39,6 +39,8 @@ def _one_dictionary(arr: pa.ChunkedArray) -> pa.Array:
     """``arr`` with one dictionary, under wider codes where its type has too
     few: files of a categorical may each have values that fit into 8 bits and
     have more than that together."""
+    if not arr.num_chunks:
+        return pa.nulls(0, arr.type)
     try:
         return arr.combine_chunks()
     except pa.ArrowInvalid:

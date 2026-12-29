@@ -59,7 +59,6 @@ from pandas.lazy.physical.partitions import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Generator,
         Iterable,
         Iterator,
     )
@@ -287,9 +286,7 @@ def split_runs(
                     for j, g in now.items()
                     if before.get(j) != g
                 }
-                ahead = cast(
-                    "Generator[ArrayDict]", read_ahead(files.batches(file, rows))
-                )
+                ahead = read_ahead(files.batches(file, rows))
                 try:
                     yield Run(whole | tables, ahead)
                 finally:

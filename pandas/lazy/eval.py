@@ -469,7 +469,7 @@ class Evaluator:
             result = self._as_planned_float(node, otherwise_value.copy())
 
         times = planned.to_pandas_dtype()
-        if times.kind == "M" and getattr(result.dtype, "kind", "O") == "M":
+        if times.kind in "mM" and getattr(result.dtype, "kind", "O") == times.kind:
             # (one unit that holds all values)
             result = result.astype(times)
 
@@ -564,6 +564,10 @@ class Evaluator:
             dtype = "str"  # (in the storage that pandas is set to)
         if value is None and dtype == object:
             value = [None] * len(self._df)  # (a scalar None would be NaN)
+        if value is None and isinstance(dtype, np.dtype) and dtype.kind in "mM":
+            # (pandas fills with a NaT of nanoseconds, of which NumPy 2.0 to 2.3
+            # makes another time)
+            value = np.full(len(self._df), "NaT", dtype)
         try:
             return Series(value, index=self._df.index, dtype=dtype)
         except (TypeError, ValueError):  # (such as a missing value for a NumPy int)

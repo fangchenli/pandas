@@ -1,17 +1,20 @@
 name: Lazy Pandas Tests
 
-# Correctness only. Benchmarks are deliberately NOT run in CI: shared
-# runners are too noisy for timing gates - benchmark regressions are
-# caught locally (or on dedicated hardware) via the baseline workflow in
-# lazy_dev/benchmarks/README.md.
+# Correctness only: shared runners are too noisy to time anything. How to compare
+# timings is in lazy_dev/benchmarks/README.md.
 
 on:
   push:
     branches: [lazy-pandas]
     paths:
       - "pandas/lazy/**"
+      - "pandas/_libs/**"
+      - "pandas/core/config_init.py"
+      - "pandas/core/frame.py"
       - "pandas/tests/lazy/**"
+      - ".github/actions/**"
       - ".github/workflows/lazy-tests.yml"
+      - "pixi.toml"
   workflow_dispatch:
 
 permissions:
@@ -23,33 +26,52 @@ concurrency:
 
 jobs:
   tests:
-    name: Build + lazy test suite
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "Linux, Python 3.13", os: ubuntu-24.04, environment: py313, sql: true}
+          - {name: "Linux, Python 3.14", os: ubuntu-24.04, environment: py314, sql: true}
+          - {name: "Linux, oldest versions", os: ubuntu-24.04, environment: minimum-versions, sql: false}
+          - {name: "Linux, no pyarrow", os: ubuntu-24.04, environment: no-pyarrow, sql: false}
+          - {name: "macOS arm64", os: macos-15, environment: py313, sql: true}
+          - {name: "Windows", os: windows-2025, environment: py313, sql: true}
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      # Use setup-pixi directly rather than ./.github/actions/setup-pixi:
-      # the shared action only writes its cache on pushes to main, but this
-      # workflow lives on a fork branch (lazy-pandas) that never pushes to
-      # main, and forks do not inherit upstream caches - without
-      # cache-write here every run would cold-install the environment.
+      # pyarrow asks for the version of pandas, which is counted from upstream's tag. A
+      # fork does not have it.
+      - name: Fetch the tag of the version in development
+        run: |
+          tag=$(git ls-remote --refs --tags https://github.com/pandas-dev/pandas.git 'v*.dev0' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          git fetch --no-tags https://github.com/pandas-dev/pandas.git "refs/tags/$tag:refs/tags/$tag"
+
+      # (the versions of pixi and its action are upstream's, so that they stay in step
+      # with pixi.toml)
       - name: Create virtual environment with Pixi
-        uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.4
+        uses: ./.github/actions/setup-pixi
         with:
-          pixi-version: v0.69.0
-          manifest-path: pixi.toml
-          environments: py313
-          cache: true
-          cache-write: ${{ github.event_name == 'push' }}
+          environment: ${{ matrix.environment }}
 
       - name: Build pandas
-        run: |
-          pixi run --environment py313 build-pandas --editable
+        run: pixi run --environment ${{ matrix.environment }} build-pandas
+
+      - name: Install what the SQL tests need
+        if: ${{ matrix.sql }}
+        run: pixi run --environment ${{ matrix.environment }} python -m pip install sqlglot duckdb
 
       - name: Run lazy test suite
-        run: |
-          pixi run --environment py313 python -m pytest pandas/tests/lazy -q
+        run: >-
+          pixi run --environment ${{ matrix.environment }}
+          python -m pytest pandas/tests/lazy pandas/tests/frame/methods/test_lazy.py
+          -q -n auto --maxfail=200

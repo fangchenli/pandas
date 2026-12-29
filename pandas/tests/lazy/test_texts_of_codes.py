@@ -164,7 +164,7 @@ def test_files(table, tmp_path, placed):
     pq.write_table(table, tmp_path / "b.parquet", use_dictionary=["gaps"])
     files = str(tmp_path / "*.parquet")
     result = scan(files).select("few", "gaps").collect()
-    expected = table.select(["few", "gaps"]).to_pandas()
+    expected = pd.read_parquet(tmp_path / "a.parquet", columns=["few", "gaps"])
     tm.assert_frame_equal(result, pd.concat([expected, expected], ignore_index=True))
     assert placed[0] == {"gaps"}
     pq.write_table(table.slice(0, 0), tmp_path / "c.parquet")

@@ -20,6 +20,8 @@ from pandas.lazy.physical.partitions import grouped
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
+        Generator,
         Iterable,
         Iterator,
     )
@@ -53,33 +55,51 @@ def stream_rows(budget: MemoryBudget | None, schema: Schema | None) -> int:
     return int(min(STREAM_ROWS, max(rows, MIN_STREAM_ROWS)))
 
 
-def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDict]:
+class _Closed(BaseException):
+    """Nobody takes what is made any more."""
+
+
+def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Generator[ArrayDict]:
     """``batches``, made on a thread of their own up to ``depth`` ahead of
     their use: the scan's decoding and the operators above it run while
-    the group-by works on the batch before. Errors are raised here, in
-    the order the batches came."""
-    # ("batch", arrays), ("error", the exception) or ("done", None)
-    queue: Queue[tuple[str, ArrayDict | BaseException | None]] = Queue(maxsize=depth)
-    stop = threading.Event()
+    the group-by works on the batch before."""
 
-    def put(item: tuple[str, ArrayDict | BaseException | None]) -> bool:
-        while not stop.is_set():
+    def run(give: Callable[[ArrayDict], None]) -> None:
+        for batch in batches:
+            give(batch)
+
+    return given_by(run, depth)
+
+
+def given_by[T](run: Callable[[Callable[[T], None]], None], depth: int) -> Generator[T]:
+    """What ``run`` gives to the function it is called with, in that order. It runs on
+    a thread of its own, up to ``depth`` ahead, and stops when this iterator is closed.
+    Its error is raised here, after all that it gave."""
+    # ("given", a value), ("error", the exception) or ("done", None)
+    queue: Queue[tuple[str, T | BaseException | None]] = Queue(maxsize=depth)
+    closed = threading.Event()
+
+    def put(kind: str, value: T | BaseException | None) -> None:
+        while not closed.is_set():
             try:
-                queue.put(item, timeout=0.1)
+                queue.put((kind, value), timeout=0.1)
             except Full:
                 continue
-            return True
-        return False
+            return
+        raise _Closed
 
     def produce() -> None:
         try:
-            for batch in batches:
-                if not put(("batch", batch)):
-                    return
-        except BaseException as error:  # handed to the consumer
-            put(("error", error))
-            return
-        put(("done", None))
+            try:
+                run(lambda value: put("given", value))
+            except _Closed:
+                raise
+            except BaseException as error:
+                put("error", error)
+            else:
+                put("done", None)
+        except _Closed:
+            pass
 
     # (the conversion ledger of a strict collect is a context variable)
     thread = threading.Thread(
@@ -96,7 +116,7 @@ def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDi
                 raise value
             yield value  # type: ignore[misc]
     finally:
-        stop.set()
+        closed.set()
         # A generator kept alive by an error's traceback may be closed only
         # as the interpreter exits, when daemon threads no longer run
         if not sys.is_finalizing():

@@ -22,10 +22,6 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends.convert import concat_parts
-from pandas.lazy.backends.spill import (
-    SpillConfig,
-    SpillManager,
-)
 from pandas.lazy.types import arrow_type_of_times
 
 if TYPE_CHECKING:
@@ -57,7 +53,7 @@ def empty_schema_arrays(schema: Schema) -> ArrayDict:
     for col_name, dt in schema.fields.items():
         in_arrow = dt.arrow_type or arrow_type_of_times(dt)
         if in_arrow is not None:
-            arrays[col_name] = pa.array([], type=in_arrow)
+            arrays[col_name] = pa.nulls(0, in_arrow)
         else:
             dtype = dt.numpy_dtype if dt.numpy_dtype is not None else object
             empty: ArrayLike = np.array([], dtype=dtype)
@@ -149,14 +145,10 @@ class ExecutionContext:
     # Whether to use strict mode (fail on fallbacks)
     strict: bool = False
 
-    # Cache for intermediate results (for CSE)
-    cache: dict[int, Any] = field(default_factory=dict)
-
     # Results of common (shared) subplans, computed once per collect and
-    # reused by every consumer (see PhysicalCachedSubplan). Unlike the CSE
-    # cache this is deliberately SHARED across clone_for_subplan contexts -
-    # concurrent feeders of different breakers may request the same shared
-    # subplan; the lock serializes its first computation.
+    # reused by every consumer (see PhysicalCachedSubplan). Shared across
+    # clone_for_subplan contexts: concurrent feeders of different breakers may
+    # request the same one; the lock serializes its first computation.
     subplan_cache: dict[Any, Any] = field(default_factory=dict)
     subplan_lock: Any = field(default_factory=threading.Lock)
 
@@ -199,27 +191,9 @@ class ExecutionContext:
     # it (chain -> ``join.table_keys.TableKeys`` of each table)
     table_keys: dict[int, list[Any]] = field(default_factory=dict)
 
-    # Parallelism configuration
-    # Number of workers for parallel execution (None = auto based on CPU count)
-    n_workers: int | None = None
-    # Minimum number of expressions before parallelizing (overhead threshold)
-    # ThreadPoolExecutor has ~1-2ms overhead per submission, so only parallelize
-    # when there are enough heavy expressions to amortize this cost
-    parallel_threshold: int = 8
-
-    # Streaming configuration
-    # Batch size for streaming execution (64K rows is L3 cache friendly)
-    batch_size: int = 65536
-    # Whether streaming execution is enabled
-    streaming_enabled: bool = False
     # Set by a limit while it draws batches from its input: a file scan
     # below then yields batches, so that the read stops with the limit
     stop_early: bool = False
-
-    # Spill configuration for out-of-core processing
-    # When enabled, intermediate results can be spilled to disk under memory pressure
-    _spill_manager: SpillManager | None = field(default=None, repr=False)
-    _spill_config: SpillConfig | None = field(default=None, repr=False)
 
     # The query's memory budget (backends/budget.py): operators that keep
     # state reserve from it and spill to disk when it says no. None when
@@ -235,9 +209,8 @@ class ExecutionContext:
         """
         Create an independent context for executing a subplan concurrently.
 
-        Configuration (strict mode, parallelism,
-        streaming, thresholds, spill settings) is carried over; mutable
-        per-execution state (CSE cache, index metadata, user_set_index)
+        Configuration (strict mode, order, budget) is carried over; mutable
+        per-execution state (index metadata, user_set_index)
         starts fresh so concurrent subplans cannot race on it. Callers
         decide which subplan's index metadata to propagate back.
         """
@@ -246,52 +219,10 @@ class ExecutionContext:
             preserve_index=self.preserve_index,
             source_index_read=self.source_index_read,
             order_relaxed=self.order_relaxed,
-            n_workers=self.n_workers,
-            parallel_threshold=self.parallel_threshold,
-            batch_size=self.batch_size,
-            streaming_enabled=self.streaming_enabled,
-            _spill_manager=self._spill_manager,
-            _spill_config=self._spill_config,
             memory_budget=self.memory_budget,
             subplan_cache=self.subplan_cache,
             subplan_lock=self.subplan_lock,
         )
-
-    @property
-    def spill_manager(self) -> SpillManager | None:
-        """
-        Get the spill manager, creating one if spill config is set.
-
-        The spill manager handles disk spilling of intermediate results
-        when memory pressure is detected. Used by memory-intensive operators
-        like sort, join, and groupby.
-        """
-        if self._spill_manager is not None:
-            return self._spill_manager
-
-        if self._spill_config is not None and self._spill_config.enabled:
-            self._spill_manager = SpillManager(self._spill_config)
-            return self._spill_manager
-
-        return None
-
-    @property
-    def spill_enabled(self) -> bool:
-        """Check if spilling is enabled."""
-        return self._spill_config is not None and self._spill_config.enabled
-
-    def check_memory_pressure(self) -> bool:
-        """
-        Check memory pressure and spill if needed.
-
-        Returns True if spilling occurred.
-        """
-        manager = self.spill_manager
-        if manager is None:
-            return False
-
-        spilled = manager.check_memory_pressure()
-        return len(spilled) > 0
 
 
 # =============================================================================
@@ -348,12 +279,23 @@ def take_finished(node: PhysicalPlan, arrays: ArrayDict) -> ArrayDict | None:
     return with_late(dict(arrays))
 
 
+def _is_dictionary(arr: ArrayLike) -> bool:
+    return not isinstance(arr, np.ndarray) and pa.types.is_dictionary(arr.type)
+
+
 def concat_batches(parts: list[ArrayDict], schema: Schema | None) -> ArrayDict:
     """Batches of one stream as one, skipping empty ones (``schema``'s
-    empty columns when all are)."""
+    empty columns when all are, with the categories that the batches have)."""
+    empty = next((p for p in parts if p), {})
     parts = [p for p in parts if p and len(next(iter(dict.values(p))))]
     if not parts:
-        return empty_schema_arrays(schema) if schema is not None else {}
+        if schema is None:
+            return {}
+        columns = empty_schema_arrays(schema)
+        for name, arr in columns.items():
+            if name in empty and _is_dictionary(arr) and _is_dictionary(empty[name]):
+                columns[name] = empty[name]
+        return columns
     if len(parts) == 1:
         return parts[0]
     return {

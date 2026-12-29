@@ -121,8 +121,8 @@ lazy_concurrent_pipelines_doc = """
 : bool
     Let the lazy engine run independent pipelines concurrently: the input
     subtrees of a join (or the parts of a concat) execute on their own
-    threads (default True). Disabled automatically when spilling or
-    preserving the index. Valid values: True, False
+    threads (default True). Off for a query that
+    preserves the index. Valid values: True, False
 """
 
 lazy_threads_doc = """
@@ -180,10 +180,18 @@ lazy_memory_budget_doc = """
 : int, str or None
     The memory a lazy query's operators may hold at once, in bytes or as a
     size such as ``"2GB"`` (default None: 60% of the memory free when the
-    query starts). A group-by over a file scan that passes its share writes
-    its groups to temporary files split by key and finishes them one at a
-    time. ``collect(memory_budget=...)`` sets it for one query.
+    query starts). Joins, group-bys, sorts, windows and distincts that would
+    need more write rows to temporary files and work on them part by part.
+    ``collect(memory_budget=...)`` sets it for one query.
     Valid values: a positive int, a size string, None
+"""
+
+lazy_spill_dir_doc = """
+: str or None
+    The folder in which a lazy query that passes its memory budget makes its
+    temporary files, which go when it ends (default None: the system's folder
+    for temporary files).
+    Valid values: a path, None
 """
 
 
@@ -270,6 +278,12 @@ with cf.config_prefix("compute.lazy"):
         None,
         lazy_memory_budget_doc,
         validator=_is_memory_budget,
+    )
+    cf.register_option(
+        "spill_dir",
+        None,
+        lazy_spill_dir_doc,
+        validator=is_instance_factory((type(None), str)),
     )
 
 #

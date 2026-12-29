@@ -84,7 +84,7 @@ def _swapped(arr: pa.Array, to: pa.DataType) -> pa.Array:
     """``arr``, floats or the integers of such, with the bytes of each value in reverse
     order, as the type ``to`` of the same width."""
     if not len(arr):
-        return pa.array([], to)
+        return pa.nulls(0, to)
     valid, data = arr.buffers()
     width = to.bit_width // 8
     values = np.frombuffer(data, np.dtype(f"i{width}"), arr.offset + len(arr))

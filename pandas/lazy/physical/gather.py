@@ -225,10 +225,6 @@ def _taken_now(input_arrays: ArrayDict, indices: ArrayLike) -> ArrayDict:
     np_indices = pa_indices = indices
     if not isinstance(indices, np.ndarray) and "numpy" in backends.values():
         np_indices = selection_to_numpy(indices)
-        if np_indices.dtype == np.uint64:
-            # Arrow sort_indices yields uint64; np.take requires a
-            # safe-castable (signed) index dtype
-            np_indices = np_indices.astype(np.int64)
     if isinstance(indices, np.ndarray) and "arrow" in backends.values():
         pa_indices = selection_to_arrow(indices)
     if _is_every_row(np_indices, input_arrays):

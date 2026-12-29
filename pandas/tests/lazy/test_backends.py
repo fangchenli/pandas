@@ -6,6 +6,7 @@ Tests the kernel registry, format conversion, and backend routing.
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 import pandas as pd
@@ -1094,6 +1095,8 @@ class TestAdditionalStringKernels:
         """Test Arrow string zfill."""
         from pandas.lazy.backends import dispatch_kernel
 
+        if not hasattr(pc, "utf8_zfill"):
+            pytest.skip("eager pandas does it")
         arr = pa.array(["1", "12", "123"])
         result = dispatch_kernel("str_zfill", "arrow", arr, width=5)
         expected = pa.array(["00001", "00012", "00123"])

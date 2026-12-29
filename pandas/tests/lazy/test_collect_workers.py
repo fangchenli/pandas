@@ -16,7 +16,6 @@ from pandas.lazy.backends.convert import (
     LazyFallbackWarning,
     StrictModeError,
 )
-from pandas.lazy.backends.spill import SpillConfig
 
 pytest.importorskip("pyarrow")
 
@@ -66,7 +65,7 @@ def test_same_as_here(workers, ldf):
     [
         {"streaming": True},
         {"preserve_index": True},
-        {"spill_config": SpillConfig(enabled=True)},
+        {"memory_budget": "1GB"},
     ],
 )
 def test_options_it_does_not_have(workers, ldf, option):

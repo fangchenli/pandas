@@ -148,8 +148,9 @@ class TestFile:
                 first = chunk.data_page_offset
                 if chunk.has_dictionary_page:
                     first = min(first, chunk.dictionary_page_offset)
-                assert first == at
-                at += chunk.total_compressed_size
+                # (Arrow 16 writes something after each)
+                assert at <= first < at + 200
+                at = first + chunk.total_compressed_size
         assert at < len(data)
 
     def test_rows_found_by_statistics(self, tmp_path):

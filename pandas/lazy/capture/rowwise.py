@@ -44,11 +44,11 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.unrun import (
     UNRUN,
     Unknown,
 )
-from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.ways import (
     Branch,
     Ways,
@@ -202,7 +202,7 @@ class _Trace(Ways):
         number = value.expr.cast(_FLOAT64)
         if checked:
             self.error_if(number < lit(0.0), ValueError)
-        return value.new(number ** lit(0.5), "f", python=value.python and checked)
+        return value.new(number.sqrt(), "f", python=value.python and checked)
 
     def _len(self, value: Any) -> Any:
         if type(value) is not Cell:

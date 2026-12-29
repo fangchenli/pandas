@@ -242,7 +242,7 @@ def test_extremes_from_footers_of_unlike_columns(tmp_path):
 
 def test_streamed_and_with_an_index(files):
     paths, (frame, _) = files
-    batches = list(scan(paths[0])._collect_streaming())
+    batches = list(scan(paths[0]).collect(streaming=True))
     tm.assert_frame_equal(pd.concat(batches, ignore_index=True), frame)
     query = scan(paths[0]).set_index("e")
     assert _held(query) == []

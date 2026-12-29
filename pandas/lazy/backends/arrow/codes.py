@@ -133,7 +133,7 @@ def _encode(values: PyArrowArray) -> CodedColumn | None:
 
     n = len(values)
     chunks = values.chunks if isinstance(values, pa.ChunkedArray) else [values]
-    chunks = [chunk for chunk in chunks if len(chunk)] or [pa.array([], values.type)]
+    chunks = [chunk for chunk in chunks if len(chunk)] or [pa.nulls(0, values.type)]
     # (odd, as every second row of a column may hold the same text)
     step = n // _SAMPLE | 1
     samples = [chunk.take(pa.array(np.arange(0, len(chunk), step))) for chunk in chunks]

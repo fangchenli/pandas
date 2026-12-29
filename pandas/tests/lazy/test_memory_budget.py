@@ -240,14 +240,12 @@ def test_arrow_storage(frame, tmp_path):
 
 
 def test_spill_files_removed(frame, path, tmp_path):
-    from pandas.lazy.backends.spill import SpillConfig
-
     root = tmp_path / "spill"
-    frame_query = scan(path).group_by("k").agg(col("v").median().alias("m"))
-    frame_query.collect(
-        memory_budget="128KB", spill_config=SpillConfig(enabled=True, spill_dir=root)
-    )
-    assert not root.exists() or list(root.iterdir()) == []
+    query = scan(path).group_by("k").agg(col("v").median().alias("m"))
+    with pd.option_context("compute.lazy.spill_dir", str(root)):
+        query.collect(memory_budget="128KB")
+    assert root.exists()
+    assert list(root.iterdir()) == []
 
 
 def test_spill_folder_of_an_unclosed_budget(tmp_path):

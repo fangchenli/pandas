@@ -65,9 +65,11 @@ for _name, _kernel in {
     "is_space": pc.utf8_is_space,
     "is_title": pc.utf8_is_title,
     "repeat": lambda arr, repeats: pc.binary_repeat(arr, repeats),
-    "zfill": lambda arr, width: pc.utf8_zfill(arr, width),
 }.items():
     register_kernel(f"str_{_name}", "arrow")(_kernel)
+
+if hasattr(pc, "utf8_zfill"):  # (else by eager pandas)
+    register_kernel("str_zfill", "arrow")(lambda arr, width: pc.utf8_zfill(arr, width))
 
 
 @register_kernel("str_pad", "arrow")

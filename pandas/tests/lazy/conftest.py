@@ -2,6 +2,7 @@
 
 from collections import Counter
 import contextlib
+import importlib.util
 import os
 import warnings
 
@@ -17,7 +18,11 @@ with contextlib.suppress(ImportError):
         warnings.simplefilter("ignore", UserWarning)
         import pyarrow.acero  # noqa: F401
 
-from pandas.lazy.backends.convert import conversion_ledger
+if importlib.util.find_spec("pyarrow") is None:
+    # pandas.lazy needs pyarrow (pandas/tests/frame/methods/test_lazy.py)
+    collect_ignore_glob = ["test_*.py"]
+else:
+    from pandas.lazy.backends.convert import conversion_ledger
 
 # Storage decides: inside the engine no column changes format. Every lazy test
 # runs under a conversion ledger and fails if a data conversion happens; tests

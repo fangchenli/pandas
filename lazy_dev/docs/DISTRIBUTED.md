@@ -38,7 +38,7 @@ query.collect(workers=RayWorkers(threads=4))
   because it cannot be pickled.
 - `strict` also applies in the workers. All 22 TPC-H queries pass with it at SF-1.
 - With `order="relaxed"` no row carries positions for the order of the result.
-- `streaming`, `preserve_index` and `spill_config` are refused.
+- `streaming`, `preserve_index` and `memory_budget` are refused.
 - The tasks of a machine share one memory budget, each an equal part
   (`backends/budget.py`). `memory_budget=` of the workers sets it for a machine.
 

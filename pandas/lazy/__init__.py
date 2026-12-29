@@ -2,7 +2,7 @@
 Lazy pandas - opt-in lazy query mode for pandas DataFrames.
 
 This module provides a lazy evaluation mode for pandas, allowing users
-to build query plans that are optimized before execution.
+to build query plans that are optimized before execution. It needs ``pyarrow``.
 
 Entry Points
 ------------
@@ -59,8 +59,12 @@ Examples
 # Lazy file scanning with predicate pushdown
 >>> from pandas.lazy import scan, col
 >>> ldf = scan("data.parquet")
->>> result = ldf.filter(col("value") > 100).collect(use_physical_planner=True)
+>>> result = ldf.filter(col("value") > 100).collect()
 """
+
+from pandas.compat._optional import import_optional_dependency
+
+import_optional_dependency("pyarrow")
 
 from pandas.lazy.expr import (
     coalesce,

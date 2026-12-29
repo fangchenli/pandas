@@ -52,6 +52,7 @@ def _check(query, *, drops=True, empty=False):
 @pytest.mark.parametrize("order", ["x", "x DESC", "x NULLS FIRST", "y DESC, i"])
 @pytest.mark.parametrize("function", ["ROW_NUMBER", "RANK"])
 def test_first_of_each_partition(frame, k, order, function):
+    pytest.importorskip("sqlglot")
     if function == "ROW_NUMBER" and not order.endswith("i"):
         order += ", i"
     query = sql(
@@ -64,6 +65,7 @@ def test_first_of_each_partition(frame, k, order, function):
 
 
 def test_two_numbers_of_one_order(frame):
+    pytest.importorskip("sqlglot")
     query = sql(
         """SELECT * FROM (SELECT p, i, ROW_NUMBER() OVER w AS n, RANK() OVER w AS r
         FROM t WINDOW w AS (PARTITION BY p ORDER BY y, i)) WHERE n <= 4 AND r <= 3""",
@@ -74,6 +76,7 @@ def test_two_numbers_of_one_order(frame):
 
 @pytest.mark.parametrize("other", ["SUM(y)", "COUNT(*)"])
 def test_other_window_reads_all_rows(frame, other):
+    pytest.importorskip("sqlglot")
     query = sql(
         f"""SELECT * FROM (SELECT p, i, ROW_NUMBER() OVER
         (PARTITION BY p ORDER BY y, i) AS n, {other} OVER (PARTITION BY p) AS s

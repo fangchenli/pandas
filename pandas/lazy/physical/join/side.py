@@ -146,11 +146,23 @@ def _batches(side: PhysicalPlan, context: ExecutionContext) -> Iterator[ArrayDic
 
 def _joined(held: HeldSide, batches: Iterable[ArrayDict]) -> Iterator[ArrayDict]:
     """Each batch of the left table joined to the held right one; for an
-    outer join, last the right rows that none had a match for."""
+    outer join, last the right rows that none had a match for. Batches without rows
+    give nothing, unless there is no other."""
     join = held.join
     left: ArrayDict = {}
+    empty: ArrayDict = {}
+
+    def with_rows() -> Iterator[ArrayDict]:
+        nonlocal empty
+        for batch in all_batches:
+            if n_rows(batch):
+                yield without_index(materialized(batch))
+            else:
+                empty = batch
+
+    all_batches = batches
     try:
-        batches = (without_index(materialized(b)) for b in batches if n_rows(b))
+        batches = with_rows()
         if join.how == "outer":
             left = next(batches, {}) or empty_schema_arrays(join.left.output_schema)
             batches = itertools.chain([left], batches)
@@ -163,6 +175,9 @@ def _joined(held: HeldSide, batches: Iterable[ArrayDict]) -> Iterator[ArrayDict]
             yield held.joined_to(batch)
         if held.matched is not None:
             yield held.unmatched(left)
+        elif not left and empty:
+            # (its columns have their categories, which the plan does not know)
+            yield held.joined_to(without_index(materialized(empty)))
     finally:
         held.release()
 

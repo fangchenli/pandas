@@ -11,6 +11,7 @@ import pyarrow as pa
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.convert import arrays_to_dataframe
 from pandas.lazy.backends.kept_memory import kept_memory
+from pandas.lazy.backends.types import n_rows
 from pandas.lazy.engine import (
     execute_as_pipelines,
     write_as_pipelines,
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
     )
 
     from pandas import DataFrame
-    from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.types import (
         LazyDtype,
@@ -58,7 +58,6 @@ def execute_physical_plan(
     strict: bool = False,
     preserve_index: bool = False,
     order_relaxed: bool = False,
-    spill_config: SpillConfig | None = None,
     memory_budget: int | str | MemoryBudget | None = None,
     types: dict[str, LazyDtype] | None = None,
 ) -> DataFrame:
@@ -76,9 +75,6 @@ def execute_physical_plan(
     order_relaxed : bool, default False
         If True, the final output row order is unspecified, so no
         operator has to put its rows back in order.
-    spill_config : SpillConfig or None, default None
-        Configuration for disk spilling under memory pressure.
-        When enabled, intermediate results can be spilled to disk.
     memory_budget : int, str, MemoryBudget or None, default None
         The bytes the query's operators may hold (see ``collect``).
     types : dict of str to LazyDtype or None, default None
@@ -92,14 +88,11 @@ def execute_physical_plan(
     """
 
     budget = MemoryBudget.from_setting(memory_budget)
-    if budget is not None and spill_config is not None:
-        budget.use_spill_root(spill_config.spill_dir)
     context = ExecutionContext(
         strict=strict,
         preserve_index=preserve_index,
         source_index_read=preserve_index or _resets_index(plan),
         order_relaxed=order_relaxed,
-        _spill_config=spill_config,
         memory_budget=budget,
     )
     try:
@@ -192,6 +185,63 @@ def write_physical_plan(
     finally:
         if budget is not None and budget is not memory_budget:
             budget.close()
+
+
+def stream_physical_plan(
+    plan: PhysicalPlan,
+    give: Callable[[DataFrame], None],
+    batch_size: int,
+    *,
+    strict: bool = False,
+    preserve_index: bool = False,
+    order_relaxed: bool = False,
+    memory_budget: MemoryBudget | None = None,
+    types: dict[str, LazyDtype] | None = None,
+) -> None:
+    """Run a physical plan and hand its result to ``give`` as frames of at most
+    ``batch_size`` rows (``collect(streaming=True)``); one without rows if it has none.
+    See ``execute_physical_plan`` for the others."""
+    context = ExecutionContext(
+        strict=strict,
+        preserve_index=preserve_index,
+        source_index_read=preserve_index or _resets_index(plan),
+        order_relaxed=order_relaxed,
+        memory_budget=memory_budget,
+    )
+    schema = result_schema(plan, types or {})
+    given = False
+    # (a batch without rows knows the categories, which the plan does not)
+    nothing = empty_schema_arrays(plan.output_schema)
+
+    def frames(arrays: ArrayDict) -> None:
+        nonlocal given, nothing
+        n = n_rows(arrays)
+        if not n and arrays:
+            nothing = arrays
+        for start in range(0, n, batch_size):
+            rows = {
+                name: as_text(part)
+                if isinstance(part, pa.DictionaryArray) and _is_text(schema, name)
+                else part
+                for name, arr in arrays.items()
+                for part in (arr[start : start + batch_size],)
+            }
+            given = True
+            give(as_frame(rows))
+
+    def as_frame(arrays: ArrayDict) -> DataFrame:
+        return arrays_to_dataframe(
+            arrays,
+            index_names=context.index_names,
+            index_is_multi=context.index_is_multi,
+            preserve_index=preserve_index or context.user_set_index,
+            schema=schema,
+        )
+
+    with kept_memory(memory_budget):
+        write_as_pipelines(plan, context, frames)
+    if not given:
+        give(as_frame(nothing))
 
 
 def _execute_in(

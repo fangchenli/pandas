@@ -11,7 +11,10 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
-from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.arrow.chunks import (
+    one_chunk,
+    unsliced,
+)
 from pandas.lazy.backends.arrow.text_sort import text_order
 
 if TYPE_CHECKING:
@@ -25,7 +28,15 @@ def arrow_sort_indices(arr: PyArrowArray, descending: bool = False) -> PyArrowAr
     rows = text_order(arr, descending)
     if rows is not None:
         return pa.array(rows)
-    return pc.array_sort_indices(arr, order="descending" if descending else "ascending")
+    return row_numbers(
+        pc.array_sort_indices(arr, order="descending" if descending else "ascending")
+    )
+
+
+def row_numbers(rows: PyArrowArray) -> PyArrowArray:
+    """The unsigned row numbers of an Arrow sort as signed ones: NumPy before 2.1 takes
+    no rows by unsigned ones."""
+    return one_chunk(rows).view(pa.int64())
 
 
 @register_kernel("rank", "arrow")

@@ -54,11 +54,9 @@ class TestStreamingParquetScan:
                 planner = PhysicalPlanner()
                 physical_plan = planner.plan(ldf._plan)
 
-                # Use small batch size to ensure multiple batches
-                context = ExecutionContext(batch_size=1000)
+                context = ExecutionContext()
                 batches = list(physical_plan.execute_batches(context))
 
-                # Should have multiple batches with small batch size
                 total_rows = sum(len(batch["a"]) for batch in batches)
                 assert total_rows == 10000
             finally:
@@ -193,8 +191,7 @@ class TestStreamingLimit:
                 planner = PhysicalPlanner()
                 physical_plan = planner.plan(ldf._plan)
 
-                # Use small batch size
-                context = ExecutionContext(batch_size=100)
+                context = ExecutionContext()
                 batches = list(physical_plan.execute_batches(context))
 
                 # Should have exactly 50 rows total
@@ -243,7 +240,7 @@ class TestStreamingLimit:
                 planner = PhysicalPlanner()
                 physical_plan = planner.plan(ldf._plan)
 
-                context = ExecutionContext(batch_size=1000)
+                context = ExecutionContext()
                 batches = list(physical_plan.execute_batches(context))
 
                 total_rows = sum(len(batch["a"]) for batch in batches)
