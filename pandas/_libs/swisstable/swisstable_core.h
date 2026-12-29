@@ -66,7 +66,9 @@ static inline int8_t swiss_h2(uint64_t hash) {
 #define SWISSTABLE_FREE(ptr) free(ptr)
 #endif
 
-// Group: 16 control bytes for SIMD operations
+// Group: control bytes that are compared at once
+#define GROUP_WIDTH ((size_t)16)
+
 typedef struct {
 #ifdef SWISSTABLE_SIMD_SSE2
     __m128i ctrl;
@@ -139,11 +141,6 @@ static inline uint16_t group_match(Group g, int8_t h2) {
 #endif
 }
 
-// Match EMPTY control bytes
-static inline uint16_t group_match_empty(Group g) {
-    return group_match(g, CTRL_EMPTY);
-}
-
 // Check if control byte indicates occupied slot
 static inline bool is_full(int8_t ctrl) {
     return ctrl >= 0;  // 0x00-0x7F
@@ -167,28 +164,6 @@ static inline int countr_zero(uint16_t x) {
     }
     return count;
 #endif
-}
-
-// Probe sequence for quadratic probing
-typedef struct {
-    size_t mask;
-    size_t offset;
-    size_t index;
-} ProbeSeq;
-
-static inline void probe_seq_init(ProbeSeq *seq, uint64_t hash, size_t mask) {
-    seq->mask = mask;
-    seq->offset = hash & mask;
-    seq->index = 0;
-}
-
-static inline size_t probe_seq_offset(const ProbeSeq *seq) {
-    return seq->offset;
-}
-
-static inline void probe_seq_next(ProbeSeq *seq) {
-    seq->index++;
-    seq->offset = (seq->offset + seq->index) & seq->mask;
 }
 
 // Normalize capacity to power of 2, minimum 16

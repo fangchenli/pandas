@@ -12,7 +12,7 @@
  * Similar to khash's KHASH_INIT macro system.
  *
  * Memory layout: three separate arrays, like khash
- *   ctrl: capacity + 16 bytes (the first 16 are mirrored at the end)
+ *   ctrl: capacity + 16 bytes, see swisstable_core.h
  *   keys: capacity
  *   vals: capacity
  *
@@ -29,10 +29,13 @@
 /* For functions called once per value, too large for compilers to inline */
 #if defined(_MSC_VER)
   #define SWISS_ALWAYS_INLINE __forceinline
+  #define SWISS_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
   #define SWISS_ALWAYS_INLINE inline __attribute__((always_inline))
+  #define SWISS_NOINLINE __attribute__((noinline))
 #else
   #define SWISS_ALWAYS_INLINE inline
+  #define SWISS_NOINLINE
 #endif
 
 /*
@@ -49,35 +52,18 @@
     SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn)
 
 #define SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn) \
-\
+ \
 /* Table structure */ \
 typedef struct { \
-    size_t capacity;      /* Must be power of 2, >= 16 */ \
-    size_t size;          /* Number of elements */ \
-    size_t deleted;       /* Number of tombstones (deleted slots) */ \
-    size_t growth_left;   /* Elements until resize */ \
-    size_t mask;          /* capacity - 1 (for fast modulo) */ \
+    size_t capacity;     /* Number of slots: 0, or a power of 2 >= 16 */ \
+    size_t mask;         /* capacity - 1 */ \
+    size_t size;         /* Number of keys */ \
+    size_t growth_left;  /* EMPTY slots that can be used before a rehash */ \
     int8_t *ctrl; \
     key_t *keys; \
     val_t *vals; \
 } SwissTable_##name; \
-\
-/* Initialize empty table */ \
-static inline SwissTable_##name* swiss_##name##_init(void) { \
-    SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_MALLOC(sizeof(SwissTable_##name)); \
-    if (!table) return NULL; \
-    table->capacity = 0; \
-    table->size = 0; \
-    table->deleted = 0; \
-    table->growth_left = 0; \
-    table->mask = 0; \
-    table->ctrl = NULL; \
-    table->keys = NULL; \
-    table->vals = NULL; \
-    return table; \
-} \
-\
-/* Destroy table and free memory */ \
+ \
 static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
     if (!table) return; \
     SWISSTABLE_FREE(table->ctrl); \
@@ -85,415 +71,207 @@ static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
     SWISSTABLE_FREE(table->vals); \
     SWISSTABLE_FREE(table); \
 } \
-\
-/* Initialize with specific capacity */ \
+ \
+/* Create an empty table with a capacity of 0 or a power of 2 >= 16. */ \
+/* Returns NULL if out of memory. */ \
 static inline SwissTable_##name* swiss_##name##_init_with_capacity(size_t capacity) { \
-    SwissTable_##name *table = swiss_##name##_init(); \
+    SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_MALLOC(sizeof(SwissTable_##name)); \
     if (!table) return NULL; \
+    memset(table, 0, sizeof(*table)); \
     if (capacity > 0) { \
-        capacity = normalize_capacity(capacity); \
-        table->ctrl = (int8_t*)SWISSTABLE_MALLOC(capacity + 16); \
+        table->ctrl = (int8_t*)SWISSTABLE_MALLOC(capacity + GROUP_WIDTH); \
         table->keys = (key_t*)SWISSTABLE_MALLOC(capacity * sizeof(key_t)); \
         table->vals = (val_t*)SWISSTABLE_MALLOC(capacity * sizeof(val_t)); \
         if (!table->ctrl || !table->keys || !table->vals) { \
             swiss_##name##_destroy(table); \
             return NULL; \
         } \
-        memset(table->ctrl, CTRL_EMPTY, capacity + 16); \
+        memset(table->ctrl, CTRL_EMPTY, capacity + GROUP_WIDTH); \
         table->capacity = capacity; \
         table->mask = capacity - 1; \
         table->growth_left = capacity_to_growth(capacity); \
     } \
     return table; \
 } \
-\
-/* Clear all elements but keep capacity */ \
+ \
+/* Remove all keys but keep the capacity */ \
 static inline void swiss_##name##_clear(SwissTable_##name *table) { \
-    if (!table || table->capacity == 0) return; \
-    memset(table->ctrl, CTRL_EMPTY, table->capacity + 16); \
+    if (table->capacity == 0) return; \
+    memset(table->ctrl, CTRL_EMPTY, table->capacity + GROUP_WIDTH); \
     table->size = 0; \
-    table->deleted = 0; \
     table->growth_left = capacity_to_growth(table->capacity); \
 } \
-\
-/* Find position of key (returns capacity if not found) */ \
-static inline size_t swiss_##name##_find(const SwissTable_##name *table, key_t key) { \
-    if (table->capacity == 0) { \
-        return table->capacity; \
+ \
+/* The first GROUP_WIDTH control bytes are mirrored at the end, so that a */ \
+/* group can be loaded from any slot without wrapping around */ \
+static inline void swiss_##name##_set_ctrl(SwissTable_##name *table, size_t slot, int8_t ctrl) { \
+    table->ctrl[slot] = ctrl; \
+    if (slot < GROUP_WIDTH) { \
+        table->ctrl[table->capacity + slot] = ctrl; \
     } \
-    uint64_t hash = hash_fn(key); \
+} \
+ \
+/* Find the slot of a key, or else the EMPTY slot to insert it in. */ \
+/* Returns whether the key was found. The capacity must not be 0. */ \
+static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
+        const SwissTable_##name *table, key_t key, uint64_t hash, size_t *slot) { \
     int8_t h2 = swiss_h2(hash); \
-    size_t index = hash & table->mask; \
-    int8_t ctrl = table->ctrl[index]; \
-    /* Fast path: first slot is empty (key not in table) */ \
+    size_t offset = hash & table->mask; \
+    int8_t ctrl = table->ctrl[offset]; \
+    /* Most keys are settled by their first slot, without loading a group */ \
     if (ctrl == CTRL_EMPTY) { \
-        return table->capacity; \
+        *slot = offset; \
+        return false; \
     } \
-    /* Fast path: first slot matches */ \
-    if (ctrl == h2 && equal_fn(table->keys[index], key)) { \
-        return index; \
+    if (ctrl == h2 && equal_fn(table->keys[offset], key)) { \
+        *slot = offset; \
+        return true; \
     } \
-    /* SIMD path: scan groups */ \
-    ProbeSeq seq; \
-    probe_seq_init(&seq, hash, table->mask); \
-    bool first_group = true; \
-    while (true) { \
-        size_t offset = probe_seq_offset(&seq); \
-        Group g = group_load(&table->ctrl[offset]); \
-        uint16_t match_mask = group_match(g, h2); \
-        /* Skip already-checked first slot (index) on first group */ \
-        /* Compute relative position within the group */ \
-        if (first_group) { \
-            size_t rel = (index - offset) & table->mask; \
-            if (rel < 16) { \
-                match_mask &= (uint16_t)~((uint16_t)1u << (uint16_t)rel); \
+    /* Steps of 1, 2, 3... groups reach every group before repeating one */ \
+    for (size_t step = GROUP_WIDTH;; step += GROUP_WIDTH) { \
+        Group group = group_load(&table->ctrl[offset]); \
+        uint32_t matches = group_match(group, h2); \
+        while (matches != 0) { \
+            size_t candidate = (offset + countr_zero(matches)) & table->mask; \
+            if (equal_fn(table->keys[candidate], key)) { \
+                *slot = candidate; \
+                return true; \
             } \
-            first_group = false; \
+            matches &= matches - 1; \
         } \
-        while (match_mask != 0) { \
-            int bit = countr_zero(match_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            if (equal_fn(table->keys[idx], key)) { \
-                return idx; \
-            } \
-            match_mask &= match_mask - 1; \
+        /* An insert would have used this EMPTY slot, so the key is absent */ \
+        uint32_t empty = group_match(group, CTRL_EMPTY); \
+        if (empty != 0) { \
+            *slot = (offset + countr_zero(empty)) & table->mask; \
+            return false; \
         } \
-        if (group_match_empty(g) != 0) { \
-            return table->capacity; \
-        } \
-        probe_seq_next(&seq); \
+        offset = (offset + step) & table->mask; \
     } \
 } \
-\
-/* Forward declaration for resize */ \
-static inline bool swiss_##name##_resize(SwissTable_##name *table, size_t new_capacity); \
-\
-/* Insert or update key-value pair */ \
-/* Returns: 0 if key already existed (updated), 1 if newly inserted, -1 on error */ \
-static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
-    if (table->growth_left == 0) { \
-        size_t new_capacity = swiss_grown_capacity(table->capacity, table->size); \
-        if (!swiss_##name##_resize(table, new_capacity)) { \
-            return -1; \
-        } \
-    } \
-    uint64_t hash = hash_fn(key); \
-    int8_t h2 = swiss_h2(hash); \
-    size_t index = hash & table->mask; \
-    int8_t c0 = table->ctrl[index]; \
-    /* Fast path: check if first slot is empty (common case for sparse tables) */ \
-    if (c0 == CTRL_EMPTY) { \
-        table->ctrl[index] = h2; \
-        table->keys[index] = key; \
-        table->vals[index] = val; \
-        table->size++; \
-        table->growth_left--; \
-        if (index < 16) { \
-            table->ctrl[table->capacity + index] = h2; \
-        } \
-        return 1; \
-    } \
-    /* Fast path: check if first slot has matching key */ \
-    if (c0 == h2 && equal_fn(table->keys[index], key)) { \
-        table->vals[index] = val; \
-        return 0; \
-    } \
-    /* Slow path: need to check for existing key or find another empty slot */ \
-    ProbeSeq seq; \
-    probe_seq_init(&seq, hash, table->mask); \
-    bool first_group = true; \
-    while (true) { \
-        size_t offset = probe_seq_offset(&seq); \
-        Group g = group_load(&table->ctrl[offset]); \
-        uint16_t match_mask = group_match(g, h2); \
-        /* Skip already-checked first slot (index) on first group */ \
-        /* Compute relative position within the group */ \
-        if (first_group) { \
-            size_t rel = (index - offset) & table->mask; \
-            if (rel < 16) { \
-                match_mask &= (uint16_t)~((uint16_t)1u << (uint16_t)rel); \
-            } \
-            first_group = false; \
-        } \
-        while (match_mask != 0) { \
-            int bit = countr_zero(match_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            if (equal_fn(table->keys[idx], key)) { \
-                table->vals[idx] = val; \
-                return 0; \
-            } \
-            match_mask &= match_mask - 1; \
-        } \
-        uint16_t empty_mask = group_match_empty(g); \
-        if (empty_mask != 0) { \
-            int bit = countr_zero(empty_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            table->ctrl[idx] = h2; \
-            table->keys[idx] = key; \
-            table->vals[idx] = val; \
-            table->size++; \
-            table->growth_left--; \
-            if (idx < 16) { \
-                table->ctrl[table->capacity + idx] = h2; \
-            } \
-            return 1; \
-        } \
-        probe_seq_next(&seq); \
-    } \
-} \
-\
-/* Resize table to new capacity */ \
-static inline bool swiss_##name##_resize(SwissTable_##name *table, size_t new_capacity) { \
-    new_capacity = normalize_capacity(new_capacity); \
-    SwissTable_##name *new_table = swiss_##name##_init_with_capacity(new_capacity); \
-    if (!new_table) return false; \
+ \
+/* Make room for more keys; drops the slots of deleted keys. */ \
+/* Returns false if out of memory, leaving the table as it was. */ \
+static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
+    SwissTable_##name *grown = swiss_##name##_init_with_capacity( \
+        swiss_grown_capacity(table->capacity, table->size)); \
+    if (!grown) return false; \
     for (size_t i = 0; i < table->capacity; i++) { \
         if (is_full(table->ctrl[i])) { \
-            key_t key = table->keys[i]; \
-            val_t val = table->vals[i]; \
-            uint64_t hash = hash_fn(key); \
-            int8_t h2 = swiss_h2(hash); \
-            ProbeSeq seq; \
-            probe_seq_init(&seq, hash, new_capacity - 1); \
-            while (true) { \
-                size_t offset = probe_seq_offset(&seq); \
-                Group g = group_load(&new_table->ctrl[offset]); \
-                uint16_t empty_mask = group_match_empty(g); \
-                if (empty_mask != 0) { \
-                    int bit = countr_zero(empty_mask); \
-                    size_t index = (offset + bit) & (new_capacity - 1); \
-                    new_table->ctrl[index] = h2; \
-                    /* Probes near the end read the mirrored bytes, so they */ \
-                    /* must be current while rehashing, not only afterwards */ \
-                    if (index < 16) { \
-                        new_table->ctrl[new_capacity + index] = h2; \
-                    } \
-                    new_table->keys[index] = key; \
-                    new_table->vals[index] = val; \
-                    new_table->size++; \
+            uint64_t hash = hash_fn(table->keys[i]); \
+            size_t slot = hash & grown->mask; \
+            /* The keys are distinct, so any EMPTY slot of the probe will do */ \
+            for (size_t step = GROUP_WIDTH;; step += GROUP_WIDTH) { \
+                uint32_t empty = group_match(group_load(&grown->ctrl[slot]), CTRL_EMPTY); \
+                if (empty != 0) { \
+                    slot = (slot + countr_zero(empty)) & grown->mask; \
                     break; \
                 } \
-                probe_seq_next(&seq); \
+                slot = (slot + step) & grown->mask; \
             } \
+            swiss_##name##_set_ctrl(grown, slot, swiss_h2(hash)); \
+            grown->keys[slot] = table->keys[i]; \
+            grown->vals[slot] = table->vals[i]; \
         } \
     } \
-    SWISSTABLE_FREE(table->ctrl); \
-    SWISSTABLE_FREE(table->keys); \
-    SWISSTABLE_FREE(table->vals); \
-    table->capacity = new_table->capacity; \
-    table->size = new_table->size; \
-    table->deleted = 0; /* tombstones are not copied */ \
-    table->growth_left = capacity_to_growth(new_capacity) - new_table->size; \
-    table->mask = table->capacity - 1; \
-    table->ctrl = new_table->ctrl; \
-    table->keys = new_table->keys; \
-    table->vals = new_table->vals; \
-    SWISSTABLE_FREE(new_table); \
+    grown->size = table->size; \
+    grown->growth_left -= table->size; \
+    SwissTable_##name old = *table; \
+    *table = *grown; \
+    *grown = old; \
+    swiss_##name##_destroy(grown); \
     return true; \
 } \
-\
-/* Delete key from table */ \
-/* Returns: true if key was found and deleted, false if not found */ \
-static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
-    size_t index = swiss_##name##_find(table, key); \
-    if (index == table->capacity) { \
-        return false; \
+ \
+/* Find the slot of a key, inserting the key if it is absent. */ \
+/* Returns 1 if inserted, 0 if the key was there, -1 if out of memory. */ \
+/* The caller sets the value of an inserted key. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
+        SwissTable_##name *table, key_t key, size_t *slot) { \
+    uint64_t hash = hash_fn(key); \
+    if (table->capacity != 0 && swiss_##name##_probe(table, key, hash, slot)) { \
+        return 0; \
     } \
-    table->ctrl[index] = CTRL_DELETED; \
-    if (index < 16) { \
-        table->ctrl[table->capacity + index] = CTRL_DELETED; \
+    if (table->growth_left == 0) { \
+        if (!swiss_##name##_grow(table)) return -1; \
+        swiss_##name##_probe(table, key, hash, slot); \
     } \
-    table->size--; \
-    table->deleted++; \
-    /* growth_left is not given back: probes stop only at an EMPTY slot, so */ \
-    /* tombstones count towards the load until the next rehash drops them */ \
-    return true; \
+    swiss_##name##_set_ctrl(table, *slot, swiss_h2(hash)); \
+    table->keys[*slot] = key; \
+    table->size++; \
+    table->growth_left--; \
+    return 1; \
 } \
-\
-/* Lookup value by key */ \
-/* Returns: true if found (value written to *val_out), false if not found */ \
-static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key, val_t *val_out) { \
-    size_t index = swiss_##name##_find(table, key); \
-    if (index == table->capacity) { \
-        return false; \
-    } \
-    if (val_out) { \
-        *val_out = table->vals[index]; \
-    } \
-    return true; \
+ \
+/* Set the value of a key. Returns as find_or_insert. */ \
+static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
+    size_t slot = 0; \
+    int ret = swiss_##name##_find_or_insert(table, key, &slot); \
+    if (ret >= 0) table->vals[slot] = val; \
+    return ret; \
 } \
-\
-/* Check if key exists */ \
-static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
-    return swiss_##name##_find(table, key) != table->capacity; \
-} \
-\
-/* Iteration support - get next valid index */ \
-/* Start with index = 0, call repeatedly until returns capacity */ \
-static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, size_t index) { \
-    while (index < table->capacity) { \
-        if (is_full(table->ctrl[index])) { \
-            return index; \
-        } \
-        index++; \
-    } \
-    return table->capacity; \
-} \
-\
-/* Get key at index (for iteration) */ \
-static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t index) { \
-    return table->keys[index]; \
-} \
-\
-/* Get value at index (for iteration) */ \
-static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t index) { \
-    return table->vals[index]; \
-} \
-\
-/* Insert key only (no value) - for unique without return_inverse */ \
-/* Returns: 1 if newly inserted, 0 if key exists, -1 on memory error */ \
+ \
+/* Insert a key whose value is not used. Returns as find_or_insert. */ \
 static SWISS_ALWAYS_INLINE int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
-    if (table->growth_left == 0) { \
-        size_t new_capacity = swiss_grown_capacity(table->capacity, table->size); \
-        if (!swiss_##name##_resize(table, new_capacity)) { \
-            return -1; \
-        } \
-    } \
-    uint64_t hash = hash_fn(key); \
-    int8_t h2 = swiss_h2(hash); \
-    size_t index = hash & table->mask; \
-    int8_t c0 = table->ctrl[index]; \
-    /* Fast path: check if first slot is empty */ \
-    if (c0 == CTRL_EMPTY) { \
-        table->ctrl[index] = h2; \
-        table->keys[index] = key; \
-        table->size++; \
-        table->growth_left--; \
-        if (index < 16) { \
-            table->ctrl[table->capacity + index] = h2; \
-        } \
-        return 1; \
-    } \
-    /* Fast path: check if first slot has matching key */ \
-    if (c0 == h2 && equal_fn(table->keys[index], key)) { \
-        return 0; \
-    } \
-    /* Slow path: SIMD group operations */ \
-    ProbeSeq seq; \
-    probe_seq_init(&seq, hash, table->mask); \
-    bool first_group = true; \
-    while (true) { \
-        size_t offset = probe_seq_offset(&seq); \
-        Group g = group_load(&table->ctrl[offset]); \
-        uint16_t match_mask = group_match(g, h2); \
-        /* Skip already-checked first slot (index) on first group */ \
-        /* Compute relative position within the group */ \
-        if (first_group) { \
-            size_t rel = (index - offset) & table->mask; \
-            if (rel < 16) { \
-                match_mask &= (uint16_t)~((uint16_t)1u << (uint16_t)rel); \
-            } \
-            first_group = false; \
-        } \
-        while (match_mask != 0) { \
-            int bit = countr_zero(match_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            if (equal_fn(table->keys[idx], key)) { \
-                return 0; \
-            } \
-            match_mask &= match_mask - 1; \
-        } \
-        uint16_t empty_mask = group_match_empty(g); \
-        if (empty_mask != 0) { \
-            int bit = countr_zero(empty_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            table->ctrl[idx] = h2; \
-            table->keys[idx] = key; \
-            table->size++; \
-            table->growth_left--; \
-            if (idx < 16) { \
-                table->ctrl[table->capacity + idx] = h2; \
-            } \
-            return 1; \
-        } \
-        probe_seq_next(&seq); \
-    } \
+    size_t slot = 0; \
+    return swiss_##name##_find_or_insert(table, key, &slot); \
 } \
-\
-/* Insert if key doesn't exist, return existing value if it does */ \
-/* Returns: 1 if newly inserted, 0 if key exists (existing value in *val_out) */ \
-/* Returns: -1 on memory allocation error */ \
-/* On insert, sets value to new_val; on existing, writes existing to *val_out */ \
-static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent(SwissTable_##name *table, key_t key, val_t new_val, val_t *val_out) { \
-    if (table->growth_left == 0) { \
-        size_t new_capacity = swiss_grown_capacity(table->capacity, table->size); \
-        if (!swiss_##name##_resize(table, new_capacity)) { \
-            return -1; \
-        } \
+ \
+/* Set the value of a key if it is absent, else write its value to *val_out. */ \
+/* Returns as find_or_insert. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent( \
+        SwissTable_##name *table, key_t key, val_t new_val, val_t *val_out) { \
+    size_t slot = 0; \
+    int ret = swiss_##name##_find_or_insert(table, key, &slot); \
+    if (ret == 1) { \
+        table->vals[slot] = new_val; \
+    } else if (ret == 0) { \
+        *val_out = table->vals[slot]; \
     } \
-    uint64_t hash = hash_fn(key); \
-    int8_t h2 = swiss_h2(hash); \
-    size_t index = hash & table->mask; \
-    int8_t c0 = table->ctrl[index]; \
-    /* Fast path: check if first slot is empty (common case for unique values) */ \
-    if (c0 == CTRL_EMPTY) { \
-        table->ctrl[index] = h2; \
-        table->keys[index] = key; \
-        table->vals[index] = new_val; \
-        table->size++; \
-        table->growth_left--; \
-        if (index < 16) { \
-            table->ctrl[table->capacity + index] = h2; \
-        } \
-        return 1; \
+    return ret; \
+} \
+ \
+static SWISS_ALWAYS_INLINE bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
+    size_t slot = 0; \
+    return table->capacity != 0 && swiss_##name##_probe(table, key, hash_fn(key), &slot); \
+} \
+ \
+/* Write the value of a key to *val_out. Returns whether it was found. */ \
+static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key, val_t *val_out) { \
+    size_t slot = 0; \
+    if (table->capacity == 0 || !swiss_##name##_probe(table, key, hash_fn(key), &slot)) { \
+        return false; \
     } \
-    /* Fast path: check if first slot has matching key */ \
-    if (c0 == h2 && equal_fn(table->keys[index], key)) { \
-        if (val_out) *val_out = table->vals[index]; \
-        return 0; \
+    *val_out = table->vals[slot]; \
+    return true; \
+} \
+ \
+/* Remove a key. Returns whether it was found. */ \
+static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
+    size_t slot = 0; \
+    if (table->capacity == 0 || !swiss_##name##_probe(table, key, hash_fn(key), &slot)) { \
+        return false; \
     } \
-    /* SIMD search */ \
-    ProbeSeq seq; \
-    probe_seq_init(&seq, hash, table->mask); \
-    bool first_group = true; \
-    while (true) { \
-        size_t offset = probe_seq_offset(&seq); \
-        Group g = group_load(&table->ctrl[offset]); \
-        uint16_t match_mask = group_match(g, h2); \
-        /* Skip already-checked first slot (index) on first group */ \
-        /* Compute relative position within the group */ \
-        if (first_group) { \
-            size_t rel = (index - offset) & table->mask; \
-            if (rel < 16) { \
-                match_mask &= (uint16_t)~((uint16_t)1u << (uint16_t)rel); \
-            } \
-            first_group = false; \
-        } \
-        while (match_mask != 0) { \
-            int bit = countr_zero(match_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            if (equal_fn(table->keys[idx], key)) { \
-                if (val_out) *val_out = table->vals[idx]; \
-                return 0; \
-            } \
-            match_mask &= match_mask - 1; \
-        } \
-        uint16_t empty_mask = group_match_empty(g); \
-        if (empty_mask != 0) { \
-            int bit = countr_zero(empty_mask); \
-            size_t idx = (offset + bit) & table->mask; \
-            table->ctrl[idx] = h2; \
-            table->keys[idx] = key; \
-            table->vals[idx] = new_val; \
-            table->size++; \
-            table->growth_left--; \
-            if (idx < 16) { \
-                table->ctrl[table->capacity + idx] = h2; \
-            } \
-            return 1; \
-        } \
-        probe_seq_next(&seq); \
+    /* Not EMPTY, which would end the probes of other keys. The slot is not */ \
+    /* given back to growth_left: only a rehash makes it usable again. */ \
+    swiss_##name##_set_ctrl(table, slot, CTRL_DELETED); \
+    table->size--; \
+    return true; \
+} \
+ \
+/* The first slot >= slot that has a key, or the capacity */ \
+static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, size_t slot) { \
+    while (slot < table->capacity && !is_full(table->ctrl[slot])) { \
+        slot++; \
     } \
+    return slot; \
+} \
+ \
+static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t slot) { \
+    return table->keys[slot]; \
+} \
+ \
+static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t slot) { \
+    return table->vals[slot]; \
 }
 
 #endif  /* PANDAS_SWISSTABLE_GENERIC_H */

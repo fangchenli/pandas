@@ -84,18 +84,10 @@ use_swisstable_doc = """
 """
 
 
-# Global variable to cache the swisstable setting
-_use_swisstable: bool = False
-
-
 def use_swisstable_cb(key: str) -> None:
-    global _use_swisstable
-    _use_swisstable = cf.get_option(key)
+    from pandas.core import algorithms
 
-
-def get_use_swisstable() -> bool:
-    """Return the current use_swisstable setting."""
-    return _use_swisstable
+    algorithms.set_use_swisstable(cf._global_config["compute"]["use_swisstable"])
 
 
 with cf.config_prefix("compute"):
