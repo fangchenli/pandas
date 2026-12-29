@@ -471,4 +471,116 @@ static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t
     return table->vals[slot]; \
 }
 
+/*
+ * RANGE_TABLE_INIT - The same functions for integers that cover a small range
+ *
+ * Each integer of the range has a slot: no hash, no probe, no growth, and
+ * neighbours share a cache line. Such tables are only made for a known range,
+ * see find_range, and only have what the functions that use them need.
+ * ukey_t is the unsigned type of the same size as key_t.
+ */
+#define RANGE_TABLE_INIT(name, key_t, ukey_t) \
+typedef struct { \
+    key_t low;        /* The key of the first slot */ \
+    size_t capacity;  /* Number of integers in the range */ \
+    uint8_t *used;    /* Whether a key is there, NULL if the table has values */ \
+    uint32_t *vals;   /* Value + 1, or 0 if a key is not there */ \
+} SwissTable_##name; \
+ \
+/* Find the range of n > 0 keys. Returns false if it has more than limit */ \
+/* integers, for scattered keys after a few of them. */ \
+static inline bool swiss_##name##_find_range( \
+        const key_t *keys, size_t n, size_t limit, key_t *low, size_t *capacity) { \
+    key_t min = keys[0], max = keys[0]; \
+    ukey_t width = 0; \
+    for (size_t i = 0; i < n;) { \
+        size_t end = n - i > 4096 ? i + 4096 : n; \
+        for (; i < end; i++) { \
+            min = keys[i] < min ? keys[i] : min; \
+            max = keys[i] > max ? keys[i] : max; \
+        } \
+        width = (ukey_t)((ukey_t)max - (ukey_t)min); \
+        if (width >= limit) return false; \
+    } \
+    *low = min; \
+    *capacity = (size_t)width + 1; \
+    return true; \
+} \
+ \
+static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
+    if (!table) return; \
+    free(table->used); \
+    free(table->vals); \
+    free(table); \
+} \
+ \
+/* The values must be less than 2^32 - 1 */ \
+static inline SwissTable_##name* swiss_##name##_init( \
+        key_t low, size_t capacity, bool uses_vals) { \
+    SwissTable_##name *table = (SwissTable_##name*)calloc(1, sizeof(SwissTable_##name)); \
+    if (!table) return NULL; \
+    table->low = low; \
+    table->capacity = capacity; \
+    if (uses_vals) { \
+        table->vals = (uint32_t*)calloc(capacity, sizeof(uint32_t)); \
+    } else { \
+        table->used = (uint8_t*)calloc(capacity, 1); \
+    } \
+    if (!table->vals && !table->used) { \
+        swiss_##name##_destroy(table); \
+        return NULL; \
+    } \
+    return table; \
+} \
+ \
+static inline size_t swiss_##name##_slot(const SwissTable_##name *table, key_t key) { \
+    return (ukey_t)((ukey_t)key - (ukey_t)table->low); \
+} \
+ \
+/* There is always room */ \
+static inline bool swiss_##name##_spread_out( \
+        SwissTable_##name *table, size_t seen, size_t n) { \
+    (void)table; (void)seen; (void)n; \
+    return true; \
+} \
+ \
+static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
+    size_t slot = swiss_##name##_slot(table, key); \
+    int is_new = !table->used[slot]; \
+    table->used[slot] = 1; \
+    return is_new; \
+} \
+ \
+static inline int swiss_##name##_insert_if_absent( \
+        SwissTable_##name *table, key_t key, size_t new_val, size_t *val_out) { \
+    size_t slot = swiss_##name##_slot(table, key); \
+    uint32_t val = table->vals[slot]; \
+    if (val != 0) { \
+        *val_out = val - 1; \
+        return 0; \
+    } \
+    table->vals[slot] = (uint32_t)new_val + 1; \
+    return 1; \
+} \
+ \
+static inline int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
+    size_t slot = swiss_##name##_slot(table, key); \
+    uint32_t val = table->vals[slot]; \
+    table->vals[slot] = val + 1 + (val == 0); \
+    return val == 0; \
+} \
+ \
+/* The only function for keys that may be out of the range */ \
+static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
+    size_t slot = swiss_##name##_slot(table, key); \
+    return slot < table->capacity && table->used[slot]; \
+} \
+ \
+static inline bool swiss_##name##_get( \
+        const SwissTable_##name *table, key_t key, size_t *val_out) { \
+    uint32_t val = table->vals[swiss_##name##_slot(table, key)]; \
+    *val_out = (size_t)val - 1; \
+    return val != 0; \
+}
+
 #endif  /* PANDAS_SWISSTABLE_GENERIC_H */

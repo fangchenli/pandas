@@ -1038,7 +1038,8 @@ class TestGrowth:
     @pytest.mark.parametrize("n", [32_767, 32_768, 60_000])
     def test_spreads_out_when_many_distinct(self, dtype, n):
         # a table with room for many values only uses a part of it at first
-        values = np.tile(np.arange(n), 3).astype(dtype)
+        # (times 20, or the integers would cover a small range and need no table)
+        values = np.tile(np.arange(n) * 20, 3).astype(dtype)
         table = _map_class(dtype)(len(values))
         capacity = table.capacity
         uniques, codes = table.factorize(values)
@@ -1056,12 +1057,13 @@ class TestGrowth:
     @pytest.mark.parametrize("repeats", [1, 2, 10])
     def test_spreads_out_when_estimate_is_wrong(self, repeats):
         # sorted values look as if there were few distinct ones
-        values = np.repeat(np.arange(200_000, dtype=np.int64), repeats)
+        distinct = np.arange(200_000, dtype=np.int64) * 50
+        values = np.repeat(distinct, repeats)
         mask = np.arange(len(values)) % 4 == 0
         table = swisstable.SwissInt64Map(len(values))
         uniques, codes = table.factorize(values)
-        tm.assert_numpy_array_equal(uniques, np.arange(200_000, dtype=np.int64))
-        tm.assert_numpy_array_equal(codes, values.astype(np.intp))
+        tm.assert_numpy_array_equal(uniques, distinct)
+        tm.assert_numpy_array_equal(uniques[codes], values)
 
         table = swisstable.SwissInt64Map(len(values))
         uniques, codes = table.factorize(values, mask=mask)
@@ -1113,9 +1115,13 @@ def _value_counts(values, dropna, mask=None):
 class TestMatchesKhash:
     """The option must not change any result."""
 
-    @pytest.fixture(params=["contiguous", "strided", "reversed"])
+    @pytest.fixture(params=["contiguous", "strided", "reversed", "scattered"])
     def values(self, dtype, request):
-        values = (np.arange(90) % 40).astype(dtype)
+        # Integers that cover a small range get an array instead of a hash table
+        step = 100_003 if request.param == "scattered" else 1
+        if np.dtype(dtype).itemsize < 4:
+            step = 1
+        values = (np.arange(90) % 40 * step).astype(dtype)
         if values.dtype.kind in "fcmM":
             values[::7] = "NaT" if values.dtype.kind in "mM" else np.nan
         if request.param == "strided":
@@ -1172,3 +1178,38 @@ def test_unique_inverse_mask(dtype):
     tm.assert_numpy_array_equal(labels, np.array([0, 1, 0, 2, 1], dtype=np.intp))
     tm.assert_numpy_array_equal(result_mask, np.array([0, 1, 0], dtype=np.uint8))
     tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2], dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64"])
+@pytest.mark.parametrize("end", ["min", "max", "both"])
+@pytest.mark.parametrize("width", [1, 19, 40, 41])
+def test_range_of_integers(dtype, end, width):
+    # An array is used for ranges of up to 4 times the number of values
+    info = np.iinfo(dtype)
+    values = np.arange(10, dtype=dtype) * 7 % width
+    values[1] = width - 1
+    if end == "min":
+        values += info.min
+    elif end == "max":
+        values = info.max - values
+    else:
+        values[3:5] = info.min, info.max
+    arr = np.array([info.min, info.max, values[0], values[1], 5], dtype=dtype)
+
+    for func in (
+        algos.factorize_array,
+        algos.unique,
+        algos.duplicated,
+        lambda x: algos.duplicated(x, keep="last"),
+        lambda x: algos.duplicated(x, keep=False),
+        lambda x: _value_counts(x, True),
+        lambda x: algos.isin(arr, x),
+    ):
+        with pd.option_context("compute.use_swisstable", False):
+            expected = func(values)
+        with pd.option_context("compute.use_swisstable", True):
+            result = func(values)
+        if not isinstance(expected, tuple):
+            result, expected = (result,), (expected,)
+        for left, right in zip(result, expected, strict=True):
+            tm.assert_numpy_array_equal(left, right)

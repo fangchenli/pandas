@@ -5,11 +5,13 @@ Swiss tables for the numeric dtypes, an experimental alternative to khash
 
 The tables are in C, in swisstable/. This wraps them in a class with khash's
 ``HashTable`` methods, and in the functions ismember_*, value_count_* and
-duplicated_*, for each dtype.
+duplicated_*, for each dtype. The variants *_range are for integers that cover
+a small range, and are used by the others.
 """
 
 from libc.math cimport isnan
 from libc.stdint cimport (
+    UINT32_MAX,
     int8_t,
     int16_t,
     int32_t,
@@ -34,6 +36,12 @@ cnp.import_array()
 cdef extern from "swisstable/swisstable_core.h" nogil:
     size_t swiss_capacity_for(size_t n)
     size_t swiss_capacity_hint(size_t n)
+
+
+# Integers get an array instead of a hash table if they cover a range of at
+# most this many times their number
+cdef enum:
+    RANGE_LIMIT = 4
 
 
 include "swisstable_helper.pxi"

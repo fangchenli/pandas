@@ -23,6 +23,7 @@ dtypes = [('Int64', 'int64', 'int64_t'),
 
 def get_dispatch(dtypes):
     for name, dtype, c_type in dtypes:
+        has_range = dtype.endswith('int32') or dtype.endswith('int64')
         if dtype.startswith('complex'):
             # C functions take a struct, see swisstable_types.h
             key_t, to_key = f'swiss_{dtype}_t', f'to_swiss_{dtype}'
@@ -30,13 +31,19 @@ def get_dispatch(dtypes):
         else:
             key_t, to_key = c_type, ''
             isna = 'isnan(val)' if dtype.startswith('float') else ''
-        yield name, dtype, c_type, key_t, to_key, isna
+        # table: suffix of the C names, and of the functions here
+        # args: how to make a table for the range of the keys
+        if has_range:
+            args = f', {c_type} low, size_t capacity'
+            yield (f'{name}Range', dtype, c_type, key_t, to_key, isna,
+                   f'{dtype}_range', args, False)
+        yield name, dtype, c_type, key_t, to_key, isna, dtype, '', has_range
 }}
 
-{{for name, dtype, c_type, key_t, to_key, isna in get_dispatch(dtypes)}}
+{{for name, dtype, c_type, key_t, to_key, isna, table, args, has_range in get_dispatch(dtypes)}}
 
 # ----------------------------------------------------------------------
-# {{dtype}}
+# {{table}}
 # ----------------------------------------------------------------------
 
 cdef extern from "swisstable/swisstable_types.h" nogil:
@@ -46,29 +53,40 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
         {{c_type.split()[0]}} imag
 
     {{endif}}
-    ctypedef struct SwissTable_{{dtype}}:
+    {{if args}}
+    ctypedef struct SwissTable_{{table}}:
+        size_t capacity
+
+    bint swiss_{{table}}_find_range(
+        const {{c_type}} *keys, size_t n, size_t limit,
+        {{c_type}} *low, size_t *capacity)
+    SwissTable_{{table}}* swiss_{{table}}_init(
+        {{c_type}} low, size_t capacity, bint uses_vals)
+    {{else}}
+    ctypedef struct SwissTable_{{table}}:
         size_t capacity
         size_t size
 
-    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_capacity(
+    SwissTable_{{table}}* swiss_{{table}}_init_with_capacity(
         size_t capacity, bint uses_vals)
-    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_hint(size_t n, bint uses_vals)
-    void swiss_{{dtype}}_destroy(SwissTable_{{dtype}} *table)
-    void swiss_{{dtype}}_clear(SwissTable_{{dtype}} *table)
-    int swiss_{{dtype}}_insert(SwissTable_{{dtype}} *table, {{key_t}} key, size_t val)
-    int swiss_{{dtype}}_insert_key_only(SwissTable_{{dtype}} *table, {{key_t}} key)
-    int swiss_{{dtype}}_insert_if_absent(
-        SwissTable_{{dtype}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
-    int swiss_{{dtype}}_increment(SwissTable_{{dtype}} *table, {{key_t}} key)
-    bint swiss_{{dtype}}_spread_out(
-        SwissTable_{{dtype}} *table, size_t seen, size_t n)
-    bint swiss_{{dtype}}_get(
-        const SwissTable_{{dtype}} *table, {{key_t}} key, size_t *val_out)
-    bint swiss_{{dtype}}_contains(const SwissTable_{{dtype}} *table, {{key_t}} key)
-    bint swiss_{{dtype}}_delete(SwissTable_{{dtype}} *table, {{key_t}} key)
-    size_t swiss_{{dtype}}_iter_next(const SwissTable_{{dtype}} *table, size_t index)
-    {{key_t}} swiss_{{dtype}}_key_at(const SwissTable_{{dtype}} *table, size_t index)
-    size_t swiss_{{dtype}}_val_at(const SwissTable_{{dtype}} *table, size_t index)
+    SwissTable_{{table}}* swiss_{{table}}_init_with_hint(size_t n, bint uses_vals)
+    void swiss_{{table}}_clear(SwissTable_{{table}} *table)
+    int swiss_{{table}}_insert(SwissTable_{{table}} *table, {{key_t}} key, size_t val)
+    bint swiss_{{table}}_delete(SwissTable_{{table}} *table, {{key_t}} key)
+    size_t swiss_{{table}}_iter_next(const SwissTable_{{table}} *table, size_t index)
+    {{key_t}} swiss_{{table}}_key_at(const SwissTable_{{table}} *table, size_t index)
+    size_t swiss_{{table}}_val_at(const SwissTable_{{table}} *table, size_t index)
+    {{endif}}
+    void swiss_{{table}}_destroy(SwissTable_{{table}} *table)
+    int swiss_{{table}}_insert_key_only(SwissTable_{{table}} *table, {{key_t}} key)
+    int swiss_{{table}}_insert_if_absent(
+        SwissTable_{{table}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
+    int swiss_{{table}}_increment(SwissTable_{{table}} *table, {{key_t}} key)
+    bint swiss_{{table}}_spread_out(
+        SwissTable_{{table}} *table, size_t seen, size_t n)
+    bint swiss_{{table}}_get(
+        const SwissTable_{{table}} *table, {{key_t}} key, size_t *val_out)
+    bint swiss_{{table}}_contains(const SwissTable_{{table}} *table, {{key_t}} key)
 
 {{if to_key}}
 
@@ -80,40 +98,75 @@ cdef inline {{key_t}} {{to_key}}({{c_type}} val) noexcept nogil:
 
 {{endif}}
 
+{{if has_range}}
+
+cdef bint find_range_{{dtype}}(
+    const {{c_type}}[:] values, size_t limit, {{c_type}} *low, size_t *capacity
+) noexcept nogil:
+    """
+    Whether values cover a range of at most limit integers, which is then written.
+    """
+    cdef size_t n = len(values)
+
+    # The table for a range has 32-bit values
+    if n == 0 or n >= UINT32_MAX or values.strides[0] != sizeof({{c_type}}):
+        return False
+    return swiss_{{table}}_range_find_range(&values[0], n, limit, low, capacity)
+
+{{endif}}
+
+{{if args}}
+
 cdef class Swiss{{name}}Map:
     """
-    Swiss table hash map: {{dtype}} -> size_t
+    Array with a slot for each integer of a small range: {{dtype}} -> uint32
     """
-    cdef SwissTable_{{dtype}} *table
+    cdef SwissTable_{{table}} *table
 
-    def __cinit__(self, size_t size_hint=0):
-        self.table = swiss_{{dtype}}_init_with_hint(size_hint, True)
+    def __cinit__(self{{args}}, bint uses_vals):
+        self.table = swiss_{{table}}_init(low, capacity, uses_vals)
         if self.table == NULL:
             raise MemoryError()
 
     def __dealloc__(self):
-        swiss_{{dtype}}_destroy(self.table)
+        swiss_{{table}}_destroy(self.table)
+
+{{else}}
+
+cdef class Swiss{{name}}Map:
+    """
+    Swiss table hash map: {{dtype}} -> size_t
+    """
+    cdef SwissTable_{{table}} *table
+
+    def __cinit__(self, size_t size_hint=0):
+        self.table = swiss_{{table}}_init_with_hint(size_hint, True)
+        if self.table == NULL:
+            raise MemoryError()
+
+    def __dealloc__(self):
+        swiss_{{table}}_destroy(self.table)
 
     def insert(self, {{c_type}} key, size_t value) -> bool:
         """
         Set the value of a key; returns whether the key is new.
         """
-        cdef int ret = swiss_{{dtype}}_insert(self.table, {{to_key}}(key), value)
+        cdef int ret = swiss_{{table}}_insert(self.table, {{to_key}}(key), value)
         if ret < 0:
             raise MemoryError()
         return ret == 1
 
     def get(self, {{c_type}} key, default=None):
         cdef size_t val
-        if swiss_{{dtype}}_get(self.table, {{to_key}}(key), &val):
+        if swiss_{{table}}_get(self.table, {{to_key}}(key), &val):
             return val
         return default
 
     def delete(self, {{c_type}} key) -> bool:
-        return swiss_{{dtype}}_delete(self.table, {{to_key}}(key))
+        return swiss_{{table}}_delete(self.table, {{to_key}}(key))
 
     def clear(self) -> None:
-        swiss_{{dtype}}_clear(self.table)
+        swiss_{{table}}_clear(self.table)
 
     # `object item`: Cython converts a C integer argument here through
     # Py_ssize_t, which overflows for large uint64 keys
@@ -121,7 +174,7 @@ cdef class Swiss{{name}}Map:
         cdef:
             {{c_type}} key = item
             size_t val
-        if swiss_{{dtype}}_get(self.table, {{to_key}}(key), &val):
+        if swiss_{{table}}_get(self.table, {{to_key}}(key), &val):
             return val
         raise KeyError(item)
 
@@ -134,7 +187,7 @@ cdef class Swiss{{name}}Map:
 
     def __contains__(self, object item) -> bool:
         cdef {{c_type}} key = item
-        return swiss_{{dtype}}_contains(self.table, {{to_key}}(key))
+        return swiss_{{table}}_contains(self.table, {{to_key}}(key))
 
     def __len__(self) -> int:
         return self.table.size
@@ -145,16 +198,16 @@ cdef class Swiss{{name}}Map:
 
     def items(self):
         cdef:
-            size_t index = swiss_{{dtype}}_iter_next(self.table, 0)
+            size_t index = swiss_{{table}}_iter_next(self.table, 0)
             {{key_t}} key
         while index < self.table.capacity:
-            key = swiss_{{dtype}}_key_at(self.table, index)
+            key = swiss_{{table}}_key_at(self.table, index)
             {{if to_key}}
-            yield complex(key.real, key.imag), swiss_{{dtype}}_val_at(self.table, index)
+            yield complex(key.real, key.imag), swiss_{{table}}_val_at(self.table, index)
             {{else}}
-            yield key, swiss_{{dtype}}_val_at(self.table, index)
+            yield key, swiss_{{table}}_val_at(self.table, index)
             {{endif}}
-            index = swiss_{{dtype}}_iter_next(self.table, index + 1)
+            index = swiss_{{table}}_iter_next(self.table, index + 1)
 
     @property
     def size(self) -> int:
@@ -181,7 +234,7 @@ cdef class Swiss{{name}}Map:
 
         with nogil:
             for i in range(n):
-                if swiss_{{dtype}}_insert(self.table, {{to_key}}(values[i]), i) < 0:
+                if swiss_{{table}}_insert(self.table, {{to_key}}(values[i]), i) < 0:
                     raise MemoryError()
 
     def lookup(self, const {{c_type}}[:] values) -> ndarray:
@@ -195,12 +248,14 @@ cdef class Swiss{{name}}Map:
 
         with nogil:
             for i in range(n):
-                if swiss_{{dtype}}_get(self.table, {{to_key}}(values[i]), &val):
+                if swiss_{{table}}_get(self.table, {{to_key}}(values[i]), &val):
                     locs[i] = val
                 else:
                     locs[i] = -1
 
         return locs.base
+
+{{endif}}
 
     def unique(
         self,
@@ -226,6 +281,19 @@ cdef class Swiss{{name}}Map:
         result_mask : ndarray[uint8], if mask is given
             True for the missing value in the uniques.
         """
+        {{if has_range}}
+        cdef:
+            {{c_type}} low
+            size_t capacity
+
+        if self.table.size == 0 and find_range_{{dtype}}(
+            values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
+        ):
+            return Swiss{{name}}RangeMap(low, capacity, return_inverse).unique(
+                values, return_inverse, mask
+            )
+
+        {{endif}}
         cdef:
             Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
             size_t idx = 0
@@ -249,10 +317,10 @@ cdef class Swiss{{name}}Map:
                         na_idx = count
                     idx = na_idx
                 elif return_inverse:
-                    ret = swiss_{{dtype}}_insert_if_absent(
+                    ret = swiss_{{table}}_insert_if_absent(
                         self.table, {{to_key}}(values[i]), count, &idx)
                 else:
-                    ret = swiss_{{dtype}}_insert_key_only(
+                    ret = swiss_{{table}}_insert_key_only(
                         self.table, {{to_key}}(values[i]))
 
                 if ret < 0:
@@ -261,7 +329,7 @@ cdef class Swiss{{name}}Map:
                     uniques[count] = values[i]
                     idx = count
                     count += 1
-                    if not swiss_{{dtype}}_spread_out(
+                    if not swiss_{{table}}_spread_out(
                         self.table, i + 1 - na_count, n - na_count
                     ):
                         raise MemoryError()
@@ -306,6 +374,19 @@ cdef class Swiss{{name}}Map:
         uniques : ndarray[{{dtype}}]
         labels : ndarray[intp]
         """
+        {{if has_range}}
+        cdef:
+            {{c_type}} low
+            size_t capacity
+
+        if self.table.size == 0 and find_range_{{dtype}}(
+            values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
+        ):
+            return Swiss{{name}}RangeMap(low, capacity, True).factorize(
+                values, na_sentinel, na_value, mask, ignore_na
+            )
+
+        {{endif}}
         cdef:
             Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
             size_t idx = 0
@@ -352,7 +433,7 @@ cdef class Swiss{{name}}Map:
                     labels[i] = na_sentinel
                     continue
 
-                ret = swiss_{{dtype}}_insert_if_absent(
+                ret = swiss_{{table}}_insert_if_absent(
                     self.table, {{to_key}}(val), count, &idx)
                 if ret < 0:
                     raise MemoryError()
@@ -360,7 +441,7 @@ cdef class Swiss{{name}}Map:
                     uniques[count] = val
                     labels[i] = count
                     count += 1
-                    if not swiss_{{dtype}}_spread_out(
+                    if not swiss_{{table}}_spread_out(
                         self.table, i + 1 - na_count, n - na_count
                     ):
                         raise MemoryError()
@@ -370,37 +451,52 @@ cdef class Swiss{{name}}Map:
         return uniques.base[:count].copy(), labels.base
 
 
-def ismember_{{dtype}}(
-    const {{c_type}}[:] arr, const {{c_type}}[:] values
+def ismember_{{table}}(
+    const {{c_type}}[:] arr, const {{c_type}}[:] values{{args}}
 ) -> ndarray:
     """
     Return whether each element of arr is in values, NaNs being equal.
     """
+    {{if has_range}}
+    cdef:
+        {{c_type}} low
+        size_t capacity, limit
+
+    # For few values too, if the array stays in the cache and arr is not small
+    limit = max(<size_t>RANGE_LIMIT * len(values), <size_t>min(len(arr), 2**16))
+    if find_range_{{dtype}}(values, limit, &low, &capacity):
+        return ismember_{{dtype}}_range(arr, values, low, capacity)
+
+    {{endif}}
     cdef:
         Py_ssize_t i, n = len(values)
-        SwissTable_{{dtype}} *table
+        SwissTable_{{table}} *table
         uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
 
-    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_for(n), False)
+    {{if args}}
+    table = swiss_{{table}}_init(low, capacity, False)
+    {{else}}
+    table = swiss_{{table}}_init_with_capacity(swiss_capacity_for(n), False)
+    {{endif}}
     if table == NULL:
         raise MemoryError()
 
     try:
         with nogil:
             for i in range(n):
-                if swiss_{{dtype}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
+                if swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
                     raise MemoryError()
 
             for i in range(len(arr)):
-                result[i] = swiss_{{dtype}}_contains(table, {{to_key}}(arr[i]))
+                result[i] = swiss_{{table}}_contains(table, {{to_key}}(arr[i]))
     finally:
-        swiss_{{dtype}}_destroy(table)
+        swiss_{{table}}_destroy(table)
 
     return result.base.view(np.bool_)
 
 
-def value_count_{{dtype}}(
-    const {{c_type}}[:] values, bint dropna=True, const uint8_t[:] mask=None
+def value_count_{{table}}(
+    const {{c_type}}[:] values{{args}}, bint dropna=True, const uint8_t[:] mask=None
 ) -> tuple[ndarray, ndarray, int]:
     """
     Count each unique value, in order of appearance, NaNs being equal.
@@ -421,17 +517,30 @@ def value_count_{{dtype}}(
     na_pos : int
         Position in keys of the masked values, -1 if there are none.
     """
+    {{if has_range}}
+    cdef:
+        {{c_type}} low
+        size_t capacity
+
+    if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * len(values), &low, &capacity):
+        return value_count_{{dtype}}_range(values, low, capacity, dropna, mask)
+
+    {{endif}}
     cdef:
         Py_ssize_t i, n = len(values), count = 0, na_pos = -1, na_count = 0
         size_t key_count = 0
         int ret
         bint uses_mask = mask is not None
         {{c_type}} val
-        SwissTable_{{dtype}} *table
+        SwissTable_{{table}} *table
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
         int64_t[::1] counts
 
-    table = swiss_{{dtype}}_init_with_hint(n, True)
+    {{if args}}
+    table = swiss_{{table}}_init(low, capacity, True)
+    {{else}}
+    table = swiss_{{table}}_init_with_hint(n, True)
+    {{endif}}
     if table == NULL:
         raise MemoryError()
 
@@ -454,13 +563,13 @@ def value_count_{{dtype}}(
                     continue
                 {{endif}}
 
-                ret = swiss_{{dtype}}_increment(table, {{to_key}}(val))
+                ret = swiss_{{table}}_increment(table, {{to_key}}(val))
                 if ret < 0:
                     raise MemoryError()
                 if ret:
                     keys[count] = val
                     count += 1
-                    if not swiss_{{dtype}}_spread_out(
+                    if not swiss_{{table}}_spread_out(
                         table, i + 1 - na_count, n - na_count
                     ):
                         raise MemoryError()
@@ -471,16 +580,16 @@ def value_count_{{dtype}}(
                 if i == na_pos:
                     counts[i] = na_count
                 else:
-                    swiss_{{dtype}}_get(table, {{to_key}}(keys[i]), &key_count)
+                    swiss_{{table}}_get(table, {{to_key}}(keys[i]), &key_count)
                     counts[i] = key_count
     finally:
-        swiss_{{dtype}}_destroy(table)
+        swiss_{{table}}_destroy(table)
 
     return keys.base[:count].copy(), counts.base, na_pos
 
 
-def duplicated_{{dtype}}(
-    const {{c_type}}[:] values, object keep="first", const uint8_t[:] mask=None
+def duplicated_{{table}}(
+    const {{c_type}}[:] values{{args}}, object keep="first", const uint8_t[:] mask=None
 ) -> ndarray:
     """
     Return whether each value is a duplicate, NaNs being equal.
@@ -501,15 +610,28 @@ def duplicated_{{dtype}}(
         Py_ssize_t i, j, n = len(values), first_na = -1, na_count = 0
         size_t idx = 0
         int ret
+        {{if has_range}}
+        {{c_type}} low
+        size_t capacity
+        {{endif}}
         bint keep_last = keep == "last", mark_first = keep not in ("first", "last")
         bint uses_mask = mask is not None
-        SwissTable_{{dtype}} *table
+        SwissTable_{{table}} *table
         uint8_t[::1] result = np.empty(n, dtype=np.uint8)
 
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_{{dtype}}_init_with_hint(n, mark_first)
+    {{if has_range}}
+    if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
+        return duplicated_{{dtype}}_range(values, low, capacity, keep, mask)
+
+    {{endif}}
+    {{if args}}
+    table = swiss_{{table}}_init(low, capacity, mark_first)
+    {{else}}
+    table = swiss_{{table}}_init_with_hint(n, mark_first)
+    {{endif}}
     if table == NULL:
         raise MemoryError()
 
@@ -524,14 +646,14 @@ def duplicated_{{dtype}}(
                         first_na = i
                     idx = first_na
                 elif mark_first:
-                    ret = swiss_{{dtype}}_insert_if_absent(
+                    ret = swiss_{{table}}_insert_if_absent(
                         table, {{to_key}}(values[i]), i, &idx)
                 else:
-                    ret = swiss_{{dtype}}_insert_key_only(table, {{to_key}}(values[i]))
+                    ret = swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i]))
 
                 if ret < 0:
                     raise MemoryError()
-                if ret and not swiss_{{dtype}}_spread_out(
+                if ret and not swiss_{{table}}_spread_out(
                     table, j + 1 - na_count, n - na_count
                 ):
                     raise MemoryError()
@@ -539,7 +661,7 @@ def duplicated_{{dtype}}(
                 if mark_first and not ret:
                     result[idx] = 1
     finally:
-        swiss_{{dtype}}_destroy(table)
+        swiss_{{table}}_destroy(table)
 
     return result.base.view(np.bool_)
 

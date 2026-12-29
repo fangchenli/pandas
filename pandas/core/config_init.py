@@ -79,6 +79,7 @@ use_swisstable_doc = """
     Use Swiss Tables (SIMD-accelerated hash tables) for hash table operations
     like isin(), instead of the default khash implementation.
     isin() is typically 1.2-2x faster; other operations are about the same.
+    Integers that cover a small range use an array instead, 2-10x faster.
     This is experimental. Default is False.
     Valid values: False, True
 """

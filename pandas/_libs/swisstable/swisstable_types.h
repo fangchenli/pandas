@@ -210,6 +210,11 @@ DIRECT_TABLE_INIT(int16, int16_t, uint16_t, size_t)
 DIRECT_TABLE_INIT(uint16, uint16_t, uint16_t, size_t)
 DIRECT_TABLE_INIT(int8, int8_t, uint8_t, size_t)
 DIRECT_TABLE_INIT(uint8, uint8_t, uint8_t, size_t)
+/* For keys of the larger types that cover a small range */
+RANGE_TABLE_INIT(int64_range, int64_t, uint64_t)
+RANGE_TABLE_INIT(uint64_range, uint64_t, uint64_t)
+RANGE_TABLE_INIT(int32_range, int32_t, uint32_t)
+RANGE_TABLE_INIT(uint32_range, uint32_t, uint32_t)
 
 /* Floating point types */
 SWISSTABLE_INIT(float64, double, size_t, swiss_hash_float64, swiss_equal_float64)
