@@ -63,6 +63,7 @@ import numpy as np
 cimport numpy as cnp
 
 from pandas._libs.lazy_bits cimport (
+    bits_of,
     eight_bytes,
     lowest_bit,
 )
@@ -718,7 +719,7 @@ def number_keys(list keys):
     if not n_keys:
         raise ValueError("no keys")
     n = len(keys[0])
-    if n >= LOW32:
+    if n >= <Py_ssize_t>LOW32:
         raise ValueError("too many rows")
     for key in keys:
         column = key
@@ -1194,8 +1195,6 @@ cdef bint _add_float_places(
         double codes[PLACE_BLOCK]
         double again[PLACE_BLOCK]
         int32_t whole[PLACE_BLOCK]
-        const int64_t* bits = <const int64_t*>codes
-        const int64_t* bits_again = <const int64_t*>again
         int64_t unlike = 0
         Py_ssize_t j
     for j in range(m):
@@ -1209,7 +1208,7 @@ cdef bint _add_float_places(
     for j in range(m):
         again[j] = <double>whole[j]
     for j in range(m):
-        unlike |= bits[j] ^ bits_again[j]
+        unlike |= bits_of(codes[j]) ^ bits_of(again[j])
     for j in range(m):
         dropped[j] |= values[j] != values[j]
     for j in range(m):

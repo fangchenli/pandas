@@ -35,6 +35,7 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_bits cimport bits_of
 from pandas._libs.lazy_memory cimport (
     give_memory,
     take_memory,
@@ -1426,8 +1427,6 @@ cdef void _load_floats(
         double small[KEY_BLOCK]
         double again[KEY_BLOCK]
         int32_t whole[KEY_BLOCK]
-        const int64_t* bits = <const int64_t*>small
-        const int64_t* bits_again = <const int64_t*>again
         int64_t unlike = 0, key
         double value
         Py_ssize_t j
@@ -1442,7 +1441,7 @@ cdef void _load_floats(
     for j in range(KEY_BLOCK):
         again[j] = <double>whole[j]
     for j in range(KEY_BLOCK):
-        unlike |= bits[j] ^ bits_again[j]
+        unlike |= bits_of(small[j]) ^ bits_of(again[j])
     if unlike:
         for j in range(KEY_BLOCK):
             out[j] = _key_of(values[j], missing, nowhere)
