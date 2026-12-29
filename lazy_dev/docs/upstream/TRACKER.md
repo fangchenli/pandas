@@ -66,10 +66,10 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | P45 | Arrow, through pandas: no clock changes after 2037 | wrong values |
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
-| AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
+| AG4 | Arrow: group-bys, distinct counts and joins of `large_string` (the text type of pandas) are 3 to 4x slower than of `string`, because the fast hash table refuses it; a cast to `string` first takes 0.2 ms. The old draft blamed all text and must not be sent | speed |
 | AG33 | Arrow (27.0.0 and `main` of 2026-12-28): `read_dictionary` raises "Not yet implemented" for text in `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` pages, which DuckDB writes in V2 files; without it they read, and the engine does that since 5f72687fab (searched 2026-12-28) | missing |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
-| AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
+| AG5' | Arrow: distinct counts and group-bys with many groups gain almost nothing from threads, as the tables of the threads are merged on one (2M rows: 56 ms, Polars 18); of `large_string` see AG4 | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
 | AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
 | P1, P23, P29, P41, P42, P43, P46 | pandas: errors where another type or order works | errors |
