@@ -23,6 +23,25 @@ totals.filter(col("total") > 100).collect()  # the result is a lazy frame
 orders.lazy().sql("SELECT count(*) AS n FROM self")
 ```
 
+`SQLContext` keeps the tables for any number of queries:
+
+```python
+from pandas.lazy import SQLContext, scan
+
+ctx = SQLContext(orders=scan("orders.parquet"), customers=customers)
+ctx.sql("SELECT count(*) AS n FROM orders").collect()
+
+ctx.register("large", ctx.sql("SELECT * FROM orders WHERE price > 100"))
+ctx.tables()  # ['customers', 'large', 'orders']
+ctx.unregister("customers")
+```
+
+It keeps references to the frames and files, not data. A query registered as a
+table is a view: it runs again in each query that reads it. A query takes the
+tables as they are when `ctx.sql()` is called, so `large` still reads the old file if
+`orders` is replaced later. `SQLContext(dialect="postgres")` sets the dialect of
+all its queries. There is no `CREATE TABLE` or `CREATE VIEW`.
+
 `sqlglot` (30.41.0 or newer) parses the text. It is an optional dependency, and
 it is imported on the first call. Older versions give some functions another
 meaning without an error, so they are refused. `pip install "sqlglot[c]"` gives
@@ -151,6 +170,7 @@ The package is `pandas/lazy/sql_frontend/`:
 | Module | Contents |
 |---|---|
 | `api.py`, `parse.py` | the function, and the call of `sqlglot` |
+| `context.py` | `SQLContext` |
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |

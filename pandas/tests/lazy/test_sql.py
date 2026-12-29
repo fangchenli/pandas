@@ -14,9 +14,11 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
     LazyDataFrame,
+    SQLContext,
     SQLError,
     UnsupportedSQLError,
     col,
+    scan,
     sql,
 )
 from pandas.lazy.optimize import Optimizer
@@ -115,6 +117,80 @@ class TestArguments:
 
 def _ints(*values):
     return pd.DataFrame({"x": np.array(values, dtype="int64")})
+
+
+class TestContext:
+    def test_queries_share_tables(self, df):
+        ctx = SQLContext({"a": df}, b=df.lazy())
+        assert ctx.tables() == ["a", "b"]
+        query = ctx.sql("SELECT a.i FROM a JOIN b ON a.i = b.i + 3 ORDER BY 1")
+        assert isinstance(query, LazyDataFrame)
+        assert query.collect()["i"].tolist() == [4, 5]
+        assert ctx.sql("SELECT sum(i) AS n FROM B").collect()["n"].tolist() == [15]
+
+    def test_register_and_unregister(self):
+        ctx = SQLContext()
+        assert ctx.tables() == []
+        ctx.register("u", _ints(1))
+        ctx.register("t", _ints(1, 2))
+        ctx.register("t", _ints(5))
+        assert ctx.tables() == ["t", "u"]
+        assert ctx.sql("SELECT x FROM t").collect()["x"].tolist() == [5]
+        ctx.unregister("t")
+        assert ctx.tables() == ["u"]
+        with pytest.raises(SQLError, match="no table 't'; the tables given are: 'u'"):
+            ctx.sql("SELECT x FROM t")
+
+    def test_query_as_table(self):
+        ctx = SQLContext(t=_ints(1, 2, 3))
+        ctx.register("large", ctx.sql("SELECT x FROM t WHERE x > 1"))
+        ctx.register("t", ctx.sql("SELECT x + 10 AS x FROM large"))
+        query = ctx.sql("SELECT x FROM t ORDER BY x")
+        # (what was made from a table keeps it)
+        ctx.register("large", _ints(0))
+        ctx.unregister("t")
+        assert query.collect()["x"].tolist() == [12, 13]
+
+    def test_file_is_read_by_collect(self, tmp_path):
+        path = tmp_path / "data.parquet"
+        _ints(1, 2).to_parquet(path)
+        ctx = SQLContext(t=scan(path))
+        ctx.register("view", ctx.sql("SELECT sum(x) AS n FROM t"))
+        query = ctx.sql("SELECT n FROM view")
+        _ints(3, 4).to_parquet(path)
+        assert query.collect()["n"].tolist() == [7]
+
+    def test_dialect(self):
+        ctx = SQLContext(t=_ints(7), dialect="postgres")
+        assert ctx.sql("SELECT x / 2 AS h FROM t").collect()["h"].tolist() == [3]
+        assert repr(ctx) == "SQLContext(tables=['t'], dialect='postgres')"
+
+    def test_any_name(self):
+        # (names that are parameters too)
+        names = ["self", "dialect", "tables", "query", "name"]
+        ctx = SQLContext({name: _ints(1) for name in names}, self=_ints(2))
+        for name in names:
+            found = ctx.sql(f'SELECT x FROM "{name}"').collect()["x"].tolist()
+            assert found == [2 if name == "self" else 1]
+
+    def test_mapping_is_not_changed(self):
+        given = {"t": _ints(1)}
+        ctx = SQLContext(given)
+        ctx.register("u", _ints(2))
+        ctx.unregister("t")
+        assert list(given) == ["t"]
+
+    def test_errors(self):
+        with pytest.raises(TypeError, match="table 't' must be a DataFrame"):
+            SQLContext(t=[1])
+        ctx = SQLContext(t=_ints(1))
+        with pytest.raises(TypeError, match="table 't' must be a DataFrame"):
+            ctx.register("t", {"x": [1]})
+        with pytest.raises(TypeError, match="must be a str, got int"):
+            ctx.register(1, _ints(1))
+        with pytest.raises(SQLError, match="no table 'T'; .* registered are: 't'"):
+            ctx.unregister("T")
+        assert ctx.sql("SELECT x FROM t").collect()["x"].tolist() == [1]
 
 
 class TestErrors:
