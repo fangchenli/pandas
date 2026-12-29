@@ -115,20 +115,6 @@ cdef bint find_range_{{dtype}}(
 
 {{endif}}
 
-{{if not has_range}}
-
-cdef inline const {{c_type}}* contiguous_{{dtype}}(
-    const {{c_type}}[:] values
-) noexcept nogil:
-    """
-    The address of the values, NULL if there are none or they have gaps.
-    """
-    if len(values) == 0 or values.strides[0] != sizeof({{c_type}}):
-        return NULL
-    return &values[0]
-
-{{endif}}
-
 {{if args}}
 
 cdef class Swiss{{name}}Map:
@@ -313,28 +299,44 @@ cdef class Swiss{{name}}Map:
             size_t idx = 0
             int ret
             bint uses_mask = mask is not None
-            const uint8_t[:] mask_values
-            const {{c_type}} *data = contiguous_{{dtype}}(values)
+            const {{c_type}} *data
+            const uint8_t[::1] mask_values
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
             intp_t[::1] labels
 
+        # The loops are faster without strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
+        data = &values[0]
         if uses_mask:
-            mask_values = mask.view(np.uint8)
+            mask_values = np.ascontiguousarray(mask).view(np.uint8)
         if return_inverse:
             labels = np.empty(n, dtype=np.intp)
 
-        # The common case has a loop of its own, which is up to 1.5 times faster
-        if data != NULL and not uses_mask and not return_inverse:
+        # Loops of their own for the common cases, which are up to 1.4 times faster
+        {{for masked in [False, True]}}
+        {{'elif' if masked else 'if not'}} uses_mask and not return_inverse:
             with nogil:
                 for i in range(n):
-                    ret = swiss_{{table}}_insert_key_only(self.table, {{to_key}}(data[i]))
+                    {{if masked}}
+                    if mask_values[i]:
+                        na_count += 1
+                        if na_idx < 0:
+                            na_idx = count
+                            uniques[count] = data[i]
+                            count += 1
+                        continue
+                    {{endif}}
+                    ret = swiss_{{table}}_insert_key_only(
+                        self.table, {{to_key}}(data[i]))
                     if ret:
                         uniques[count] = data[i]
                         count += 1
                         if ret < 0 or not swiss_{{table}}_spread_out(
-                            self.table, i + 1, n
+                            self.table, i + 1 - na_count, n - na_count
                         ):
                             raise MemoryError()
+        {{endfor}}
         else:
             with nogil:
                 for i in range(n):
@@ -344,25 +346,21 @@ cdef class Swiss{{name}}Map:
                         if ret:
                             na_idx = count
                         idx = na_idx
-                    elif return_inverse:
-                        ret = swiss_{{table}}_insert_if_absent(
-                            self.table, {{to_key}}(values[i]), count, &idx)
                     else:
-                        ret = swiss_{{table}}_insert_key_only(
-                            self.table, {{to_key}}(values[i]))
+                        ret = swiss_{{table}}_insert_if_absent(
+                            self.table, {{to_key}}(data[i]), count, &idx)
 
                     if ret < 0:
                         raise MemoryError()
                     if ret:
-                        uniques[count] = values[i]
+                        uniques[count] = data[i]
                         idx = count
                         count += 1
                         if not swiss_{{table}}_spread_out(
                             self.table, i + 1 - na_count, n - na_count
                         ):
                             raise MemoryError()
-                    if return_inverse:
-                        labels[i] = idx
+                    labels[i] = idx
 
         result = [uniques.base[:count].copy()]
         if return_inverse:
@@ -419,53 +417,57 @@ cdef class Swiss{{name}}Map:
             Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
             size_t idx = 0
             int ret
-            const {{c_type}} *data = contiguous_{{dtype}}(values)
             {{c_type}} val, na_value2 = 0
             bint uses_mask = mask is not None
             bint uses_na_value = na_value is not None and ignore_na and not uses_mask
             bint equals_na_value
-            const uint8_t[:] mask_values
+            const {{c_type}} *data
+            const uint8_t[::1] mask_values
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
             intp_t[::1] labels = np.empty(n, dtype=np.intp)
 
+        # The loops are faster without strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
+        data = &values[0]
         if uses_mask:
-            mask_values = mask.view(np.uint8)
+            mask_values = np.ascontiguousarray(mask).view(np.uint8)
         if uses_na_value:
             na_value2 = na_value
 
-        # Without a mask or gaps between values, a simpler loop is faster
+        # A mask is tested in a loop of its own
         {{for masked in [False, True]}}
-        {{'else' if masked else 'if data != NULL and not uses_mask'}}:
+        {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
                 for i in range(n):
-                    val = {{'values' if masked else 'data'}}[i]
+                    val = data[i]
                     equals_na_value = val == na_value2
                     {{if masked}}
-                    if uses_mask:
-                        if mask_values[i]:
-                            na_count += 1
-                            if ignore_na:
-                                labels[i] = na_sentinel
-                                continue
-                            if na_idx < 0:
-                                na_idx = count
-                                uniques[count] = val
-                                count += 1
-                            labels[i] = na_idx
+                    if mask_values[i]:
+                        na_count += 1
+                        if ignore_na:
+                            labels[i] = na_sentinel
                             continue
-                    {{endif}}
+                        if na_idx < 0:
+                            na_idx = count
+                            uniques[count] = val
+                            count += 1
+                        labels[i] = na_idx
+                        continue
+                    {{else}}
                     {{if isna}}
-                    {{'el' if masked else ''}}if ignore_na and {{isna}}:
+                    if ignore_na and {{isna}}:
                         na_count += 1
                         labels[i] = na_sentinel
                         continue
                     {{endif}}
                     # & instead of `and`: else the compiler may test val == 0 first,
                     # which is hard to predict for booleans
-                    {{'el' if masked or isna else ''}}if uses_na_value & equals_na_value:
+                    if uses_na_value & equals_na_value:
                         na_count += 1
                         labels[i] = na_sentinel
                         continue
+                    {{endif}}
 
                     ret = swiss_{{table}}_insert_if_absent(
                         self.table, {{to_key}}(val), count, &idx)
@@ -504,10 +506,15 @@ def ismember_{{table}}(
 
     {{endif}}
     cdef:
-        Py_ssize_t i, n = len(values), n_arr = len(arr)
-        const {{c_type}} *data = contiguous_{{dtype}}(arr)
+        Py_ssize_t i, n = len(values)
         SwissTable_{{table}} *table
-        uint8_t[::1] result = np.empty(n_arr, dtype=np.uint8)
+        const {{c_type}} *data
+        uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
+
+    # The loops are faster without strides
+    if arr.strides[0] != sizeof({{c_type}}):
+        arr = np.ascontiguousarray(arr)
+    data = &arr[0]
 
     {{if args}}
     table = swiss_{{table}}_init(low, capacity, False)
@@ -523,12 +530,8 @@ def ismember_{{table}}(
                 if swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
                     raise MemoryError()
 
-            if data != NULL:
-                for i in range(n_arr):
-                    result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
-            else:
-                for i in range(n_arr):
-                    result[i] = swiss_{{table}}_contains(table, {{to_key}}(arr[i]))
+            for i in range(len(arr)):
+                result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
     finally:
         swiss_{{table}}_destroy(table)
 
@@ -571,11 +574,19 @@ def value_count_{{table}}(
         size_t key_count = 0
         int ret
         bint uses_mask = mask is not None
-        const {{c_type}} *data = contiguous_{{dtype}}(values)
         {{c_type}} val
         SwissTable_{{table}} *table
+        const {{c_type}} *data
+        const uint8_t[::1] mask_values
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
         int64_t[::1] counts
+
+    # The loops are faster without strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+    data = &values[0]
+    if uses_mask:
+        mask_values = np.ascontiguousarray(mask)
 
     {{if args}}
     table = swiss_{{table}}_init(low, capacity, True)
@@ -586,14 +597,14 @@ def value_count_{{table}}(
         raise MemoryError()
 
     try:
-        # Without a mask or gaps between values, a simpler loop is faster
+        # A mask is tested in a loop of its own
         {{for masked in [False, True]}}
-        {{'else' if masked else 'if data != NULL and not uses_mask'}}:
+        {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
                 for i in range(n):
-                    val = {{'values' if masked else 'data'}}[i]
+                    val = data[i]
                     {{if masked}}
-                    if uses_mask and mask[i]:
+                    if mask_values[i]:
                         na_count += 1
                         if dropna:
                             continue
@@ -602,9 +613,8 @@ def value_count_{{table}}(
                             keys[count] = val
                             count += 1
                         continue
-                    {{endif}}
-                    {{if isna}}
-                    if dropna and not uses_mask and {{isna}}:
+                    {{elif isna}}
+                    if dropna and {{isna}}:
                         na_count += 1
                         continue
                     {{endif}}
@@ -661,10 +671,11 @@ def duplicated_{{table}}(
         {{c_type}} low
         size_t capacity
         {{endif}}
-        const {{c_type}} *data = contiguous_{{dtype}}(values)
         bint keep_last = keep == "last", mark_first = keep not in ("first", "last")
         bint uses_mask = mask is not None
         SwissTable_{{table}} *table
+        const {{c_type}} *data
+        const uint8_t[::1] mask_values
         uint8_t[::1] result = np.empty(n, dtype=np.uint8)
 
     if keep not in ("first", "last", False):
@@ -675,6 +686,13 @@ def duplicated_{{table}}(
         return duplicated_{{dtype}}_range(values, low, capacity, keep, mask)
 
     {{endif}}
+    # The loops are faster without strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+    data = &values[0]
+    if uses_mask:
+        mask_values = np.ascontiguousarray(mask)
+
     {{if args}}
     table = swiss_{{table}}_init(low, capacity, mark_first)
     {{else}}
@@ -684,21 +702,32 @@ def duplicated_{{table}}(
         raise MemoryError()
 
     try:
-        # The common case has a simpler loop, which is faster
-        if data != NULL and not uses_mask and not keep_last and not mark_first:
+        # Loops of their own for the common cases, which are up to 1.5 times faster
+        {{for masked in [False, True]}}
+        {{'elif' if masked else 'if not'}} uses_mask and not keep_last and not mark_first:
             with nogil:
                 for i in range(n):
+                    {{if masked}}
+                    if mask_values[i]:
+                        result[i] = na_count > 0
+                        na_count += 1
+                        continue
+                    {{endif}}
                     ret = swiss_{{table}}_insert_key_only(table, {{to_key}}(data[i]))
                     if ret and (
-                        ret < 0 or not swiss_{{table}}_spread_out(table, i + 1, n)
+                        ret < 0
+                        or not swiss_{{table}}_spread_out(
+                            table, i + 1 - na_count, n - na_count
+                        )
                     ):
                         raise MemoryError()
                     result[i] = not ret
+        {{endfor}}
         else:
             with nogil:
                 for j in range(n):
                     i = n - 1 - j if keep_last else j
-                    if uses_mask and mask[i]:
+                    if uses_mask and mask_values[i]:
                         na_count += 1
                         ret = first_na < 0
                         if ret:
@@ -706,9 +735,10 @@ def duplicated_{{table}}(
                         idx = first_na
                     elif mark_first:
                         ret = swiss_{{table}}_insert_if_absent(
-                            table, {{to_key}}(values[i]), i, &idx)
+                            table, {{to_key}}(data[i]), i, &idx)
                     else:
-                        ret = swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i]))
+                        ret = swiss_{{table}}_insert_key_only(
+                            table, {{to_key}}(data[i]))
 
                     if ret < 0:
                         raise MemoryError()

@@ -38,6 +38,12 @@
   #define SWISS_NOINLINE
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+  #define SWISS_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+  #define SWISS_LIKELY(x) (x)
+#endif
+
 /*
  * SWISSTABLE_INIT - Generate a complete Swiss Table implementation
  *
@@ -413,8 +419,9 @@ static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val
  \
 static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
     size_t slot = (ukey_t)key; \
-    /* Not writing for a known key avoids waiting for the last write */ \
-    if (table->used[slot]) return 0; \
+    /* Not writing for a known key avoids waiting for the last write. Without */ \
+    /* the hint clang writes always, which is 3 times slower for booleans. */ \
+    if (SWISS_LIKELY(table->used[slot])) return 0; \
     table->used[slot] = 1; \
     table->size++; \
     return 1; \
