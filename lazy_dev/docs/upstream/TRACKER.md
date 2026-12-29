@@ -38,6 +38,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 | AG20 | DataFusion: Substrait aggregates have no phase | datafusion #25100 (open) |
 | AG26 | NumPy: `np.unique` of integers is slow | numpy #31969 (open), numpy #32873 (open) |
 | P53 | Arrow, and through it pandas: `is_in` (`isin`) tells `-0.0` from `0.0`, `equal` does not | arrow #46183 (open); a fix, arrow #54915 (closed), was not merged |
+| - | Arrow: `pa.array([Timestamp])` and `pa.scalar` take microseconds and drop the nanoseconds without an error; right with a type given | arrow #36035 (open); arrow #26492 (closed), "not planned" |
 | P5 | pandas: types of `diff` for small integers | pandas #45562 (open) |
 | P11 | pandas: rolling statistics lose the Arrow type | pandas #61144 (open) |
 | P15 to P19 | pandas: regular expressions, RE2 against Python | pandas #63683 (open) |
@@ -61,7 +62,8 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | P37 | pandas: `groupby(level=[...])` takes a position for a name | wrong values |
 | P38 | pandas: `groupby().resample(on=)` takes labels for positions | wrong values or error |
 | P40 | pandas: `int64[pyarrow]` with a missing value to `Int64` rounds above 2**53 | wrong values |
-| P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops nanoseconds | wrong values |
+| P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops the nanoseconds of a `Timestamp` (durations are right), as `pa.array` does (arrow #36035 (open)) | wrong values |
+| P56 | pandas: an Arrow time or duration in ns against a constant beyond the range of ns: **wrong answer** with NumPy before 2.5, `OverflowError` since | wrong values or error |
 | P54 | pandas (3.1.2 and `main`): an outer merge puts a missing time or duration (`NaT`) first; missing floats, `Int64`, text and Arrow times go last | wrong order |
 | P24 | pandas: `fillna` of `timestamp[s][pyarrow]` drops the fraction | wrong values |
 | P45 | Arrow, through pandas: no clock changes after 2037 | wrong values |
@@ -73,7 +75,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG5' | Arrow: distinct counts and group-bys with many groups gain almost nothing from threads, as the tables of the threads are merged on one (2M rows: 56 ms, Polars 18); of `large_string` see AG4 | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
 | AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
-| P1, P23, P29, P41, P42, P43, P46, P55 | pandas: errors where another type or order works | errors |
+| P1, P23, P29, P41, P42, P43, P46, P55, P57 | pandas: errors where another type or order works | errors |
 | P4, P6 to P10, P12, P13, P30, P35, P39, P44 | pandas: types that depend on the storage or the data | inconsistency |
 | P14, P50, P31 to P33, P51 | pandas: float32 sums; float sums and means of sorted groups are less exact (since pandas #65103 (merged)); speed of `corr`, text to dates, `strftime`, `str` columns from NumPy text | precision, speed |
 | FT1 | CPython without the GIL: `utcoffset` of a `ZoneInfo` and shared `re.Pattern` objects get slower with threads (0.4x and 0.5x with 4) | speed |
@@ -94,6 +96,7 @@ P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the no
 | - | Arrow up to 25: `replace_with_mask` reads a sliced boolean replacement from the start of its buffer: wrong values | arrow #51223 (closed), arrow #51240 (merged), right in 26.0.1 |
 | - | Arrow up to 25, and `cummax`, `cummin` of pandas on Arrow floats: a column of only `-inf` (`inf` for the minimum) gives the smallest normal (largest) number | arrow #51194 (closed), arrow #51203 (merged), right in 26.0.1; pandas #66257 (closed) |
 | - | NumPy 2.0 to 2.3.2: a missing duration cast to another unit becomes a number, as in `pd.Series(None, index=range(3), dtype="m8[us]")` | numpy #29556 (merged), right in 2.3.3 |
+| - | NumPy before 2.5: comparing `datetime64` or `timedelta64` of two units wraps if a value does not fit the finer unit, which gives a wrong answer | numpy #31085 (merged): raises `OverflowError` since 2.5 |
 | - | pandas with pyarrow up to 25: grouped `max` and `min` of Arrow times with a zone give a `Pandas4Warning` about `Series.values`. Python hides it by default; `-W error` and pytest do not | pandas #68426 (closed), arrow #51302 (closed), gone with 26 |
 | AG17, AG19, AG12 | DataFusion and Arrow: Substrait types and functions, rounding of durations | by others, see `README.md` |
 | - | chronon-profiler (0.17.1, 0.18.0) on Python 3.13: a function can get the name of one that was freed before it at the same address (200 functions made and freed in turn: all 200 have the name of the first) | a known limit, in its `docs/internals/profiling-fast.md`: only 3.14 counts freed code objects. All 200 are right on 3.14.6; `--no-cache` does not help. Checked 2026-12-28 |
