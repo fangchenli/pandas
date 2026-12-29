@@ -293,6 +293,7 @@ class Optimizer:
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
         from pandas.lazy.optimize.simplify import ExpressionSimplification
         from pandas.lazy.optimize.skipped_parts import SkippedPartsFirst
+        from pandas.lazy.optimize.smaller_groups_first import SmallerGroupsFirst
         from pandas.lazy.optimize.totals_of_unions import TotalsOfUnions
         from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 
@@ -341,6 +342,8 @@ class Optimizer:
             # left join + "right key is null" under a consumer that reads
             # only left columns is an anti-join
             AntiJoinRewrite(),
+            # what a group-by reads, by the keys of smaller ones joined to it
+            SmallerGroupsFirst(),
             # After pruning, so the reducing side carries only the columns
             # the join already needs
             SemiJoinReduction(),
