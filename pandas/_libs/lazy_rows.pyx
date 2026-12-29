@@ -262,7 +262,7 @@ def mark_first_rows(
     rows are entered in order, so it is the first with its values. Rows are
     compared column by column, so the answer is exact."""
     cdef:
-        const int64_t* cols[MAX_COLUMNS]
+        const int64_t** cols
         const int64_t[::1] column
         Py_ssize_t n = hashes.shape[0], i = 0
         int n_cols = len(columns), c, m, j
@@ -272,20 +272,24 @@ def mark_first_rows(
         uint64_t* slots
         uint64_t row, other
         bint same, failed = False
-    if n_cols > MAX_COLUMNS or n >= <Py_ssize_t>LOW32:
-        raise ValueError("too many rows or columns")
+    if n >= <Py_ssize_t>LOW32:
+        raise ValueError("too many rows")
     if first.shape[0] < n or not 0 <= part < n_parts:
         raise ValueError("out does not fit")
-    for c in range(n_cols):
-        column = columns[c]
+    for column in columns:
         if column.shape[0] != n:
             raise ValueError("columns of different lengths")
-        cols[c] = &column[0] if n else NULL
-    if n == 0:
+    if n == 0 or n_cols == 0:
         return
+    cols = <const int64_t**>malloc(n_cols * sizeof(int64_t*))
     slots = _table(size)
-    if slots == NULL:
+    if cols == NULL or slots == NULL:
+        free(cols)
+        free(slots)
         raise MemoryError
+    for c in range(n_cols):
+        column = columns[c]
+        cols[c] = &column[0]
     mask = size - 1
     with nogil:
         while i < n:
@@ -338,6 +342,7 @@ def mark_first_rows(
                 size = new_size
                 mask = size - 1
         free(slots)
+        free(cols)
     if failed:
         raise MemoryError
 

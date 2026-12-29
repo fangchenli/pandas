@@ -124,8 +124,10 @@ def few_computed_groups(
 
 
 def _mostly_skipped(scan: PhysicalParquetScan) -> bool:
-    """Whether the predicate leaves few row groups of the file: those are read whole
-    sooner than a sample of them is judged."""
+    """Whether the limit or the predicate leaves few rows or row groups of the file:
+    those are read whole sooner than a sample of them is judged."""
+    if scan.limit is not None and scan.limit < _FEW_LEFT_ROWS:
+        return True
     left = sum(rows for _, _, rows in scan.matching_groups())
     return left < min(scan.file_rows() * _FEW_LEFT, _FEW_LEFT_ROWS)
 

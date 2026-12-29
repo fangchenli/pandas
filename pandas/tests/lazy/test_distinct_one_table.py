@@ -309,3 +309,13 @@ def test_after_an_expression_on_the_whole_column(tmp_path):
     query = scan(path).with_columns((col("x") - col("x").mean()).alias("y")).distinct()
     expected = frame.assign(y=frame["x"] - frame["x"].mean())
     tm.assert_frame_equal(query.collect(memory_budget=60_000), expected)
+
+
+def test_more_columns_than_64():
+    # (raised: the kernel had room for 64)
+    rng = np.random.default_rng(0)
+    values = np.zeros((3000, 105), dtype=np.int64)
+    values[:, :3] = rng.integers(0, 3, (3000, 3))
+    frame = pd.DataFrame(values).add_prefix("c")
+    result = frame.lazy().distinct().collect()
+    tm.assert_frame_equal(result, frame.drop_duplicates().reset_index(drop=True))
