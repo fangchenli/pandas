@@ -141,8 +141,9 @@ it, so the remaining direct calls were audited by hand (see below).
   `convert.concat_parts`. All-Arrow parts become one `ChunkedArray`, all-NumPy
   parts are concatenated with `np.concatenate`, and mixed parts go through
   eager `pd.concat`, a recorded fallback.
-- **Fused filter+aggregate kernels** read NumPy buffers. An Arrow column now
-  bails to the regular path instead of being copied.
+- **Fused filter+aggregate kernels** read NumPy columns, and Arrow ones in place under
+  the same rule as the group-by. An Arrow column with a missing value or several chunks
+  goes to the regular path instead of being copied.
 - **Spill** writes NumPy columns into IPC/Parquet with their dtypes in the
   file metadata, and restores them to NumPy on reload. Grace-join partition
   ids come from `pd.util.hash_pandas_object` over the key in its own storage.

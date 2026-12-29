@@ -1,5 +1,5 @@
 """Arrow columns read where they lie by the kernels for NumPy columns
-(physical/groupby/in_place.py)."""
+(physical/groupby/in_place.py, physical/fused.py)."""
 
 import numpy as np
 import pytest
@@ -11,6 +11,7 @@ from pandas.lazy.backends.arrow.views import (
     number_view,
     whole_numbers,
 )
+from pandas.lazy.physical.fused import PhysicalFusedFilterAgg
 from pandas.lazy.physical.groupby import (
     aggregate,
     gates,
@@ -171,3 +172,42 @@ def test_rows_that_a_shared_filter_kept(read_in_place):
     assert done["n"].type == pa.int64()
     assert done["k"].to_pylist() == expected.index.tolist()
     assert done["n"].to_pylist() == expected.tolist()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("keys", [[], ["s"]])
+def test_filter_and_aggregate_in_one_pass(monkeypatch, missing, keys):
+    # (TPC-H q1 and q6)
+    done = []
+    whole = PhysicalFusedFilterAgg._in_one_pass
+
+    def noted(self, context):
+        done.append(whole(self, context))
+        return done[-1]
+
+    monkeypatch.setattr(PhysicalFusedFilterAgg, "_in_one_pass", noted)
+    days = pd.date_range("2024", periods=N, freq="h")
+    frame = pd.DataFrame(
+        {
+            "s": _arrow(np.array(["A", "B", "C"])[np.arange(N) % 3]),
+            "day": _arrow(pa.array(days.as_unit("us"))),
+            "v": _values("double"),
+            "w": _values("double"),
+            "n": _values("int64"),
+        }
+    )
+    if missing:
+        frame.loc[5, "v"] = pd.NA
+    source = frame.lazy().filter(
+        (col("day") < pd.Timestamp("2024-04-01")) & (col("n") >= 20) & (col("w") < 0.8)
+    )
+    aggs = [
+        (col("v") * col("w")).sum().alias("a"),
+        col("v").mean().alias("b"),
+        col("v").max().alias("c"),
+        col("v").count().alias("d"),
+    ]
+    query = source.group_by(*keys).agg(*aggs) if keys else source.select(*aggs)
+    result = _check(query)
+    assert all(isinstance(dtype, pd.ArrowDtype) for dtype in result.dtypes)
+    assert [found is None for found in done] == [missing]
