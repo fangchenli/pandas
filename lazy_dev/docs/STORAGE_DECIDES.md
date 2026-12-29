@@ -55,6 +55,11 @@ codes cross from one format to the other:
 - **Arrow columns of numbers and times** in one piece and without a missing value are read
   in place by the kernels for NumPy columns (`backends/arrow/views.py`). Nothing is
   copied, and results get the Arrow type.
+  So are conditions that only compare (`backends/arrow/conditions.py`): not arithmetic,
+  as a division by zero differs, and not `uint64`. Text keys beside them stay in Arrow.
+- **Arrow keys of floats in a sort** are read as NumPy numbers from 4,000 rows, with NaN
+  for a missing value, unless the column holds NaN too. That copy only gives the order of
+  the rows, which are then taken from the Arrow columns.
 - **Spill files** hold NumPy columns with their types, and give NumPy columns back.
 
 ## Where the format is chosen
