@@ -853,7 +853,8 @@ class ParquetSource(LogicalPlan):
             read_footers(files)
             return files
         if "*" in self.path:
-            return glob.glob(self.path)
+            # in the order of their names, whatever order the folder lists them in
+            return sorted(glob.glob(self.path))
         if os.path.isdir(self.path):
             return list(ds.dataset(self.path, format="parquet").files)
         return [self.path]

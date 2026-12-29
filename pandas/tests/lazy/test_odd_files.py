@@ -1,5 +1,7 @@
 """Files that are empty, differ from one another or are not well formed."""
 
+import glob
+
 import numpy as np
 import pytest
 
@@ -120,8 +122,15 @@ class TestFilesThatDiffer:
             got = lazy.agg(col("i").sum().alias("t"), col("f").sum().alias("u"))
             assert got.collect(**mode).iloc[0].tolist() == [60, 19.0]
 
-    def test_a_column_a_later_file_lacks_is_missing(self, tmp_path):
-        # as read_parquet reads the folder
+    @pytest.mark.parametrize("listed", [sorted, lambda files: sorted(files)[::-1]])
+    def test_a_column_a_later_file_lacks_is_missing(
+        self, tmp_path, listed, monkeypatch
+    ):
+        # as read_parquet reads the folder, in whatever order the folder is listed
+        found = glob.glob
+        monkeypatch.setattr(
+            glob, "glob", lambda *args, **kw: listed(found(*args, **kw))
+        )
         _frame().to_parquet(tmp_path / "1.parquet")
         _frame()[["i", "f"]].to_parquet(tmp_path / "2.parquet")
         expected = pd.read_parquet(tmp_path)
