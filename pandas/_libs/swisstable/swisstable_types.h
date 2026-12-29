@@ -5,9 +5,9 @@
  *
  * Hash Function Summary:
  * ----------------------
- * 1. swiss_mix64(x) - Fast single-round Fibonacci hash for integers
- *    Used by: int8, int16, int32, int64, uint8, uint16, uint32, uint64
- *    Cost: 1 multiply + 1 xor-shift
+ * 1. swiss_fibonacci(x) - Fast Fibonacci hash for integers
+ *    Used by: int32, int64, uint32, uint64 (smaller integers are not hashed)
+ *    Cost: 1 multiply + 1 xor-shift, and a few cheap bit operations
  *    Properties: Fast, adequate distribution for typical pandas workloads
  *
  * 2. swiss_splitmix64(x) - High-quality finalizer for floats
@@ -31,47 +31,47 @@
 #include <math.h>
 
 /* ============================================================================
- * Hash Function 1: swiss_mix64 - Fast Fibonacci Hash
+ * Hash Function 1: swiss_fibonacci - Fast Fibonacci Hash
  *
- * Single multiply + xor-shift mixing for integer types.
- * The golden ratio constant (2^64 / phi) spreads bits upward,
- * then xor-shift mixes high bits back into low bits.
+ * Multiplies by 2^64 / phi (golden ratio). The top bits of the product, which
+ * choose the slot, are spread almost evenly for any range of keys, so ranges
+ * rarely collide.
  *
- * This provides adequate H1/H2 independence for Swiss Tables:
- * - H1 (index) uses low bits of hash
- * - H2 (control byte) uses top 7 bits of hash
+ * 8 neighbouring keys (key / 8) get the same product, and hashes that differ
+ * only in the lowest 3 bits. swiss_home_slot uses those to give each its own
+ * slot in the same cache line. Otherwise sorted keys would miss the cache every time.
  *
  * Used by: int32, int64, uint32, uint64 (smaller integers are not hashed)
  * ============================================================================ */
-static inline uint64_t swiss_mix64(uint64_t x) {
+static inline uint64_t swiss_fibonacci(uint64_t key) {
+    uint64_t x = key >> 3;
     x ^= x >> 32;                /* Keys may differ only in their high bits */
-    x *= 0x9e3779b97f4a7c15ULL;  /* 2^64 / phi (golden ratio constant) */
-    x ^= x >> 33;                /* Mix high bits back into low bits */
-    return x;
+    x *= 0x9e3779b97f4a7c15ULL;
+    return x ^ key;              /* Tells the 8 neighbours apart */
 }
 
-/* Integer hash functions - all use swiss_mix64 */
+/* Integer hash functions - all use swiss_fibonacci */
 static inline uint64_t swiss_hash_int64(int64_t key) {
-    return swiss_mix64((uint64_t)key);
+    return swiss_fibonacci((uint64_t)key);
 }
 
 static inline uint64_t swiss_hash_uint64(uint64_t key) {
-    return swiss_mix64(key);
+    return swiss_fibonacci(key);
 }
 
 static inline uint64_t swiss_hash_int32(int32_t key) {
-    return swiss_mix64((uint64_t)(uint32_t)key);
+    return swiss_fibonacci((uint64_t)(uint32_t)key);
 }
 
 static inline uint64_t swiss_hash_uint32(uint32_t key) {
-    return swiss_mix64((uint64_t)key);
+    return swiss_fibonacci((uint64_t)key);
 }
 
 /* ============================================================================
  * Hash Function 2: swiss_splitmix64 - High-Quality Finalizer
  *
  * Full splitmix64 finalizer with excellent avalanche properties.
- * More expensive than swiss_mix64 but necessary for floating point types
+ * More expensive than swiss_fibonacci but necessary for floating point types
  * where bit patterns can be pathological (e.g., sequential floats have
  * very similar mantissa bits).
  *

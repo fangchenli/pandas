@@ -57,6 +57,7 @@
 typedef struct { \
     size_t capacity;     /* Number of slots: 0, or a power of 2 >= 16 */ \
     size_t mask;         /* capacity - 1 */ \
+    int shift;           /* 64 - log2(capacity), see swiss_home_slot */ \
     size_t size;         /* Number of keys */ \
     size_t growth_left;  /* EMPTY slots that can be used before a rehash */ \
     size_t allocated;    /* Number of slots that the arrays have room for */ \
@@ -81,6 +82,8 @@ static inline void swiss_##name##_reset(SwissTable_##name *table, size_t capacit
     table->mask = capacity - 1; \
     table->size = 0; \
     table->growth_left = capacity_to_growth(capacity); \
+    table->shift = 64; \
+    for (; capacity > 1; capacity >>= 1) table->shift--; \
 } \
  \
 /* Create an empty table with a capacity of 0 or a power of 2 >= 16. */ \
@@ -141,7 +144,7 @@ static inline void swiss_##name##_set_ctrl(SwissTable_##name *table, size_t slot
 static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
         const SwissTable_##name *table, key_t key, uint64_t hash, size_t *slot) { \
     int8_t h2 = swiss_h2(hash); \
-    size_t offset = hash & table->mask; \
+    size_t offset = swiss_home_slot(hash, table->shift); \
     int8_t ctrl = table->ctrl[offset]; \
     /* Most keys are settled by their first slot, without loading a group */ \
     if (ctrl == CTRL_EMPTY) { \
@@ -152,8 +155,8 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
         *slot = offset; \
         return true; \
     } \
-    /* Steps of 1, 2, 3... groups reach every group before repeating one */ \
-    for (size_t step = GROUP_WIDTH;; step += GROUP_WIDTH) { \
+    /* First the next group, likely in the same cache line, then far away */ \
+    for (size_t step = GROUP_WIDTH;; step = swiss_far_step(hash)) { \
         Group group = group_load(&table->ctrl[offset]); \
         uint32_t matches = group_match(group, h2); \
         while (matches != 0) { \
@@ -196,9 +199,9 @@ static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_
     for (size_t i = 0; i < other->capacity; i++) { \
         if (is_full(other->ctrl[i])) { \
             uint64_t hash = hash_fn(other->keys[i]); \
-            size_t slot = hash & table->mask; \
+            size_t slot = swiss_home_slot(hash, table->shift); \
             /* The keys are distinct, so any EMPTY slot of the probe will do */ \
-            for (size_t step = GROUP_WIDTH;; step += GROUP_WIDTH) { \
+            for (size_t step = GROUP_WIDTH;; step = swiss_far_step(hash)) { \
                 uint32_t empty = group_match(group_load(&table->ctrl[slot]), CTRL_EMPTY); \
                 if (empty != 0) { \
                     slot = (slot + countr_zero(empty)) & table->mask; \

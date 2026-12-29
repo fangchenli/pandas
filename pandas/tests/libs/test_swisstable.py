@@ -1050,6 +1050,18 @@ class TestGrowth:
         tm.assert_numpy_array_equal(uniques[codes[~mask]], values[~mask])
         assert (codes[mask] == -1).all()
 
+    @pytest.mark.parametrize(
+        "factor", [1, 8, -5, 2**20, 2**32 + 1, 2**35, 832_040, 1_134_903_170, 10**13]
+    )
+    def test_keys_with_common_factor(self, factor):
+        # such keys can share many bits of the hash
+        values = np.arange(50_000) * factor
+        uniques, codes = swisstable.SwissInt64Map().factorize(np.tile(values, 2))
+        tm.assert_numpy_array_equal(uniques, values)
+        tm.assert_numpy_array_equal(codes, np.tile(np.arange(50_000), 2))
+        result = swisstable.ismember_int64(values, values[::3])
+        tm.assert_numpy_array_equal(result, np.arange(50_000) % 3 == 0)
+
     def test_spreads_out_after_deletes(self):
         table = swisstable.SwissInt64Map(200_000)
         for i in range(40_000):

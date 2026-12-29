@@ -48,13 +48,29 @@
 #define CTRL_DELETED ((int8_t)0xFE)  // -2: Deleted slot (tombstone)
 // 0x00-0x7F: Occupied slot, stores swiss_h2(hash)
 
-// Extract H2 (top 7 bits) from hash
-// Returns int8_t in range 0x00-0x7F (always non-negative)
-// Using top bits for H2 while H1 (index) uses low bits reduces correlation
-// between the two, improving probe sequence independence.
-// All hash functions must produce well-mixed 64-bit output for this to work.
+// Number of control bytes that are compared at once
+#define GROUP_WIDTH ((size_t)16)
+
+// The slot to look at first is given by the top bits of the hash, as those of
+// a product depend on all bits of the key. The lowest 3 bits choose between 8
+// neighbours: these are the only bits in which the hashes of 8 neighbouring
+// integers differ, so that they share a cache line, see swiss_fibonacci.
+// shift is 64 - log2(capacity).
+static inline size_t swiss_home_slot(uint64_t hash, int shift) {
+    return (size_t)(hash >> shift) ^ (size_t)(hash & 7);
+}
+
+// Slots to move by when the first two groups are full. Uses other bits than
+// the home slot, as keys with a common factor can share those: multiples of a
+// large Fibonacci number do. An odd number of groups reaches all of them.
+static inline size_t swiss_far_step(uint64_t hash) {
+    return (size_t)(((hash >> 3) ^ (hash >> 30)) | 1) * GROUP_WIDTH;
+}
+
+// 7 bits of the hash that are stored to compare keys with, 0x00-0x7F
+// The lowest bits must take part to tell neighbouring keys apart.
 static inline int8_t swiss_h2(uint64_t hash) {
-    return (int8_t)(hash >> 57);  // Top 7 bits
+    return (int8_t)(((hash >> 20) ^ hash) & 0x7F);
 }
 
 // Memory allocation macros (default to malloc/free; can be overridden by pandas).
@@ -66,9 +82,7 @@ static inline int8_t swiss_h2(uint64_t hash) {
 #define SWISSTABLE_FREE(ptr) free(ptr)
 #endif
 
-// Group: control bytes that are compared at once
-#define GROUP_WIDTH ((size_t)16)
-
+// Group: GROUP_WIDTH control bytes, compared at once
 typedef struct {
 #ifdef SWISSTABLE_SIMD_SSE2
     __m128i ctrl;
