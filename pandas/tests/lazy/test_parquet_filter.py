@@ -311,3 +311,46 @@ def test_large_parts_joined(monkeypatch):
     tm.assert_numpy_array_equal(concat_parts(parts), np.concatenate(parts))
     mixed = [np.arange(5), np.arange(3) / 2]
     tm.assert_numpy_array_equal(concat_parts(mixed), np.concatenate(mixed))
+
+
+@pytest.mark.parametrize("backend", [None, "pyarrow", "numpy_nullable"])
+@pytest.mark.parametrize("small", [False, True])
+def test_columns_that_only_the_filter_reads(tmp_path, monkeypatch, backend, small):
+    # they are read, but not cut to the rows it keeps
+    rng = np.random.default_rng(1)
+    n = 3_000
+    frame = pd.DataFrame(
+        {
+            "key": np.arange(n),
+            "kind": rng.choice(["a", "b", "c"], n),
+            "size": rng.integers(0, 9, n) + 0.5,
+            "text": [f"t{i % 700}" for i in range(n)],
+        }
+    )
+    frame.loc[::50, ["kind", "size"]] = None
+    path = tmp_path / "f.parquet"
+    frame.to_parquet(path, row_group_size=n if small else 400)
+    seen = set()
+    convert = scans.PhysicalParquetScan._engine_arrays
+
+    def noted(self, table, numbers):
+        seen.update(table.column_names)
+        return convert(self, table, numbers)
+
+    monkeypatch.setattr(scans.PhysicalParquetScan, "_engine_arrays", noted)
+
+    def query(table):
+        kept = table.filter((col("kind") == "b") & (col("size") > 3) & (col("key") > 9))
+        return kept.select((col("key") * 2).alias("twice"), col("text"))
+
+    if backend is None:
+        result = query(scan(path)).collect()
+        eager = pd.read_parquet(path)
+    else:
+        result = query(scan(path, dtype_backend=backend)).collect()
+        eager = pd.read_parquet(path, dtype_backend=backend)
+    tm.assert_frame_equal(result, query(eager.lazy()).collect())
+    assert not seen & {"kind", "size"}
+    everything = scan(path, dtype_backend=backend).filter(col("kind") == "b").collect()
+    expected = eager[(eager["kind"] == "b").fillna(False).astype(bool)]
+    tm.assert_frame_equal(everything, expected.reset_index(drop=True))

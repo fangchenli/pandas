@@ -311,13 +311,12 @@ def _worth_it(
     if rows < _GROUPED_MIN_ROWS:
         return False
     stats = table.column_statistics(on)
+    in_all = all_rows(table)
     different = stats.ndv if stats is not None else None
-    if different is None:
-        # not known: a table of keys that is joined has each once, others have each
-        # value ten times
-        different = all_rows(table)
-        if different >= rows:
-            different //= 10
+    if different is None or different > in_all / 2:
+        # not known (or the range of a file's values, which has gaps): a table of keys
+        # that is joined has each once, others have each value ten times
+        different = in_all if in_all < rows else in_all // 10
     share = 1.0
     for groups in smaller:
         # (its rows may have any of the keys)

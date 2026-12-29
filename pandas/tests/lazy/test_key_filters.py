@@ -118,6 +118,16 @@ def test_with_a_filter_of_its_own(files, reads):
     assert len(result) <= rows < ROWS / 10
 
 
+def test_filters_where_the_keys_leave_few_rows(files):
+    def query(sales, days, items):
+        few = items.filter(col("brand") == 7)
+        either = (col("amount") > 0.5) | col("day").is_null() | (col("small") < 30)
+        kept = sales.filter(either & col("note").str.contains("a|c"))
+        return kept.join(few, left_on="item", right_on="i").select("amount", "brand")
+
+    assert 0 < len(both(query, files)) < 100
+
+
 def test_row_groups_left_out_where_the_rows_are_not_looked_up(files, monkeypatch):
     used = []
     read = PhysicalParquetScan._read_whole

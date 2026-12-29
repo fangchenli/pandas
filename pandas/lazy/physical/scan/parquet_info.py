@@ -122,12 +122,19 @@ class ParquetInfo(PhysicalPlan):
     dtype_backend: str | None = None
     # The row groups to read; None reads all of ``path``
     pieces: ParquetPieces | None = None
+    # The types of ``schema`` and of the columns that only the predicate reads, if any
+    tested: Schema | None = None
     # The dataset once opened (``dataset``), shared by the copies of the
     # node made in one query: opening one lists the files and reads their
     # footers, ~5 ms, and a query asked 3 or 4 times.
     opened: dict[tuple[str, int], ds.Dataset] = field(
         default_factory=dict, compare=False, repr=False
     )
+
+    @property
+    def read_schema(self) -> Schema:
+        """The types of all columns that are read."""
+        return self.schema if self.tested is None else self.tested
 
     def dataset(self) -> ds.Dataset:
         """What is scanned, as an Arrow dataset."""
@@ -470,7 +477,7 @@ class ParquetInfo(PhysicalPlan):
         """
         if self._reads_view_types():
             return None
-        return ArrowFilter(self.schema, self.dtype_backend).of(predicate)
+        return ArrowFilter(self.read_schema, self.dtype_backend).of(predicate)
 
     def pruning_filter(self) -> pc.Expression | None:
         """The conditions of the predicate that Arrow's filter can express,

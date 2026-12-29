@@ -349,7 +349,7 @@ class TestRunning:
                 *(f(col(column)).alias(n) for n, f in RUNNING.items())
             )
 
-        _check(query, frame, path, "150KB")
+        _check(query, frame, path, "100KB")
         assert len(batches) > 3
 
     def test_filter_and_row_numbers(self, frame, path):

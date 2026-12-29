@@ -738,6 +738,19 @@ class TestSemiJoinKernel:
         result = dispatch_kernel("semi_join", "arrow", left, pa.table({"key": [2, 3]}))
         tm.assert_numpy_array_equal(result, np.array([False, True, True, True]))
 
+    @pytest.mark.parametrize("coded", [(True, True), (True, False), (False, True)])
+    def test_arrow_codes(self, coded):
+        from pandas.lazy.backends import dispatch_kernel
+
+        texts = [pa.array(["a", "b", "c", "b"]), pa.array(["z", "b"])]
+        numbers = [[1, 2, 3, 3], [3, 2]]
+        left, right = (
+            pa.table({"key": key.dictionary_encode() if codes else key, "x": x})
+            for key, codes, x in zip(texts, coded, numbers, strict=True)
+        )
+        result = dispatch_kernel("semi_join", "arrow", left, right)
+        tm.assert_numpy_array_equal(result, np.array([False, True, False, False]))
+
     def test_numpy(self):
         from pandas.lazy.backends import dispatch_kernel
 

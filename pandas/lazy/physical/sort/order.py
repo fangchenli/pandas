@@ -324,7 +324,14 @@ def _candidates(
         return None
     rows = None
     for key, down in zip(keys, descending, strict=True):
-        numbers = _coarse_key(key if rows is None else take_column(key, rows), down)
+        part = key if rows is None else take_column(key, rows)
+        numbers = _coarse_key(part, down)
+        if is_text(part):
+            # (ids often begin alike)
+            if numbers is None or _begin_alike(numbers):
+                kept = _texts_up_to(part, down, k)
+                few = kept is not None and len(kept) * 2 <= n
+                return (kept if rows is None else rows[kept]) if few else None
         if numbers is None:
             return None
         kth = _kth_smallest(numbers, k)
@@ -338,6 +345,25 @@ def _candidates(
         if is_text(key) or (numbers < kth).any():
             return None
     return None
+
+
+def _begin_alike(beginnings: np.ndarray) -> bool:
+    """Whether texts seem to have the same first bytes, by a few of them."""
+    some = beginnings[:: max(1, len(beginnings) // 64)]
+    return bool((some == some[0]).all())
+
+
+def _texts_up_to(key: PyArrowArray, descending: bool, k: int) -> np.ndarray | None:
+    """The rows whose text is no later than the ``k``-th, in their order; None if not
+    so many have one."""
+    direction = "descending" if descending else "ascending"
+    first = pc.select_k_unstable(key, k, sort_keys=[("", direction)])
+    kth = key[first[-1].as_py()]
+    if not kth.is_valid:
+        return None
+    kept = pc.greater_equal(key, kth) if descending else pc.less_equal(key, kth)
+    mask = pc.fill_null(kept, False).to_numpy(zero_copy_only=False)
+    return np.flatnonzero(mask)
 
 
 def _kth_smallest(key: np.ndarray, k: int) -> Any:

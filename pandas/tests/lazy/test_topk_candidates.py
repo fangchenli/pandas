@@ -296,3 +296,23 @@ def test_arrow_numbers_and_flags(k, down, small_gates):
             order._candidates([first], (down,), k) is None
             or len(order._candidates([first], (down,), k)) >= k
         )
+
+
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("missing", [0.0, 0.1, 0.995])
+@pytest.mark.parametrize("k", [1, 10, 300])
+def test_texts_that_begin_alike(k, missing, down, small_gates):
+    """Ids with the same first bytes, and texts of which some are missing."""
+    rng = np.random.default_rng(k)
+    gaps = rng.random(2_000) < missing
+    ids = [f"AAAAAAAA{number:04}" for number in rng.integers(0, 700, 2_000)]
+    texts = pa.array([None if gap else i for i, gap in zip(ids, gaps, strict=True)])
+    row = pa.array(np.arange(2_000))
+    for first in (texts, pa.chunked_array([texts[:900], texts[900:]])):
+        keys = [first, pa.chunked_array([row])]
+        found = order.first_in_order(keys, (down, not down), k)
+        expected = order.row_order(keys, (down, not down))[:k]
+        assert np.asarray(found).tolist() == np.asarray(expected).tolist()
+        candidates = order._candidates(keys, (down, not down), k)
+        if missing < 0.5 and k < 300:
+            assert k <= len(candidates) < 200

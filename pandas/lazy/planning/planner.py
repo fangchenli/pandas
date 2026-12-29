@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
 )
@@ -16,6 +17,10 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.optimize.fd import dependent_group_keys
 from pandas.lazy.optimize.row_order import nodes_in_any_order
+from pandas.lazy.optimize.utils import (
+    get_referenced_columns,
+    reads_no_star,
+)
 from pandas.lazy.physical.base import (
     PhysicalMaterialize,
     PhysicalPlan,
@@ -109,6 +114,7 @@ from pandas.lazy.walk import (
 if TYPE_CHECKING:
     import pandas as pd
     from pandas.lazy.backends.budget import MemoryBudget
+    from pandas.lazy.types import Schema
 
 
 # =============================================================================
@@ -380,9 +386,12 @@ class PhysicalPlanner:
             columns=node.columns,
         )
 
-    def _plan_parquet_scan(self, node: ParquetSource) -> PhysicalParquetScan:
-        """Plan a ParquetSource."""
-        scan = self._parquet_scan(node)
+    def _plan_parquet_scan(
+        self, node: ParquetSource, tested: Schema | None = None
+    ) -> PhysicalParquetScan:
+        """Plan a ParquetSource. ``tested``: its columns with those that only its
+        predicate reads, if ``node`` is without these."""
+        scan = replace(self._parquet_scan(node), tested=tested)
         self._parquet_scans.append(scan)
         return scan
 
@@ -432,8 +441,13 @@ class PhysicalPlanner:
 
     def _plan_project(self, node: Project) -> PhysicalProject:
         """Plan a Project."""
+        source = _without_tested(node)
         return PhysicalProject(
-            input=self._plan_recursive(node.input),
+            input=(
+                self._plan_recursive(node.input)
+                if source is None
+                else self._plan_parquet_scan(source, node.input.resolve_schema())
+            ),
             exprs=node.exprs,
             schema=node.resolve_schema(),
         )
@@ -625,3 +639,19 @@ def _shared_subplans(plan: LogicalPlan) -> set[int]:
         for node in each_node(plan)
         if counts[id(node)] > 1 and not isinstance(node, sources)
     }
+
+
+def _without_tested(plan: Project) -> ParquetSource | None:
+    """The file that ``plan`` reads, without the columns that only the predicate of
+    the scan needs: these are not cut to the rows that it keeps."""
+    source = plan.input
+    if (
+        not isinstance(source, ParquetSource)
+        or source.predicate is None
+        or not reads_no_star(plan.exprs)
+    ):
+        return None
+    read = {name for expr in plan.exprs for name in get_referenced_columns(expr)}
+    names = source.resolve_schema().names
+    left = tuple(name for name in names if name in read)
+    return replace(source, columns=left) if 0 < len(left) < len(names) else None

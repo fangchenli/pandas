@@ -75,6 +75,14 @@ def test_same_filter_is_read_once(path, reads):
     assert reads == [("k", "x", "y")]
 
 
+def test_columns_that_only_the_filter_reads_count(path, reads):
+    rows = scan(path).filter((col("x") > 90) & (col("y") > 0.5))
+    # (gives k only, a third of the other's columns, but reads as much)
+    counts = rows.group_by("k").agg(col("k").count().alias("n"))
+    _check(rows.select("k", "x", "y").join(counts, on="k"))
+    assert reads == [("k", "x", "y")]
+
+
 @pytest.mark.parametrize("other", [col("x") > 91, col("x") >= 90, col("x") > 90.0])
 def test_other_filters_are_read_apart(path, reads, other):
     _check(_counted_and_joined(path, col("x") > 90, other))

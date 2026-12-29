@@ -447,6 +447,9 @@ then dropped (December 27, 2026).
   decided by all its rows. Where the keys of the other tables leave so few row groups
   that these fit, the join takes it whole (`read_whole_after_all`): TPC-DS q22 740 to
   575 ms, q39 290 to 160.
+- **Columns that only the filter reads** (December 29) are not cut to the rows kept
+  (`planner._without_tested`, `ParquetInfo.tested`). And a condition on texts of few
+  values is tested once for all threads, not once by each that comes at the same time.
 - **A table that is read in batches** is cut too, unless another table is split by key.
   And the joins between the tables before it run once, not for every batch, where the
   morsels would not take them with it (`chain_batches`).
@@ -520,6 +523,14 @@ URL (1.6 times Polars). 18 of the 20 row groups hold it as plain texts, and a qu
 time goes to the hash table by which Arrow makes codes of them. Reading them as texts takes
 as long: then our own table takes every row. A count that reads the
 cheapest column instead of `WatchID` gains 1 to 4%, so it was left.
+
+**TPC-DS q13 and q27** (December 29) had the largest gaps to DuckDB. Four fifths of their
+CPU time is Arrow's decoding of 28.8M rows: in q27 that alone takes more CPU than all that
+DuckDB does. Of the rest, a part was saved: the two points above on filter columns and on
+conditions, the first rows by a text with missing values (KERNELS.md) and the filling of
+missing values by words of 64 bits. At scale 10, before and after: q13 715 to 660 ms, q27
+525 to 470, q7 485 to 450, q26 110 to 95; ClickBench q43 26 to 19. All 99 queries take
+about as long as before.
 
 ### Join lookups at SF-50
 

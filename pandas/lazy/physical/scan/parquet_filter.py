@@ -13,9 +13,13 @@ and the kept rows are the only ones made into text.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    field,
+)
 import itertools
 import math
+import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -212,6 +216,8 @@ class FilterFirst:
     keep: frozenset[str] = frozenset()
     # Join keys tested before the conditions
     keys: tuple[KeyFilter, ...] = ()
+    # Held while ``answers`` are added, as all threads miss the same ones at first
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
     @classmethod
     def of(
@@ -347,15 +353,9 @@ class FilterFirst:
         at = 0
         for batch, columns in zip(batches, values, strict=True):
             tuples = list(itertools.product(*columns))
-            new = [found for found in tuples if found not in answers]
-            if new:
-                arrays = {
-                    name: pa.array(column, self.schema.field(name).type)
-                    for name, column in zip(names, zip(*new, strict=True), strict=True)
-                }
-                seen = pa.table(arrays, metadata=self.schema.metadata)
-                keeps = _as_mask(test(seen, condition, None), len(new))
-                answers.update(zip(new, keeps.tolist(), strict=True))
+            if not all(found in answers for found in tuples):
+                with self.lock:
+                    self._answer(number, tuples, test)
             kept = np.fromiter((answers[v] for v in tuples), np.uint8, len(tuples))
             codes = None
             for column, found in zip(batch.columns, columns, strict=True):
@@ -370,6 +370,23 @@ class FilterFirst:
             codes_mask(codes, kept, out, narrow)
             at += batch.num_rows
         return mask
+
+    def _answer(
+        self, number: int, tuples: list[tuple[str | None, ...]], test: Tester
+    ) -> None:
+        """Add to ``answers`` what a condition gives for ``tuples`` of values."""
+        names, condition = self.by_value[number]
+        answers = self.answers[number]
+        new = [found for found in tuples if found not in answers]
+        if not new:
+            return
+        arrays = {
+            name: pa.array(column, self.schema.field(name).type)
+            for name, column in zip(names, zip(*new, strict=True), strict=True)
+        }
+        seen = pa.table(arrays, metadata=self.schema.metadata)
+        keeps = _as_mask(test(seen, condition, None), len(new))
+        answers.update(zip(new, keeps.tolist(), strict=True))
 
     def _cut(
         self, table: pa.Table, rows: pa.Array | None

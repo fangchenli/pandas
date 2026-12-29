@@ -124,10 +124,16 @@ def _reads_all_of(wide: PhysicalParquetScan, scan: PhysicalParquetScan) -> bool:
         and _same_filter(wide.predicate, scan.predicate)
         and (
             len(wide.schema.names) == len(scan.schema.names)
-            or wide.held_size(rows := scan.file_rows())
-            <= _MOST_READ * scan.held_size(rows)
+            or _size_read(wide) <= _MOST_READ * _size_read(scan)
         )
     )
+
+
+def _size_read(scan: PhysicalParquetScan) -> int:
+    """About the bytes of all columns that ``scan`` reads, also for its filter only."""
+    if scan.tested is not None:
+        scan = replace(scan, columns=tuple(scan.tested.names))
+    return scan.held_size(scan.file_rows())
 
 
 def _same_filter(left: Expr | None, right: Expr | None) -> bool:

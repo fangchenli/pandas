@@ -458,8 +458,12 @@ class PhysicalParquetScan(ParquetInfo):
         filter_expr = None
         if self.predicate is not None:
             filter_expr = self.arrow_filter(self.predicate)
+        columns = list(self.columns) if self.columns else None
+        if columns and self.predicate is not None and filter_expr is None:
+            tested = get_referenced_columns(self.predicate)
+            columns += sorted(tested.difference(columns))
         scanner = dataset.scanner(
-            columns=list(self.columns) if self.columns else None,
+            columns=columns,
             filter=filter_expr,
             batch_size=batch_size,
             use_threads=arrow_use_threads(),
@@ -584,10 +588,10 @@ class PhysicalParquetScan(ParquetInfo):
                 predicate = joined(left)
                 table = table.select(sorted(get_referenced_columns(predicate)))
         arrays = scanned_arrays(
-            table, self.dtype_backend, 0, schema=self.schema, index=False
+            table, self.dtype_backend, 0, schema=self.read_schema, index=False
         )
         try:
-            rows = kept_rows(arrays, predicate._ir, self.schema, among)
+            rows = kept_rows(arrays, predicate._ir, self.read_schema, among)
             if rows is not None:
                 return rows
             mask = self._mask(arrays, table.num_rows, predicate)
@@ -607,7 +611,7 @@ class PhysicalParquetScan(ParquetInfo):
         a NumPy mask."""
         predicate = self.predicate if predicate is None else predicate
         assert predicate is not None
-        mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(predicate._ir)
+        mask = ArrayEvaluator(arrays, schema=self.read_schema).evaluate(predicate._ir)
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = selection_mask(mask, n)
         if is_arrow(mask):
@@ -778,8 +782,10 @@ class PhysicalParquetScan(ParquetInfo):
         )
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
-        """The rows of an Arrow batch or table that ``predicate`` keeps."""
-        return rows.filter(selection_to_arrow(self._matching_mask(rows, predicate)))
+        """The rows of an Arrow batch or table that ``predicate`` keeps, without the
+        columns that only the predicate reads."""
+        kept = rows.filter(selection_to_arrow(self._matching_mask(rows, predicate)))
+        return kept.select(list(self.columns)) if self.columns else kept
 
     def _matching_mask(self, rows: _Rows, predicate: IRNode) -> ArrayLike:
         """The mask of the rows of an Arrow batch or table that
@@ -792,9 +798,9 @@ class PhysicalParquetScan(ParquetInfo):
             self.dtype_backend,
             0,
             columns=sorted(get_referenced_columns(self.predicate)),
-            schema=self.schema,
+            schema=self.read_schema,
         )
-        mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(predicate)
+        mask = ArrayEvaluator(cols0, schema=self.read_schema).evaluate(predicate)
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = selection_mask(mask, rows.num_rows)
         return mask

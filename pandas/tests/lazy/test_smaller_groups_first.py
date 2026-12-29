@@ -186,3 +186,16 @@ def test_not_for_few_rows(monkeypatch):
     shop = grouped("s", sales("s", 5_000), people)
     web = grouped("w", sales("w", 200), people)
     check(joined(shop, web), cut=0)
+
+
+def test_numbers_of_a_file_that_have_gaps(tmp_path):
+    # (the range of the numbers says 4,000 orders, but there are 1,000 of four lines)
+    order = np.repeat(np.arange(1000) * 4, 4)
+    late = np.arange(4000) % 3 == 0
+    path = tmp_path / "lines.parquet"
+    pd.DataFrame({"order": order, "late": late}).to_parquet(path)
+    lines = scan(path)
+    every = lines.group_by("order").agg(col("late").count().alias("n"))
+    some = lines.filter(col("late")).group_by("order").agg(col("late").sum().alias("m"))
+    query = every.join(some.filter(col("m") > 1), on="order")
+    check(query, cut=0)

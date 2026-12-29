@@ -29,6 +29,11 @@ from libc.stdlib cimport (
 )
 from libc.string cimport memcpy
 
+from pandas._libs.lazy_bits cimport (
+    eight_bytes,
+    lowest_bit,
+)
+
 
 cdef extern from *:
     """
@@ -84,6 +89,7 @@ def fill_missing(
     cdef:
         Py_ssize_t i = 0, n = len(out)
         const uint8_t* bits
+        uint64_t missing
 
     if n == 0:
         return
@@ -91,13 +97,17 @@ def fill_missing(
         raise ValueError("validity is shorter than the values")
     bits = &valid[0]
     with nogil:
+        while i < n and (offset + i) & 7:
+            if not _is_set(bits, offset + i):
+                out[i] = fill
+            i += 1
+        while i + 64 <= n:
+            missing = ~eight_bytes(&bits[(offset + i) >> 3])
+            while missing:
+                out[i + lowest_bit(missing)] = fill
+                missing &= missing - 1
+            i += 64
         while i < n:
-            if not (offset + i) & 7:
-                # (few are missing)
-                while i + 8 <= n and bits[(offset + i) >> 3] == 0xFF:
-                    i += 8
-                if i == n:
-                    break
             if not _is_set(bits, offset + i):
                 out[i] = fill
             i += 1

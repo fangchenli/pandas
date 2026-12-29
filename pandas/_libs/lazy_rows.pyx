@@ -62,6 +62,10 @@ import numpy as np
 
 cimport numpy as cnp
 
+from pandas._libs.lazy_bits cimport (
+    eight_bytes,
+    lowest_bit,
+)
 from pandas._libs.lazy_sums cimport add_exactly
 
 cnp.import_array()
@@ -93,25 +97,6 @@ cdef extern from *:
     #define lazy_rows_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
     #define lazy_rows_set_bits(p, bits) __atomic_fetch_or((p), (bits), __ATOMIC_RELAXED)
     #endif
-    /* Eight bytes, the first the lowest, and the place of the lowest set bit */
-    static CYTHON_INLINE uint64_t lazy_rows_eight(const char *p) {
-        uint64_t x;
-        memcpy(&x, p, 8);
-        #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        x = __builtin_bswap64(x);
-        #endif
-        return x;
-    }
-    static CYTHON_INLINE int lazy_rows_lowest(uint64_t x) {
-        #if defined(_MSC_VER) && !defined(__clang__)
-        int i = 0;
-        while (!(x & 0xFF)) { x >>= 8; i += 8; }
-        while (!(x & 1)) { x >>= 1; i++; }
-        return i;
-        #else
-        return __builtin_ctzll(x);
-        #endif
-    }
     #if defined(__linux__)
     #include <stdlib.h>
     #include <string.h>
@@ -153,8 +138,6 @@ cdef extern from *:
     void lazy_rows_store(uint64_t* p, uint64_t value) noexcept nogil
     uint64_t lazy_rows_set_bits(uint64_t* p, uint64_t bits) noexcept nogil
     void* lazy_rows_memory(size_t size) noexcept nogil
-    uint64_t lazy_rows_eight(const char* p) noexcept nogil
-    int lazy_rows_lowest(uint64_t x) noexcept nogil
 
 # Rows whose slots are asked of memory together
 cdef enum:
@@ -2447,12 +2430,12 @@ cdef inline char* _likely(
     ``h``, by its tag, or else the first free one."""
     cdef:
         uint64_t at = _slot_of(h, region.size)
-        uint64_t tags = lazy_rows_eight(region.tags + at)
+        uint64_t tags = eight_bytes(region.tags + at)
         uint64_t x = tags ^ (EACH * _tag_of(h))
     x = (x - EACH) & ~x & HIGH
     x = x if x else ~tags & HIGH
     # (without either, any will do)
-    at += lazy_rows_lowest(x | (<uint64_t>1 << 63)) >> 3
+    at += lowest_bit(x | (<uint64_t>1 << 63)) >> 3
     return region.records + (at if at < region.size else at - region.size) * width
 
 
@@ -2470,11 +2453,11 @@ cdef char* _find(
         uint64_t tags, x, i
         char* p
     while True:
-        tags = lazy_rows_eight(region.tags + at)
+        tags = eight_bytes(region.tags + at)
         x = tags ^ tag
         x = (x - EACH) & ~x & HIGH
         while x:
-            i = at + (lazy_rows_lowest(x) >> 3)
+            i = at + (lowest_bit(x) >> 3)
             p = region.records + (i if i < region.size else i - region.size) * width
             if _has_key(p, key, words):
                 there[0] = True
@@ -2482,7 +2465,7 @@ cdef char* _find(
             x &= x - 1
         x = ~tags & HIGH
         if x:
-            i = at + (lazy_rows_lowest(x) >> 3)
+            i = at + (lowest_bit(x) >> 3)
             there[0] = False
             return region.records + (
                 i if i < region.size else i - region.size

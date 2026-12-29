@@ -16,6 +16,7 @@ import pyarrow.compute as pc
 from pandas._libs.lazy_pieces import (
     Pieces,
     copy_integers,
+    fill_missing,
 )
 
 from pandas.lazy.backends.arrow import chunks
@@ -242,3 +243,19 @@ def test_query_of_columns_in_pieces(missing):
 
     for how in ("inner", "left", "semi", "anti"):
         tm.assert_frame_equal(query(pieces, how), query(frame, how))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int64", "uint8"])
+@pytest.mark.parametrize("missing", [0.0, 0.02, 0.6, 1.0])
+def test_fill_missing(dtype, missing):
+    rng = np.random.default_rng(3)
+    for n in (0, 1, 7, 8, 63, 64, 65, 200, 1_000):
+        for offset in (0, 1, 8, 13, 64):
+            there = rng.random(offset + n) >= missing
+            bits = np.packbits(there, bitorder="little")
+            values = rng.integers(1, 100, n).astype(dtype)
+            expected = np.where(there[offset:], values, 0).astype(dtype)
+            fill_missing(bits, offset, values, 0)
+            tm.assert_numpy_array_equal(values, expected)
+    with pytest.raises(ValueError, match="shorter than the values"):
+        fill_missing(np.zeros(2, dtype="uint8"), 1, np.zeros(16), 0.0)
