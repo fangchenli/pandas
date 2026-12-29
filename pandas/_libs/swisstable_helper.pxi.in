@@ -443,16 +443,11 @@ cdef class Swiss{{name}}Map:
                     val = data[i]
                     equals_na_value = val == na_value2
                     {{if masked}}
-                    if mask_values[i]:
+                    # As in khash, a masked value is a value like any other
+                    # when missing values are not ignored
+                    if ignore_na and mask_values[i]:
                         na_count += 1
-                        if ignore_na:
-                            labels[i] = na_sentinel
-                            continue
-                        if na_idx < 0:
-                            na_idx = count
-                            uniques[count] = val
-                            count += 1
-                        labels[i] = na_idx
+                        labels[i] = na_sentinel
                         continue
                     {{else}}
                     {{if isna}}

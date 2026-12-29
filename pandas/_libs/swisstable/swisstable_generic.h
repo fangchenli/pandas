@@ -540,7 +540,9 @@ static inline SwissTable_##name* swiss_##name##_init( \
     return table; \
 } \
  \
-static inline size_t swiss_##name##_slot(const SwissTable_##name *table, key_t key) { \
+/* ukey_t, not size_t: the distance of a key out of the range must not be cut \
+   to 32 bits */ \
+static inline ukey_t swiss_##name##_slot(const SwissTable_##name *table, key_t key) { \
     return (ukey_t)((ukey_t)key - (ukey_t)table->low); \
 } \
  \
@@ -552,7 +554,7 @@ static inline bool swiss_##name##_spread_out( \
 } \
  \
 static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
-    size_t slot = swiss_##name##_slot(table, key); \
+    size_t slot = (size_t)swiss_##name##_slot(table, key); \
     int is_new = !table->used[slot]; \
     table->used[slot] = 1; \
     return is_new; \
@@ -560,7 +562,7 @@ static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t
  \
 static inline int swiss_##name##_insert_if_absent( \
         SwissTable_##name *table, key_t key, size_t new_val, size_t *val_out) { \
-    size_t slot = swiss_##name##_slot(table, key); \
+    size_t slot = (size_t)swiss_##name##_slot(table, key); \
     uint32_t val = table->vals[slot]; \
     if (val != 0) { \
         *val_out = val - 1; \
@@ -571,7 +573,7 @@ static inline int swiss_##name##_insert_if_absent( \
 } \
  \
 static inline int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
-    size_t slot = swiss_##name##_slot(table, key); \
+    size_t slot = (size_t)swiss_##name##_slot(table, key); \
     uint32_t val = table->vals[slot]; \
     table->vals[slot] = val + 1 + (val == 0); \
     return val == 0; \
@@ -579,13 +581,13 @@ static inline int swiss_##name##_increment(SwissTable_##name *table, key_t key) 
  \
 /* The only function for keys that may be out of the range */ \
 static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
-    size_t slot = swiss_##name##_slot(table, key); \
+    ukey_t slot = swiss_##name##_slot(table, key); \
     return slot < table->capacity && table->used[slot]; \
 } \
  \
 static inline bool swiss_##name##_get( \
         const SwissTable_##name *table, key_t key, size_t *val_out) { \
-    uint32_t val = table->vals[swiss_##name##_slot(table, key)]; \
+    uint32_t val = table->vals[(size_t)swiss_##name##_slot(table, key)]; \
     *val_out = (size_t)val - 1; \
     return val != 0; \
 }
