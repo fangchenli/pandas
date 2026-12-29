@@ -87,6 +87,7 @@ from pandas.lazy.physical.groupby.coded import (
 from pandas.lazy.physical.groupby.in_place import (
     group_views,
     in_arrow_types,
+    storage_of_views,
 )
 from pandas.lazy.physical.groupby.keys import (
     _first_appearance_key_codes,
@@ -663,8 +664,9 @@ class PhysicalHashAggregate(PhysicalUnary):
             or self._quantiles()
         ):
             return None
+        views = group_views(input_arrays, group_cols, agg_specs)
         coded = _coded_grouped_arrays(
-            input_arrays,
+            input_arrays if views is None else views,
             group_cols,
             agg_specs,
             selection=selection,
@@ -674,6 +676,8 @@ class PhysicalHashAggregate(PhysicalUnary):
         if coded is None:
             return None
         values, reps = coded
+        if views is not None:
+            values = in_arrow_types(values, input_arrays, agg_specs)
         keys = take_all_columns(
             {
                 k: dict.get(input_arrays, k)
@@ -1019,11 +1023,12 @@ class PhysicalHashAggregate(PhysicalUnary):
         views = group_views(input_arrays, group_cols, agg_specs)
         if views is None:
             return None
+        storage = storage_of_views(views)
         if selection is None:
-            done = self._grouped_numpy(views, group_cols, agg_specs, "numpy", context)
+            done = self._grouped_numpy(views, group_cols, agg_specs, storage, context)
         else:
             done = self._grouped_selected(
-                views, group_cols, agg_specs, "numpy", context, selection
+                views, group_cols, agg_specs, storage, context, selection
             )
         return None if done is None else in_arrow_types(done, input_arrays, agg_specs)
 

@@ -15,7 +15,9 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.views import number_view
 from pandas.lazy.backends.convert import mask_nan_to_null
+from pandas.lazy.backends.numpy.reductions import numpy_n_unique
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,6 +55,9 @@ for _name, _total in _TOTALS.items():
 @register_kernel("n_unique", "arrow")
 def arrow_n_unique(arr: PyArrowArray) -> int:
     """Count unique values, excluding nulls (pandas nunique dropna=True)."""
+    values = number_view(arr)
+    if values is not None:
+        return numpy_n_unique(values)
     # len(pc.unique(arr)) counts null (and NaN) as a distinct value, which is
     # an off-by-one vs pandas nunique.
     if pa.types.is_floating(arr.type):

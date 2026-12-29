@@ -1439,6 +1439,7 @@ class TestKeyEncodingCache:
                     "v": pd.array(rng.standard_normal(5_000), dtype="float64[pyarrow]"),
                 }
             )
+            df.loc[7, "v"] = pd.NA  # (else the kernels for NumPy values run)
             q = self._query(df)
             r1 = q.collect(use_physical_planner=True)
             assert keycache.cache_stats() == {"encoded": 0, "candidates": 1}
@@ -1468,6 +1469,7 @@ class TestKeyEncodingCache:
 
             def frame(keys):
                 v = pd.array(rng.standard_normal(1_000), dtype="float64[pyarrow]")
+                v[7] = pd.NA
                 return pd.DataFrame({"g": rng.choice(keys, 1_000), "v": v})
 
             df1 = frame(["x", "y"])

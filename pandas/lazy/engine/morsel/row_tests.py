@@ -17,6 +17,8 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     selection_table,
 )
+from pandas.lazy.backends.arrow.conditions import columns_in_place
+from pandas.lazy.backends.arrow.views import InPlace
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.expr_props import (
     is_row_wise,
@@ -126,12 +128,13 @@ def compile_tests(
 
     parts = pair_ranges([c for ir in irs for c in split_conjuncts(ir)])
     tests: list[Any] = []
+    seen = InPlace(source)
     for part in parts:
-        spec = range_spec(source, part)
+        spec = range_spec(seen, part)
         if spec is not None:
             tests.append(("empty",) if spec[0] == "empty" else spec)
             continue
-        spec = _bound_test(source, part) or _present_test(source, part)
+        spec = _bound_test(seen, part) or _present_test(seen, part)
         if spec is not None:
             tests.append(spec)
             continue
@@ -151,15 +154,11 @@ def compile_tests(
             return None
         names: set[str] = set()
         collect_columns(part, names)
-        columns = {}
-        for name in names:
-            arr = source.get(name)
-            if not (isinstance(arr, np.ndarray) and arr.ndim == 1):
-                return None
-            columns[name] = arr
-        if not columns:
+        found = columns_in_place(part, {name: source.get(name) for name in names})
+        if not names or found is None:
             return None
-        tests.append(("expr", part, columns, schema))
+        columns, viewed = found
+        tests.append(("expr", part, columns, None if viewed else schema))
     tests.sort(key=lambda t: _RANK[t[0]])
     return tests
 

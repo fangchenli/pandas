@@ -35,6 +35,7 @@ from pandas.lazy.backends.arrow.chunks import (
     take_numbers,
     take_texts,
     takes_texts,
+    worth_taking,
     worth_threads,
 )
 from pandas.lazy.backends.numpy.slices import are_rows_of
@@ -640,6 +641,13 @@ def arrow_take(
         texts = None if rows is None else take_texts(arr, rows)
         if texts is not None:
             return texts if isinstance(arr, pa.Array) else pa.chunked_array([texts])
+    elif worth_taking(arr, len(indices)):
+        rows = _row_numbers(indices)
+        # (a row before the first is an error, not a missing value)
+        if rows is not None and are_rows_of(rows, len(arr)):
+            taken = take_numbers(arr, rows)
+            if taken is not None:
+                return taken
     if isinstance(indices, np.ndarray):
         indices = pa.array(indices)
     return pc.take(arr, indices)

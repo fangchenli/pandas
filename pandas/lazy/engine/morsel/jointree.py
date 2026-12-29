@@ -34,6 +34,7 @@ from pandas._libs import lazy_morsel as lm
 from pandas.lazy import (
     engine_entry,
 )
+from pandas.lazy.backends.arrow.conditions import columns_in_place
 from pandas.lazy.backends.join_keys import (
     JoinKeys,
     as_i8,
@@ -384,8 +385,8 @@ def _post_filter(
     col_map: dict[str, int],
 ) -> tuple[Call, Schema | None, list[Any]] | None:
     """``(predicate, schema, columns)`` for a row-wise predicate the top
-    pipeline can test on its joined rows: every column it reads is a 1-D
-    NumPy column of one of the bases. None otherwise."""
+    pipeline can test on its joined rows: every column it reads is one of the
+    bases' that kernels for NumPy read in place. None otherwise."""
     if prefilter is None:
         return None
 
@@ -393,10 +394,12 @@ def _post_filter(
     collect_columns(prefilter, cols)
     if not cols or not cols <= set(col_map):
         return None
-    columns = [(c, datas[col_map[c]][c], col_map[c]) for c in cols]
-    if all(isinstance(a, np.ndarray) and a.ndim == 1 for _, a, _ in columns):
-        return prefilter, schema, columns
-    return None
+    found = columns_in_place(prefilter, {c: datas[col_map[c]][c] for c in cols})
+    if found is None:
+        return None
+    columns, viewed = found
+    placed = [(c, column, col_map[c]) for c, column in columns.items()]
+    return prefilter, None if viewed else schema, placed
 
 
 @dataclass

@@ -30,6 +30,7 @@ from pandas.lazy.backends.arrow.codes import (
     selection_table,
 )
 from pandas.lazy.backends.arrow.string import string_literals_mask
+from pandas.lazy.backends.arrow.conditions import filtered_in_place
 from pandas.lazy.backends.arrow.views import number_view
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
@@ -836,20 +837,21 @@ class PhysicalFusedPipeline(PhysicalUnary):
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
             if member is None and len(filters) == 1:
-                rows = range_rows(input_arrays, filters[0].filter_ir)
+                ir = filters[0].filter_ir
+                read, _ = filtered_in_place(input_arrays, ir, schema)
+                rows = range_rows(read, ir)
                 if rows is None:
-                    rows = compare_rows(input_arrays, filters[0].filter_ir)
+                    rows = compare_rows(read, ir)
                 if rows is not None:
                     return rows
             for op in filters:
                 ir = op.filter_ir
+                read, types = filtered_in_place(input_arrays, ir, schema)
                 new_mask = _conjunctive_mask(
-                    input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
+                    read, ir, types, initial=mask, rows_ok=op is filters[-1]
                 )
                 if new_mask is None:
-                    new_mask = filter_mask(
-                        input_arrays, ir, schema, row_count(input_arrays)
-                    )
+                    new_mask = filter_mask(read, ir, types, row_count(read))
                     if mask is not None:
                         new_mask = mask & new_mask
                 mask = new_mask
@@ -1012,6 +1014,7 @@ class PhysicalFusedPipeline(PhysicalUnary):
                 if found.dtype == bool:
                     return found & of_texts
                 return found[of_texts[found]]
+        arrays, schema = filtered_in_place(arrays, op.filter_ir, schema)
         new_mask = None
         if rows_ok:
             # a lone range predicate. A pipeline that may hand its

@@ -117,7 +117,10 @@ def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
     from pandas.lazy import threads
     from pandas.lazy.backends import zones
-    from pandas.lazy.backends.arrow import codes
+    from pandas.lazy.backends.arrow import (
+        chunks,
+        codes,
+    )
     import pandas.lazy.backends.arrow.core as acore
     from pandas.lazy.backends.numpy import (
         core as ncore,
@@ -140,6 +143,9 @@ def _low_gates(mp):
         reduce as gb_reduce,
     )
 
+    mp.setattr(chunks, "_TAKE_MIN_ROWS", 0)
+    mp.setattr(chunks, "_BIG_SOURCE", 0)
+    mp.setattr(chunks, "_TAKE_ROWS_OF_BIG", 7)
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(project_filter, "_PARALLEL_PROJECT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)

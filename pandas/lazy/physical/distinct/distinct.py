@@ -11,6 +11,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends.arrow.views import in_place
 from pandas.lazy.backends.numpy.distinct import first_rows
 from pandas.lazy.backends.numpy.words import (
     first_of_words,
@@ -119,7 +120,13 @@ class PhysicalDistinct(PhysicalUnary):
 
 def _first_rows(columns: list[ArrayLike]) -> np.ndarray:
     """The first row of each distinct combination of the ``columns``, ascending."""
-    numbers = [column for column in columns if isinstance(column, np.ndarray)]
+    views = map(in_place, columns)
+    numbers = [
+        view
+        for view, column in zip(views, columns, strict=True)
+        # (NaN is a value of an Arrow column, and there may be several)
+        if view is not None and (view is column or view.dtype.kind in "iuM")
+    ]
     if len(numbers) == len(columns):
         if len(columns) == 1:
             rows = first_rows_of_numbers(numbers[0])

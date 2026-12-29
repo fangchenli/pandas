@@ -91,6 +91,7 @@ def sort_keys(
 
 def row_order(keys: list[ArrayLike], descending: tuple[bool, ...]) -> ArrayLike:
     """The rows in the order of ``keys``, the first one first."""
+    keys = list(map(_floats_in_numpy, keys))
     if len(keys) == 1:
         return _order_by_one(keys[0], descending[0])
     if all(is_arrow(key) and not _is_dictionary(key) for key in keys):
@@ -114,6 +115,7 @@ def first_in_order(
     """The first ``k`` rows of ``row_order``."""
     if k <= 0:
         return np.empty(0, dtype=np.int64)
+    keys = list(map(_floats_in_numpy, keys))
     first = keys[0]
     if k < len(first):
         if len(keys) == 1 and isinstance(first, np.ndarray):
@@ -162,6 +164,24 @@ def _arrow_order(keys: list[ArrayLike], descending: tuple[bool, ...]) -> Any:
 
 
 # -- keys as numbers ---------------------------------------------------------
+
+
+def _floats_in_numpy(key: ArrayLike) -> ArrayLike:
+    """An Arrow key of floats with NaN for a missing one, unless there is NaN besides,
+    which goes before those that are missing. Other keys as they are. (Arrow sorts 6M
+    prices in 1.3 s, the kernel for NumPy keys in 0.2.)"""
+    if not (is_arrow(key) and pa.types.is_floating(key.type)) or len(key) < (
+        RADIX_MIN_ROWS
+    ):
+        return key
+    if pa.types.is_float16(key.type):
+        return key
+    values = one_chunk(key).to_numpy(zero_copy_only=False)
+    if key.null_count:
+        missing = by_slices(len(values), bool, lambda lo, hi: np.isnan(values[lo:hi]))
+        if np.count_nonzero(missing) != key.null_count:
+            return key
+    return values
 
 
 def _number_key(key: ArrayLike, descending: bool) -> np.ndarray:

@@ -1162,8 +1162,8 @@ class TestParallelExecutionPaths:
         # Regression: the groupby backend was chosen from the *first* input
         # column. Storage decides over the group keys and aggregated values
         # only: a leading NumPy column never matters; an Arrow key with an
-        # Arrow value takes the Arrow path, with a NumPy value it is mixed
-        # (pandas groupby, no conversion).
+        # Arrow value takes the Arrow path if a value is missing (others are
+        # read in place), with a NumPy value it is mixed.
         from pandas.lazy.physical.groupby import acero
 
         calls = []
@@ -1184,6 +1184,7 @@ class TestParallelExecutionPaths:
                 "group": pd.array(rng.choice(["A", "B", "C"], n)),  # Arrow key
             }
         )
+        df.loc[7, "value1"] = None
         result = (
             df.lazy()
             .group_by("group")

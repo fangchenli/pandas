@@ -24,6 +24,8 @@ from pandas.core.arrays import NumpyExtensionArray
 from pandas.lazy.backends.types import is_arrow
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pandas.api.extensions import ExtensionArray
 
 
@@ -59,3 +61,24 @@ def whole_numbers(values: ExtensionArray) -> np.ndarray | None:
     else:
         found = values.to_numpy() if isinstance(values, NumpyExtensionArray) else None
     return found if found is not None and found.dtype.kind in "iu" else None
+
+
+def in_place(values: object) -> np.ndarray | None:
+    """A NumPy column as it is, and an Arrow one as its ``number_view``."""
+    return values if isinstance(values, np.ndarray) else number_view(values)
+
+
+class InPlace(dict[str, "np.ndarray | None"]):
+    """The columns of ``arrays`` that kernels for NumPy columns can read
+    (``in_place``), each looked at when it is asked for; None for others."""
+
+    def __init__(self, arrays: Mapping[str, object]) -> None:
+        super().__init__()
+        self._arrays = arrays
+
+    def __missing__(self, name: str) -> np.ndarray | None:
+        self[name] = found = in_place(self._arrays.get(name))
+        return found
+
+    def get(self, name: str, default: object = None) -> np.ndarray | None:
+        return self[name]

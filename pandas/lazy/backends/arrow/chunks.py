@@ -24,6 +24,7 @@ from pandas.lazy.threads import (
     on_elementwise_thread,
     shared_pool,
     thread_count,
+    threads_for,
 )
 
 if TYPE_CHECKING:
@@ -229,6 +230,11 @@ def _joined_fixed(arr: pa.ChunkedArray) -> pa.Array:
 _PIECES: dict[int, tuple[weakref.ref[pa.ChunkedArray], Pieces]] = {}
 # Rows that one thread takes, of numbers and of texts.
 _TAKE_ROWS = 1 << 18
+# A column larger than the cache is worth threads for fewer rows: each waits for memory.
+_BIG_SOURCE = 16 << 20  # bytes
+_TAKE_ROWS_OF_BIG = 20_000
+# Fewer rows Arrow takes as fast from one chunk with missing values.
+_TAKE_MIN_ROWS = 2_000
 _TAKE_TEXTS = 1 << 15
 _TEXT_OFFSETS: dict[pa.DataType, np.dtype[np.signedinteger]] = {
     pa.string(): np.dtype(np.int32),
@@ -267,31 +273,52 @@ def _on_threads[T](fn: Callable[[int], T], items: range) -> list[T]:
     return list(elementwise_pool().map(fn, items))
 
 
-def take_numbers(arr: pa.ChunkedArray, rows: np.ndarray) -> pa.ChunkedArray | None:
+def worth_taking(arr: pa.ChunkedArray | pa.Array, n: int) -> bool:
+    """Whether ``take_numbers`` is faster than Arrow for ``n`` rows of an array in one
+    piece: Arrow goes over missing values one by one, and has one thread."""
+    if n < _TAKE_MIN_ROWS or not _fixed_width(arr.type):
+        return False
+    return bool(arr.null_count) or (
+        _rows_for_a_thread(arr, n) < n and not on_elementwise_thread()
+    )
+
+
+def _rows_for_a_thread(arr: pa.ChunkedArray | pa.Array, n: int) -> int:
+    if n >= _TAKE_ROWS or len(arr) * (arr.type.bit_width // 8) < _BIG_SOURCE:
+        return _TAKE_ROWS
+    # (whole bytes of the bits that tell which values are missing)
+    return -(-n // threads_for(n, _TAKE_ROWS_OF_BIG) // 8) * 8
+
+
+def take_numbers[A: (pa.Array, pa.ChunkedArray)](arr: A, rows: np.ndarray) -> A | None:
     """The numbers, dates or times at the int64 ``rows`` of ``arr``, whose chunks are
     read in place; -1 is a missing value. None for other types and other rows that are
     not in the column."""
     if not _fixed_width(arr.type):
         return None
-    pieces, n = _pieces(arr), len(rows)
-    width = arr.type.bit_width // 8
+    if isinstance(arr, pa.ChunkedArray):
+        pieces = _pieces(arr)
+    else:
+        pieces = _pieces_of([arr], arr.type)
+    n, width = len(rows), arr.type.bit_width // 8
     rows = np.ascontiguousarray(rows)
     values = np.empty(n * width, dtype=np.uint8)
     valid = np.empty((n + 7) // 8, dtype=np.uint8)
+    step = _rows_for_a_thread(arr, n)
 
     def take(lo: int) -> int:
-        hi = min(lo + _TAKE_ROWS, n)
+        hi = min(lo + step, n)
         return pieces.take(
             rows[lo:hi], values[lo * width : hi * width], valid[lo // 8 : (hi + 7) // 8]
         )
 
-    missing = _on_threads(take, range(0, n, _TAKE_ROWS))
+    missing = _on_threads(take, range(0, n, step))
     if -1 in missing:
         return None
     gaps = sum(missing)
     buffers = [pa.py_buffer(valid) if gaps else None, pa.py_buffer(values)]
     taken = pa.Array.from_buffers(arr.type, n, buffers, null_count=gaps)
-    return pa.chunked_array([taken])
+    return taken if isinstance(arr, pa.Array) else pa.chunked_array([taken])
 
 
 def takes_texts(arr: pa.ChunkedArray | pa.Array) -> bool:
