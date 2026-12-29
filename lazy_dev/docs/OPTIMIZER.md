@@ -170,6 +170,29 @@ rewrite the expressions. `with_arrow_dates` also returns the declared types, to 
 result is converted. It does nothing if another column's type would change, for
 `optimize=False`, a `dtype_backend`, `preserve_index` and distributed runs.
 
+### First Groups Under a Limit
+
+`group_by(...).agg(...).head(k)` without a sort gives the k groups that appear first.
+`FirstGroups` (`planning/first_groups.py`) runs the first 65,536 rows of the table to see
+which these are, picks the key whose values leave out most rows, and adds
+`key.isin(values)` below the group-by. Rows of other groups may stay: they come after the
+first k. For `distinct().head(k)` the first rows are the whole input, if they have k
+different ones.
+
+It is not one of the passes above, because its plan holds values of the table: the
+optimized plan is kept between calls of `collect`, and a NumPy column may be written in
+place between them. So `collect` runs it each time, after the kept plan and before the
+physical planner. `explain()` does not show it.
+
+Left alone: tables below 2^20 rows, sorts or joins between the group-by and the table,
+more than 1,000 groups, keys that are computed or may be NaN, `preserve_index=True`, and
+keys whose first groups hold more than a quarter of the rows (`SearchPhrase` in
+ClickBench, where most texts are empty).
+
+ClickBench q18, 10M rows, 4 threads: 230 ms before and 95 after from files, 112 and 24 in
+memory. `select("UserID", "SearchPhrase").distinct().head(10)`: 315 and 14 from files, 197
+and 5 in memory.
+
 ### Files Read Once
 
 A query often names a file twice. Not a pass: at the end of physical planning

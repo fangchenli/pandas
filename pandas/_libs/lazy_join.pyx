@@ -28,9 +28,13 @@ from cython cimport Py_ssize_t
 from libc.stdint cimport (
     INT64_MAX,
     INT64_MIN,
+    int8_t,
+    int16_t,
     int32_t,
     int64_t,
     uint8_t,
+    uint16_t,
+    uint32_t,
     uint64_t,
 )
 from libc.stdlib cimport (
@@ -601,6 +605,41 @@ def dense_member_chunk(
         for i in range(lo, hi):
             k = <uint64_t>(keys[i] - kmin)
             out[i] = table[k] if k < span else 0
+
+
+ctypedef fused integer_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+    uint8_t
+    uint16_t
+    uint32_t
+    uint64_t
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def hashed_member_chunk(
+    const integer_t[:] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    uint64_t factor,
+    int shift,
+    const integer_t[::1] table,
+    uint8_t[::1] out,
+):
+    """``out[i]``: whether ``keys[i]`` is the member in its slot of ``table``, for rows
+    ``lo:hi``. The slot is ``(key * factor) >> shift``, below the length of the
+    table."""
+    cdef Py_ssize_t i
+    if keys.shape[0] < hi or out.shape[0] < hi or lo < 0:
+        raise ValueError("rows out of bounds")
+    if not 0 < shift < 64 or table.shape[0] < (<Py_ssize_t>1 << (64 - shift)):
+        raise ValueError("the table is too short")
+    with nogil:
+        for i in range(lo, hi):
+            out[i] = table[(<uint64_t>keys[i] * factor) >> shift] == keys[i]
 
 
 @cython.boundscheck(False)

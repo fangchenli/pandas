@@ -129,6 +129,7 @@ from pandas.lazy.planning import (
     execute_physical_plan,
     write_physical_plan,
 )
+from pandas.lazy.planning.first_groups import FirstGroups
 from pandas.lazy.planning.run import result_schema
 from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.walk import each_node
@@ -2049,6 +2050,7 @@ class LazyDataFrame:
             plan = self._plan_with_index(optimize)
         elif optimize:
             plan, types = with_arrow_dates(self._get_optimized_plan())
+            plan = FirstGroups().optimize(plan)
         # Convert logical plan to physical plan
         planner = PhysicalPlanner(
             memory_budget=memory_budget,

@@ -62,6 +62,15 @@ def dense_member_chunk(
     table: np.ndarray,
     out: np.ndarray,
 ) -> None: ...
+def hashed_member_chunk(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    factor: int,
+    shift: int,
+    table: np.ndarray,
+    out: np.ndarray,
+) -> None: ...
 def region_counts(
     keys: np.ndarray,
     lo: int,
