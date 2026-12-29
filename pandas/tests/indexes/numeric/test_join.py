@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 
+import pandas.util._test_decorators as td
+
 import pandas._testing as tm
 from pandas.core.indexes.api import Index
 
@@ -33,7 +35,7 @@ class TestJoinInt64Index:
         eridx = np.array([4, 1], dtype=np.intp)
 
         assert isinstance(res, Index) and res.dtype == np.int64
-        tm.assert_index_equal(res, eres)
+        tm.assert_index_equal(res, eres, exact="equiv")
         tm.assert_numpy_array_equal(lidx, elidx)
         tm.assert_numpy_array_equal(ridx, eridx)
 
@@ -41,12 +43,12 @@ class TestJoinInt64Index:
         res, lidx, ridx = index.join(other_mono, how="inner", return_indexers=True)
 
         res2 = index.intersection(other_mono).set_names(["lhs"])
-        tm.assert_index_equal(res, res2)
+        tm.assert_index_equal(res, res2, exact="equiv")
 
         elidx = np.array([1, 6], dtype=np.intp)
         eridx = np.array([1, 4], dtype=np.intp)
         assert isinstance(res, Index) and res.dtype == np.int64
-        tm.assert_index_equal(res, eres)
+        tm.assert_index_equal(res, eres, exact="equiv")
         tm.assert_numpy_array_equal(lidx, elidx)
         tm.assert_numpy_array_equal(ridx, eridx)
 
@@ -136,7 +138,7 @@ class TestJoinInt64Index:
         tm.assert_index_equal(inner, expected)
 
         left = index.join(other, how="left")
-        tm.assert_index_equal(left, index.astype(object))
+        tm.assert_index_equal(left, index)
 
         left2 = other.join(index, how="left")
         tm.assert_index_equal(left2, other)
@@ -145,7 +147,7 @@ class TestJoinInt64Index:
         tm.assert_index_equal(right, other)
 
         right2 = other.join(index, how="right")
-        tm.assert_index_equal(right2, index.astype(object))
+        tm.assert_index_equal(right2, index)
 
     def test_join_outer(self):
         index = Index(range(0, 20, 2), dtype=np.int64)
@@ -322,7 +324,7 @@ class TestJoinUInt64Index:
         tm.assert_index_equal(inner, expected)
 
         left = index_large.join(other, how="left")
-        tm.assert_index_equal(left, index_large.astype(object))
+        tm.assert_index_equal(left, index_large)
 
         left2 = other.join(index_large, how="left")
         tm.assert_index_equal(left2, other)
@@ -331,7 +333,7 @@ class TestJoinUInt64Index:
         tm.assert_index_equal(right, other)
 
         right2 = other.join(index_large, how="right")
-        tm.assert_index_equal(right2, index_large.astype(object))
+        tm.assert_index_equal(right2, index_large)
 
     def test_join_outer(self, index_large):
         other = Index(2**63 + np.array([7, 12, 25, 1, 2, 10], dtype="uint64"))
@@ -366,3 +368,26 @@ class TestJoinUInt64Index:
         tm.assert_index_equal(res, eres)
         tm.assert_numpy_array_equal(lidx, elidx)
         tm.assert_numpy_array_equal(ridx, eridx)
+
+    @pytest.mark.parametrize(
+        "dtype",
+        ["Int64", pytest.param("int64[pyarrow]", marks=td.skip_if_no("pyarrow"))],
+    )
+    def test_join_empty_nullable_int(self, dtype):
+        # GH#72633
+        index = Index(np.array([1, 2], dtype="uint64"))
+        result = index.join(Index([], dtype=dtype), how="outer")
+        tm.assert_index_equal(result, index)
+
+
+def test_join_narrow_uint_out_of_range():
+    # an int64 key past uint32's max must not wrap around to match, GH#72630
+    left = Index(np.array([1, 2], dtype="uint32"))
+    right = Index([2, 2**32 + 2])
+    result = left.join(right, how="inner")
+    tm.assert_index_equal(result, Index([2]))
+
+    # a key exactly at the max still takes the uint32 path
+    right = Index([2, 2**32 - 1])
+    result = left.join(right, how="inner")
+    tm.assert_index_equal(result, Index(np.array([2], dtype="uint32")))

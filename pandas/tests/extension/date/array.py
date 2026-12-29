@@ -96,7 +96,7 @@ class DateArray(ExtensionArray):
             # check if all elements have the same type
             if any(not isinstance(x, np.ndarray) for x in dates):
                 raise TypeError("invalid type")
-            ly, lm, ld = (len(cast(np.ndarray, d)) for d in dates)
+            ly, lm, ld = (len(cast("np.ndarray", d)) for d in dates)
             if not ly == lm == ld:
                 raise ValueError(
                     f"tuple members must have the same length: {(ly, lm, ld)}"
@@ -141,6 +141,13 @@ class DateArray(ExtensionArray):
     def __len__(self) -> int:
         return len(self._year)  # all 3 arrays are enforced to have the same length
 
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError(
+                "Unable to avoid copy while creating an array as requested."
+            )
+        return np.array(list(self), dtype=dtype)
+
     def __getitem__(self, item: PositionalIndexer):
         if isinstance(item, int):
             return dt.date(self._year[item], self._month[item], self._day[item])
@@ -166,6 +173,9 @@ class DateArray(ExtensionArray):
 
     def copy(self) -> DateArray:
         return DateArray((self._year.copy(), self._month.copy(), self._day.copy()))
+
+    def view(self, dtype: Dtype | None = None) -> DateArray:
+        return DateArray((self._year.view(), self._month.view(), self._day.view()))
 
     def isna(self) -> np.ndarray:
         return np.logical_and(

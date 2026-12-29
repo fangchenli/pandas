@@ -3,7 +3,7 @@ import re
 import numpy as np
 import pytest
 
-from pandas import DataFrame
+import pandas as pd
 import pandas._testing as tm
 from pandas.tests.plotting.common import (
     _check_axes_shape,
@@ -17,7 +17,7 @@ pytest.importorskip("matplotlib")
 
 @pytest.fixture
 def hist_df():
-    df = DataFrame(
+    df = pd.DataFrame(
         np.random.default_rng(2).standard_normal((30, 2)), columns=["A", "B"]
     )
     df["C"] = np.random.default_rng(2).choice(["a", "b", "c"], 30)
@@ -146,7 +146,8 @@ class TestHistWithBy:
     def test_hist_plot_layout_with_by(self, by, column, layout, axes_num, hist_df):
         # GH 15079
         # _check_plot_works adds an ax so catch warning. see GH #13188
-        with tm.assert_produces_warning(UserWarning, check_stacklevel=False):
+        msg = "the figure containing the passed axes is being cleared"
+        with tm.assert_produces_warning(UserWarning, check_stacklevel=False, match=msg):
             axes = _check_plot_works(
                 hist_df.plot.hist, column=column, by=by, layout=layout
             )
@@ -205,6 +206,53 @@ class TestHistWithBy:
         # GH 15079
         axes = hist_df.plot.hist(column="A", by="C", figsize=figsize)
         _check_axes_shape(axes, axes_num=3, figsize=figsize)
+
+    @pytest.mark.parametrize(
+        "bins", [[-3, -1, 1, 3], np.array([-3, -1, 1, 3]), range(-3, 4, 2)]
+    )
+    def test_hist_plot_by_with_bin_edges(self, bins, hist_df):
+        # GH#11483 explicit bin edges are used for every group
+        axes = hist_df.plot.hist(column="A", by="C", bins=bins)
+        assert len(axes) == 3
+        for ax in axes:
+            edges = [patch.get_x() for patch in ax.patches]
+            edges.append(ax.patches[-1].get_x() + ax.patches[-1].get_width())
+            tm.assert_almost_equal(np.array(edges), np.array([-3.0, -1, 1, 3]))
+
+    def test_hist_plot_by_with_bin_edges_per_group(self, hist_df):
+        bins = [np.array([-3, 0, 3]), np.array([-2, -1, 1, 2]), np.array([-1, 1])]
+        axes = hist_df.plot.hist(column="A", by="C", bins=bins)
+        for ax, expected in zip(axes, bins, strict=True):
+            edges = [patch.get_x() for patch in ax.patches]
+            edges.append(ax.patches[-1].get_x() + ax.patches[-1].get_width())
+            tm.assert_almost_equal(np.array(edges), expected.astype(float))
+
+    def test_hist_plot_by_with_str_bins(self, hist_df):
+        # GH#29484 a numpy binning rule is applied to each group
+        axes = hist_df.plot.hist(column="A", by="C", bins="sturges")
+        groups = hist_df.groupby("C")["A"]
+        for ax, (_, values) in zip(axes, groups, strict=True):
+            edges = [patch.get_x() for patch in ax.patches]
+            edges.append(ax.patches[-1].get_x() + ax.patches[-1].get_width())
+            expected = np.histogram_bin_edges(values, bins="sturges")
+            tm.assert_almost_equal(np.array(edges), expected)
+
+    @pytest.mark.parametrize("column", [None, ["x", "y"]])
+    def test_hist_plot_by_nan_counts_differ_between_columns(self, column):
+        # GH#52417 NaN in one column but not another within a group
+        df = pd.DataFrame(
+            {
+                "g": ["a", "a", "b", "b"],
+                "x": [1.0, np.nan, np.nan, np.nan],
+                "y": [1.0, 2.0, 1.0, 2.0],
+            }
+        )
+        axes = df.plot.hist(by="g", column=column, bins=[0.5, 1.5, 2.5])
+        heights = [
+            [[patch.get_height() for patch in container] for container in ax.containers]
+            for ax in axes
+        ]
+        assert heights == [[[1, 0], [1, 1]], [[0, 0], [1, 1]]]
 
 
 class TestBoxWithBy:
@@ -340,3 +388,25 @@ class TestBoxWithBy:
         # GH 15079
         axes = hist_df.plot.box(column="A", by="C", figsize=figsize)
         _check_axes_shape(axes, axes_num=1, figsize=figsize)
+
+    @pytest.mark.parametrize(
+        "by, expected",
+        [
+            ("C", {"c": 2.5, "b": 6.5}),
+            (["C", "D"], {"(c, y)": 3.0, "(c, x)": 2.0, "(b, y)": 7.0, "(b, x)": 6.0}),
+        ],
+    )
+    def test_box_plot_by_categorical_ticklabels(self, by, expected):
+        # GH#50427 tick labels must follow the box order, which is category order
+        df = pd.DataFrame(
+            {
+                "A": range(1, 9),
+                "C": pd.Categorical(list("ccccbbbb"), categories=["c", "b", "a"]),
+                "D": list("xyxyxyxy"),
+            }
+        )
+        result = df.plot.box(column="A", by=by, return_type="dict")["A"]
+        ax = result["medians"][0].axes
+        ticklabels = [label.get_text() for label in ax.get_xticklabels()]
+        medians = [line.get_ydata()[0] for line in result["medians"]]
+        assert dict(zip(ticklabels, medians, strict=True)) == expected

@@ -7,13 +7,7 @@ import pytest
 from pandas.errors import ParserWarning
 import pandas.util._test_decorators as td
 
-from pandas import (
-    NA,
-    DataFrame,
-    DatetimeIndex,
-    Series,
-    to_datetime,
-)
+import pandas as pd
 import pandas._testing as tm
 
 from pandas.io.xml import read_xml
@@ -84,16 +78,16 @@ xml_dates = """<?xml version='1.0' encoding='utf-8'?>
 
 
 def test_dtype_single_str(parser, temp_file):
-    df_result = read_xml(StringIO(xml_types), dtype={"degrees": "str"}, parser=parser)
+    df_result = read_xml(StringIO(xml_types), dtype={"degrees": "str"}, engine=parser)
     df_iter = read_xml_iterparse(
         xml_types,
-        parser=parser,
+        engine=parser,
         dtype={"degrees": "str"},
         iterparse={"row": ["shape", "degrees", "sides"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": ["00360", "00360", "00180"],
@@ -106,16 +100,16 @@ def test_dtype_single_str(parser, temp_file):
 
 
 def test_dtypes_all_str(parser, temp_file):
-    df_result = read_xml(StringIO(xml_dates), dtype="string", parser=parser)
+    df_result = read_xml(StringIO(xml_dates), dtype="string", engine=parser)
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         dtype="string",
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": ["00360", "00360", "00180"],
@@ -134,23 +128,23 @@ def test_dtypes_with_names(parser, temp_file):
         StringIO(xml_dates),
         names=["Col1", "Col2", "Col3", "Col4"],
         dtype={"Col2": "string", "Col3": "Int64", "Col4": "datetime64[ns]"},
-        parser=parser,
+        engine=parser,
     )
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         names=["Col1", "Col2", "Col3", "Col4"],
         dtype={"Col2": "string", "Col3": "Int64", "Col4": "datetime64[ns]"},
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "Col1": ["square", "circle", "triangle"],
-            "Col2": Series(["00360", "00360", "00180"], dtype="string"),
-            "Col3": Series([4.0, NA, 3.0], dtype="Int64"),
-            "Col4": DatetimeIndex(
+            "Col2": pd.Series(["00360", "00360", "00180"], dtype="string"),
+            "Col3": pd.Series([4.0, pd.NA, 3.0], dtype="Int64"),
+            "Col4": pd.DatetimeIndex(
                 ["2020-01-01", "2021-01-01", "2022-01-01"], dtype="M8[ns]"
             ),
         }
@@ -161,20 +155,20 @@ def test_dtypes_with_names(parser, temp_file):
 
 
 def test_dtype_nullable_int(parser, temp_file):
-    df_result = read_xml(StringIO(xml_types), dtype={"sides": "Int64"}, parser=parser)
+    df_result = read_xml(StringIO(xml_types), dtype={"sides": "Int64"}, engine=parser)
     df_iter = read_xml_iterparse(
         xml_types,
-        parser=parser,
+        engine=parser,
         dtype={"sides": "Int64"},
         iterparse={"row": ["shape", "degrees", "sides"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
-            "sides": Series([4.0, NA, 3.0], dtype="Int64"),
+            "sides": pd.Series([4.0, pd.NA, 3.0], dtype="Int64"),
         }
     )
 
@@ -183,19 +177,19 @@ def test_dtype_nullable_int(parser, temp_file):
 
 
 def test_dtype_float(parser, temp_file):
-    df_result = read_xml(StringIO(xml_types), dtype={"degrees": "float"}, parser=parser)
+    df_result = read_xml(StringIO(xml_types), dtype={"degrees": "float"}, engine=parser)
     df_iter = read_xml_iterparse(
         xml_types,
-        parser=parser,
+        engine=parser,
         dtype={"degrees": "float"},
         iterparse={"row": ["shape", "degrees", "sides"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
-            "degrees": Series([360, 360, 180]).astype("float"),
+            "degrees": pd.Series([360, 360, 180]).astype("float"),
             "sides": [4.0, float("nan"), 3.0],
         }
     )
@@ -206,15 +200,15 @@ def test_dtype_float(parser, temp_file):
 
 def test_wrong_dtype(xml_books, parser, iterparse):
     with pytest.raises(
-        ValueError, match=('Unable to parse string "Everyday Italian" at position 0')
+        ValueError, match=("Unable to parse string 'Everyday Italian' at position 0")
     ):
         read_xml(
-            xml_books, dtype={"title": "Int64"}, parser=parser, iterparse=iterparse
+            xml_books, dtype={"title": "Int64"}, engine=parser, iterparse=iterparse
         )
 
 
 def test_both_dtype_converters(parser, temp_file):
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": ["00360", "00360", "00180"],
@@ -227,13 +221,13 @@ def test_both_dtype_converters(parser, temp_file):
             StringIO(xml_types),
             dtype={"degrees": "str"},
             converters={"degrees": str},
-            parser=parser,
+            engine=parser,
         )
         df_iter = read_xml_iterparse(
             xml_types,
             dtype={"degrees": "str"},
             converters={"degrees": str},
-            parser=parser,
+            engine=parser,
             iterparse={"row": ["shape", "degrees", "sides"]},
             temp_file=temp_file,
         )
@@ -247,17 +241,17 @@ def test_both_dtype_converters(parser, temp_file):
 
 def test_converters_str(parser, temp_file):
     df_result = read_xml(
-        StringIO(xml_types), converters={"degrees": str}, parser=parser
+        StringIO(xml_types), converters={"degrees": str}, engine=parser
     )
     df_iter = read_xml_iterparse(
         xml_types,
-        parser=parser,
+        engine=parser,
         converters={"degrees": str},
         iterparse={"row": ["shape", "degrees", "sides"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": ["00360", "00360", "00180"],
@@ -270,24 +264,24 @@ def test_converters_str(parser, temp_file):
 
 
 def test_converters_date(parser, temp_file):
-    convert_to_datetime = lambda x: to_datetime(x)
+    convert_to_datetime = lambda x: pd.to_datetime(x)
     df_result = read_xml(
-        StringIO(xml_dates), converters={"date": convert_to_datetime}, parser=parser
+        StringIO(xml_dates), converters={"date": convert_to_datetime}, engine=parser
     )
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         converters={"date": convert_to_datetime},
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
             "sides": [4.0, float("nan"), 3.0],
-            "date": to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
+            "date": pd.to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
         }
     )
 
@@ -298,21 +292,21 @@ def test_converters_date(parser, temp_file):
 def test_wrong_converters_type(xml_books, parser, iterparse):
     with pytest.raises(TypeError, match=("Type converters must be a dict or subclass")):
         read_xml(
-            xml_books, converters={"year", str}, parser=parser, iterparse=iterparse
+            xml_books, converters={"year", str}, engine=parser, iterparse=iterparse
         )
 
 
 def test_callable_func_converters(xml_books, parser, iterparse):
     with pytest.raises(TypeError, match=("'float' object is not callable")):
         read_xml(
-            xml_books, converters={"year": float()}, parser=parser, iterparse=iterparse
+            xml_books, converters={"year": 0.0}, engine=parser, iterparse=iterparse
         )
 
 
 def test_callable_str_converters(xml_books, parser, iterparse):
     with pytest.raises(TypeError, match=("'str' object is not callable")):
         read_xml(
-            xml_books, converters={"year": "float"}, parser=parser, iterparse=iterparse
+            xml_books, converters={"year": "float"}, engine=parser, iterparse=iterparse
         )
 
 
@@ -320,21 +314,21 @@ def test_callable_str_converters(xml_books, parser, iterparse):
 
 
 def test_parse_dates_column_name(parser, temp_file):
-    df_result = read_xml(StringIO(xml_dates), parse_dates=["date"], parser=parser)
+    df_result = read_xml(StringIO(xml_dates), parse_dates=["date"], engine=parser)
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         parse_dates=["date"],
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
             "sides": [4.0, float("nan"), 3.0],
-            "date": to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
+            "date": pd.to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
         }
     )
 
@@ -343,21 +337,21 @@ def test_parse_dates_column_name(parser, temp_file):
 
 
 def test_parse_dates_column_index(parser, temp_file):
-    df_result = read_xml(StringIO(xml_dates), parse_dates=[3], parser=parser)
+    df_result = read_xml(StringIO(xml_dates), parse_dates=[3], engine=parser)
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         parse_dates=[3],
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
             "sides": [4.0, float("nan"), 3.0],
-            "date": to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
+            "date": pd.to_datetime(["2020-01-01", "2021-01-01", "2022-01-01"]),
         }
     )
 
@@ -366,17 +360,17 @@ def test_parse_dates_column_index(parser, temp_file):
 
 
 def test_parse_dates_true(parser, temp_file):
-    df_result = read_xml(StringIO(xml_dates), parse_dates=True, parser=parser)
+    df_result = read_xml(StringIO(xml_dates), parse_dates=True, engine=parser)
 
     df_iter = read_xml_iterparse(
         xml_dates,
-        parser=parser,
+        engine=parser,
         parse_dates=True,
         iterparse={"row": ["shape", "degrees", "sides", "date"]},
         temp_file=temp_file,
     )
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
@@ -413,23 +407,23 @@ def test_day_first_parse_dates(parser, temp_file):
   </row>
 </data>"""
 
-    df_expected = DataFrame(
+    df_expected = pd.DataFrame(
         {
             "shape": ["square", "circle", "triangle"],
             "degrees": [360, 360, 180],
             "sides": [4.0, float("nan"), 3.0],
-            "date": to_datetime(["2020-12-31", "2021-12-31", "2022-12-31"]),
+            "date": pd.to_datetime(["2020-12-31", "2021-12-31", "2022-12-31"]),
         }
     )
 
     with tm.assert_produces_warning(
         UserWarning, match="Parsing dates in %d/%m/%Y format"
     ):
-        df_result = read_xml(StringIO(xml), parse_dates=["date"], parser=parser)
+        df_result = read_xml(StringIO(xml), parse_dates=["date"], engine=parser)
         df_iter = read_xml_iterparse(
             xml,
             parse_dates=["date"],
-            parser=parser,
+            engine=parser,
             iterparse={"row": ["shape", "degrees", "sides", "date"]},
             temp_file=temp_file,
         )
@@ -440,4 +434,4 @@ def test_day_first_parse_dates(parser, temp_file):
 
 def test_wrong_parse_dates_type(xml_books, parser, iterparse):
     with pytest.raises(TypeError, match="Only booleans and lists are accepted"):
-        read_xml(xml_books, parse_dates={"date"}, parser=parser, iterparse=iterparse)
+        read_xml(xml_books, parse_dates={"date"}, engine=parser, iterparse=iterparse)

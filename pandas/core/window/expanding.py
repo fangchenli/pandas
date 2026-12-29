@@ -15,10 +15,10 @@ from pandas.util._decorators import set_module
 from pandas.core.indexers.objects import (
     BaseIndexer,
     ExpandingIndexer,
-    GroupbyIndexer,
+    GroupByIndexer,
 )
 from pandas.core.window.rolling import (
-    BaseWindowGroupby,
+    BaseWindowGroupBy,
     RollingAndExpandingMixin,
 )
 
@@ -133,6 +133,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Aggregate using one or more operations over the specified axis.
 
+        Accepts a function, string name, list, or dict of functions and
+        applies them cumulatively over all data points seen so far.
+
         Parameters
         ----------
         func : function, str, list or dict
@@ -195,11 +198,17 @@ class Expanding(RollingAndExpandingMixin):
         1  2  5  8
         2  3  6  9
 
-        >>> df.ewm(alpha=0.5).mean()
-                  A         B         C
-        0  1.000000  4.000000  7.000000
-        1  1.666667  4.666667  7.666667
-        2  2.428571  5.428571  8.428571
+        >>> df.expanding(2).sum()
+             A     B     C
+        0  NaN   NaN   NaN
+        1  3.0   9.0  15.0
+        2  6.0  15.0  24.0
+
+        >>> df.expanding(2).agg({"A": "sum", "B": "min"})
+             A    B
+        0  NaN  NaN
+        1  3.0  4.0
+        2  6.0  4.0
         """
         return super().aggregate(func, *args, **kwargs)
 
@@ -208,6 +217,10 @@ class Expanding(RollingAndExpandingMixin):
     def count(self, numeric_only: bool = False):
         """
         Calculate the expanding count of non NaN observations.
+
+        At each point in time, returns the number of non-NaN values seen
+        so far. This is useful for tracking data availability across an
+        expanding window.
 
         Parameters
         ----------
@@ -250,6 +263,8 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding custom aggregation function.
 
+        Applies a user-defined function over all data points seen so far.
+
         Parameters
         ----------
         func : function
@@ -261,6 +276,9 @@ class Expanding(RollingAndExpandingMixin):
             * ``False`` : passes each row or column as a Series to the
               function.
             * ``True`` : the passed function will receive ndarray objects instead.
+              Pandas-only attributes such as ``.iloc`` or ``.index`` are not
+              available on ndarrays and will raise ``AttributeError`` if used
+              inside ``func``.
 
             If you are just applying a NumPy reduction function this will
             achieve much better performance.
@@ -274,10 +292,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}`` and will be
+              ``{'nogil': False, 'parallel': False}`` and will be
               applied to both the ``func`` and the ``apply`` rolling aggregation.
 
         args : tuple, default None
@@ -391,8 +409,8 @@ class Expanding(RollingAndExpandingMixin):
 
         Notes
         -----
-        See more `here
-        <https://pandas.pydata.org/pandas-docs/stable/user_guide/groupby.html#piping-function-calls>`_
+        See `piping function calls in the groupby guide
+        <https://pandas.pydata.org/docs/user_guide/groupby.html#piping-function-calls>`_
 
         Examples
         --------
@@ -428,6 +446,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding sum.
 
+        At each point in time, returns the cumulative sum of all values
+        observed up to that point, respecting the ``min_periods`` threshold.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -441,10 +462,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -488,6 +509,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding maximum.
 
+        At each point in time, returns the maximum value observed up to
+        that point, respecting the ``min_periods`` threshold.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -501,10 +525,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -548,6 +572,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding minimum.
 
+        At each point in time, returns the minimum value observed up to
+        that point, respecting the ``min_periods`` threshold.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -561,10 +588,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -608,6 +635,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding mean.
 
+        At each point in time, returns the arithmetic mean of all values
+        observed up to that point, respecting the ``min_periods`` threshold.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -621,10 +651,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -668,6 +698,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding median.
 
+        At each point in time, returns the median of all values observed
+        up to that point, respecting the ``min_periods`` threshold.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -681,10 +714,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -729,6 +762,10 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding standard deviation.
 
+        At each point in time, returns the sample standard deviation of all
+        values observed up to that point, using ``ddof`` degrees of freedom
+        correction.
+
         Parameters
         ----------
         ddof : int, default 1
@@ -746,10 +783,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -769,7 +806,8 @@ class Expanding(RollingAndExpandingMixin):
         The default ``ddof`` of 1 used in :meth:`Series.std` is different
         than the default ``ddof`` of 0 in :func:`numpy.std`.
 
-        A minimum of one period is required for the rolling calculation.
+        A window needs at least ``ddof + 1`` observations to give a non-NaN
+        result.
 
         Examples
         --------
@@ -802,6 +840,10 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding variance.
 
+        At each point in time, returns the sample variance of all values
+        observed up to that point, using ``ddof`` degrees of freedom
+        correction.
+
         Parameters
         ----------
         ddof : int, default 1
@@ -819,10 +861,10 @@ class Expanding(RollingAndExpandingMixin):
 
         engine_kwargs : dict, default None
             * For ``'cython'`` engine, there are no accepted ``engine_kwargs``
-            * For ``'numba'`` engine, the engine can accept ``nopython``, ``nogil``
+            * For ``'numba'`` engine, the engine can accept  ``nogil``
               and ``parallel`` dictionary keys. The values must either be ``True`` or
               ``False``. The default ``engine_kwargs`` for the ``'numba'`` engine is
-              ``{'nopython': True, 'nogil': False, 'parallel': False}``
+              ``{'nogil': False, 'parallel': False}``
 
         Returns
         -------
@@ -842,7 +884,8 @@ class Expanding(RollingAndExpandingMixin):
         The default ``ddof`` of 1 used in :meth:`Series.var` is different
         than the default ``ddof`` of 0 in :func:`numpy.var`.
 
-        A minimum of one period is required for the rolling calculation.
+        A window needs at least ``ddof + 1`` observations to give a non-NaN
+        result.
 
         Examples
         --------
@@ -869,6 +912,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding standard error of mean.
 
+        The standard error is computed as ``std / sqrt(N)`` over all data
+        points seen so far, where ``N`` is the number of observations.
+
         Parameters
         ----------
         ddof : int, default 1
@@ -892,7 +938,8 @@ class Expanding(RollingAndExpandingMixin):
 
         Notes
         -----
-        A minimum of one period is required for the calculation.
+        A window needs at least ``ddof + 1`` observations to give a non-NaN
+        result.
 
         Examples
         --------
@@ -900,9 +947,9 @@ class Expanding(RollingAndExpandingMixin):
 
         >>> s.expanding().sem()
         0         NaN
-        1    0.707107
-        2    0.707107
-        3    0.745356
+        1    0.500000
+        2    0.577350
+        3    0.645497
         dtype: float64
         """
         return super().sem(ddof=ddof, numeric_only=numeric_only)
@@ -910,6 +957,9 @@ class Expanding(RollingAndExpandingMixin):
     def skew(self, numeric_only: bool = False):
         """
         Calculate the expanding unbiased skewness.
+
+        Computes the third standardized moment over all data points seen
+        so far, measuring the asymmetry of the distribution.
 
         Parameters
         ----------
@@ -949,6 +999,9 @@ class Expanding(RollingAndExpandingMixin):
     def kurt(self, numeric_only: bool = False):
         """
         Calculate the expanding Fisher's definition of kurtosis without bias.
+
+        Measures the tailedness of the distribution over all data points
+        seen so far. A minimum of four periods is required.
 
         Parameters
         ----------
@@ -998,6 +1051,9 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding First (left-most) element of the window.
 
+        At each point in time, returns the first value in the expanding
+        window, which is the earliest observation in the data.
+
         Parameters
         ----------
         numeric_only : bool, default False
@@ -1032,6 +1088,9 @@ class Expanding(RollingAndExpandingMixin):
     def last(self, numeric_only: bool = False):
         """
         Calculate the expanding Last (right-most) element of the window.
+
+        At each point in time, returns the last value in the expanding
+        window, which is the most recent observation in the data.
 
         Parameters
         ----------
@@ -1073,6 +1132,10 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding quantile.
 
+        At each step the specified quantile is computed from all prior
+        observations, using the given interpolation method for values
+        between data points.
+
         Parameters
         ----------
         q : float
@@ -1082,12 +1145,12 @@ class Expanding(RollingAndExpandingMixin):
             This optional parameter specifies the interpolation method to use,
             when the desired quantile lies between two data points `i` and `j`:
 
-                * linear: `i + (j - i) * fraction`, where `fraction` is the
-                  fractional part of the index surrounded by `i` and `j`.
-                * lower: `i`.
-                * higher: `j`.
-                * nearest: `i` or `j` whichever is nearest.
-                * midpoint: (`i` + `j`) / 2.
+            * linear: `i + (j - i) * fraction`, where `fraction` is the
+              fractional part of the index surrounded by `i` and `j`.
+            * lower: `i`.
+            * higher: `j`.
+            * nearest: `i` or `j` whichever is nearest.
+            * midpoint: (`i` + `j`) / 2.
 
         numeric_only : bool, default False
             Include only float, int, boolean columns.
@@ -1131,6 +1194,9 @@ class Expanding(RollingAndExpandingMixin):
     ):
         """
         Calculate the expanding rank.
+
+        Each value is ranked relative to all prior observations, with
+        configurable tie-breaking and optional percentile normalization.
 
         Parameters
         ----------
@@ -1250,6 +1316,10 @@ class Expanding(RollingAndExpandingMixin):
         """
         Calculate the expanding sample covariance.
 
+        When ``other`` is provided, computes pairwise covariance between
+        ``self`` and ``other``; otherwise computes all pairwise covariances
+        of the columns.
+
         Parameters
         ----------
         other : Series or DataFrame, optional
@@ -1307,6 +1377,8 @@ class Expanding(RollingAndExpandingMixin):
     ):
         """
         Calculate the expanding correlation.
+
+        Uses Pearson's correlation over all data points seen so far.
 
         Parameters
         ----------
@@ -1384,22 +1456,22 @@ class Expanding(RollingAndExpandingMixin):
 
 
 @set_module("pandas.api.typing")
-class ExpandingGroupby(BaseWindowGroupby, Expanding):
+class ExpandingGroupBy(BaseWindowGroupBy, Expanding):
     """
     Provide an expanding groupby implementation.
     """
 
-    _attributes = Expanding._attributes + BaseWindowGroupby._attributes
+    _attributes = Expanding._attributes + BaseWindowGroupBy._attributes
 
-    def _get_window_indexer(self) -> GroupbyIndexer:
+    def _get_window_indexer(self) -> GroupByIndexer:
         """
         Return an indexer class that will compute the window start and end bounds
 
         Returns
         -------
-        GroupbyIndexer
+        GroupByIndexer
         """
-        window_indexer = GroupbyIndexer(
+        window_indexer = GroupByIndexer(
             groupby_indices=self._grouper.indices,
             window_indexer=ExpandingIndexer,
         )

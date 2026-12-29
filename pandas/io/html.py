@@ -6,28 +6,31 @@ HTML IO.
 
 from __future__ import annotations
 
+import codecs
 from collections import abc
-import errno
 import numbers
-import os
 import re
 from re import Pattern
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     cast,
 )
+import warnings
 
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 from pandas.errors import (
     AbstractMethodError,
     EmptyDataError,
+    Pandas4Warning,
 )
 from pandas.util._decorators import (
-    doc,
+    deprecate_first_arg_keyword,
     set_module,
 )
+from pandas.util._exceptions import find_stack_level
 from pandas.util._validators import check_dtype_backend
 
 from pandas.core.dtypes.common import is_list_like
@@ -36,7 +39,6 @@ from pandas import isna
 from pandas.core.indexes.base import Index
 from pandas.core.indexes.multi import MultiIndex
 from pandas.core.series import Series
-from pandas.core.shared_docs import _shared_docs
 
 from pandas.io.common import (
     get_handle,
@@ -49,15 +51,25 @@ from pandas.io.parsers import TextParser
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
+        Hashable,
         Iterable,
+        Iterator,
+        Mapping,
         Sequence,
+    )
+
+    from bs4 import (
+        BeautifulSoup,
+        Tag,
     )
 
     from pandas._typing import (
         BaseBuffer,
+        DtypeArg,
         DtypeBackend,
         FilePath,
-        HTMLFlavors,
+        HTMLEngine,
         ReadBuffer,
         StorageOptions,
     )
@@ -70,7 +82,7 @@ if TYPE_CHECKING:
 _RE_WHITESPACE = re.compile(r"[\r\n]+|\s{2,}")
 
 
-def _remove_whitespace(s: str, regex: Pattern = _RE_WHITESPACE) -> str:
+def _remove_whitespace(s: str, regex: Pattern[str] = _RE_WHITESPACE) -> str:
     """
     Replace extra whitespace inside of a string with a single space.
 
@@ -134,17 +146,10 @@ def _read(
     -------
     raw_text : str
     """
-    try:
-        with get_handle(
-            obj, "r", encoding=encoding, storage_options=storage_options
-        ) as handles:
-            return handles.handle.read()
-    except OSError as err:
-        if not is_url(obj):
-            raise FileNotFoundError(
-                f"[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: {obj}"
-            ) from err
-        raise
+    with get_handle(
+        obj, "r", encoding=encoding, storage_options=storage_options
+    ) as handles:
+        return handles.handle.read()
 
 
 class _HtmlFrameParser:
@@ -215,7 +220,7 @@ class _HtmlFrameParser:
     def __init__(
         self,
         io: FilePath | ReadBuffer[str] | ReadBuffer[bytes],
-        match: str | Pattern,
+        match: str | Pattern[str],
         attrs: dict[str, str] | None,
         encoding: str,
         displayed_only: bool,
@@ -263,7 +268,7 @@ class _HtmlFrameParser:
 
     def _href_getter(self, obj) -> str | None:
         """
-        Return a href if the DOM node contains a child <a> or None.
+        Return an href if the DOM node contains a child <a> or None.
 
         Parameters
         ----------
@@ -470,9 +475,12 @@ class _HtmlFrameParser:
         self,
         rows,
         section: Literal["header", "footer", "body"],
-        remainder: list[tuple[int, str | tuple, int]] | None = None,
+        remainder: list[tuple[int, str | tuple[str, str | None], int]] | None = None,
         overflow: bool = True,
-    ) -> tuple[list[list], list[tuple[int, str | tuple, int]]]:
+    ) -> tuple[
+        list[list[str | tuple[str, str | None]]],
+        list[tuple[int, str | tuple[str, str | None], int]],
+    ]:
         """
         Given a list of <tr>s, return a list of text rows.
 
@@ -502,7 +510,7 @@ class _HtmlFrameParser:
         to subsequent cells.
         """
         all_texts = []  # list of rows, each a list of str
-        text: str | tuple
+        text: str | tuple[str, str | None]
         remainder = remainder if remainder is not None else []
 
         for tr in rows:
@@ -601,6 +609,26 @@ class _BeautifulSoupHtml5LibFrameParser(_HtmlFrameParser):
     :class:`pandas.io.html._HtmlFrameParser`.
     """
 
+    def parse_tables(
+        self,
+    ) -> Iterator[tuple[list[list[Any]], list[list[Any]], list[list[Any]]]]:
+        soup = self._build_doc()
+        try:
+            tables = self._parse_tables(soup, self.match, self.attrs)
+        except Exception:
+            soup.decompose()
+            raise
+        return self._iter_parsed_tables(soup, tables)
+
+    def _iter_parsed_tables(
+        self, soup: BeautifulSoup, tables: list[Tag]
+    ) -> Iterator[tuple[list[list[Any]], list[list[Any]], list[list[Any]]]]:
+        try:
+            for table in tables:
+                yield self._parse_thead_tbody_tfoot(table)
+        finally:
+            soup.decompose()
+
     def _parse_tables(self, document, match, attrs):
         element_name = "table"
         tables = document.find_all(element_name, attrs=attrs)
@@ -608,7 +636,6 @@ class _BeautifulSoupHtml5LibFrameParser(_HtmlFrameParser):
             raise ValueError("No tables found")
 
         result = []
-        unique_tables = set()
         tables = self._handle_hidden_tables(tables, "attrs")
 
         for table in tables:
@@ -619,9 +646,8 @@ class _BeautifulSoupHtml5LibFrameParser(_HtmlFrameParser):
                 for elem in table.find_all(style=re.compile(r"display:\s*none")):
                     elem.decompose()
 
-            if table not in unique_tables and table.find(string=match) is not None:
+            if table.find(string=match) is not None:
                 result.append(table)
-            unique_tables.add(table)
         if not result:
             raise ValueError(f"No tables found matching pattern {match.pattern!r}")
         return result
@@ -640,16 +666,16 @@ class _BeautifulSoupHtml5LibFrameParser(_HtmlFrameParser):
         return row.find_all(("td", "th"), recursive=False)
 
     def _parse_thead_tr(self, table):
-        return table.select("thead tr")
+        return table.select(":scope thead tr")
 
     def _parse_tbody_tr(self, table):
-        from_tbody = table.select("tbody tr")
+        from_tbody = table.select(":scope tbody tr")
         from_root = table.find_all("tr", recursive=False)
         # HTML spec: at most one of these lists has content
         return from_tbody + from_root
 
     def _parse_tfoot_tr(self, table):
-        return table.select("tfoot tr")
+        return table.select(":scope tfoot tr")
 
     def _setup_build_doc(self):
         raw_text = _read(self.io, self.encoding, self.storage_options)
@@ -765,6 +791,14 @@ class _LxmlFrameParser(_HtmlFrameParser):
     def _equals_tag(self, obj, tag) -> bool:
         return obj.tag == tag
 
+    def _raise_if_unreadable(self) -> None:
+        # lxml does not report an unreadable local file consistently -- some
+        # builds raise an errno-less OSError, others parse it as an empty
+        # document -- so reopen the path to let the real error escape. GH#29125
+        if isinstance(self.io, (str, bytes)) and not is_url(self.io):
+            with open(self.io, "rb"):
+                pass
+
     def _build_doc(self):
         """
         Raises
@@ -787,7 +821,12 @@ class _LxmlFrameParser(_HtmlFrameParser):
             parse,
         )
 
-        parser = HTMLParser(recover=True, encoding=self.encoding)
+        try:
+            parser = HTMLParser(recover=True, encoding=self.encoding)
+        except LookupError:
+            parser = HTMLParser(
+                recover=True, encoding=codecs.lookup(self.encoding).name
+            )
 
         if is_url(self.io):
             with get_handle(self.io, "r", storage_options=self.storage_options) as f:
@@ -796,16 +835,16 @@ class _LxmlFrameParser(_HtmlFrameParser):
             # try to parse the input in the simplest way
             try:
                 r = parse(self.io, parser=parser)
-            except OSError as err:
-                raise FileNotFoundError(
-                    f"[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: {self.io}"
-                ) from err
+            except OSError:
+                self._raise_if_unreadable()
+                raise
         try:
             r = r.getroot()
         except AttributeError:
             pass
         else:
             if not hasattr(r, "text_content"):
+                self._raise_if_unreadable()
                 raise XMLSyntaxError("no text parsed from document", 0, 0, 0)
 
         for br in r.xpath("*//br"):
@@ -852,13 +891,25 @@ def _expand_elements(body) -> None:
         body[ind] += empty * (lens_max - length)
 
 
+def _is_index_names_row(row, index_col) -> bool:
+    """
+    Whether ``row`` has text only in the ``index_col`` positions.
+    """
+    if lib.is_integer(index_col):
+        positions = {index_col}
+    elif is_list_like(index_col):
+        positions = set(index_col)
+    else:
+        return False
+    filled = {i for i, text in enumerate(row) if text}
+    return bool(filled) and filled <= positions
+
+
 def _data_to_frame(**kwargs):
     head, body, foot = kwargs.pop("data")
     header = kwargs.pop("header")
     kwargs["skiprows"] = _get_skiprows(kwargs["skiprows"])
     if head:
-        body = head + body
-
         # Infer header when there is a <thead> or top <th>-only rows
         if header is None:
             if len(head) == 1:
@@ -866,6 +917,25 @@ def _data_to_frame(**kwargs):
             else:
                 # ignore all-empty-text rows
                 header = [i for i, row in enumerate(head) if any(text for text in row)]
+                last = len(head) - 1
+                if header[-2:] == [last - 1, last] and _is_index_names_row(
+                    head[-1], kwargs["index_col"]
+                ):
+                    # The last row holds the index names written by to_html
+                    # (GH#8897). TextParser reads it as index names below several
+                    # column levels; with one level, fold the columns row into it,
+                    # which keeps the row count so skiprows still lines up.
+                    if len(header) == 2:
+                        merged = list(head[-2])
+                        for i, name in enumerate(head[-1][: len(merged)]):
+                            if name:
+                                merged[i] = name
+                        head[-1] = merged
+                        header = last
+                    else:
+                        header.pop()
+
+        body = head + body
 
     if foot:
         body += foot
@@ -884,13 +954,13 @@ _valid_parsers = {
 }
 
 
-def _parser_dispatch(flavor: HTMLFlavors | None) -> type[_HtmlFrameParser]:
+def _parser_dispatch(flavor: HTMLEngine | None) -> type[_HtmlFrameParser]:
     """
     Choose the parser based on the input flavor.
 
     Parameters
     ----------
-    flavor : {{"lxml", "html5lib", "bs4"}} or None
+    flavor : {"lxml", "html5lib", "bs4"} or None
         The type of parser to use. This must be a valid backend.
 
     Returns
@@ -908,7 +978,7 @@ def _parser_dispatch(flavor: HTMLFlavors | None) -> type[_HtmlFrameParser]:
     valid_parsers = list(_valid_parsers.keys())
     if flavor not in valid_parsers:
         raise ValueError(
-            f"{flavor!r} is not a valid flavor, valid flavors are {valid_parsers}"
+            f"{flavor!r} is not a valid engine, valid engines are {valid_parsers}"
         )
 
     if flavor in ("bs4", "html5lib"):
@@ -937,7 +1007,7 @@ def _validate_flavor(flavor):
             )
     else:
         msg = repr(flavor) if isinstance(flavor, str) else str(flavor)
-        msg += " is not a valid flavor"
+        msg += " is not a valid engine"
         raise ValueError(msg)
 
     flavor = tuple(flavor)
@@ -946,8 +1016,8 @@ def _validate_flavor(flavor):
 
     if not flavor_set & valid_flavors:
         raise ValueError(
-            f"{_print_as_set(flavor_set)} is not a valid set of flavors, valid "
-            f"flavors are {_print_as_set(valid_flavors)}"
+            f"{_print_as_set(flavor_set)} is not a valid set of engines, valid "
+            f"engines are {_print_as_set(valid_flavors)}"
         )
     return flavor
 
@@ -966,9 +1036,15 @@ def _parse(
     flavor = _validate_flavor(flavor)
     compiled_match = re.compile(match)  # you can pass a compiled regex here
 
-    retained = None
+    retained: Exception | None = None
     for flav in flavor:
-        parser = _parser_dispatch(flav)
+        try:
+            parser = _parser_dispatch(flav)
+        except ImportError as caught:
+            # GH#30281
+            if retained is None:
+                retained = caught
+            continue
         p = parser(
             io,
             compiled_match,
@@ -989,10 +1065,10 @@ def _parse(
             elif hasattr(io, "seekable") and not io.seekable():
                 # if we couldn't rewind it, let the user know
                 raise ValueError(
-                    f"The flavor {flav} failed to parse your input. "
+                    f"The engine {flav} failed to parse your input. "
                     "Since you passed a non-rewindable file "
                     "object, we can't rewind it to try "
-                    "another parser. Try read_html() with a different flavor."
+                    "another parser. Try read_html() with a different engine."
                 ) from caught
 
             retained = caught
@@ -1024,12 +1100,14 @@ def _parse(
 
 
 @set_module("pandas")
-@doc(storage_options=_shared_docs["storage_options"])
+@deprecate_first_arg_keyword(Pandas4Warning, "io")
 def read_html(
-    io: FilePath | ReadBuffer[str],
+    source: FilePath | ReadBuffer[str],
+    /,
     *,
-    match: str | Pattern = ".+",
-    flavor: HTMLFlavors | Sequence[HTMLFlavors] | None = None,
+    match: str | Pattern[str] = ".+",
+    engine: HTMLEngine | Sequence[HTMLEngine] | None = None,
+    flavor: HTMLEngine | Sequence[HTMLEngine] | lib.NoDefault | None = lib.no_default,
     header: int | Sequence[int] | None = None,
     index_col: int | Sequence[int] | None = None,
     skiprows: int | Sequence[int] | slice | None = None,
@@ -1038,7 +1116,8 @@ def read_html(
     thousands: str | None = ",",
     encoding: str | None = None,
     decimal: str = ".",
-    converters: dict | None = None,
+    dtype: DtypeArg | None = None,
+    converters: Mapping[Hashable, Callable[..., Any]] | None = None,
     na_values: Iterable[object] | None = None,
     keep_default_na: bool = True,
     displayed_only: bool = True,
@@ -1049,14 +1128,27 @@ def read_html(
     r"""
     Read HTML tables into a ``list`` of ``DataFrame`` objects.
 
+    This function requires one of the following libraries:
+    `lxml <https://lxml.de/>`_, `html5lib <https://github.com/html5lib/html5lib-python>`_,
+    or `beautifulsoup4 <https://www.crummy.com/software/BeautifulSoup/>`_.
+
+    This function searches for ``<table>`` elements within an HTML document
+    and parses their rows and columns into DataFrames. It can read from a URL,
+    a file path, or a raw HTML string, and supports filtering tables by
+    matching text content via a regular expression.
+
     Parameters
     ----------
-    io : str, path object, or file-like object
+    source : str, path object, or file-like object
         String path, path object (implementing ``os.PathLike[str]``), or file-like
         object implementing a string ``read()`` function.
         The string can represent a URL. Note that
         lxml only accepts the http, ftp and file url protocols. If you have a
         URL that starts with ``'https'`` you might try removing the ``'s'``.
+
+        .. versionchanged:: 3.2.0
+
+            Renamed from ``io``. Passing it by keyword is deprecated.
 
     match : str or compiled regular expression, optional
         The set of tables containing text matching this regex or string will be
@@ -1066,11 +1158,19 @@ def read_html(
         This value is converted to a regular expression so that there is
         consistent behavior between Beautiful Soup and lxml.
 
-    flavor : {{"lxml", "html5lib", "bs4"}} or list-like, optional
+    engine : {"lxml", "html5lib", "bs4"} or list-like, optional
         The parsing engine (or list of parsing engines) to use. 'bs4' and
         'html5lib' are synonymous with each other, they are both there for
         backwards compatibility. The default of ``None`` tries to use ``lxml``
         to parse and if that fails it falls back on ``bs4`` + ``html5lib``.
+
+        .. versionadded:: 3.2.0
+
+    flavor : {"lxml", "html5lib", "bs4"} or list-like, optional
+        Alias of ``engine``.
+
+        .. deprecated:: 3.2.0
+            Use ``engine`` instead.
 
     header : int or list-like, optional
         The row (or list of rows for a :class:`~pandas.MultiIndex`) to use to
@@ -1080,7 +1180,7 @@ def read_html(
         The column (or list of columns) to use to create the index.
 
     skiprows : int, list-like or slice, optional
-        Number of rows to skip after parsing the column integer. 0-based. If a
+        Number of rows to skip after parsing the header. 0-based. If a
         sequence of integers or a slice is given, will skip the rows indexed by
         that sequence.  Note that a single element sequence means 'skip the nth
         row' whereas an integer means 'skip n rows'.
@@ -1091,19 +1191,19 @@ def read_html(
         passed to lxml or Beautiful Soup. However, these attributes must be
         valid HTML table attributes to work correctly. For example, ::
 
-            attrs = {{"id": "table"}}
+            attrs = {"id": "table"}
 
         is a valid attribute dictionary because the 'id' HTML tag attribute is
         a valid HTML attribute for *any* HTML tag as per `this document
         <https://html.spec.whatwg.org/multipage/dom.html#global-attributes>`__. ::
 
-            attrs = {{"asdf": "table"}}
+            attrs = {"asdf": "table"}
 
         is *not* a valid attribute dictionary because 'asdf' is not a valid
         HTML attribute even if it is a valid XML attribute.  Valid HTML 4.01
-        table attributes can be found `here
+        table attributes are listed in the `HTML 4.01 table specification
         <http://www.w3.org/TR/REC-html40/struct/tables.html#h-11.2>`__. A
-        working draft of the HTML 5 spec can be found `here
+        working draft of the HTML 5 spec is available in the `HTML Living Standard
         <https://html.spec.whatwg.org/multipage/tables.html>`__. It contains the
         latest information on table attributes for the modern web.
 
@@ -1123,6 +1223,14 @@ def read_html(
         Character to recognize as decimal point (e.g. use ',' for European
         data).
 
+    dtype : dtype or dict of {Hashable : dtype}, optional
+        Data type(s) to apply to either the whole table or individual columns,
+        e.g. ``{"a": np.float64, "b": np.int32, "c": "Int64"}``. Use ``str``
+        to preserve values such as leading zeros. If ``converters`` are
+        specified, they will be applied INSTEAD of ``dtype`` conversion.
+
+        .. versionadded:: 3.2.0
+
     converters : dict, default None
         Dict of functions for converting values in certain columns. Keys can
         either be integers or column labels, values are functions that take one
@@ -1139,11 +1247,11 @@ def read_html(
     displayed_only : bool, default True
         Whether elements with "display: none" should be parsed.
 
-    extract_links : {{None, "all", "header", "body", "footer"}}
+    extract_links : {None, "all", "header", "body", "footer"}
         Table elements in the specified section(s) with <a> tags will have their
         href extracted.
 
-    dtype_backend : {{'numpy_nullable', 'pyarrow'}}
+    dtype_backend : {'numpy_nullable', 'pyarrow'}
         Back-end data type applied to the resultant :class:`DataFrame`
         (still experimental). If not specified, the default behavior
         is to not use nullable data types. If specified, the behavior
@@ -1155,7 +1263,16 @@ def read_html(
 
         .. versionadded:: 2.0
 
-    {storage_options}
+    storage_options : dict, optional
+        Extra options that make sense for a particular storage connection, e.g.
+        host, port, username, password, etc. For HTTP(S) URLs the key-value pairs
+        are forwarded to ``urllib.request.Request`` as header options. For other
+        URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
+        forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
+        <https://pandas.pydata.org/docs/user_guide/io.html?
+        highlight=storage_options#reading-writing-remote-files>`_.
 
         .. versionadded:: 2.1.0
 
@@ -1218,11 +1335,22 @@ def read_html(
     validate_header_arg(header)
     check_dtype_backend(dtype_backend)
 
-    io = stringify_path(io)
+    if flavor is not lib.no_default:
+        if engine is not None:
+            raise TypeError("Cannot specify both 'engine' and 'flavor'.")
+        warnings.warn(
+            "The 'flavor' keyword in read_html is deprecated and will be removed "
+            "in a future version. Use 'engine' instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        engine = flavor
+
+    source = stringify_path(source)
 
     return _parse(
-        flavor=flavor,
-        io=io,
+        flavor=engine,
+        io=source,
         match=match,
         header=header,
         index_col=index_col,
@@ -1232,6 +1360,7 @@ def read_html(
         attrs=attrs,
         encoding=encoding,
         decimal=decimal,
+        dtype=dtype,
         converters=converters,
         na_values=na_values,
         keep_default_na=keep_default_na,

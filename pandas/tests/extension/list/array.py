@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from pandas.core.dtypes.base import ExtensionDtype
+from pandas.core.dtypes.cast import construct_1d_object_array_from_listlike
 
 import pandas as pd
 from pandas.api.types import (
@@ -69,6 +70,15 @@ class ListArray(ExtensionArray):
     def __len__(self) -> int:
         return len(self.data)
 
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError(
+                "Unable to avoid copy while creating an array as requested."
+            )
+        if dtype is None or dtype == object:
+            return construct_1d_object_array_from_listlike(list(self))
+        return np.array(list(self), dtype=dtype)
+
     def isna(self):
         return np.array(
             [not isinstance(x, list) and np.isnan(x) for x in self.data], dtype=bool
@@ -119,6 +129,7 @@ class ListArray(ExtensionArray):
         else:
             return np.array(self.data, dtype=dtype, copy=copy)
 
+    # no axis keyword, to test third-party EAs that lack it (GH#47514)
     @classmethod
     def _concat_same_type(cls, to_concat):
         data = np.concatenate([x.data for x in to_concat])

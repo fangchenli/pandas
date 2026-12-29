@@ -11,6 +11,7 @@ import datetime
 from decimal import Decimal
 from functools import partial
 import os
+import sys
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -19,22 +20,22 @@ from typing import (
     Literal,
     Self,
     TypeVar,
-    Union,
     cast,
     overload,
 )
 import warnings
 import zipfile
 
-from pandas._config import config
+from pandas._config.config import _global_config as config
 
 from pandas._libs import lib
-from pandas.compat._optional import (
-    get_version,
-    import_optional_dependency,
+from pandas.compat._optional import import_optional_dependency
+from pandas.errors import (
+    EmptyDataError,
+    Pandas4Warning,
 )
-from pandas.errors import EmptyDataError
 from pandas.util._decorators import (
+    deprecate_first_arg_keyword,
     set_module,
 )
 from pandas.util._exceptions import find_stack_level
@@ -43,14 +44,12 @@ from pandas.util._validators import check_dtype_backend
 from pandas.core.dtypes.common import (
     is_bool,
     is_decimal,
-    is_file_like,
     is_float,
     is_integer,
     is_list_like,
 )
 
 from pandas.core.frame import DataFrame
-from pandas.util.version import Version
 
 from pandas.io.common import (
     IOHandles,
@@ -84,10 +83,13 @@ if TYPE_CHECKING:
         WriteExcelBuffer,
     )
 
+EXCEL_ROWS_MAX = 1_048_576
+
 
 @overload
 def read_excel(
-    io,
+    source,
+    /,
     # sheet name is str or int -> DataFrame
     sheet_name: str | int = ...,
     *,
@@ -102,7 +104,9 @@ def read_excel(
     | None = ...,
     dtype: DtypeArg | None = ...,
     engine: Literal["xlrd", "openpyxl", "odf", "pyxlsb", "calamine"] | None = ...,
-    converters: dict[str, Callable] | dict[int, Callable] | None = ...,
+    converters: dict[str, Callable[..., Any]]
+    | dict[int, Callable[..., Any]]
+    | None = ...,
     true_values: Iterable[Hashable] | None = ...,
     false_values: Iterable[Hashable] | None = ...,
     skiprows: Sequence[int] | int | Callable[[int], object] | None = ...,
@@ -110,8 +114,8 @@ def read_excel(
     na_values=...,
     keep_default_na: bool = ...,
     na_filter: bool = ...,
-    verbose: bool = ...,
-    parse_dates: list | dict | bool = ...,
+    verbose: bool | lib.NoDefault = ...,
+    parse_dates: list[Hashable] | bool = ...,
     date_format: dict[Hashable, str] | str | None = ...,
     thousands: str | None = ...,
     decimal: str = ...,
@@ -124,7 +128,8 @@ def read_excel(
 
 @overload
 def read_excel(
-    io,
+    source,
+    /,
     # sheet name is list or None -> dict[IntStrT, DataFrame]
     sheet_name: list[IntStrT] | None,
     *,
@@ -139,7 +144,9 @@ def read_excel(
     | None = ...,
     dtype: DtypeArg | None = ...,
     engine: Literal["xlrd", "openpyxl", "odf", "pyxlsb", "calamine"] | None = ...,
-    converters: dict[str, Callable] | dict[int, Callable] | None = ...,
+    converters: dict[str, Callable[..., Any]]
+    | dict[int, Callable[..., Any]]
+    | None = ...,
     true_values: Iterable[Hashable] | None = ...,
     false_values: Iterable[Hashable] | None = ...,
     skiprows: Sequence[int] | int | Callable[[int], object] | None = ...,
@@ -147,8 +154,8 @@ def read_excel(
     na_values=...,
     keep_default_na: bool = ...,
     na_filter: bool = ...,
-    verbose: bool = ...,
-    parse_dates: list | dict | bool = ...,
+    verbose: bool | lib.NoDefault = ...,
+    parse_dates: list[Hashable] | bool = ...,
     date_format: dict[Hashable, str] | str | None = ...,
     thousands: str | None = ...,
     decimal: str = ...,
@@ -160,8 +167,10 @@ def read_excel(
 
 
 @set_module("pandas")
+@deprecate_first_arg_keyword(Pandas4Warning, "io")
 def read_excel(
-    io,
+    source,
+    /,
     sheet_name: str | int | list[IntStrT] | None = 0,
     *,
     header: int | Sequence[int] | None = 0,
@@ -175,7 +184,9 @@ def read_excel(
     | None = None,
     dtype: DtypeArg | None = None,
     engine: Literal["xlrd", "openpyxl", "odf", "pyxlsb", "calamine"] | None = None,
-    converters: dict[str, Callable] | dict[int, Callable] | None = None,
+    converters: dict[str, Callable[..., Any]]
+    | dict[int, Callable[..., Any]]
+    | None = None,
     true_values: Iterable[Hashable] | None = None,
     false_values: Iterable[Hashable] | None = None,
     skiprows: Sequence[int] | int | Callable[[int], object] | None = None,
@@ -183,8 +194,8 @@ def read_excel(
     na_values=None,
     keep_default_na: bool = True,
     na_filter: bool = True,
-    verbose: bool = False,
-    parse_dates: list | dict | bool = False,
+    verbose: bool | lib.NoDefault = lib.no_default,
+    parse_dates: list[Hashable] | bool = False,
     date_format: dict[Hashable, str] | str | None = None,
     thousands: str | None = None,
     decimal: str = ".",
@@ -192,7 +203,7 @@ def read_excel(
     skipfooter: int = 0,
     storage_options: StorageOptions | None = None,
     dtype_backend: DtypeBackend | lib.NoDefault = lib.no_default,
-    engine_kwargs: dict | None = None,
+    engine_kwargs: dict[str, Any] | None = None,
 ) -> DataFrame | dict[IntStrT, DataFrame]:
     """
     Read an Excel file into a ``DataFrame``.
@@ -201,18 +212,32 @@ def read_excel(
     read from a local filesystem or URL. Supports an option to read
     a single sheet or a list of sheets.
 
+    This function requires an external library depending on the
+    file format; see the ``engine`` parameter below.
+
     Parameters
     ----------
-    io : str, ExcelFile, xlrd.Book, path object, or file-like object
+    source : str, ExcelFile, workbook object, path object, or file-like object
         Any valid string path is acceptable. The string could be a URL. Valid
         URL schemes include http, ftp, s3, and file. For file URLs, a host is
         expected. A local file could be: ``file://localhost/path/to/table.xlsx``.
+
+        Certain URL schemes may require additional packages. For example, S3
+        URLs require the ``s3fs`` library. See
+        :ref:`install.optional_dependencies` for a full list.
 
         If you want to pass in a path object, pandas accepts any ``os.PathLike``.
 
         By file-like object, we refer to objects with a ``read()`` method,
         such as a file handle (e.g. via builtin ``open`` function)
         or ``StringIO``.
+
+        A workbook object from a supported engine's library, such as an
+        ``openpyxl.Workbook``, is read with that engine.
+
+        .. versionchanged:: 3.2.0
+
+            Renamed from ``io``. Passing it by keyword is deprecated.
 
     sheet_name : str, int, list, or None, default 0
         Strings are used for sheet names. Integers are used in zero-indexed
@@ -232,7 +257,10 @@ def read_excel(
     header : int, list of int, default 0
         Row (0-indexed) to use for the column labels of the parsed
         DataFrame. If a list of integers is passed those row positions will
-        be combined into a ``MultiIndex``. Use None if there is no header.
+        be combined into a ``MultiIndex``, with levels in the order given.
+        Rows before the first header row are skipped and do not appear in
+        the result; when a list is passed, rows between the listed positions
+        are skipped as well. Use None if there is no header.
     names : array-like, default None
         List of column names to use. If file contains no header row,
         then you should explicitly pass header=None.
@@ -247,6 +275,13 @@ def read_excel(
         ``to_excel`` for ``merged_cells=True``. To avoid forward filling the
         missing values use ``set_index`` after reading the data instead of
         ``index_col``.
+
+        When ``header`` is a list of two or more rows (``MultiIndex``
+        columns), the row after the last header row is expected to hold the
+        index name(s) — blank if the index is unnamed — as written by
+        ``to_excel``. A file lacking this separator row can lose its first
+        data row to the index name(s); see :ref:`the user guide
+        <io.excel.reading_multiindex>` for details.
     usecols : str, list-like, or callable, default None
         * If None, then parse all columns.
         * If str, then indicates comma separated list of Excel column letters
@@ -259,15 +294,24 @@ def read_excel(
           column if the callable returns ``True``.
 
         Returns a subset of the columns according to behavior above.
+        Element order is ignored, so ``usecols=[0, 1]`` is the same as ``[1, 0]``.
+        To instantiate a :class:`~pandas.DataFrame` with element order preserved
+        use ``pd.read_excel(path, usecols=['foo', 'bar'])[['foo', 'bar']]`` for
+        columns in ``['foo', 'bar']`` order or
+        ``pd.read_excel(path, usecols=['foo', 'bar'])[['bar', 'foo']]`` for
+        ``['bar', 'foo']`` order.
     dtype : Type name or dict of column -> type, default None
         Data type for data or columns. E.g. {'a': np.float64, 'b': np.int32}
         Use ``object`` to preserve data as stored in Excel and not interpret dtype,
         which will necessarily result in ``object`` dtype.
+        Specifying a ``dtype`` does not change how missing values are parsed;
+        values recognized as missing (see ``na_values`` and ``keep_default_na``)
+        are still read as ``NaN`` (or the dtype's NA value) rather than cast to
+        the requested ``dtype``.
         If converters are specified, they will be applied INSTEAD
         of dtype conversion.
         If you use ``None``, it will infer the dtype of each column based on the data.
     engine : {'openpyxl', 'calamine', 'odf', 'pyxlsb', 'xlrd'}, default None
-        If io is not a buffer or path, this must be set to identify io.
         Engine compatibility :
 
         - ``openpyxl`` supports newer Excel file formats.
@@ -279,11 +323,18 @@ def read_excel(
 
         When ``engine=None``, the following logic will be used to determine the engine:
 
-        - If ``path_or_buffer`` is an OpenDocument format (.odf, .ods, .odt),
+        - If ``source`` is a workbook object, the engine that created it will be used.
+        - Otherwise if ``source`` is an OpenDocument format (.odf, .ods, .odt),
           then `odf <https://pypi.org/project/odfpy/>`_ will be used.
-        - Otherwise if ``path_or_buffer`` is an xls format, ``xlrd`` will be used.
-        - Otherwise if ``path_or_buffer`` is in xlsb format, ``pyxlsb`` will be used.
+        - Otherwise if ``source`` is an xls format, ``xlrd`` will be used.
+        - Otherwise if ``source`` is in xlsb format, ``pyxlsb`` will be used.
         - Otherwise ``openpyxl`` will be used.
+
+        .. deprecated:: 3.1.0
+            For xlsx/xlsm files the default engine will change from
+            ``openpyxl`` to ``calamine`` in a future version. Pass ``engine``
+            explicitly, or set the ``io.excel.xlsx.reader`` option (xlsm
+            files are format-detected as xlsx), to keep the current behavior.
 
     converters : dict, default None
         Dict of functions for converting values in certain columns. Keys can
@@ -328,17 +379,17 @@ def read_excel(
         data without any NAs, passing ``na_filter=False`` can improve the
         performance of reading a large file.
     verbose : bool, default False
-        Indicate number of NA values placed in non-numeric columns.
-    parse_dates : bool, list-like, or dict, default False
+        Print the name of each sheet as it is read.
+
+        .. deprecated:: 3.2.0
+            The ``verbose`` argument will be removed in a future version.
+
+    parse_dates : bool or list of Hashable, default False
         The behavior is as follows:
 
         * ``bool``. If True -> try parsing the index.
         * ``list`` of int or names. e.g. If [1, 2, 3] -> try parsing columns 1, 2, 3
           each as a separate date column.
-        * ``list`` of lists. e.g.  If [[1, 3]] -> combine columns 1 and 3 and parse as
-          a single date column.
-        * ``dict``, e.g. {'foo' : [1, 3]} -> parse columns 1, 3 as date and call
-          result 'foo'
 
         If a column or index contains an unparsable date, the entire column or
         index will be returned unaltered as an object data type. If you don`t want to
@@ -376,7 +427,8 @@ def read_excel(
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
 
@@ -387,9 +439,8 @@ def read_excel(
         is as follows:
 
         * ``"numpy_nullable"``: returns nullable-dtype-backed :class:`DataFrame`
-        * ``"pyarrow"``: returns pyarrow-backed nullable
-
-        :class:`ArrowDtype` :class:`DataFrame`
+        * ``"pyarrow"``: returns pyarrow-backed nullable :class:`ArrowDtype`
+          :class:`DataFrame`
 
         .. versionadded:: 2.0
 
@@ -472,26 +523,36 @@ def read_excel(
     2     None    NaN
     """
     check_dtype_backend(dtype_backend)
+    if verbose is lib.no_default:
+        verbose = False
+    else:
+        # GH#73113
+        warnings.warn(
+            "The 'verbose' argument is deprecated and will be removed in a "
+            "future version.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
     should_close = False
     if engine_kwargs is None:
         engine_kwargs = {}
 
-    if not isinstance(io, ExcelFile):
+    if not isinstance(source, ExcelFile):
         should_close = True
-        io = ExcelFile(
-            io,
+        source = ExcelFile(
+            source,
             storage_options=storage_options,
             engine=engine,
             engine_kwargs=engine_kwargs,
         )
-    elif engine and engine != io.engine:
+    elif engine and engine != source.engine:
         raise ValueError(
             "Engine should not be specified when passing "
             "an ExcelFile - ExcelFile already has the engine set"
         )
 
     try:
-        data = io.parse(
+        data = source._reader.parse(
             sheet_name=sheet_name,
             header=header,
             names=names,
@@ -518,7 +579,7 @@ def read_excel(
     finally:
         # make sure to close opened file handles
         if should_close:
-            io.close()
+            source.close()
     return data
 
 
@@ -532,7 +593,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
         self,
         filepath_or_buffer,
         storage_options: StorageOptions | None = None,
-        engine_kwargs: dict | None = None,
+        engine_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if engine_kwargs is None:
             engine_kwargs = {}
@@ -606,9 +667,9 @@ class BaseExcelReader(Generic[_WorkbookT]):
 
     def _check_skiprows_func(
         self,
-        skiprows: Callable,
+        skiprows: Callable[[int], object],
         rows_to_use: int,
-    ) -> int:
+    ) -> int | None:
         """
         Determine how many file rows are required to obtain `nrows` data
         rows when `skiprows` is a function.
@@ -631,6 +692,8 @@ class BaseExcelReader(Generic[_WorkbookT]):
             if not skiprows(i):
                 rows_used_so_far += 1
             i += 1
+            if i >= EXCEL_ROWS_MAX:
+                return None
         return i
 
     def _calc_rows(
@@ -665,28 +728,28 @@ class BaseExcelReader(Generic[_WorkbookT]):
         if header is None:
             header_rows = 1
         elif is_integer(header):
-            header = cast(int, header)
+            header = cast("int", header)
             header_rows = 1 + header
         else:
-            header = cast(Sequence, header)
-            header_rows = 1 + header[-1]
+            header = cast("Sequence[int]", header)
+            header_rows = 1 + max(header)
         # If there is a MultiIndex header and an index then there is also
         # a row containing just the index name(s)
         if is_list_like(header) and index_col is not None:
-            header = cast(Sequence, header)
+            header = cast("Sequence[int]", header)
             if len(header) > 1:
                 header_rows += 1
         if skiprows is None:
             return header_rows + nrows
         if is_integer(skiprows):
-            skiprows = cast(int, skiprows)
+            skiprows = cast("int", skiprows)
             return header_rows + nrows + skiprows
         if is_list_like(skiprows):
 
-            def f(skiprows: Sequence, x: int) -> bool:
+            def f(skiprows: Sequence[int], x: int) -> bool:
                 return x in skiprows
 
-            skiprows = cast(Sequence, skiprows)
+            skiprows = cast("Sequence[int]", skiprows)
             return self._check_skiprows_func(partial(f, skiprows), header_rows + nrows)
         if callable(skiprows):
             return self._check_skiprows_func(
@@ -711,7 +774,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
         nrows: int | None = None,
         na_values=None,
         verbose: bool = False,
-        parse_dates: list | dict | bool = False,
+        parse_dates: list[Hashable] | bool = False,
         date_format: dict[Hashable, str] | str | None = None,
         thousands: str | None = None,
         decimal: str = ".",
@@ -739,7 +802,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
             sheets = [sheet_name]
 
         # handle same-type duplicates.
-        sheets = cast(Union[list[int], list[str]], list(dict.fromkeys(sheets).keys()))
+        sheets = cast("list[int] | list[str]", list(dict.fromkeys(sheets).keys()))
 
         output = {}
 
@@ -799,8 +862,8 @@ class BaseExcelReader(Generic[_WorkbookT]):
 
     def _parse_sheet(
         self,
-        data: list,
-        output: dict,
+        data: list[list[Any]],
+        output: dict[Any, DataFrame],
         asheetname: str | int | None = None,
         header: int | Sequence[int] | None = 0,
         names: SequenceNotStr[Hashable] | range | None = None,
@@ -812,7 +875,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
         true_values: Iterable[Hashable] | None = None,
         false_values: Iterable[Hashable] | None = None,
         na_values=None,
-        parse_dates: list | dict | bool = False,
+        parse_dates: list[Hashable] | bool = False,
         date_format: dict[Hashable, str] | str | None = None,
         thousands: str | None = None,
         decimal: str = ".",
@@ -830,7 +893,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
                 is_len_one_list_header = True
 
         if is_len_one_list_header:
-            header = cast(Sequence[int], header)[0]
+            header = cast("Sequence[int]", header)[0]
 
         # forward fill and pull out names for MultiIndex column
         header_names = None
@@ -839,12 +902,15 @@ class BaseExcelReader(Generic[_WorkbookT]):
 
             header_names = []
             control_row = [True] * len(data[0])
+            offset = 0
+            if is_integer(skiprows):
+                assert isinstance(skiprows, int)
+                offset = skiprows
 
-            for row in header:
-                if is_integer(skiprows):
-                    assert isinstance(skiprows, int)
-                    row += skiprows
-
+            # fill parent rows before their children, whatever order the
+            # header rows were passed in (GH#47011)
+            for row in sorted(header):
+                row += offset
                 if row > len(data) - 1:
                     raise ValueError(
                         f"header index {row} exceeds maximum index "
@@ -853,8 +919,9 @@ class BaseExcelReader(Generic[_WorkbookT]):
 
                 data[row], control_row = fill_mi_header(data[row], control_row)
 
-                if index_col is not None:
-                    header_name, _ = pop_header_name(data[row], index_col)
+            if index_col is not None:
+                for row in header:
+                    header_name, _ = pop_header_name(data[row + offset], index_col)
                     header_names.append(header_name)
 
         # If there is a MultiIndex header and an index then there is also
@@ -936,7 +1003,7 @@ class BaseExcelReader(Generic[_WorkbookT]):
 
             output[asheetname] = parser.read(nrows=nrows)
 
-            if header_names:
+            if header_names and len(output[asheetname].columns) > 0:
                 output[asheetname].columns = output[asheetname].columns.set_names(
                     header_names
                 )
@@ -957,11 +1024,19 @@ class ExcelWriter(Generic[_WorkbookT]):
     """
     Class for writing DataFrame objects into excel sheets.
 
-    Default is to use:
+    The default ``engine`` is chosen based on the file extension. The values
+    below are the engine strings (i.e. valid values for the ``engine``
+    keyword); the package each one wraps is shown in parentheses:
 
-    * `xlsxwriter <https://pypi.org/project/XlsxWriter/>`__ for xlsx files if xlsxwriter
-      is installed otherwise `openpyxl <https://pypi.org/project/openpyxl/>`__
-    * `odf <https://pypi.org/project/odfpy/>`__ for ods files
+    * ``.xlsx``: ``"xlsxwriter"`` (`XlsxWriter
+      <https://pypi.org/project/XlsxWriter/>`__) if installed, otherwise
+      ``"openpyxl"`` (`openpyxl <https://pypi.org/project/openpyxl/>`__).
+    * ``.xlsm``: ``"openpyxl"`` (`openpyxl
+      <https://pypi.org/project/openpyxl/>`__).
+    * ``.ods``: ``"odf"`` (`odfpy <https://pypi.org/project/odfpy/>`__).
+
+    These defaults can be overridden via the ``engine`` argument or by
+    setting the ``io.excel.<extension>.writer`` option.
 
     See :meth:`DataFrame.to_excel` for typical usage.
 
@@ -971,29 +1046,45 @@ class ExcelWriter(Generic[_WorkbookT]):
     Parameters
     ----------
     path : str or typing.BinaryIO
-        Path to xls or xlsx or ods file.
-    engine : str (optional)
-        Engine to use for writing. If None, defaults to
-        ``io.excel.<extension>.writer``.  NOTE: can only be passed as a keyword
-        argument.
+        Path to xlsx, xlsm, or ods file.
+    engine : {'openpyxl', 'xlsxwriter', 'odf'}, optional
+        Engine to use for writing, given as the engine string (not the
+        package name). Which engines are accepted depends on the file
+        extension:
+
+        * ``.xlsx``: ``"openpyxl"`` or ``"xlsxwriter"``.
+        * ``.xlsm``: ``"openpyxl"``.
+        * ``.ods``: ``"odf"`` (provided by the ``odfpy`` package).
+
+        If None, defaults to ``io.excel.<extension>.writer``.  NOTE: can only
+        be passed as a keyword argument.
     date_format : str, default None
         Format string for dates written into Excel files (e.g. 'YYYY-MM-DD').
     datetime_format : str, default None
         Format string for datetime objects written into Excel files.
         (e.g. 'YYYY-MM-DD HH:MM:SS').
-    mode : {{'w', 'a'}}, default 'w'
-        File mode to use (write or append). Append does not work with fsspec URLs.
+    mode : {'w', 'a'}, default 'w'
+        File mode to use (write or append). Append does not work with fsspec
+        URLs.
+
+        .. warning::
+
+           In append mode the existing workbook is read and completely
+           rewritten by the engine, so any content the engine cannot
+           represent (e.g. VBA macros in ``.xlsm`` files, charts or images)
+           is silently lost and the workbook may be otherwise altered.
     storage_options : dict, optional
         Extra options that make sense for a particular storage connection, e.g.
         host, port, username, password, etc. For HTTP(S) URLs the key-value pairs
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
 
-    if_sheet_exists : {{'error', 'new', 'replace', 'overlay'}}, default 'error'
+    if_sheet_exists : {'error', 'new', 'replace', 'overlay'}, default 'error'
         How to behave when trying to write to a sheet that already
         exists (append mode only).
 
@@ -1004,13 +1095,16 @@ class ExcelWriter(Generic[_WorkbookT]):
           but possibly over top of, the existing contents.
 
     engine_kwargs : dict, optional
-        Keyword arguments to be passed into the engine. These will be passed to
-        the following functions of the respective engines:
+        Keyword arguments to be passed into the engine. The bullets below
+        are keyed by the ``engine`` string (not the package name); for
+        each engine, ``engine_kwargs`` is forwarded as follows:
 
-        * xlsxwriter: ``xlsxwriter.Workbook(file, **engine_kwargs)``
-        * openpyxl (write mode): ``openpyxl.Workbook(**engine_kwargs)``
-        * openpyxl (append mode): ``openpyxl.load_workbook(file, **engine_kwargs)``
-        * odf: ``odf.opendocument.OpenDocumentSpreadsheet(**engine_kwargs)``
+        * ``"xlsxwriter"``: ``xlsxwriter.Workbook(file, **engine_kwargs)``
+        * ``"openpyxl"`` (write mode): ``openpyxl.Workbook(**engine_kwargs)``
+        * ``"openpyxl"`` (append mode):
+          ``openpyxl.load_workbook(file, **engine_kwargs)``
+        * ``"odf"``:
+          ``odf.opendocument.OpenDocumentSpreadsheet(**engine_kwargs)``
 
     See Also
     --------
@@ -1107,7 +1201,7 @@ class ExcelWriter(Generic[_WorkbookT]):
     >>> with pd.ExcelWriter(
     ...     "path_to_file.xlsx",
     ...     engine="xlsxwriter",
-    ...     engine_kwargs={{"options": {{"nan_inf_to_errors": True}}}},
+    ...     engine_kwargs={"options": {"nan_inf_to_errors": True}},
     ... ) as writer:
     ...     df.to_excel(writer)  # doctest: +SKIP
 
@@ -1118,7 +1212,7 @@ class ExcelWriter(Generic[_WorkbookT]):
     ...     "path_to_file.xlsx",
     ...     engine="openpyxl",
     ...     mode="a",
-    ...     engine_kwargs={{"keep_vba": True}},
+    ...     engine_kwargs={"keep_vba": True},
     ... ) as writer:
     ...     df.to_excel(writer, sheet_name="Sheet2")  # doctest: +SKIP
     """
@@ -1150,14 +1244,14 @@ class ExcelWriter(Generic[_WorkbookT]):
 
     def __new__(
         cls,
-        path: FilePath | WriteExcelBuffer | ExcelWriter,
+        path: FilePath | WriteExcelBuffer | ExcelWriter[Any],
         engine: str | None = None,
         date_format: str | None = None,
         datetime_format: str | None = None,
         mode: str = "w",
         storage_options: StorageOptions | None = None,
         if_sheet_exists: ExcelWriterIfSheetExists | None = None,
-        engine_kwargs: dict | None = None,
+        engine_kwargs: dict[str, Any] | None = None,
     ) -> Self:
         # only switch class if generic(ExcelWriter)
         if cls is ExcelWriter:
@@ -1168,7 +1262,7 @@ class ExcelWriter(Generic[_WorkbookT]):
                     ext = "xlsx"
 
                 try:
-                    engine = config.get_option(f"io.excel.{ext}.writer")
+                    engine = config["io"]["excel"][ext]["writer"]
                     if engine == "auto":
                         engine = get_default_engine(ext, mode="writer")
                 except KeyError as err:
@@ -1241,7 +1335,7 @@ class ExcelWriter(Generic[_WorkbookT]):
 
     def __init__(
         self,
-        path: FilePath | WriteExcelBuffer | ExcelWriter,
+        path: FilePath | WriteExcelBuffer | ExcelWriter[Any],
         engine: str | None = None,
         date_format: str | None = None,
         datetime_format: str | None = None,
@@ -1275,7 +1369,7 @@ class ExcelWriter(Generic[_WorkbookT]):
 
         # cast ExcelWriter to avoid adding 'if self._handles is not None'
         self._handles = IOHandles(
-            cast(IO[bytes], path), compression={"compression": None}
+            cast("IO[bytes]", path), compression={"compression": None}
         )
         if not isinstance(path, ExcelWriter):
             self._handles = get_handle(
@@ -1367,8 +1461,7 @@ class ExcelWriter(Generic[_WorkbookT]):
             # xref https://support.microsoft.com/en-au/office/excel-specifications-and-limits-1672b34d-7043-467e-8e27-269d656771c3
             if len(val) > 32767:
                 warnings.warn(
-                    f"Cell contents too long ({len(val)}), "
-                    "truncated to 32767 characters",
+                    "Cell contents too long, truncated to 32767 characters",
                     UserWarning,
                     stacklevel=find_stack_level(),
                 )
@@ -1411,7 +1504,7 @@ XLS_SIGNATURES = (
     b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",  # Compound File Binary
 )
 ZIP_SIGNATURE = b"PK\x03\x04"
-PEEK_SIZE = max(map(len, XLS_SIGNATURES + (ZIP_SIGNATURE,)))
+PEEK_SIZE = max(map(len, (*XLS_SIGNATURES, ZIP_SIGNATURE)))
 
 
 def inspect_excel_format(
@@ -1433,7 +1526,8 @@ def inspect_excel_format(
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
 
@@ -1482,6 +1576,29 @@ def inspect_excel_format(
         return "zip"
 
 
+# GH#46352 - engine name -> (module, class) of the workbook objects it reads
+_WORKBOOK_CLASSES = {
+    "xlrd": ("xlrd", "Book"),
+    "openpyxl": ("openpyxl", "Workbook"),
+    "odf": ("odf.opendocument", "OpenDocument"),
+    "pyxlsb": ("pyxlsb", "Workbook"),
+    "calamine": ("python_calamine", "CalamineWorkbook"),
+}
+
+
+def _infer_engine_from_workbook(obj) -> str | None:
+    """
+    Return the engine whose library created the workbook ``obj``, if any.
+    """
+    for engine, (module_name, class_name) in _WORKBOOK_CLASSES.items():
+        # GH#56692 - avoid importing optional dependencies; such a workbook
+        # can only exist if the caller already imported its module.
+        module = sys.modules.get(module_name)
+        if module is not None and isinstance(obj, getattr(module, class_name)):
+            return engine
+    return None
+
+
 @set_module("pandas")
 class ExcelFile:
     """
@@ -1492,11 +1609,10 @@ class ExcelFile:
     Parameters
     ----------
     path_or_buffer : str, bytes, pathlib.Path,
-        A file-like object, xlrd workbook or openpyxl workbook.
+        A file-like object or a workbook object from a supported engine.
         If a string or path object, expected to be a path to a
         .xls, .xlsx, .xlsb, .xlsm, .odf, .ods, or .odt file.
     engine : str, default None
-        If io is not a buffer or path, this must be set to identify io.
         Supported engines: ``xlrd``, ``openpyxl``, ``odf``, ``pyxlsb``, ``calamine``
         Engine compatibility :
 
@@ -1512,7 +1628,9 @@ class ExcelFile:
         When ``engine=None``, the following logic will be
         used to determine the engine:
 
-        - If ``path_or_buffer`` is an OpenDocument format (.odf, .ods, .odt),
+        - If ``path_or_buffer`` is a workbook object, the engine that created it
+            will be used.
+        - Otherwise if ``path_or_buffer`` is an OpenDocument format (.odf, .ods, .odt),
             then `odf <https://pypi.org/project/odfpy/>`_ will be used.
         - Otherwise if ``path_or_buffer`` is an xls format,
             ``xlrd`` will be used.
@@ -1521,6 +1639,12 @@ class ExcelFile:
         - Otherwise if `openpyxl <https://pypi.org/project/openpyxl/>`_ is installed,
             then ``openpyxl`` will be used.
         - Otherwise if ``xlrd >= 2.0`` is installed, a ``ValueError`` will be raised.
+
+        .. deprecated:: 3.1.0
+            For xlsx/xlsm files the default engine will change from
+            ``openpyxl`` to ``calamine`` in a future version. Pass ``engine``
+            explicitly, or set the ``io.excel.xlsx.reader`` option (xlsm
+            files are format-detected as xlsx), to keep the current behavior.
 
         .. warning::
 
@@ -1532,7 +1656,8 @@ class ExcelFile:
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
     engine_kwargs : dict, optional
@@ -1571,7 +1696,7 @@ class ExcelFile:
         path_or_buffer,
         engine: str | None = None,
         storage_options: StorageOptions | None = None,
-        engine_kwargs: dict | None = None,
+        engine_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if engine_kwargs is None:
             engine_kwargs = {}
@@ -1583,36 +1708,42 @@ class ExcelFile:
         self._io = stringify_path(path_or_buffer)
 
         if engine is None:
-            # Only determine ext if it is needed
-            ext: str | None = None
+            # GH#68086 - must precede inspect_excel_format, which seeks.
+            engine = _infer_engine_from_workbook(path_or_buffer)
 
-            if not isinstance(
-                path_or_buffer, (str, os.PathLike, ExcelFile)
-            ) and not is_file_like(path_or_buffer):
-                # GH#56692 - avoid importing xlrd if possible
-                if import_optional_dependency("xlrd", errors="ignore") is None:
-                    xlrd_version = None
-                else:
-                    import xlrd
-
-                    xlrd_version = Version(get_version(xlrd))
-
-                if xlrd_version is not None and isinstance(path_or_buffer, xlrd.Book):
-                    ext = "xls"
-
+        if engine is None:
+            ext = inspect_excel_format(
+                content_or_path=path_or_buffer, storage_options=storage_options
+            )
             if ext is None:
-                ext = inspect_excel_format(
-                    content_or_path=path_or_buffer, storage_options=storage_options
+                raise ValueError(
+                    "Excel file format cannot be determined, you must specify "
+                    "an engine manually."
                 )
-                if ext is None:
-                    raise ValueError(
-                        "Excel file format cannot be determined, you must specify "
-                        "an engine manually."
-                    )
 
-            engine = config.get_option(f"io.excel.{ext}.reader")
+            engine = config["io"]["excel"][ext]["reader"]
             if engine == "auto":
                 engine = get_default_engine(ext, mode="reader")
+                # GH#56542 - the calamine engine will become the default
+                # for xlsx/xlsm. Warn while calamine is available so the
+                # switch is actionable; an explicit engine or the
+                # io.excel.xlsx.reader option silences this. xlsm files
+                # are format-sniffed as xlsx, so ext is never "xlsm" here.
+                if (
+                    ext == "xlsx"
+                    and engine == "openpyxl"
+                    and import_optional_dependency("python_calamine", errors="ignore")
+                    is not None
+                ):
+                    warnings.warn(
+                        "The default engine for reading 'xlsx' files "
+                        "will change from 'openpyxl' to 'calamine' in a "
+                        "future version. Pass engine='openpyxl' (or set "
+                        "the 'io.excel.xlsx.reader' option) to keep the "
+                        "current engine and silence this warning.",
+                        Pandas4Warning,
+                        stacklevel=find_stack_level(),
+                    )
 
         assert engine is not None
         self.engine = engine
@@ -1640,7 +1771,7 @@ class ExcelFile:
         skiprows: Sequence[int] | int | Callable[[int], object] | None = None,
         nrows: int | None = None,
         na_values=None,
-        parse_dates: list | dict | bool = False,
+        parse_dates: list[Hashable] | bool = False,
         date_format: str | dict[Hashable, str] | None = None,
         thousands: str | None = None,
         comment: str | None = None,
@@ -1650,6 +1781,9 @@ class ExcelFile:
     ) -> DataFrame | dict[str, DataFrame] | dict[int, DataFrame]:
         """
         Parse specified sheet(s) into a DataFrame.
+
+        .. deprecated:: 3.1.0
+            Use :func:`pd.read_excel` instead.
 
         Equivalent to read_excel(ExcelFile, ...)  See the read_excel
         docstring for more info on accepted parameters.
@@ -1665,7 +1799,10 @@ class ExcelFile:
         header : int, list of int, default 0
             Row (0-indexed) to use for the column labels of the parsed
             DataFrame. If a list of integers is passed those row positions will
-            be combined into a ``MultiIndex``. Use None if there is no header.
+            be combined into a ``MultiIndex``, with levels in the order given.
+            Rows before the first header row are skipped and do not appear in
+            the result; when a list is passed, rows between the listed positions
+            are skipped as well. Use None if there is no header.
         names : array-like, default None
             List of column names to use. If file contains no header row,
             then you should explicitly pass header=None.
@@ -1680,6 +1817,13 @@ class ExcelFile:
             ``to_excel`` for ``merged_cells=True``. To avoid forward filling the
             missing values use ``set_index`` after reading the data instead of
             ``index_col``.
+
+            When ``header`` is a list of two or more rows (``MultiIndex``
+            columns), the row after the last header row is expected to hold
+            the index name(s) — blank if the index is unnamed — as written by
+            ``to_excel``. A file lacking this separator row can lose its first
+            data row to the index name(s); see :ref:`the user guide
+            <io.excel.reading_multiindex>` for details.
         usecols : str, list-like, or callable, default None
             * If None, then parse all columns.
             * If str, then indicates comma separated list of Excel column letters
@@ -1692,6 +1836,13 @@ class ExcelFile:
               column if the callable returns ``True``.
 
             Returns a subset of the columns according to behavior above.
+            Element order is ignored, so ``usecols=[0, 1]`` is the same as
+            ``[1, 0]``. To instantiate a :class:`~pandas.DataFrame` with element
+            order preserved use
+            ``pd.read_excel(path, usecols=['foo', 'bar'])[['foo', 'bar']]`` for
+            columns in ``['foo', 'bar']`` order or
+            ``pd.read_excel(path, usecols=['foo', 'bar'])[['bar', 'foo']]`` for
+            ``['bar', 'foo']`` order.
         converters : dict, default None
             Dict of functions for converting values in certain columns. Keys can
             either be integers or column labels, values are functions that take one
@@ -1712,16 +1863,12 @@ class ExcelFile:
         na_values : scalar, str, list-like, or dict, default None
             Additional strings to recognize as NA/NaN. If dict passed, specific
             per-column NA values.
-        parse_dates : bool, list-like, or dict, default False
+        parse_dates : bool or list of Hashable, default False
             The behavior is as follows:
 
             * ``bool``. If True -> try parsing the index.
             * ``list`` of int or names. e.g. If [1, 2, 3] -> try parsing columns 1, 2, 3
               each as a separate date column.
-            * ``list`` of lists. e.g.  If [[1, 3]] -> combine columns 1 and 3 and
-              parse as a single date column.
-            * ``dict``, e.g. {{'foo' : [1, 3]}} -> parse columns 1, 3 as date and call
-              result 'foo'
 
             If a column or index contains an unparsable date, the entire column or
             index will be returned unaltered as an object data type. If you
@@ -1745,7 +1892,7 @@ class ExcelFile:
             comment string and the end of the current line is ignored.
         skipfooter : int, default 0
             Rows at the end to skip (0-indexed).
-        dtype_backend : {{'numpy_nullable', 'pyarrow'}}
+        dtype_backend : {'numpy_nullable', 'pyarrow'}
             Back-end data type applied to the resultant :class:`DataFrame`
             (still experimental). If not specified, the default behavior
             is to not use nullable data types. If specified, the behavior
@@ -1777,6 +1924,12 @@ class ExcelFile:
         >>> file = pd.ExcelFile("myfile.xlsx")  # doctest: +SKIP
         >>> file.parse()  # doctest: +SKIP
         """
+        warnings.warn(
+            # GH#58247
+            f"{type(self).__name__}.parse is deprecated. Use pd.read_excel instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
         return self._reader.parse(
             sheet_name=sheet_name,
             header=header,

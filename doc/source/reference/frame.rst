@@ -7,6 +7,9 @@ DataFrame
 =========
 .. currentmodule:: pandas
 
+.. note::
+   For an introduction to using DataFrames, see :ref:`basics`.
+
 Constructor
 ~~~~~~~~~~~
 .. autosummary::
@@ -111,6 +114,13 @@ Binary operator functions
    DataFrame.combine
    DataFrame.combine_first
 
+Unary operator functions
+~~~~~~~~~~~~~~~~~~~~~~~~
+.. autosummary::
+   :toctree: api/
+
+   DataFrame.__invert__
+
 Function application, GroupBy & window
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 .. autosummary::
@@ -193,6 +203,7 @@ Reindexing / selection / label manipulation
    DataFrame.rename_axis
    DataFrame.reset_index
    DataFrame.sample
+   DataFrame.select
    DataFrame.set_axis
    DataFrame.set_index
    DataFrame.take
@@ -272,7 +283,7 @@ Flags
 ~~~~~
 
 Flags refer to attributes of the pandas object. Properties of the dataset (like
-the date is was recorded, the URL it was accessed from, etc.) should be stored
+the date it was recorded, the URL it was accessed from, etc.) should be stored
 in :attr:`DataFrame.attrs`.
 
 .. autosummary::

@@ -22,12 +22,6 @@ from pandas.core.dtypes.common import (
 )
 
 import pandas as pd
-from pandas import (
-    CategoricalIndex,
-    MultiIndex,
-    PeriodIndex,
-    RangeIndex,
-)
 import pandas._testing as tm
 
 
@@ -177,12 +171,19 @@ class TestCommon:
 
         assert index.copy(name="mario").name == "mario"
 
-        with pytest.raises(ValueError, match="Length of new names must be 1, got 2"):
-            index.copy(name=["mario", "luigi"])
+        # GH#19171 hashable list-likes are valid names, not a list of names
+        assert index.copy(name=("mario", "luigi")).name == ("mario", "luigi")
+        assert index.copy(name=("mario",)).name == ("mario",)
+        assert index.copy(name=("mario",), deep=True).name == ("mario",)
+        assert index.copy(name=frozenset({"mario"})).name == frozenset({"mario"})
+
+        msg = "Passing a list-like 'name'"
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            assert index.copy(name=["mario"]).name == "mario"
 
         msg = f"{type(index).__name__}.name must be a hashable type"
         with pytest.raises(TypeError, match=msg):
-            index.copy(name=[["mario"]])
+            index.copy(name=["mario", "luigi"])
 
     def test_unique_level(self, index_flat):
         # don't test a MultiIndex here (as its tested separated)
@@ -224,7 +225,7 @@ class TestCommon:
 
         result = idx.unique()
         tm.assert_index_equal(
-            result, idx_unique, exact=not isinstance(index, RangeIndex)
+            result, idx_unique, exact=not isinstance(index, pd.RangeIndex)
         )
 
         # nans:
@@ -247,8 +248,6 @@ class TestCommon:
             result = i.unique()
             tm.assert_index_equal(result, expected)
 
-    @pytest.mark.filterwarnings("ignore:Period with BDay freq:FutureWarning")
-    @pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
     def test_searchsorted_monotonic(self, index_flat, request):
         # GH17271
         index = index_flat
@@ -290,11 +289,10 @@ class TestCommon:
             with pytest.raises(ValueError, match=msg):
                 index._searchsorted_monotonic(value, side="left")
 
-    @pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
     def test_drop_duplicates(self, index_flat, keep):
         # MultiIndex is tested separately
         index = index_flat
-        if isinstance(index, RangeIndex):
+        if isinstance(index, pd.RangeIndex):
             pytest.skip(
                 "RangeIndex is tested in test_drop_duplicates_no_duplicates "
                 "as it cannot hold duplicates"
@@ -314,7 +312,7 @@ class TestCommon:
         # make duplicated index
         n = len(unique_idx)
         duplicated_selection = np.random.default_rng(2).choice(n, int(n * 1.5))
-        idx = holder(unique_idx.values[duplicated_selection])
+        idx = holder(unique_idx._values[duplicated_selection])
 
         # Series.duplicated is tested separately
         expected_duplicated = (
@@ -326,13 +324,12 @@ class TestCommon:
         expected_dropped = holder(pd.Series(idx).drop_duplicates(keep=keep))
         tm.assert_index_equal(idx.drop_duplicates(keep=keep), expected_dropped)
 
-    @pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
     def test_drop_duplicates_no_duplicates(self, index_flat):
         # MultiIndex is tested separately
         index = index_flat
 
         # make unique index
-        if isinstance(index, RangeIndex):
+        if isinstance(index, pd.RangeIndex):
             # RangeIndex cannot have duplicates
             unique_idx = index
         else:
@@ -349,18 +346,40 @@ class TestCommon:
         # validate shallow copy
         assert result_dropped is not unique_idx
 
+    @pytest.mark.parametrize("keep", ["invalid", 0, None, pd.NA])
+    def test_drop_duplicates_invalid_keep(self, index_flat, keep):
+        index = index_flat.drop_duplicates()
+        msg = re.escape('keep must be either "first", "last" or False')
+
+        with pytest.raises(ValueError, match=msg):
+            index.duplicated(keep=keep)
+
+        with pytest.raises(ValueError, match=msg):
+            index.drop_duplicates(keep=keep)
+
+    def test_drop_duplicates_numpy_false_keep(self):
+        index = pd.Index(["a", "a"])
+
+        expected_duplicated = np.array([True, True])
+        tm.assert_numpy_array_equal(
+            index.duplicated(keep=np.False_), expected_duplicated
+        )
+
+        expected = pd.Index([], dtype=index.dtype)
+        result = index.drop_duplicates(keep=np.False_)
+        tm.assert_index_equal(result, expected)
+
     def test_drop_duplicates_inplace(self, index):
         msg = r"drop_duplicates\(\) got an unexpected keyword argument"
         with pytest.raises(TypeError, match=msg):
             index.drop_duplicates(inplace=True)
 
-    @pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
     def test_has_duplicates(self, index_flat):
         # MultiIndex tested separately in:
         #   tests/indexes/multi/test_unique_and_duplicates.
         index = index_flat
         holder = type(index)
-        if not len(index) or isinstance(index, RangeIndex):
+        if not len(index) or isinstance(index, pd.RangeIndex):
             # MultiIndex tested separately in:
             #   tests/indexes/multi/test_unique_and_duplicates.
             # RangeIndex is unique by definition.
@@ -376,7 +395,7 @@ class TestCommon:
     )
     def test_astype_preserves_name(self, index, dtype):
         # https://github.com/pandas-dev/pandas/issues/32013
-        if isinstance(index, MultiIndex):
+        if isinstance(index, pd.MultiIndex):
             index.names = ["idx" + str(i) for i in range(index.nlevels)]
         else:
             index.name = "idx"
@@ -390,16 +409,18 @@ class TestCommon:
         is_pyarrow_str = str(index.dtype) == "string[pyarrow]" and dtype == "category"
         try:
             # Some of these conversions cannot succeed so we use a try / except
+            msg = "Casting complex values to real discards the imaginary part"
             with tm.assert_produces_warning(
                 warn,
                 raise_on_extra_warnings=is_pyarrow_str,
                 check_stacklevel=False,
+                match=msg,
             ):
                 result = index.astype(dtype)
         except (ValueError, TypeError, NotImplementedError, SystemError):
             return
 
-        if isinstance(index, MultiIndex):
+        if isinstance(index, pd.MultiIndex):
             assert result.names == index.names
         else:
             assert result.name == index.name
@@ -435,28 +456,43 @@ class TestCommon:
         assert idx.hasnans is True
 
 
-@pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
 @pytest.mark.parametrize("na_position", [None, "middle"])
-def test_sort_values_invalid_na_position(index_with_missing, na_position):
+def test_sort_values_invalid_na_position(index_with_missing_sortable, na_position):
     with pytest.raises(ValueError, match=f"invalid na_position: {na_position}"):
-        index_with_missing.sort_values(na_position=na_position)
+        index_with_missing_sortable.sort_values(na_position=na_position)
 
 
-@pytest.mark.filterwarnings(r"ignore:PeriodDtype\[B\] is deprecated:FutureWarning")
+@pytest.mark.parametrize(
+    "index",
+    [pd.Index([2, 1, 3]), pd.RangeIndex(3), pd.MultiIndex.from_arrays([[2, 1]])],
+)
+def test_sort_values_ascending_list(index):
+    expected = index.sort_values(ascending=False, return_indexer=True)
+    result = index.sort_values(ascending=[False], return_indexer=True)
+    tm.assert_index_equal(result[0], expected[0])
+    tm.assert_numpy_array_equal(result[1], expected[1])
+
+    result = index.sort_values(ascending=np.bool_(False))
+    tm.assert_index_equal(result, expected[0])
+
+    msg = r"Length of ascending \(2\) must be 1 for Index"
+    with pytest.raises(ValueError, match=msg):
+        index.sort_values(ascending=[True, False])
+    with pytest.raises(ValueError, match="expected type bool"):
+        index.sort_values(ascending="a")
+    with pytest.raises(ValueError, match="expected type bool"):
+        index.sort_values(ascending=[[False]])
+
+
 @pytest.mark.parametrize("na_position", ["first", "last"])
-def test_sort_values_with_missing(index_with_missing, na_position, request):
+def test_sort_values_with_missing(index_with_missing_sortable, na_position):
     # GH 35584. Test that sort_values works with missing values,
     # sort non-missing and place missing according to na_position
 
-    if isinstance(index_with_missing, CategoricalIndex):
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="missing value sorting order not well-defined", strict=False
-            )
-        )
+    index_with_missing = index_with_missing_sortable
 
     missing_count = np.sum(index_with_missing.isna())
-    not_na_vals = index_with_missing[index_with_missing.notna()].values
+    not_na_vals = index_with_missing[index_with_missing.notna()]._values
     sorted_values = np.sort(not_na_vals)
     if na_position == "first":
         sorted_values = np.concatenate([[None] * missing_count, sorted_values])
@@ -482,25 +518,25 @@ def test_sort_values_natsort_key():
 
 
 def test_ndarray_compat_properties(index):
-    if isinstance(index, PeriodIndex) and not IS64:
+    if isinstance(index, pd.PeriodIndex) and not IS64:
         pytest.skip("Overflow")
     idx = index
     assert idx.T.equals(idx)
     assert idx.transpose().equals(idx)
 
-    values = idx.values
+    values = idx._values
 
     assert idx.shape == values.shape
     assert idx.ndim == values.ndim
     assert idx.size == values.size
 
-    if not isinstance(index, (RangeIndex, MultiIndex)):
+    if not isinstance(index, (pd.RangeIndex, pd.MultiIndex)):
         # These two are not backed by an ndarray
         assert idx.nbytes == values.nbytes
 
     # test for validity
     idx.nbytes
-    idx.values.nbytes
+    idx._values.nbytes
 
 
 def test_compare_read_only_array():
@@ -515,14 +551,16 @@ def test_compare_read_only_array():
 def test_to_frame_column_rangeindex():
     idx = pd.Index([1])
     result = idx.to_frame().columns
-    expected = RangeIndex(1)
+    expected = pd.RangeIndex(1)
     tm.assert_index_equal(result, expected, exact=True)
 
 
 def test_to_frame_name_tuple_multiindex():
     idx = pd.Index([1])
     result = idx.to_frame(name=(1, 2))
-    expected = pd.DataFrame([1], columns=MultiIndex.from_arrays([[1], [2]]), index=idx)
+    expected = pd.DataFrame(
+        [1], columns=pd.MultiIndex.from_arrays([[1], [2]]), index=idx
+    )
     tm.assert_frame_equal(result, expected)
 
 
@@ -534,3 +572,44 @@ def test_join_series_deprecated():
         Pandas4Warning, match="Passing .* to .* is deprecated"
     ):
         idx.join(ser)
+
+
+@pytest.mark.parametrize(
+    "data, dtype",
+    [
+        ([1, None], "Int64"),
+        ([1.0, None], "Float64"),
+        ([True, None], "boolean"),
+        ([1, None], "int64[pyarrow]"),
+        ([1.0, None], "category"),
+    ],
+)
+def test_fillna_incompatible_value_deprecated_ea_dtype(data, dtype):
+    # GH#25288 the casting deprecation also applies to Index with an
+    #  ExtensionArray dtype, which used to cast to object silently
+    if "pyarrow" in dtype:
+        pytest.importorskip("pyarrow")
+    idx = pd.Index(data, dtype=dtype)
+
+    msg = "'str' is not supported as a fill value"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = idx.fillna("x")
+
+    expected = pd.Index([data[0], "x"], dtype=object)
+    tm.assert_index_equal(result, expected)
+
+    # a value the dtype can hold is unaffected
+    with tm.assert_produces_warning(None):
+        result = idx.fillna(data[0])
+    tm.assert_index_equal(result, pd.Index([data[0], data[0]], dtype=dtype))
+
+
+@pytest.mark.parametrize(
+    "idx",
+    [pd.Index([1, 1, 2]), pd.MultiIndex.from_arrays([[1, 1, 2], ["a", "a", "b"]])],
+)
+def test_duplicated_non_keyword_deprecated(idx):
+    msg = rf"all arguments of {type(idx).__name__}\.duplicated will be keyword-only"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = idx.duplicated("last")
+    tm.assert_numpy_array_equal(result, idx.duplicated(keep="last"))

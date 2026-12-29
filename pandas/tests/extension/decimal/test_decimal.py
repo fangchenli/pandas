@@ -66,7 +66,13 @@ def data_for_grouping():
     return DecimalArray([b, b, na, na, a, a, b, c])
 
 
+@pytest.mark.filterwarnings(
+    "ignore:DecimalArray uses the default:pandas.errors.PerformanceWarning"
+)
 class TestDecimalArray(base.ExtensionTests):
+    def _honors_copy_keyword(self, data) -> bool:
+        return False
+
     def _get_expected_exception(
         self, op_name: str, obj, other
     ) -> type[Exception] | tuple[type[Exception], ...] | None:
@@ -98,10 +104,6 @@ class TestDecimalArray(base.ExtensionTests):
             request.applymarker(mark)
 
         return super().test_reduce_frame(data, all_numeric_reductions, skipna)
-
-    def test_compare_scalar(self, data, comparison_op):
-        ser = pd.Series(data)
-        self._compare_other(ser, data, comparison_op, 0.5)
 
     def test_compare_array(self, data, comparison_op):
         ser = pd.Series(data)
@@ -151,7 +153,13 @@ class TestDecimalArray(base.ExtensionTests):
         # GH#57723
         # EAs that don't have special logic for None will raise, unlike pandas'
         # which interpret None as the NA value for the dtype.
-        msg = "conversion from NoneType to Decimal is not supported"
+        msg = "|".join(
+            [
+                "Cannot convert None to Decimal",  # PY315 - maybe linux specific
+                "conversion from NoneType to Decimal is not supported",
+            ]
+        )
+
         with pytest.raises(TypeError, match=msg):
             super().test_fillna_with_none(data_missing)
 
@@ -171,10 +179,6 @@ class TestDecimalArray(base.ExtensionTests):
         ):
             super().test_fillna_limit_series(data_missing)
 
-    @pytest.mark.xfail(reason="copy keyword is missing")
-    def test_fillna_readonly(self, data_missing):
-        super().test_fillna_readonly(data_missing)
-
     def test_series_repr(self, data):
         # Overriding this base test to explicitly test that
         # the custom _formatter is used
@@ -186,6 +190,15 @@ class TestDecimalArray(base.ExtensionTests):
     @pytest.mark.parametrize("ufunc", [np.positive, np.negative, np.abs])
     def test_unary_ufunc_dunder_equivalence(self, data, ufunc):
         super().test_unary_ufunc_dunder_equivalence(data, ufunc)
+
+    @pytest.mark.xfail(
+        raises=AssertionError, reason="DecimalArray does not support roundtrip"
+    )
+    def test_json_roundtrip(self, data):
+        # GH 65127
+        # DecimalArray does not support roundtrip as Decimal cannot be created from
+        # dictionary created in JSON serialization
+        super().test_json_roundtrip(data)
 
 
 def test_take_na_value_other_decimal():
@@ -276,6 +289,45 @@ def test_scalar_ops_from_sequence_raises():
         [decimal.Decimal("2.0"), decimal.Decimal("4.0")], dtype="object"
     )
     tm.assert_numpy_array_equal(result, expected)
+
+
+class DecimalArrayInferFromNonNA(DecimalArray):
+    """Infers its dtype from non-NA scalars only, like pint-pandas."""
+
+    @classmethod
+    def _from_sequence(cls, scalars, *, dtype=None, copy=False):
+        if dtype is None and all(pd.isna(x) for x in scalars):
+            raise ValueError("Cannot infer dtype")
+        return cls(scalars)
+
+
+@pytest.mark.parametrize(
+    "values, qs",
+    [
+        ([decimal.Decimal("NaN")] * 3, [0.25, 0.5]),
+        ([], [0.25, 0.5]),
+        ([decimal.Decimal(1)], []),
+    ],
+)
+def test_quantile_dtype_not_inferable(values, qs):
+    # GH#45968
+    arr = DecimalArrayInferFromNonNA(values)
+    result = pd.Series(arr).quantile(qs)
+    expected = pd.Series(
+        DecimalArrayInferFromNonNA([decimal.Decimal("NaN")] * len(qs)),
+        index=pd.Index(qs, dtype=np.float64),
+    )
+    tm.assert_series_equal(result, expected)
+
+    result = pd.DataFrame({"a": arr}).quantile(qs)
+    tm.assert_frame_equal(result, expected.to_frame("a"))
+
+
+@pytest.mark.parametrize("values", [[decimal.Decimal("NaN")] * 3, []])
+def test_quantile_scalar_all_na_dtype_not_inferable(values):
+    # GH#45968
+    ser = pd.Series(DecimalArrayInferFromNonNA(values))
+    assert ser.quantile(0.5).is_nan()
 
 
 @pytest.mark.parametrize(
@@ -414,6 +466,14 @@ def test_indexing_no_materialize(monkeypatch):
     df.at[0, "a"]
 
 
+def test_index_is_monotonic_does_not_build_engine():
+    # GH#72260 the engine holds the array as Python objects
+    idx = pd.Index(to_decimal([1, 2]))
+    assert idx.is_monotonic_increasing
+    assert not idx.is_monotonic_decreasing
+    assert "_engine" not in idx._cache
+
+
 def test_to_numpy_keyword():
     # test the extra keyword
     values = [decimal.Decimal("1.1111"), decimal.Decimal("2.2222")]
@@ -436,3 +496,31 @@ def test_array_copy_on_write():
         {"a": [decimal.Decimal(2), decimal.Decimal(3)]}, dtype=DecimalDtype()
     )
     tm.assert_equal(df2.values, expected.values)
+
+
+def test_dataframe_arith_with_numpy_dtype_frame(all_arithmetic_operators):
+    # GH#28506 the numpy-dtype operand is a single 2D block that has to be
+    #  split up to be combined with the 1D decimal blocks
+    op = tm.get_op_from_name(all_arithmetic_operators)
+    ea_df = pd.DataFrame({"a": to_decimal([1, 2, 3]), "b": to_decimal([4, 5, 6])})
+    np_df = pd.DataFrame({"a": np.arange(1, 4), "b": np.arange(4, 7)})
+
+    result = op(ea_df, np_df)
+    expected = pd.DataFrame({col: op(ea_df[col], np_df[col]) for col in ea_df.columns})
+    tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("ea_frame", [True, False])
+def test_dataframe_arith_with_series_axis0(all_arithmetic_operators, ea_frame):
+    # GH#28506 decimal dtype on either the frame or the series side
+    op_name = all_arithmetic_operators.strip("_")
+    if ea_frame:
+        df = pd.DataFrame({"a": to_decimal([1, 2, 3]), "b": to_decimal([4, 5, 6])})
+        ser = pd.Series(np.arange(7, 10))
+    else:
+        df = pd.DataFrame({"a": np.arange(1, 4), "b": np.arange(4, 7)})
+        ser = pd.Series(to_decimal([7, 8, 9]))
+
+    result = getattr(df, op_name)(ser, axis=0)
+    expected = pd.DataFrame({col: getattr(df[col], op_name)(ser) for col in df.columns})
+    tm.assert_frame_equal(result, expected)

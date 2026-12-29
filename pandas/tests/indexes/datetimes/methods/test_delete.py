@@ -1,29 +1,25 @@
 import pytest
 
-from pandas import (
-    DatetimeIndex,
-    Series,
-    date_range,
-)
+import pandas as pd
 import pandas._testing as tm
 
 
 class TestDelete:
     def test_delete(self, unit):
-        idx = date_range(
+        idx = pd.date_range(
             start="2000-01-01", periods=5, freq="ME", name="idx", unit=unit
         )
 
         # preserve freq
-        expected_0 = date_range(
+        expected_0 = pd.date_range(
             start="2000-02-01", periods=4, freq="ME", name="idx", unit=unit
         )
-        expected_4 = date_range(
+        expected_4 = pd.date_range(
             start="2000-01-01", periods=4, freq="ME", name="idx", unit=unit
         )
 
         # reset freq to None
-        expected_1 = DatetimeIndex(
+        expected_1 = pd.DatetimeIndex(
             ["2000-01-31", "2000-03-31", "2000-04-30", "2000-05-31"],
             freq=None,
             name="idx",
@@ -46,13 +42,13 @@ class TestDelete:
             # either depending on numpy version
             idx.delete(5)
 
-    @pytest.mark.parametrize("tz", [None, "Asia/Tokyo", "US/Pacific"])
+    @pytest.mark.parametrize("tz", [None, "Asia/Tokyo", "America/Los_Angeles"])
     def test_delete2(self, tz):
-        idx = date_range(
+        idx = pd.date_range(
             start="2000-01-01 09:00", periods=10, freq="h", name="idx", tz=tz
         )
 
-        expected = date_range(
+        expected = pd.date_range(
             start="2000-01-01 10:00", periods=9, freq="h", name="idx", tz=tz
         )
         result = idx.delete(0)
@@ -61,7 +57,7 @@ class TestDelete:
         assert result.freqstr == "h"
         assert result.tz == expected.tz
 
-        expected = date_range(
+        expected = pd.date_range(
             start="2000-01-01 09:00", periods=9, freq="h", name="idx", tz=tz
         )
         result = idx.delete(-1)
@@ -71,20 +67,20 @@ class TestDelete:
         assert result.tz == expected.tz
 
     def test_delete_slice(self, unit):
-        idx = date_range(
+        idx = pd.date_range(
             start="2000-01-01", periods=10, freq="D", name="idx", unit=unit
         )
 
         # preserve freq
-        expected_0_2 = date_range(
+        expected_0_2 = pd.date_range(
             start="2000-01-04", periods=7, freq="D", name="idx", unit=unit
         )
-        expected_7_9 = date_range(
+        expected_7_9 = pd.date_range(
             start="2000-01-01", periods=7, freq="D", name="idx", unit=unit
         )
 
         # reset freq to None
-        expected_3_5 = DatetimeIndex(
+        expected_3_5 = pd.DatetimeIndex(
             [
                 "2000-01-01",
                 "2000-01-02",
@@ -113,29 +109,3 @@ class TestDelete:
             tm.assert_index_equal(result, expected)
             assert result.name == expected.name
             assert result.freq == expected.freq
-
-    # TODO: belongs in Series.drop tests?
-    @pytest.mark.parametrize("tz", [None, "Asia/Tokyo", "US/Pacific"])
-    def test_delete_slice2(self, tz, unit):
-        dti = date_range(
-            "2000-01-01 09:00", periods=10, freq="h", name="idx", tz=tz, unit=unit
-        )
-        ts = Series(
-            1,
-            index=dti,
-        )
-        # preserve freq
-        result = ts.drop(ts.index[:5]).index
-        expected = dti[5:]
-        tm.assert_index_equal(result, expected)
-        assert result.name == expected.name
-        assert result.freq == expected.freq
-        assert result.tz == expected.tz
-
-        # reset freq to None
-        result = ts.drop(ts.index[[1, 3, 5, 7, 9]]).index
-        expected = dti[::2]._with_freq(None)
-        tm.assert_index_equal(result, expected)
-        assert result.name == expected.name
-        assert result.freq == expected.freq
-        assert result.tz == expected.tz

@@ -65,6 +65,9 @@ class PerformanceWarning(Warning):
     """
     Warning raised when there is a possible performance impact.
 
+    This warning is typically raised when an operation may be slower than
+    expected due to the data structure or access pattern being used.
+
     See Also
     --------
     DataFrame.set_index : Set the DataFrame index using existing columns.
@@ -97,6 +100,9 @@ class PandasChangeWarning(Warning):
     """
     Warning raised for any upcoming change.
 
+    This is the base class for all pandas warnings that indicate upcoming
+    changes to the library's behavior.
+
     See Also
     --------
     errors.PandasPendingDeprecationWarning : Class for deprecations that will raise a
@@ -121,6 +127,9 @@ class PandasPendingDeprecationWarning(PandasChangeWarning, PendingDeprecationWar
     """
     Warning raised for an upcoming change that is a PendingDeprecationWarning.
 
+    This warning indicates a feature that will be deprecated in a future
+    version of pandas, but is not yet officially deprecated.
+
     See Also
     --------
     errors.PandasChangeWarning: Class for deprecations that will raise any warning.
@@ -138,6 +147,9 @@ class PandasPendingDeprecationWarning(PandasChangeWarning, PendingDeprecationWar
 class PandasDeprecationWarning(PandasChangeWarning, DeprecationWarning):
     """
     Warning raised for an upcoming change that is a DeprecationWarning.
+
+    This warning indicates a feature that is officially deprecated and will
+    be removed in a future version of pandas.
 
     See Also
     --------
@@ -157,6 +169,9 @@ class PandasFutureWarning(PandasChangeWarning, FutureWarning):
     """
     Warning raised for an upcoming change that is a FutureWarning.
 
+    This warning indicates a change in behavior that will occur in a future
+    version of pandas. Users should update their code accordingly.
+
     See Also
     --------
     errors.PandasChangeWarning: Class for deprecations that will raise any warning.
@@ -175,6 +190,9 @@ class PandasFutureWarning(PandasChangeWarning, FutureWarning):
 class Pandas4Warning(PandasDeprecationWarning):
     """
     Warning raised for an upcoming change that will be enforced in pandas 4.0.
+
+    This warning indicates a deprecation that will be enforced when pandas
+    version 4.0 is released. Users should update their code before upgrading.
 
     See Also
     --------
@@ -200,6 +218,9 @@ class Pandas4Warning(PandasDeprecationWarning):
 class Pandas5Warning(PandasPendingDeprecationWarning):
     """
     Warning raised for an upcoming change that will be enforced in pandas 5.0.
+
+    This warning indicates a pending deprecation that will be enforced when
+    pandas version 5.0 is released. Users should plan to update their code.
 
     See Also
     --------
@@ -227,7 +248,7 @@ _CurrentDeprecationWarning = Pandas4Warning
 
 class UnsupportedFunctionCall(ValueError):
     """
-    Exception raised when attempting to call a unsupported numpy function.
+    Exception raised when attempting to call an unsupported numpy function.
 
     For example, ``np.cumsum(groupby_object)``.
 
@@ -313,9 +334,8 @@ class DtypeWarning(Warning):
     """
     Warning raised when reading different dtypes in a column from a file.
 
-    Raised for a dtype incompatibility. This can happen whenever `read_csv`
-    or `read_table` encounter non-uniform dtypes in a column(s) of a given
-    CSV file.
+    Raised when `read_csv` or `read_table` cannot re-read a column whose chunks
+    inferred different dtypes, and concatenating them mixes types.
 
     See Also
     --------
@@ -324,12 +344,11 @@ class DtypeWarning(Warning):
 
     Notes
     -----
-    This warning is issued when dealing with larger files because the dtype
-    checking happens per chunk read.
-
-    Despite the warning, the CSV file is read with mixed types in a single
-    column which will be an object type. See the examples below to better
-    understand this issue.
+    With ``low_memory=True`` (the default) dtypes are inferred per chunk, and a
+    column whose chunks disagree is re-read in one pass. This warning is issued
+    where the column cannot be re-read, e.g. from a pipe or in a later chunk of
+    an iterating read. The column is then returned with mixed types, such as an
+    object column.
 
     Examples
     --------
@@ -343,7 +362,12 @@ class DtypeWarning(Warning):
     ...     }
     ... )  # doctest: +SKIP
     >>> df.to_csv("test.csv", index=False)  # doctest: +SKIP
-    >>> df2 = pd.read_csv("test.csv")  # doctest: +SKIP
+
+    A script run as ``cat test.csv | python script.py`` reads it from a pipe,
+    which cannot be rewound:
+
+    >>> import sys  # doctest: +SKIP
+    >>> df2 = pd.read_csv(sys.stdin)  # doctest: +SKIP
     ... # DtypeWarning: Columns (0: a) have mixed types
 
     Important to notice that ``df2`` will contain both `str` and `int` for the
@@ -509,7 +533,9 @@ class AbstractMethodError(NotImplementedError):
     AbstractMethodError: This classmethod must be defined in the concrete class Foo
     """
 
-    def __init__(self, class_instance, methodtype: str = "method") -> None:
+    def __init__(
+        self, class_instance: type | object, methodtype: str = "method"
+    ) -> None:
         types = {"method", "classmethod", "staticmethod", "property"}
         if methodtype not in types:
             raise ValueError(
@@ -519,7 +545,7 @@ class AbstractMethodError(NotImplementedError):
         self.class_instance = class_instance
 
     def __str__(self) -> str:
-        if self.methodtype == "classmethod":
+        if isinstance(self.class_instance, type):
             name = self.class_instance.__name__
         else:
             name = type(self.class_instance).__name__
@@ -529,6 +555,9 @@ class AbstractMethodError(NotImplementedError):
 class NumbaUtilError(Exception):
     """
     Error raised for unsupported Numba engine routines.
+
+    This exception is raised when attempting to use the Numba engine with
+    a function or operation that is not supported by Numba.
 
     See Also
     --------
@@ -599,16 +628,10 @@ class InvalidIndexError(Exception):
 
     Examples
     --------
-    >>> idx = pd.MultiIndex.from_product([["x", "y"], [0, 1]])
-    >>> df = pd.DataFrame([[1, 1, 2, 2], [3, 3, 4, 4]], columns=idx)
-    >>> df
-        x       y
-        0   1   0   1
-    0   1   1   2   2
-    1   3   3   4   4
-    >>> df[:, 0]
+    >>> df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    >>> df[("a", slice(None))]
     Traceback (most recent call last):
-    InvalidIndexError: (slice(None, None, None), 0)
+    InvalidIndexError: ('a', slice(None, None, None))
     """
 
 
@@ -676,6 +699,12 @@ class ChainedAssignmentError(Warning):
 
     For more information on Copy-on-Write,
     see :ref:`the user guide<copy_on_write>`.
+
+    See Also
+    --------
+    DataFrame.loc : Access a group of rows and columns by label(s) or a boolean array.
+    DataFrame.iloc : Purely integer-location based indexing for selection by position.
+    Series.loc : Access a group of rows by label(s) or a boolean array.
 
     Examples
     --------
@@ -833,7 +862,7 @@ class CSSWarning(UserWarning):
 
 class PossibleDataLossError(Exception):
     """
-    Exception raised when trying to open a HDFStore file when already opened.
+    Exception raised when trying to open an HDFStore file when already opened.
 
     This error is triggered when there is a potential risk of data loss due to
     conflicting operations on an HDFStore file. It serves to prevent unintended
@@ -898,10 +927,10 @@ class AttributeConflictWarning(Warning):
     --------
     >>> idx1 = pd.Index(["a", "b"], name="name1")
     >>> df1 = pd.DataFrame([[1, 2], [3, 4]], index=idx1)
-    >>> df1.to_hdf("file", "data", "w", append=True)  # doctest: +SKIP
+    >>> df1.to_hdf("file", key="data", mode="w", append=True)  # doctest: +SKIP
     >>> idx2 = pd.Index(["c", "d"], name="name2")
     >>> df2 = pd.DataFrame([[5, 6], [7, 8]], index=idx2)
-    >>> df2.to_hdf("file", "data", "a", append=True)  # doctest: +SKIP
+    >>> df2.to_hdf("file", key="data", mode="a", append=True)  # doctest: +SKIP
     AttributeConflictWarning: the [index_name] attribute of the existing index is
     [name1] which conflicts with the new [name2]...
     """
@@ -922,6 +951,7 @@ class DatabaseError(OSError):
     >>> from sqlite3 import connect
     >>> conn = connect(":memory:")
     >>> pd.read_sql("select * test", conn)  # doctest: +SKIP
+    >>> conn.close()
     """
 
 

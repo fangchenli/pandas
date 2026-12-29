@@ -6,33 +6,31 @@
 Categorical data
 ****************
 
-This is an introduction to pandas categorical data type, including a short comparison
+This guide introduces pandas' categorical data type and briefly compares it
 with R's ``factor``.
 
-``Categoricals`` are a pandas data type corresponding to categorical variables in
-statistics. A categorical variable takes on a limited, and usually fixed,
-number of possible values (``categories``; ``levels`` in R). Examples are gender,
-social class, blood type, country affiliation, observation time or rating via
-Likert scales.
+``Categoricals`` represent variables with a limited, usually fixed, set of
+possible values (called ``categories``; R calls them ``levels``). Examples
+include blood type, country, social class, and ratings on a Likert scale.
 
-In contrast to statistical categorical variables, categorical data might have an order (e.g.
-'strongly agree' vs 'agree' or 'first observation' vs. 'second observation'), but numerical
-operations (additions, divisions, ...) are not possible.
+Categories can have an order, such as ``agree`` before ``strongly agree``.
+Arithmetic operations such as addition and division are not defined for
+categorical data.
 
-All values of categorical data are either in ``categories`` or ``np.nan``. Order is defined by
-the order of ``categories``, not lexical order of the values. Internally, the data structure
-consists of a ``categories`` array and an integer array of ``codes`` which point to the real value in
-the ``categories`` array.
+Each value is either one of the defined ``categories`` or ``np.nan``. The
+order comes from the ``categories`` list, not from the values' alphabetical
+order. pandas stores the categories and an integer
+code for each value.
 
 The categorical data type is useful in the following cases:
 
-* A string variable consisting of only a few different values. Converting such a string
-  variable to a categorical variable will save some memory, see :ref:`here <categorical.memory>`.
-* The lexical order of a variable is not the same as the logical order ("one", "two", "three").
-  By converting to a categorical and specifying an order on the categories, sorting and
-  min/max will use the logical order instead of the lexical order, see :ref:`here <categorical.sort>`.
-* As a signal to other Python libraries that this column should be treated as a categorical
-  variable (e.g. to use suitable statistical methods or plot types).
+* To save memory when a string column has only a few distinct values. See
+  :ref:`categorical.memory`.
+* To sort values in a meaningful order rather than alphabetical order. For
+  example, order ``one``, ``two``, and ``three`` as categories. See
+  :ref:`categorical.sort`.
+* To tell other Python libraries to treat a column as categorical, for example
+  when choosing statistical methods or plot types.
 
 See also the :ref:`API docs on categoricals<api.arrays.categorical>`.
 
@@ -349,7 +347,7 @@ Renaming categories is done by using the
     s = s.cat.rename_categories(new_categories)
     s
     # You can also pass a dict-like object to map the renaming
-    s = s.cat.rename_categories({1: "x", 2: "y", 3: "z"})
+    s = s.cat.rename_categories({"Group a": "x", "Group b": "y", "Group c": "z"})
     s
 
 .. note::
@@ -373,6 +371,16 @@ Categories must also not be ``NaN`` or a ``ValueError`` is raised:
         s = s.cat.rename_categories([1, 2, np.nan])
     except ValueError as e:
         print("ValueError:", str(e))
+
+To merge several categories into one, use :meth:`Series.replace` to replace the
+values and then drop the categories that are no longer used with
+:meth:`~Series.cat.remove_unused_categories`:
+
+.. ipython:: python
+
+    s = pd.Series(["a", "b", "c", "a"], dtype="category")
+    s = s.replace({"a": "b"}).cat.remove_unused_categories()
+    s
 
 Appending new categories
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -429,10 +437,10 @@ use :meth:`~pandas.Categorical.set_categories`.
     intentionally or because it is misspelled or (under Python3) due to a type difference (e.g.,
     NumPy S1 dtype and Python strings). This can result in surprising behaviour!
 
+.. _categorical.sort:
+
 Sorting and order
 -----------------
-
-.. _categorical.sort:
 
 If categorical data is ordered (``s.cat.ordered == True``), then the order of the categories has a
 meaning and certain operations are possible. If the categorical is unordered, ``.min()/.max()`` will raise a ``TypeError``.
@@ -702,7 +710,7 @@ of length "1".
     df.at["h", "cats"]  # returns a string
 
 .. note::
-    The is in contrast to R's ``factor`` function, where ``factor(c(1,2,3))[1]``
+    This is in contrast to R's ``factor`` function, where ``factor(c(1,2,3))[1]``
     returns a single value ``factor``.
 
 To get a single value ``Series`` of type ``category``, you pass in a list with
@@ -798,6 +806,14 @@ Assigning a ``Categorical`` to parts of a column of other types will use the val
     df
     df.dtypes
 
+.. note::
+
+    The examples above use ``.loc`` / ``.iloc`` to set values *within* an
+    existing categorical column, which preserves the ``category`` dtype.
+    Assigning to a full column with ``df["cats"] = value`` instead **replaces**
+    the column, so the dtype is inferred from ``value`` rather than kept. See
+    :ref:`indexing.column_assignment_vs_in_place` for details.
+
 .. _categorical.merge:
 .. _categorical.concat:
 
@@ -807,8 +823,8 @@ Merging / concatenation
 By default, combining ``Series`` or ``DataFrames`` which contain the same
 categories results in ``category`` dtype, otherwise results will depend on the
 dtype of the underlying categories. Merges that result in non-categorical
-dtypes will likely have higher memory usage. Use ``.astype`` or
-``union_categoricals`` to ensure ``category`` results.
+dtypes will likely have higher memory usage. Use ``union_categories=True``,
+``.astype`` or ``union_categoricals`` to ensure ``category`` results.
 
 .. ipython:: python
 
@@ -828,6 +844,8 @@ dtypes will likely have higher memory usage. Use ``.astype`` or
    float_cats = pd.Series([3.0, 4.0], dtype="category")
    pd.concat([int_cats, float_cats])
 
+   pd.concat([s1, s3], union_categories=True)
+   pd.concat([int_cats, float_cats], union_categories=True)
    pd.concat([s1, s3]).astype("category")
    union_categoricals([s1.array, s3.array])
 
@@ -889,7 +907,7 @@ The below raises ``TypeError`` because the categories are ordered and not identi
    union_categoricals([a, b])
 
 Ordered categoricals with different categories or orderings can be combined by
-using the ``ignore_ordered=True`` argument.
+using the ``ignore_order=True`` argument.
 
 .. ipython:: python
 
@@ -937,10 +955,10 @@ Getting data in/out
 -------------------
 
 You can write data that contains ``category`` dtypes to a ``HDFStore``.
-See :ref:`here <io.hdf5-categorical>` for an example and caveats.
+See :ref:`categorical data in HDF5 <io.hdf5-categorical>` for an example and caveats.
 
 It is also possible to write data to and reading data from *Stata* format files.
-See :ref:`here <io.stata-categorical>` for an example and caveats.
+See :ref:`categorical data in Stata <io.stata-categorical>` for an example and caveats.
 
 Writing to a CSV file will convert the data, effectively removing any information about the
 categorical (categories and ordering). So if you read back the CSV file you have to convert the
@@ -975,8 +993,7 @@ Missing data
 ------------
 
 pandas primarily uses the value ``np.nan`` to represent missing data. It is by
-default not included in computations. See the :ref:`Missing Data section
-<missing_data>`.
+default not included in computations. See :ref:`missing_data`.
 
 Missing values should **not** be included in the Categorical's ``categories``,
 only in the ``values``.
@@ -1002,6 +1019,8 @@ Methods for working with missing data, e.g. :meth:`~Series.isna`, :meth:`~Series
     pd.isna(s)
     s.fillna("a")
 
+.. _categorical.rfactor:
+
 Differences to R's ``factor``
 -----------------------------
 
@@ -1021,25 +1040,23 @@ The following differences to R's factor functions can be observed:
 Gotchas
 -------
 
-.. _categorical.rfactor:
+.. _categorical.memory:
 
 Memory usage
 ~~~~~~~~~~~~
 
-.. _categorical.memory:
-
-The memory usage of a ``Categorical`` is proportional to the number of categories plus the length of the data. In contrast,
-an ``object`` dtype is a constant times the length of the data.
+The memory usage of a ``Categorical`` is proportional to the number *and size* of categories plus the length of the data. In contrast,
+an ``object`` dtype is proportional to the size of the objects times the length of the data.
 
 .. ipython:: python
 
-   s = pd.Series(["foo", "bar"] * 1000)
+   s = pd.Series(["foo", "bar"] * 1000, dtype="object")
 
    # object dtype
-   s.nbytes
+   s.memory_usage(deep=True)
 
    # category dtype
-   s.astype("category").nbytes
+   s.astype("category").memory_usage(deep=True)
 
 .. note::
 
@@ -1048,13 +1065,13 @@ an ``object`` dtype is a constant times the length of the data.
 
    .. ipython:: python
 
-      s = pd.Series(["foo%04d" % i for i in range(2000)])
+      s = pd.Series(["foo%04d" % i for i in range(2000)], dtype="object")
 
       # object dtype
-      s.nbytes
+      s.memory_usage(deep=True)
 
       # category dtype
-      s.astype("category").nbytes
+      s.astype("category").memory_usage(deep=True)
 
 
 ``Categorical`` is not a ``numpy`` array
@@ -1147,34 +1164,3 @@ Setting the index will create a ``CategoricalIndex``:
     df.index
     # This now sorts by the categories order
     df.sort_index()
-
-Side effects
-~~~~~~~~~~~~
-
-Constructing a ``Series`` from a ``Categorical`` will not copy the input
-``Categorical``. This means that changes to the ``Series`` will in most cases
-change the original ``Categorical``:
-
-.. ipython:: python
-
-    cat = pd.Categorical([1, 2, 3, 10], categories=[1, 2, 3, 4, 10])
-    s = pd.Series(cat, name="cat")
-    cat
-    s.iloc[0:2] = 10
-    cat
-
-Use ``copy=True`` to prevent such a behaviour or simply don't reuse ``Categoricals``:
-
-.. ipython:: python
-
-    cat = pd.Categorical([1, 2, 3, 10], categories=[1, 2, 3, 4, 10])
-    s = pd.Series(cat, name="cat", copy=True)
-    cat
-    s.iloc[0:2] = 10
-    cat
-
-.. note::
-
-    This also happens in some cases when you supply a NumPy array instead of a ``Categorical``:
-    using an int array (e.g. ``np.array([1,2,3,4])``) will exhibit the same behavior, while using
-    a string array (e.g. ``np.array(["a","b","c","a"])``) will not.

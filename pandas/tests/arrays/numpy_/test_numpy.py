@@ -6,8 +6,10 @@ the interface tests.
 import numpy as np
 import pytest
 
-from pandas.compat.numpy import np_version_gt2
+from pandas.errors import Pandas4Warning
+from pandas.errors.messages import REDUCTION_MESSAGE
 
+from pandas.core.dtypes.cast import ensure_dtype_can_hold_na
 from pandas.core.dtypes.dtypes import NumpyEADtype
 
 import pandas as pd
@@ -77,6 +79,46 @@ def test_is_numeric(dtype, expected):
 def test_is_boolean(dtype, expected):
     dtype = NumpyEADtype(dtype)
     assert dtype._is_boolean is expected
+
+
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        ("bool", False),
+        ("int", False),
+        ("uint", False),
+        ("float", True),
+        ("complex", True),
+        ("str", False),
+        ("bytes", False),
+        ("datetime64[ns]", True),
+        ("timedelta64[ns]", True),
+        ("object", True),
+        ("void", False),
+    ],
+)
+def test_can_hold_na(dtype, expected):
+    # GH#72442
+    dtype = NumpyEADtype(dtype)
+    assert dtype._can_hold_na is expected
+
+
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        ("int64", "float64"),
+        ("uint8", "float64"),
+        ("bool", "object"),
+        ("str", "object"),
+        ("float64", "float64"),
+        ("object", "object"),
+    ],
+)
+def test_ensure_dtype_can_hold_na(dtype, expected):
+    # GH#72442 same promotion as the wrapped numpy dtype, kept as NumpyEADtype
+    result = ensure_dtype_can_hold_na(NumpyEADtype(dtype))
+    assert isinstance(result, NumpyEADtype)
+    assert result == NumpyEADtype(expected)
 
 
 def test_repr():
@@ -170,7 +212,14 @@ def test_to_numpy_readonly():
     assert result.flags.writeable
 
 
-@pytest.mark.skipif(not np_version_gt2, reason="copy keyword introduced in np 2.0")
+def test_sort_readonly():
+    arr = NumpyExtensionArray(np.array([3, 1, 2]))
+    arr._readonly = True
+    with pytest.raises(ValueError, match="Cannot modify read-only array"):
+        arr.sort()
+    tm.assert_extension_array_equal(arr, NumpyExtensionArray(np.array([3, 1, 2])))
+
+
 @pytest.mark.parametrize("dtype", [None, "int64"])
 def test_asarray_readonly(dtype):
     arr = NumpyExtensionArray(np.array([1, 2, 3], dtype="int64"))
@@ -206,9 +255,9 @@ def test_setitem(any_numpy_array):
 def test_bad_reduce_raises():
     arr = np.array([1, 2, 3], dtype="int64")
     arr = NumpyExtensionArray(arr)
-    msg = "cannot perform not_a_method with type int"
+    msg = REDUCTION_MESSAGE.format(dtype="int64", name="not_a_method")
     with pytest.raises(TypeError, match=msg):
-        arr._reduce(msg)
+        arr._reduce("not_a_method")
 
 
 def test_validate_reduction_keyword_args():
@@ -297,14 +346,13 @@ def test_setitem_object_typecode(dtype):
 
 def test_setitem_no_coercion():
     # https://github.com/pandas-dev/pandas/issues/28150
+    # GH#51044
     arr = NumpyExtensionArray(np.array([1, 2, 3]))
-    with pytest.raises(ValueError, match="int"):
+    with pytest.raises(TypeError, match="int"):
         arr[0] = "a"
 
-    # With a value that we do coerce, check that we coerce the value
-    #  and not the underlying array.
-    arr[0] = 2.5
-    assert isinstance(arr[0], (int, np.integer)), type(arr[0])
+    with pytest.raises(TypeError, match="int"):
+        arr[0] = 2.5
 
 
 def test_setitem_preserves_views():
@@ -319,7 +367,7 @@ def test_setitem_preserves_views():
     assert view2[0] == 9
     assert view3[0] == 9
 
-    arr[-1] = 2.5
+    arr[-1] = 5
     view1[-1] = 5
     assert arr[-1] == 5
 
@@ -374,7 +422,17 @@ def test_take_assigns_floating_point_dtype(dtype):
     result = array.take([-1], allow_fill=True)
     assert result.dtype.numpy_dtype == expected
 
-    result = array.take([-1], allow_fill=True, fill_value=5.0)
+    # For integer dtypes, we cast round-float fill_value to int, so do not
+    #  get a warning here. This casting is not ideal, but is the lesser evil
+    #  preventing other breakage when doing this deprecation.
+    msg = (
+        "reindexing with a fill_value that cannot be held by the "
+        "original dtype is deprecated"
+    )
+    warn = Pandas4Warning if dtype == np.bool_ else None
+    expected = object if dtype == np.bool_ else array.dtype.numpy_dtype
+    with tm.assert_produces_warning(warn, match=msg):
+        result = array.take([-1], allow_fill=True, fill_value=5.0)
     assert result.dtype.numpy_dtype == expected
 
 
@@ -409,3 +467,29 @@ def test_array_repr(any_numpy_array):
     expected = f"<NumpyExtensionArray>\n{values}\nLength: 2, dtype: {nparray.dtype}"
     result = repr(arr)
     assert result == expected, f"{result} vs {expected}"
+
+
+def test_array_repr_bytes():
+    # GH#68077 "S" was lumped in with "U", so the NEP 51 str workaround rendered
+    #  b"foo" as 'b'foo''
+    arr = NumpyExtensionArray(np.array([b"foo", b"bar"], dtype="S3"))
+    assert repr(arr).splitlines()[1] == "[b'foo', b'bar']"
+
+    # matches how the same bytes render in an object-dtype array
+    obj = NumpyExtensionArray(np.array([b"foo", b"bar"], dtype=object))
+    assert repr(obj).splitlines()[1] == "[b'foo', b'bar']"
+
+
+def test_array_repr_str():
+    # GH#68077 the NEP 51 workaround for numpy str scalars is unaffected
+    arr = NumpyExtensionArray(np.array(["foo", "bar"], dtype="U3"))
+    assert repr(arr).splitlines()[1] == "['foo', 'bar']"
+
+
+@pytest.mark.parametrize("func", ["min", "max", "argmin", "argmax"])
+def test_complex_ordering_deprecated(func):
+    # GH#43770 complex has no natural ordering
+    arr = pd.array(np.array([1 + 2j, 3 - 1j, 0j]))
+    msg = "deprecated on complex data"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        getattr(arr, func)()

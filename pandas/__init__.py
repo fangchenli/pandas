@@ -2,6 +2,16 @@ from __future__ import annotations
 
 __docformat__ = "restructuredtext"
 
+# PEP 810: defer rarely used subsystems until first use (no-op < 3.15)
+__lazy_modules__ = (
+    "pandas.io.api",
+    "pandas.io.json._normalize",
+    "pandas.testing",
+    "pandas.core.computation.api",
+    "pandas.api",
+    "pandas.util._print_versions",
+)
+
 # Let users know if they're missing any of our hard dependencies
 # except tzdata (see https://github.com/pandas-dev/pandas/issues/63264)
 _hard_dependencies = ("numpy", "dateutil")
@@ -40,8 +50,8 @@ from pandas._config import (
     options,
 )
 
-# let init-time option registration happen
-import pandas.core.config_init  # pyright: ignore[reportUnusedImport] # noqa: F401
+# Register options immediately, even when imports are lazy.
+__import__("pandas.core.config_init")
 
 from pandas.core.api import (
     # dtype
@@ -100,6 +110,7 @@ from pandas.core.api import (
     factorize,
     unique,
     NamedAgg,
+    NamedFunc,
     array,
     Categorical,
     set_eng_float_format,
@@ -132,8 +143,9 @@ from pandas.core.reshape.api import (
     qcut,
 )
 
-from pandas import api, arrays, errors, io, plotting, tseries
-from pandas import testing
+from pandas import arrays, errors, io, plotting, tseries
+import pandas.api as api  # noqa: PLR0402  (keeps the import lazy under PEP 810)
+import pandas.testing as testing  # noqa: PLR0402  (keeps the import lazy under PEP 810)
 from pandas.util._print_versions import show_versions
 
 from pandas.io.api import (
@@ -174,21 +186,10 @@ from pandas.io.json._normalize import json_normalize
 from pandas.util._tester import test
 
 # use the closest tagged version if possible
-_built_with_meson = False
-try:
-    from pandas._version_meson import (  # pyright: ignore [reportMissingImports]
-        __version__,
-        __git_version__,
-    )
-
-    _built_with_meson = True
-except ImportError:
-    from pandas._version import get_versions
-
-    v = get_versions()
-    __version__ = v.get("closest-tag", v["version"])
-    __git_version__ = v.get("full-revisionid")
-    del get_versions, v
+from pandas._version_meson import (  # pyright: ignore [reportMissingImports]
+    __version__,
+    __git_version__,
+)
 
 
 # module level doc-string
@@ -265,6 +266,7 @@ __all__ = [
     "MultiIndex",
     "NaT",
     "NamedAgg",
+    "NamedFunc",
     "Period",
     "PeriodDtype",
     "PeriodIndex",
@@ -279,6 +281,8 @@ __all__ = [
     "UInt16Dtype",
     "UInt32Dtype",
     "UInt64Dtype",
+    "__git_version__",
+    "__version__",
     "api",
     "array",
     "arrays",

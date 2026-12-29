@@ -9,7 +9,7 @@ MultiIndex / advanced indexing
 This section covers :ref:`indexing with a MultiIndex <advanced.hierarchical>`
 and :ref:`other advanced indexing features <advanced.index_types>`.
 
-See the :ref:`Indexing and Selecting Data <indexing>` for general indexing documentation.
+See :ref:`indexing` for general indexing documentation.
 
 See the :ref:`cookbook<cookbook.selection>` for some advanced strategies.
 
@@ -18,34 +18,28 @@ See the :ref:`cookbook<cookbook.selection>` for some advanced strategies.
 Hierarchical indexing (MultiIndex)
 ----------------------------------
 
-Hierarchical / Multi-level indexing is very exciting as it opens the door to some
-quite sophisticated data analysis and manipulation, especially for working with
-higher dimensional data. In essence, it enables you to store and manipulate
-data with an arbitrary number of dimensions in lower dimensional data
-structures like ``Series`` (1d) and ``DataFrame`` (2d).
+Hierarchical indexing, or a :class:`MultiIndex`, lets a
+:class:`Series` or :class:`DataFrame` represent data with more dimensions
+than the object itself has. It adds multiple levels of labels to the rows or columns.
 
-In this section, we will show what exactly we mean by "hierarchical" indexing
-and how it integrates with all of the pandas indexing functionality
-described above and in prior sections. Later, when discussing :ref:`group by
-<groupby>` and :ref:`pivoting and reshaping data <reshaping>`, we'll show
-non-trivial applications to illustrate how it aids in structuring data for
-analysis.
+This section explains how hierarchical indexing works with pandas indexing.
+The :ref:`group by <groupby>` and :ref:`reshaping <reshaping>` guides show how
+to use it in data analysis.
 
 See the :ref:`cookbook<cookbook.multi_index>` for some advanced strategies.
 
 Creating a MultiIndex (hierarchical index) object
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The :class:`MultiIndex` object is the hierarchical analogue of the standard
-:class:`Index` object which typically stores the axis labels in pandas objects. You
-can think of ``MultiIndex`` as an array of tuples where each tuple is unique. A
-``MultiIndex`` can be created from a list of arrays (using
+The :class:`MultiIndex` is a hierarchical version of :class:`Index`, which
+stores axis labels in pandas objects. You can think of it as an array of unique
+tuples. Create a ``MultiIndex`` from a list of arrays (with
 :meth:`MultiIndex.from_arrays`), an array of tuples (using
 :meth:`MultiIndex.from_tuples`), a crossed set of iterables (using
 :meth:`MultiIndex.from_product`), or a :class:`DataFrame` (using
-:meth:`MultiIndex.from_frame`).  The ``Index`` constructor will attempt to return
-a ``MultiIndex`` when it is passed a list of tuples.  The following examples
-demonstrate different ways to initialize MultiIndexes.
+:meth:`MultiIndex.from_frame`). The ``Index`` constructor also returns a
+``MultiIndex`` when passed a list of tuples. The following examples show these
+options.
 
 
 .. ipython:: python
@@ -83,8 +77,8 @@ the method :meth:`MultiIndex.from_frame`. This is a complementary method to
    )
    pd.MultiIndex.from_frame(df)
 
-As a convenience, you can pass a list of arrays directly into ``Series`` or
-``DataFrame`` to construct a ``MultiIndex`` automatically:
+To build a ``MultiIndex`` from one array per level, use
+:meth:`MultiIndex.from_arrays`:
 
 .. ipython:: python
 
@@ -92,10 +86,14 @@ As a convenience, you can pass a list of arrays directly into ``Series`` or
        np.array(["bar", "bar", "baz", "baz", "foo", "foo", "qux", "qux"]),
        np.array(["one", "two", "one", "two", "one", "two", "one", "two"]),
    ]
-   s = pd.Series(np.random.randn(8), index=arrays)
-   s
-   df = pd.DataFrame(np.random.randn(8, 4), index=arrays)
+   df = pd.DataFrame(np.random.randn(8, 4), index=pd.MultiIndex.from_arrays(arrays))
    df
+
+.. deprecated:: 3.2.0
+
+   Passing a list of arrays directly as ``index`` or ``columns`` to construct a
+   ``MultiIndex`` is deprecated; in a future version it will behave like
+   ``pd.Index(arrays)``. Use :meth:`MultiIndex.from_arrays` instead.
 
 All of the ``MultiIndex`` constructors accept a ``names`` argument which stores
 string names for the levels themselves. If no names are provided, ``None`` will
@@ -116,7 +114,7 @@ of the index is up to you:
 
 We've "sparsified" the higher levels of the indexes to make the console output a
 bit easier on the eyes. Note that how the index is displayed can be controlled using the
-``multi_sparse`` option in ``pandas.set_options()``:
+``multi_sparse`` option in ``pandas.set_option()``:
 
 .. ipython:: python
 
@@ -124,15 +122,15 @@ bit easier on the eyes. Note that how the index is displayed can be controlled u
        df
 
 It's worth keeping in mind that there's nothing preventing you from using
-tuples as atomic labels on an axis:
+tuples as atomic labels on an axis, by passing ``tupleize_cols=False``:
 
 .. ipython:: python
 
-   pd.Series(np.random.randn(8), index=tuples)
+   pd.Series(np.random.randn(8), index=pd.Index(tuples, tupleize_cols=False))
 
 The reason that the ``MultiIndex`` matters is that it can allow you to do
-grouping, selection, and reshaping operations as we will describe below and in
-subsequent areas of the documentation. As you will see in later sections, you
+grouping, selection, and reshaping operations, as described below and in
+later parts of the documentation. As you will see in later sections, you
 can find yourself working with hierarchically-indexed data without creating a
 ``MultiIndex`` explicitly yourself. However, when loading data from a file, you
 may wish to generate your own ``MultiIndex`` when preparing the data set.
@@ -165,8 +163,32 @@ completely analogous way to selecting a column in a regular DataFrame:
    df["bar"]["one"]
    s["qux"]
 
+For a ``Series``, ``[]`` selects on the index, so ``s["qux"]`` above performs
+partial selection on the row labels. For a ``DataFrame``, however, ``[]``
+selects *columns*: ``df["bar"]`` works above only because this ``df`` has a
+``MultiIndex`` on its columns. If the ``MultiIndex`` is on the rows instead,
+selecting a partial label with ``[]`` raises a ``KeyError`` — use ``.loc``
+for partial selection on the rows:
+
+.. ipython:: python
+   :okexcept:
+
+   df.T["bar"]
+
+.. ipython:: python
+
+   df.T.loc["bar"]
+
 See :ref:`Cross-section with hierarchical index <advanced.xs>` for how to select
 on a deeper level.
+
+.. note::
+
+   Empty strings in a ``MultiIndex`` on the columns are treated as missing
+   level values when selecting with ``[]``. For example, with columns
+   ``pd.MultiIndex.from_tuples([("a", ""), ("b", "c")])``, selecting
+   ``df["a"]`` drops the empty level and returns a ``Series`` rather than a
+   ``DataFrame`` with a single column labeled ``""``.
 
 .. _advanced.shown_levels:
 
@@ -183,7 +205,7 @@ For example:
 
    df[["foo","qux"]].columns.levels  # sliced
 
-This is done to avoid a recomputation of the levels in order to make slicing
+This is done to avoid a recomputation of the levels to make slicing
 highly performant. If you want to see only the used levels, you can use the
 :meth:`~MultiIndex.get_level_values` method.
 
@@ -284,7 +306,7 @@ Passing a list of labels or tuples works similar to reindexing:
    multi-level key, a list is used to specify several keys. Or in other words,
    tuples go horizontally (traversing levels), lists go vertically (scanning levels).
 
-Importantly, a list of tuples indexes several complete ``MultiIndex`` keys,
+Importantly, a list of tuples indexes several ``MultiIndex`` keys,
 whereas a tuple of lists refer to several values within a level:
 
 .. ipython:: python
@@ -296,6 +318,13 @@ whereas a tuple of lists refer to several values within a level:
    s.loc[[("A", "c"), ("B", "d")]]  # list of tuples
    s.loc[(["A", "B"], ["c", "d"])]  # tuple of lists
 
+A list of equal-length tuples shorter than the number of levels selects every
+row matching on the leading levels:
+
+.. ipython:: python
+
+   s.loc[[("B",), ("A",)]]
+
 
 .. _advanced.mi_slicers:
 
@@ -304,7 +333,7 @@ Using slicers
 
 You can slice a ``MultiIndex`` by providing multiple indexers.
 
-You can provide any of the selectors as if you are indexing by label, see :ref:`Selection by Label <indexing.label>`,
+You can provide any of the selectors as if you are indexing by label, see :ref:`indexing.label`,
 including slices, lists of labels, labels, and boolean indexers.
 
 You can use ``slice(None)`` to select all the contents of *that* level. You do not need to specify all the
@@ -329,6 +358,13 @@ As usual, **both sides** of the slicers are included as this is label indexing.
    .. code-block:: python
 
       df.loc[(slice("A1", "A3"), ...)]  # noqa: E999
+
+   The same ambiguity arises with integer labels. ``df.loc[0, 0]`` is
+   first tried as ``df.loc[(0, 0)]`` -- a single key into the row
+   ``MultiIndex`` -- and is only interpreted as row label ``0`` of column
+   label ``0`` when that lookup fails. Use :class:`pandas.IndexSlice`, e.g.
+   ``df.loc[pd.IndexSlice[0, :], 0]``, or pass a length-1 tuple for the rows,
+   e.g. ``df.loc[(0,), 0]``, to disambiguate.
 
 .. ipython:: python
 
@@ -384,6 +420,15 @@ Using a boolean indexer you can provide selection related to the *values*.
 
    mask = dfmi[("a", "foo")] > 200
    dfmi.loc[idx[mask, :, ["C1", "C3"]], idx[:, "foo"]]
+
+Every label in a list must be present in the index, otherwise a ``KeyError`` is
+raised. To select only the labels that are present, pass a boolean mask built
+with :meth:`Index.isin` and its ``level`` argument instead of the list.
+
+.. ipython:: python
+
+   mask = dfmi.index.isin(["C1", "C3", "C5"], level=2)
+   dfmi.loc[idx[:, :, mask], idx[:, "foo"]]
 
 You can also specify the ``axis`` argument to ``.loc`` to interpret the passed
 slicers on a single axis.
@@ -725,10 +770,11 @@ Index types
 -----------
 
 We have discussed ``MultiIndex`` in the previous sections pretty extensively.
-Documentation about ``DatetimeIndex`` and ``PeriodIndex`` are shown :ref:`here <timeseries.overview>`,
-and documentation about ``TimedeltaIndex`` is found :ref:`here <timedeltas.index>`.
+See the :ref:`time series overview <timeseries.overview>` for ``DatetimeIndex``
+and ``PeriodIndex`` documentation, and the :ref:`TimedeltaIndex documentation
+<timedeltas.index>` for ``TimedeltaIndex``.
 
-In the following sub-sections we will highlight some other index types.
+The following sections describe some other index types.
 
 .. _advanced.categoricalindex:
 
@@ -833,7 +879,7 @@ RangeIndex
 ~~~~~~~~~~
 
 :class:`RangeIndex` is a sub-class of :class:`Index`  that provides the default index for all :class:`DataFrame` and :class:`Series` objects.
-``RangeIndex`` is an optimized version of ``Index`` that can represent a monotonic ordered set. These are analogous to Python `range types <https://docs.python.org/3/library/stdtypes.html#typesseq-range>`__.
+``RangeIndex`` is an optimized version of ``Index`` that can represent a monotonic ordered set. These are analogous to Python :external+python:py:class:`range types <range>`.
 A ``RangeIndex`` will always have an ``int64`` dtype.
 
 .. ipython:: python
@@ -862,15 +908,69 @@ For example:
 
 .. _advanced.intervalindex:
 
-IntervalIndex
-~~~~~~~~~~~~~
+Intervals
+~~~~~~~~~
 
-:class:`IntervalIndex` together with its own dtype, :class:`~pandas.api.types.IntervalDtype`
-as well as the :class:`Interval` scalar type,  allow first-class support in pandas
-for interval notation.
+:class:`Interval` represents a single interval, while a collection of intervals
+can be held in an :class:`IntervalIndex` (with corresponding dtype
+:class:`~pandas.api.types.IntervalDtype`). Together these provide first-class
+support for interval notation in pandas. The ``IntervalIndex`` allows some
+unique indexing and is also used as a return type for the categories in
+:func:`cut` and :func:`qcut`.
 
-The ``IntervalIndex`` allows some unique indexing and is also used as a
-return type for the categories in :func:`cut` and :func:`qcut`.
+The ``Interval`` scalar
+^^^^^^^^^^^^^^^^^^^^^^^
+
+An :class:`Interval` is constructed from a left and a right endpoint:
+
+.. ipython:: python
+
+   iv = pd.Interval(0, 5)
+   iv
+
+By default, an ``Interval`` is closed on the right.  The ``closed`` argument
+controls which side(s) are inclusive — ``"right"``, ``"left"``, ``"both"``,
+or ``"neither"``:
+
+.. ipython:: python
+
+   pd.Interval(0, 5, closed="left")
+   pd.Interval(0, 5, closed="both")
+   pd.Interval(0, 5, closed="neither")
+
+The endpoints and derived quantities are accessible as attributes:
+
+.. ipython:: python
+
+   iv.left, iv.right
+   iv.mid
+   iv.length
+
+Membership is tested with ``in``.  Inclusion respects the ``closed`` setting,
+so an endpoint is only contained when its side is closed:
+
+.. ipython:: python
+
+   2.5 in iv
+   0 in iv
+   5 in iv
+   0 in pd.Interval(0, 5, closed="left")
+
+Two intervals can be compared with :meth:`Interval.overlaps`.  Intervals that
+share only an open endpoint do not overlap:
+
+.. ipython:: python
+
+   iv.overlaps(pd.Interval(3, 8))
+   iv.overlaps(pd.Interval(5, 10))
+   iv.overlaps(pd.Interval(5, 10, closed="both"))
+
+Endpoints may also be :class:`Timestamp` or :class:`Timedelta` values, which
+makes ``Interval`` useful for representing time ranges:
+
+.. ipython:: python
+
+   pd.Interval(pd.Timestamp("2017-01-01"), pd.Timestamp("2017-01-08"))
 
 Indexing with an ``IntervalIndex``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -961,7 +1061,7 @@ datetime-like intervals:
 
    pd.interval_range(end=pd.Timedelta("3 days"), periods=3)
 
-The ``freq`` parameter can used to specify non-default frequencies, and can utilize a variety
+The ``freq`` parameter can be used to specify non-default frequencies, and can use a variety
 of :ref:`frequency aliases <timeseries.offset_aliases>` with datetime-like intervals:
 
 .. ipython:: python

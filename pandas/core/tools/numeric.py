@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import (
+    datetime,
+    timedelta,
+)
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -7,13 +11,11 @@ from typing import (
 
 import numpy as np
 
+from pandas._config import is_nan_na
+
 from pandas._libs import (
     lib,
     missing as libmissing,
-)
-from pandas._libs.tslibs import (
-    Timedelta,
-    Timestamp,
 )
 from pandas.util._decorators import set_module
 from pandas.util._validators import check_dtype_backend
@@ -38,6 +40,7 @@ from pandas.core.dtypes.generic import (
 
 from pandas.core.arrays import BaseMaskedArray
 from pandas.core.arrays.string_ import StringDtype
+from pandas.core.indexes.base import Index
 
 if TYPE_CHECKING:
     from pandas._typing import (
@@ -72,7 +75,7 @@ def to_numeric(
 
     Parameters
     ----------
-    arg : scalar, list, tuple, 1-d array, or Series
+    arg : scalar, list, tuple, 1-d array, Index, or Series
         Argument to be converted.
 
     errors : {'raise', 'coerce'}, default 'raise'
@@ -101,7 +104,7 @@ def to_numeric(
         performed on the data.
 
     dtype_backend : {'numpy_nullable', 'pyarrow'}
-        Back-end data type applied to the resultant :class:`DataFrame`
+        Back-end data type applied to the result
         (still experimental). If not specified, the default behavior
         is to not use nullable data types. If specified, the behavior
         is as follows:
@@ -113,9 +116,19 @@ def to_numeric(
 
     Returns
     -------
-    ret
-        Numeric if parsing succeeded.
-        Return type depends on input.  Series if Series, otherwise ndarray.
+    scalar, Series, Index, numpy.ndarray, or ExtensionArray
+        Numeric scalars are returned unchanged. Other scalars are returned
+        as a NumPy scalar: ``np.int64`` if possible (``np.uint64`` for
+        positive values above the ``int64`` maximum), otherwise ``np.float64``,
+        before any ``downcast`` is applied. With ``dtype_backend="pyarrow"``,
+        a Python scalar is returned instead.
+        For 1-d: :class:`Series` if Series, :class:`Index` if Index,
+        otherwise an array as specified by ``dtype_backend``.
+
+        If ``errors='coerce'``, un-parseable values become ``NaN``
+        (or ``pd.NA`` if ``dtype_backend`` is not the default).
+        If ``errors='raise'`` (default),
+        a :exc:`ValueError` is raised for invalid values.
 
     Raises
     ------
@@ -175,6 +188,18 @@ def to_numeric(
     1    2.1
     2    3.0
     dtype: Float32
+
+    Scalar input returns a scalar:
+
+    >>> pd.to_numeric("42")
+    np.int64(42)
+    >>> pd.to_numeric("3.14")
+    np.float64(3.14)
+
+    Index input returns an Index:
+
+    >>> pd.to_numeric(pd.Index(["1", "2", "3"]))
+    Index([1, 2, 3], dtype='int64')
     """
     if downcast not in (None, "integer", "signed", "unsigned", "float"):
         raise ValueError("invalid downcasting method provided")
@@ -190,7 +215,9 @@ def to_numeric(
 
     if isinstance(arg, ABCSeries):
         is_series = True
-        values = arg.values
+        values = arg._values
+        if needs_i8_conversion(arg.dtype):
+            values = values.view("i8")
     elif isinstance(arg, ABCIndex):
         is_index = True
         if needs_i8_conversion(arg.dtype):
@@ -200,12 +227,27 @@ def to_numeric(
     elif isinstance(arg, (list, tuple)):
         values = np.array(arg, dtype="O")
     elif is_scalar(arg):
-        if is_decimal(arg):
+        # np.timedelta64 subclasses np.integer, so this must precede is_number
+        if isinstance(arg, (datetime, np.datetime64, timedelta, np.timedelta64)):
+            # match the Series path, which infers datetime64/timedelta64; GH#43280
+            # NaT keeps errors= handling; the Series path gives iNaT, see GH#16674
+            if not libmissing.checknull(arg):
+                try:
+                    idx = Index([arg])
+                except ValueError:
+                    # unsupported unit; errors= decides below
+                    pass
+                else:
+                    return to_numeric(
+                        idx,
+                        errors=errors,
+                        downcast=downcast,
+                        dtype_backend=dtype_backend,
+                    )[0]
+        elif is_decimal(arg):
             return float(arg)
-        if is_number(arg):
+        elif is_number(arg):
             return arg
-        if isinstance(arg, (Timedelta, Timestamp)):
-            return arg._value
         is_scalars = True
         values = np.array([arg], dtype="O")
     elif getattr(arg, "ndim", 1) > 1:
@@ -226,7 +268,14 @@ def to_numeric(
         values = values.dropna().to_numpy()
     new_mask: np.ndarray | None = None
     if is_numeric_dtype(values_dtype):
-        pass
+        if (
+            dtype_backend is not lib.no_default
+            and not isinstance(values_dtype, ArrowDtype)
+            and isinstance(values, np.ndarray)
+            and values.dtype.kind == "f"
+            and is_nan_na()
+        ):
+            new_mask = np.isnan(values)
     elif lib.is_np_dtype(values_dtype, "mM"):
         values = values.view(np.int64)
     else:
@@ -237,6 +286,7 @@ def to_numeric(
             set(),
             coerce_numeric=coerce_numeric,
             convert_to_masked_nullable=dtype_backend is not lib.no_default
+            or isinstance(values_dtype, ArrowDtype)
             or (
                 isinstance(values_dtype, StringDtype)
                 and values_dtype.na_value is libmissing.NA
@@ -288,6 +338,12 @@ def to_numeric(
         if mask is None or (new_mask is not None and new_mask.shape == mask.shape):
             # GH 52588
             mask = new_mask
+        elif new_mask is not None:
+            # GH#67949: mask covers the original input while new_mask covers
+            #  only the values left after dropping the original nulls, so
+            #  merge the parse failures back into their original positions
+            mask = mask.copy()
+            mask[~mask] = new_mask
         else:
             mask = mask.copy()
         assert isinstance(mask, np.ndarray)
@@ -318,8 +374,6 @@ def to_numeric(
     elif is_index:
         # because we want to coerce to numeric if possible,
         # do not use _shallow_copy
-        from pandas import Index
-
         return Index(values, name=arg.name)
     elif is_scalars:
         return values[0]

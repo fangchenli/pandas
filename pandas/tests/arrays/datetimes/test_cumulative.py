@@ -1,5 +1,7 @@
 import pytest
 
+from pandas.errors.messages import REDUCTION_MESSAGE
+
 import pandas._testing as tm
 from pandas.core.arrays import DatetimeArray
 
@@ -14,7 +16,7 @@ class TestAccumulator:
                 "2000-01-03",
             ],
             dtype="M8[ns]",
-        )._with_freq("infer")
+        )
         result = arr._accumulate("cummin")
         expected = DatetimeArray._from_sequence(["2000-01-01"] * 3, dtype="M8[ns]")
         tm.assert_datetime_array_equal(result, expected)
@@ -39,6 +41,8 @@ class TestAccumulator:
                 "2000-01-02",
             ],
             dtype="M8[ns]",
-        )._with_freq("infer")
-        with pytest.raises(TypeError, match=f"Accumulation {func}"):
+        )
+        with pytest.raises(
+            TypeError, match=REDUCTION_MESSAGE.format(dtype=".*", name=func)
+        ):
             arr._accumulate(func)

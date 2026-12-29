@@ -4,14 +4,9 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:Passing a BlockManager to DataFrame:DeprecationWarning"
-)
-
-
 pa = pytest.importorskip("pyarrow")
 
-from pandas.core.arrays.arrow._arrow_utils import pyarrow_array_to_numpy_and_mask
+from pandas.core.arrays.arrow.util import pyarrow_array_to_numpy_and_mask
 
 arrays = [pd.array([1, 2, 3, None], dtype=dtype) for dtype in tm.ALL_INT_EA_DTYPES]
 arrays += [pd.array([0.1, 0.2, 0.3, None], dtype=dtype) for dtype in tm.FLOAT_EA_DTYPES]

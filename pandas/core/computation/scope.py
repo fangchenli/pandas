@@ -12,7 +12,10 @@ import itertools
 import pprint
 import struct
 import sys
-from typing import TypeVar
+from typing import (
+    Any,
+    TypeVar,
+)
 
 import numpy as np
 
@@ -75,7 +78,7 @@ def _replacer(x) -> str:
     try:
         hexin = ord(x)
     except TypeError:
-        # bytes literals masquerade as ints when iterating in py3
+        # bytes literals masquerade as ints when iterating
         hexin = x
 
     return hex(hexin)
@@ -142,9 +145,9 @@ class Scope:
 
     __slots__ = ["level", "resolvers", "scope", "target", "temps"]
     level: int
-    scope: DeepChainMap
-    resolvers: DeepChainMap
-    temps: dict
+    scope: DeepChainMap[str, Any]
+    resolvers: DeepChainMap[str, Any]
+    temps: dict[str, Any]
 
     def __init__(
         self, level: int, global_dict=None, local_dict=None, resolvers=(), target=None
@@ -183,7 +186,9 @@ class Scope:
         # assumes that resolvers are going from outermost scope to inner
         if isinstance(local_dict, Scope):
             resolvers += tuple(local_dict.resolvers.maps)
-        self.resolvers = DeepChainMap(*resolvers)
+        # leading empty map so that swapkey does not write into the caller's
+        # resolvers, see GH#59062
+        self.resolvers = DeepChainMap({}, *resolvers)
         self.temps = {}
 
     def __repr__(self) -> str:
@@ -258,6 +263,9 @@ class Scope:
             Value to be replaced along with the possible renaming
         """
         if self.has_resolvers:
+            if old_key in self.resolvers:
+                self.resolvers.maps[0][new_key] = new_value
+                return
             maps = self.resolvers.maps + self.scope.maps
         else:
             maps = self.scope.maps
@@ -283,14 +291,8 @@ class Scope:
         """
         variables = itertools.product(scopes, stack)
         for scope, (frame, _, _, _, _, _) in variables:
-            try:
-                d = getattr(frame, f"f_{scope}")
-                self.scope = DeepChainMap(self.scope.new_child(d))
-            finally:
-                # won't remove it, but DECREF it
-                # in Py3 this probably isn't necessary since frame won't be
-                # scope after the loop
-                del frame
+            d = getattr(frame, f"f_{scope}")
+            self.scope = DeepChainMap(self.scope.new_child(d))
 
     def _update(self, level: int) -> None:
         """
@@ -342,7 +344,7 @@ class Scope:
         return len(self.temps)
 
     @property
-    def full_scope(self) -> DeepChainMap:
+    def full_scope(self) -> DeepChainMap[str, Any]:
         """
         Return the full scope for use with passing to engines transparently
         as a mapping.
@@ -352,5 +354,5 @@ class Scope:
         vars : DeepChainMap
             All variables in this scope.
         """
-        maps = [self.temps] + self.resolvers.maps + self.scope.maps
+        maps = [self.temps, *self.resolvers.maps, *self.scope.maps]
         return DeepChainMap(*maps)

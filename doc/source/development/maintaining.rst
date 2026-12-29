@@ -122,16 +122,16 @@ Here's a typical workflow for triaging a newly opened issue.
 
 7. **What labels and milestones should I add?**
 
-   Apply the relevant labels. This is a bit of an art, and comes with experience.
-   Look at similar issues to get a feel for how things are labeled.
+   Apply the relevant `labels <https://github.com/pandas-dev/pandas/labels>`_ that would help
+   other users and maintainers find this issue. Generally labels fall into:
 
-   If the issue is clearly defined and the fix seems relatively straightforward,
-   label the issue as "Good first issue".
+   * Project topics (e.g. "CI", "Web", "Community")
+   * Specific topic or API in the pandas library (e.g. "Sorting", "Index")
 
    If the issue is a regression report, add the "Regression" label and the next patch
    release milestone.
 
-   Once you have completed the above, make sure to remove the "Needs Triage" label.
+   Once you have triaged and validated the issue, make sure to remove the "Needs Triage" label.
 
 .. _maintaining.regressions:
 
@@ -250,7 +250,7 @@ and that's best done by ensuring that the quality of our open issues is high.
 
 Occasionally, bugs are fixed but the issue isn't linked to in the Pull Request.
 In these cases, comment that "This has been fixed, but could use a test." and
-label the issue as "Good First Issue" and "Needs Test".
+label the issue as "Needs Test".
 
 If an older issue doesn't follow our issue template, edit the original post to
 include a minimal example, the actual output, and the expected output. Uniformity
@@ -274,13 +274,12 @@ so passes with no response, thank them for their work and then either:
   across the line, or for fixing a small merge conflict.
 
 If closing the pull request, then please comment on the original issue that
-"There's a stalled PR at #1234 that may be helpful.", and perhaps label the issue
-as "Good first issue" if the PR was relatively close to being accepted.
+"There's a stalled PR at #1234 that may be helpful."
 
 Becoming a pandas maintainer
 ----------------------------
 
-The full process is outlined in our `governance documents`_. In summary,
+The full process is outlined in our :doc:`governance documents </about/governance>`. In summary,
 we're happy to give triage permissions to anyone who shows interest by
 being helpful on the issue tracker.
 
@@ -295,10 +294,9 @@ The required steps for adding a maintainer are:
 If adding to ``pandas-core``, there are two additional steps:
 
 3. Add the contributor to the pandas Google group.
-4. Create a pull request to add the contributor's GitHub handle to ``pandas-dev/pandas/web/pandas/config.yml``.
+4. Create a pull request to add the contributor's GitHub handle to ``pandas_website_data`` in ``pandas-dev/pandas/doc/source/conf.py``.
 
-The current list of core-team members is at
-https://github.com/pandas-dev/pandas/blob/main/web/pandas/config.yml
+The current list of core-team members is on the :doc:`team page </about/team>`.
 
 
 .. _maintaining.merging:
@@ -363,8 +361,7 @@ In order to be able to release a new pandas version, the next permissions are ne
 - Merge rights to the `pandas <https://github.com/pandas-dev/pandas/>`_ and
   `pandas-feedstock <https://github.com/conda-forge/pandas-feedstock/>`_ repositories.
   For the latter, open a PR adding your GitHub username to the conda-forge recipe.
-- Permissions to push to ``main`` in the pandas repository, to push the new tags.
-- `Write permissions to PyPI <https://github.com/conda-forge/pandas-feedstock/pulls>`_.
+- Permissions to push the new tags to the pandas repository.
 - Access to our website / documentation server. Share your public key with the
   infrastructure committee to be added to the ``authorized_keys`` file of the main
   server user.
@@ -391,7 +388,7 @@ Pre-release
 4. If not a release candidate, make sure all backporting pull requests to the
    branch being released are merged, and no merged pull requests are missing a
    backport (check the
-   ["Still Needs Manual Backport"](https://github.com/pandas-dev/pandas/labels/Still%20Needs%20Manual%20Backport)
+   `"Still Needs Manual Backport" <https://github.com/pandas-dev/pandas/labels/Still%20Needs%20Manual%20Backport>`__
    label for this).
 
 5. Create a new issue and milestone for the version after the one being released.
@@ -406,80 +403,82 @@ Pre-release
 Release
 ```````
 
-1. Create an empty commit and a tag in the last commit of the branch to be released::
+Run ``scripts/push_tag_for_release.sh`` from the root of your pandas clone to initiate the
+release process by locally creating and pushing a tagged commit, triggering the release automation.
+Specify the version and branch to release as arguments.
 
-    git checkout <branch>
-    git pull --ff-only upstream <branch>
-    git clean -xdf
-    git commit --allow-empty --author="pandas Development Team <pandas-dev@python.org>" -m "RLS: <version>"
-    git tag -a v<version> -m "Version <version>"  # NOTE that the tag is v1.5.2 with "v" not 1.5.2
-    git push upstream <branch> --follow-tags
+.. code-block:: bash
 
-The docs for the new version will be built and published automatically with the docs job in the CI,
-which will be triggered when the tag is pushed.
+   # e.g. A patch release
+   scripts/push_tag_for_release.sh 3.0.5 3.0.x
+   # e.g. A release candidate
+   scripts/push_tag_for_release.sh 3.0.0rc0 main
 
-2. Only if the release is a release candidate, we want to create a new branch for it, immediately
-   after creating the tag. For example, if we are releasing pandas 1.4.0rc0, we would like to
-   create the branch 1.4.x to backport commits to the 1.4 versions. As well as create a tag to
-   mark the start of the development of 1.5.0 (assuming it is the next version)::
+.. note::
 
-    git checkout -b 1.4.x
-    git push upstream 1.4.x
-    git checkout main
-    git commit --allow-empty -m "Start 1.5.0"
-    git tag -a v1.5.0.dev0 -m "DEV: Start 1.5.0"
-    git push upstream main --follow-tags
+   After releasing the first release candidate of a new version
+   (or whenever branching, if that happens before the RC):
 
-3. Download the source distribution and wheels from the `wheel staging area <https://anaconda.org/scientific-python-nightly-wheels/pandas>`_.
-   Be careful to make sure that no wheels are missing (e.g. due to failed builds).
+   - Create a maintenance branch. For example:
 
-4. Create a `new GitHub release <https://github.com/pandas-dev/pandas/releases/new>`_:
+     .. code-block:: bash
 
-   - Tag: ``<version>``
-   - Title: ``pandas <version>``
-   - Description: Copy the description of the last release of the same kind (release candidate, major/minor or patch release)
-   - Files: ``pandas-<version>.tar.gz`` source distribution just generated
-   - Set as a pre-release: Only check for a release candidate
-   - Set as the latest release: Leave checked, unless releasing a patch release for an older version
-     (e.g. releasing 1.4.5 after 1.5 has been released)
+        git checkout main
+        git checkout -b 3.1.x
+        git push upstream 3.1.x
 
-5. Verify wheels are uploaded automatically by GitHub Actions
-   via `**Trusted Publishing** <https://docs.pypi.org/trusted-publishers/>`__
-   when the GitHub `*Release* <https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases>`__
-   is published. Do not run ``twine upload`` manually.
+   - Start the development of the next version on ``main``
+     by pushing an empty commit and a ``dev0`` tag, e.g. for 3.2.0
 
-6. The GitHub release will after some hours trigger an
-   `automated conda-forge PR <https://github.com/conda-forge/pandas-feedstock/pulls>`_.
-   (If you don't want to wait, you can open an issue titled ``@conda-forge-admin, please update version`` to trigger the bot.)
-   Merge it once the CI is green, and it will generate the conda-forge packages.
+     .. code-block:: bash
 
-   In case a manual PR needs to be done, the version, sha256 and build fields are the
-   ones that usually need to be changed. If anything else in the recipe has changed since
-   the last release, those changes should be available in ``ci/meta.yaml``.
+        git checkout main
+        git commit --allow-empty -m "DEV: Start 3.2.0 development"
+        git tag -a v3.2.0.dev0 -m "DEV: Start 3.2.0 development"
+        git push upstream main --follow-tags
+
+   - Update the GitHub milestone for the final release of the RC to backport
+     to the maintenance branch (e.g., 3.1.x).
+
+   - Create a new whatsnew file for the next feature release (e.g. for 3.2.0, when branching 3.1.x).
+
+   - Enable CI on the maintenance branch (see https://github.com/pandas-dev/pandas/pull/70030 as an example).
+
+   - Update ``web/pandas/versions.json`` to include the RC version in the dropdown (see https://github.com/pandas-dev/pandas/pull/69983 as an example).
+
+The release automation will then:
+
+- Upload the source distribution and wheels to `PyPI <https://pypi.org/project/pandas/#history>`_ via
+  `"Trusted Publishing" <https://docs.pypi.org/trusted-publishers/>`__
+
+- Create a draft `GitHub release <https://github.com/pandas-dev/pandas/releases>`_ with the source distribution.
+
+  .. note::
+
+      By default, the new Github release will be marked as the latest release.
+      For patch releases for an older version, unmark it as the latest release on the Github release page.
+
+- Create an `automated conda-forge PR <https://github.com/conda-forge/pandas-feedstock/pulls>`_ from the new PyPI release.
+  This PR will need to be merged manually once its CI is green in order to generate conda-forge packages.
+
+  .. tip::
+
+      The automated conda-forge PR usually takes a while to generate. You can manually open
+      an `issue <https://github.com/conda-forge/pandas-feedstock/issues>`_ titled ``@conda-forge-admin, please update version``
+      to manually trigger the conda-forge PR.
+
+Then **finally**, verify that the upload to PyPI was successful, review the release
+notes of the GitHub release, and then **publish the GitHub release**.
 
 Post-Release
 ````````````
 
-1. Update symlinks to stable documentation by logging in to our web server, and
-   editing ``/var/www/html/pandas-docs/stable`` to point to ``version/<X.Y>``
-   for major and minor releases, or ``version/<X.Y>`` to ``version/<patch>`` for
-   patch releases. The exact instructions are (replace the example version numbers by
-   the appropriate ones for the version you are releasing):
-
-   - Log in to the server and use the correct user.
-   - ``cd /var/www/html/pandas-docs/``
-   - For a major or minor release (assuming the ``/version/2.1.0/`` docs have been uploaded to the server):
-
-     -  Create a new X.Y symlink to X.Y.Z: ``cd version; ln -sfn 2.1.0 2.1``
-     -  Update stable symlink to point to X.Y: ``ln -sfn version/2.1 stable``
-
-   - For a patch release (assuming the ``/version/2.1.3/`` docs have been uploaded to the server):
-
-     - Update the X.Y symlink to the new X.Y.Z patch version: ``cd version; ln -sfn 2.1.3 2.1``
-     - (the stable symlink should already be pointing to the correct X.Y version)
+1. Verify that the docs have been correctly built and deployed (https://github.com/pandas-dev/pandas-dev.github.io/,
+   there should be a commit "Update site for pandas X.X"), and that the stable documentation
+   points to the correct version.
 
 2. If releasing a major or minor release, open a PR in our source code to update
-   ``web/pandas/versions.json``, to have the desired versions in the documentation
+   ``doc/root/versions.json``, to have the desired versions in the documentation
    dropdown menu.
 
 3. Close the milestone and the issue for the released version.
@@ -499,5 +498,4 @@ Post-Release
 7. Update this release instructions to fix anything incorrect and to update about any
    change since the last release.
 
-.. _governance documents: https://github.com/pandas-dev/pandas/blob/main/web/pandas/about/governance.md
 .. _list of permissions: https://docs.github.com/en/organizations/managing-access-to-your-organizations-repositories/repository-roles-for-an-organization

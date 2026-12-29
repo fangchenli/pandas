@@ -91,19 +91,19 @@ int main() {
 
 // hooks for memory allocator, C-runtime allocator used per default
 #ifndef KHASH_MALLOC
-#define KHASH_MALLOC malloc
+#  define KHASH_MALLOC malloc
 #endif
 
 #ifndef KHASH_REALLOC
-#define KHASH_REALLOC realloc
+#  define KHASH_REALLOC realloc
 #endif
 
 #ifndef KHASH_CALLOC
-#define KHASH_CALLOC calloc
+#  define KHASH_CALLOC calloc
 #endif
 
 #ifndef KHASH_FREE
-#define KHASH_FREE free
+#  define KHASH_FREE free
 #endif
 
 #if UINT_MAX == 0xffffffffu
@@ -227,17 +227,17 @@ static inline khuint32_t murmur2_64to32(khuint64_t k) {
 }
 
 #ifdef KHASH_LINEAR
-#define __ac_inc(k, m) 1
+#  define __ac_inc(k, m) 1
 #else
-#define __ac_inc(k, m) (murmur2_32to32(k) | 1) & (m)
+#  define __ac_inc(k, m) (murmur2_32to32(k) | 1) & (m)
 #endif
 
 #define __ac_fsize(m) ((m) < 32 ? 1 : (m) >> 5)
 
 #ifndef kroundup32
-#define kroundup32(x)                                                          \
-  (--(x), (x) |= (x) >> 1, (x) |= (x) >> 2, (x) |= (x) >> 4, (x) |= (x) >> 8,  \
-   (x) |= (x) >> 16, ++(x))
+#  define kroundup32(x)                                                        \
+    (--(x), (x) |= (x) >> 1, (x) |= (x) >> 2, (x) |= (x) >> 4,                 \
+     (x) |= (x) >> 8, (x) |= (x) >> 16, ++(x))
 #endif
 
 static const double __ac_HASH_UPPER = 0.77;
@@ -253,9 +253,19 @@ static const double __ac_HASH_UPPER = 0.77;
   extern void kh_destroy_##name(kh_##name##_t *h);                             \
   extern void kh_clear_##name(kh_##name##_t *h);                               \
   extern khuint_t kh_get_##name(const kh_##name##_t *h, khkey_t key);          \
-  extern void kh_resize_##name(kh_##name##_t *h, khuint_t new_n_buckets);      \
+  extern int kh_resize_##name(kh_##name##_t *h, khuint_t new_n_buckets);       \
   extern khuint_t kh_put_##name(kh_##name##_t *h, khkey_t key, int *ret);      \
   extern void kh_del_##name(kh_##name##_t *h, khuint_t x);
+
+// Keeps kh_put's resize path out of line so kh_put itself can still inline
+// into per-element loops, see GH#32907.
+#if defined(_MSC_VER)
+#  define KH_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define KH_NOINLINE __attribute__((noinline))
+#else
+#  define KH_NOINLINE
+#endif
 
 #define KHASH_INIT2(name, SCOPE, khkey_t, khval_t, kh_is_map, __hash_func,     \
                     __hash_equal)                                              \
@@ -300,7 +310,7 @@ static const double __ac_HASH_UPPER = 0.77;
     } else                                                                     \
       return 0;                                                                \
   }                                                                            \
-  SCOPE void kh_resize_##name(                                                 \
+  SCOPE int kh_resize_##name(                                                  \
       kh_##name##_t *h,                                                        \
       khuint_t new_n_buckets) { /* This function uses 0.25*n_bucktes bytes of  \
                                    working space instead of                    \
@@ -316,14 +326,27 @@ static const double __ac_HASH_UPPER = 0.77;
       else {   /* hash table size to be changed (shrink or expand); rehash */  \
         new_flags = (khuint32_t *)KHASH_MALLOC(__ac_fsize(new_n_buckets) *     \
                                                sizeof(khuint32_t));            \
+        if (!new_flags)                                                        \
+          return -1;                                                           \
         memset(new_flags, 0xff,                                                \
                __ac_fsize(new_n_buckets) * sizeof(khuint32_t));                \
         if (h->n_buckets < new_n_buckets) { /* expand */                       \
-          h->keys = (khkey_t *)KHASH_REALLOC(h->keys,                          \
-                                             new_n_buckets * sizeof(khkey_t)); \
-          if (kh_is_map)                                                       \
-            h->vals = (khval_t *)KHASH_REALLOC(h->vals, new_n_buckets *        \
-                                                            sizeof(khval_t));  \
+          khkey_t *new_keys = (khkey_t *)KHASH_REALLOC(                        \
+              h->keys, new_n_buckets * sizeof(khkey_t));                       \
+          if (!new_keys) {                                                     \
+            KHASH_FREE(new_flags);                                             \
+            return -1;                                                         \
+          }                                                                    \
+          h->keys = new_keys;                                                  \
+          if (kh_is_map) {                                                     \
+            khval_t *new_vals = (khval_t *)KHASH_REALLOC(                      \
+                h->vals, new_n_buckets * sizeof(khval_t));                     \
+            if (!new_vals) {                                                   \
+              KHASH_FREE(new_flags);                                           \
+              return -1;                                                       \
+            }                                                                  \
+            h->vals = new_vals;                                                \
+          }                                                                    \
         } /* otherwise shrink */                                               \
       }                                                                        \
     }                                                                          \
@@ -370,11 +393,17 @@ static const double __ac_HASH_UPPER = 0.77;
         }                                                                      \
       }                                                                        \
       if (h->n_buckets > new_n_buckets) { /* shrink the hash table */          \
-        h->keys = (khkey_t *)KHASH_REALLOC(h->keys,                            \
-                                           new_n_buckets * sizeof(khkey_t));   \
-        if (kh_is_map)                                                         \
-          h->vals = (khval_t *)KHASH_REALLOC(h->vals,                          \
-                                             new_n_buckets * sizeof(khval_t)); \
+        /* on failure the old, larger buffer is still valid, so keep it */     \
+        khkey_t *new_keys = (khkey_t *)KHASH_REALLOC(                          \
+            h->keys, new_n_buckets * sizeof(khkey_t));                         \
+        if (new_keys)                                                          \
+          h->keys = new_keys;                                                  \
+        if (kh_is_map) {                                                       \
+          khval_t *new_vals = (khval_t *)KHASH_REALLOC(                        \
+              h->vals, new_n_buckets * sizeof(khval_t));                       \
+          if (new_vals)                                                        \
+            h->vals = new_vals;                                                \
+        }                                                                      \
       }                                                                        \
       KHASH_FREE(h->flags); /* free the working space */                       \
       h->flags = new_flags;                                                    \
@@ -382,14 +411,19 @@ static const double __ac_HASH_UPPER = 0.77;
       h->n_occupied = h->size;                                                 \
       h->upper_bound = (khuint_t)(h->n_buckets * __ac_HASH_UPPER + 0.5);       \
     }                                                                          \
+    return 0;                                                                  \
+  }                                                                            \
+  static KH_NOINLINE int kh_grow_##name(kh_##name##_t *h) {                    \
+    /* clear "deleted" elements, or else expand the hash table */              \
+    return kh_resize_##name(h, h->n_buckets > (h->size << 1)                   \
+                                   ? h->n_buckets - 1                          \
+                                   : h->n_buckets + 1);                        \
   }                                                                            \
   SCOPE khuint_t kh_put_##name(kh_##name##_t *h, khkey_t key, int *ret) {      \
     khuint_t x;                                                                \
-    if (h->n_occupied >= h->upper_bound) { /* update the hash table */         \
-      if (h->n_buckets > (h->size << 1))                                       \
-        kh_resize_##name(h, h->n_buckets - 1); /* clear "deleted" elements */  \
-      else                                                                     \
-        kh_resize_##name(h, h->n_buckets + 1); /* expand the hash table */     \
+    if (h->n_occupied >= h->upper_bound && kh_grow_##name(h) < 0) {            \
+      *ret = -1;                                                               \
+      return h->n_buckets;                                                     \
     } /* TODO: to implement automatically shrinking; resize() already support  \
          shrinking */                                                          \
     {                                                                          \
@@ -542,6 +576,7 @@ static inline khuint_t __ac_Wang_hash(khuint_t key) {
   @param  name  Name of the hash table [symbol]
   @param  h     Pointer to the hash table [khash_t(name)*]
   @param  s     New size [khuint_t]
+  @return       0 on success, -1 if memory allocation fails [int]
  */
 #define kh_resize(name, h, s) kh_resize_##name(h, s)
 
@@ -552,7 +587,8 @@ static inline khuint_t __ac_Wang_hash(khuint_t key) {
   @param  k     Key [type of keys]
   @param  r     Extra return code: 0 if the key is present in the hash table;
                 1 if the bucket is empty (never used); 2 if the element in
-                                the bucket has been deleted [int*]
+                                the bucket has been deleted; -1 if memory
+                                allocation fails [int*]
   @return       Iterator to the inserted element [khuint_t]
  */
 #define kh_put(name, h, k, r) kh_put_##name(h, k, r)
@@ -642,6 +678,9 @@ static inline khuint_t __ac_Wang_hash(khuint_t key) {
 #define KHASH_SET_INIT_INT(name)                                               \
   KHASH_INIT(name, khint32_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
 
+#define KHASH_SET_INIT_UINT(name)                                              \
+  KHASH_INIT(name, khuint32_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
+
 /*! @function
   @abstract     Instantiate a hash map containing integer keys
   @param  name  Name of the hash table [symbol]
@@ -687,6 +726,12 @@ static inline khuint_t __ac_Wang_hash(khuint_t key) {
 #define KHASH_MAP_INIT_UINT16(name, khval_t)                                   \
   KHASH_INIT(name, khuint16_t, khval_t, 1, kh_int_hash_func, kh_int_hash_equal)
 
+#define KHASH_SET_INIT_INT16(name)                                             \
+  KHASH_INIT(name, khint16_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
+
+#define KHASH_SET_INIT_UINT16(name)                                            \
+  KHASH_INIT(name, khuint16_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
+
 /*! @function
   @abstract     Instantiate a hash map containing 8bit-integer keys
   @param  name  Name of the hash table [symbol]
@@ -697,6 +742,12 @@ static inline khuint_t __ac_Wang_hash(khuint_t key) {
 
 #define KHASH_MAP_INIT_UINT8(name, khval_t)                                    \
   KHASH_INIT(name, khuint8_t, khval_t, 1, kh_int_hash_func, kh_int_hash_equal)
+
+#define KHASH_SET_INIT_INT8(name)                                              \
+  KHASH_INIT(name, khint8_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
+
+#define KHASH_SET_INIT_UINT8(name)                                             \
+  KHASH_INIT(name, khuint8_t, char, 0, kh_int_hash_func, kh_int_hash_equal)
 
 typedef const char *kh_cstr_t;
 /*! @function
@@ -725,8 +776,19 @@ typedef const char *kh_cstr_t;
 #define kh_exist_uint16(h, k) (kh_exist(h, k))
 #define kh_exist_int8(h, k) (kh_exist(h, k))
 #define kh_exist_uint8(h, k) (kh_exist(h, k))
+#define kh_exist_set_int64(h, k) (kh_exist(h, k))
+#define kh_exist_set_uint64(h, k) (kh_exist(h, k))
+#define kh_exist_set_int32(h, k) (kh_exist(h, k))
+#define kh_exist_set_uint32(h, k) (kh_exist(h, k))
+#define kh_exist_set_int16(h, k) (kh_exist(h, k))
+#define kh_exist_set_uint16(h, k) (kh_exist(h, k))
+#define kh_exist_set_int8(h, k) (kh_exist(h, k))
+#define kh_exist_set_uint8(h, k) (kh_exist(h, k))
 
-KHASH_MAP_INIT_STR(str, size_t)
+// kh_str_t is deliberately *not* instantiated here. pandas keys its string
+// tables on an explicit (pointer, length) pair so that values containing
+// embedded NUL bytes are not truncated; see KHASH_MAP_INIT_STRVIEW in
+// khash_python.h.
 KHASH_MAP_INIT_INT(int32, size_t)
 KHASH_MAP_INIT_UINT(uint32, size_t)
 KHASH_MAP_INIT_INT64(int64, size_t)
@@ -735,5 +797,13 @@ KHASH_MAP_INIT_INT16(int16, size_t)
 KHASH_MAP_INIT_UINT16(uint16, size_t)
 KHASH_MAP_INIT_INT8(int8, size_t)
 KHASH_MAP_INIT_UINT8(uint8, size_t)
+KHASH_SET_INIT_INT64(set_int64)
+KHASH_SET_INIT_UINT64(set_uint64)
+KHASH_SET_INIT_INT(set_int32)
+KHASH_SET_INIT_UINT(set_uint32)
+KHASH_SET_INIT_INT16(set_int16)
+KHASH_SET_INIT_UINT16(set_uint16)
+KHASH_SET_INIT_INT8(set_int8)
+KHASH_SET_INIT_UINT8(set_uint8)
 
 #endif /* __AC_KHASH_H */

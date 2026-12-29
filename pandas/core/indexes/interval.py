@@ -11,6 +11,7 @@ from typing import (
     Any,
     Literal,
     Self,
+    cast,
 )
 
 import numpy as np
@@ -40,6 +41,7 @@ from pandas.core.dtypes.cast import (
     infer_dtype_from_scalar,
     maybe_box_datetimelike,
     maybe_downcast_numeric,
+    maybe_unbox_numpy_scalar,
     maybe_upcast_numeric_to_64bit,
 )
 from pandas.core.dtypes.common import (
@@ -58,7 +60,10 @@ from pandas.core.dtypes.dtypes import (
     DatetimeTZDtype,
     IntervalDtype,
 )
-from pandas.core.dtypes.missing import is_valid_na_for_dtype
+from pandas.core.dtypes.missing import (
+    is_valid_na_for_dtype,
+    isna,
+)
 
 from pandas.core.algorithms import unique
 from pandas.core.arrays.datetimelike import validate_periods
@@ -76,10 +81,7 @@ from pandas.core.indexes.datetimes import (
     DatetimeIndex,
     date_range,
 )
-from pandas.core.indexes.extension import (
-    ExtensionIndex,
-    inherit_names,
-)
+from pandas.core.indexes.extension import ExtensionIndex
 from pandas.core.indexes.multi import MultiIndex
 from pandas.core.indexes.timedeltas import (
     TimedeltaIndex,
@@ -90,6 +92,7 @@ if TYPE_CHECKING:
     from collections.abc import Hashable
 
     from pandas._typing import (
+        Axes,
         Dtype,
         DtypeObj,
         IntervalClosedType,
@@ -139,38 +142,35 @@ def _new_IntervalIndex(cls, d):
     return cls.from_arrays(**d)
 
 
-@inherit_names(["set_closed", "to_tuples"], IntervalArray, wrap=True)
-@inherit_names(
-    [
-        "__array__",
-        "overlaps",
-        "contains",
-        "closed_left",
-        "closed_right",
-        "open_left",
-        "open_right",
-        "is_empty",
-    ],
-    IntervalArray,
-)
-@inherit_names(["is_non_overlapping_monotonic", "closed"], IntervalArray, cache=True)
 @set_module("pandas")
 class IntervalIndex(ExtensionIndex):
     """
     Immutable index of intervals that are closed on the same side.
+
+    An ``IntervalIndex`` stores an array of :class:`Interval` objects, all
+    sharing the same ``closed`` value, enabling vectorized operations such as
+    overlap checks, containment tests, and set-like comparisons on intervals.
+    It is commonly produced by :func:`cut`, :func:`qcut`, or
+    :func:`interval_range`.
 
     Parameters
     ----------
     data : array-like (1-dimensional)
         Array-like (ndarray, :class:`DateTimeArray`, :class:`TimeDeltaArray`) containing
         Interval objects from which to build the IntervalIndex.
-    closed : {'left', 'right', 'both', 'neither'}, default 'right'
+    closed : {'left', 'right', 'both', 'neither'}, optional
         Whether the intervals are closed on the left-side, right-side, both or
-        neither.
+        neither. If not given, taken from `dtype` or inferred from `data`,
+        defaulting to 'right'.
     dtype : dtype or None, default None
         If None, dtype will be inferred.
-    copy : bool, default False
-        Copy the input data.
+    copy : bool, default None
+        Whether to copy input data, only relevant for array, Series, and Index
+        inputs (for other input, e.g. a list, a new array is created anyway).
+        Defaults to True for array input and False for Index/Series.
+        Set to False to avoid copying array input at your own risk (if you
+        know the input data won't be modified elsewhere).
+        Set to True to force copying Series/Index input up front.
     name : object, optional
          Name to be stored in the index.
     verify_integrity : bool, default True
@@ -193,6 +193,8 @@ class IntervalIndex(ExtensionIndex):
     from_arrays
     from_tuples
     from_breaks
+    get_loc
+    get_indexer
     contains
     overlaps
     set_closed
@@ -209,7 +211,7 @@ class IntervalIndex(ExtensionIndex):
     Notes
     -----
     See the `user guide
-    <https://pandas.pydata.org/pandas-docs/stable/user_guide/advanced.html#intervalindex>`__
+    <https://pandas.pydata.org/docs/user_guide/advanced.html#advanced-intervalindex>`__
     for more.
 
     Examples
@@ -231,18 +233,358 @@ class IntervalIndex(ExtensionIndex):
 
     _typ = "intervalindex"
 
-    # annotate properties pinned via inherit_names
-    closed: IntervalClosedType
-    is_non_overlapping_monotonic: bool
-    closed_left: bool
-    closed_right: bool
-    open_left: bool
-    open_right: bool
-
     _data: IntervalArray
     _values: IntervalArray
     _can_hold_strings = False
     _data_cls = IntervalArray
+
+    # --------------------------------------------------------------------
+    # Descriptors and methods dispatched to the underlying IntervalArray
+
+    @cache_readonly
+    def closed(self) -> IntervalClosedType:
+        """
+        String describing the inclusive side of the intervals.
+
+        Either ``left``, ``right``, ``both`` or ``neither``.
+
+        See Also
+        --------
+        IntervalIndex.set_closed : Return an IntervalIndex identical to the
+            current one, but closed on the specified side.
+        Interval.closed : Returns inclusive side of the Interval.
+
+        Examples
+        --------
+        >>> interv_idx = pd.interval_range(start=0, end=2)
+        >>> interv_idx
+        IntervalIndex([(0, 1], (1, 2]], dtype='interval[int64, right]')
+        >>> interv_idx.closed
+        'right'
+        """
+        return self._data.closed
+
+    @cache_readonly
+    def is_non_overlapping_monotonic(self) -> bool:
+        """
+        Return True if the IntervalIndex is non-overlapping and monotonic.
+
+        Non-overlapping means no Intervals share points, and monotonic means
+        either monotonic increasing or monotonic decreasing.
+
+        See Also
+        --------
+        IntervalIndex.overlaps : Check an IntervalIndex elementwise for
+            overlaps.
+        IntervalIndex.is_overlapping : Return True if the IntervalIndex has
+            overlapping intervals.
+
+        Examples
+        --------
+        >>> interv_idx = pd.interval_range(start=0, end=2)
+        >>> interv_idx
+        IntervalIndex([(0, 1], (1, 2]], dtype='interval[int64, right]')
+        >>> interv_idx.is_non_overlapping_monotonic
+        True
+
+        >>> interv_idx = pd.interval_range(start=0, end=2, closed="both")
+        >>> interv_idx
+        IntervalIndex([[0, 1], [1, 2]], dtype='interval[int64, both]')
+        >>> interv_idx.is_non_overlapping_monotonic
+        False
+        """
+        return self._data.is_non_overlapping_monotonic
+
+    @property
+    def closed_left(self) -> bool:
+        """
+        Check if the intervals are closed on the left side.
+
+        All intervals in an IntervalIndex share the same ``closed`` value,
+        so this describes the index as a whole rather than element-wise.
+
+        See Also
+        --------
+        IntervalIndex.closed_right : Check if the intervals are closed on
+            the right side.
+        IntervalIndex.open_left : Boolean inverse of closed_left.
+
+        Examples
+        --------
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="left")
+        >>> iv_idx.closed_left
+        True
+
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="right")
+        >>> iv_idx.closed_left
+        False
+        """
+        return self._data.closed_left
+
+    @property
+    def closed_right(self) -> bool:
+        """
+        Check if the intervals are closed on the right side.
+
+        All intervals in an IntervalIndex share the same ``closed`` value,
+        so this describes the index as a whole rather than element-wise.
+
+        See Also
+        --------
+        IntervalIndex.closed_left : Check if the intervals are closed on
+            the left side.
+        IntervalIndex.open_right : Boolean inverse of closed_right.
+
+        Examples
+        --------
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="right")
+        >>> iv_idx.closed_right
+        True
+
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="left")
+        >>> iv_idx.closed_right
+        False
+        """
+        return self._data.closed_right
+
+    @property
+    def open_left(self) -> bool:
+        """
+        Check if the intervals are open on the left side.
+
+        All intervals in an IntervalIndex share the same ``closed`` value,
+        so this describes the index as a whole rather than element-wise.
+
+        See Also
+        --------
+        IntervalIndex.open_right : Check if the intervals are open on the
+            right side.
+        IntervalIndex.closed_left : Boolean inverse of open_left.
+
+        Examples
+        --------
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="left")
+        >>> iv_idx.open_left
+        False
+
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="right")
+        >>> iv_idx.open_left
+        True
+        """
+        return self._data.open_left
+
+    @property
+    def open_right(self) -> bool:
+        """
+        Check if the intervals are open on the right side.
+
+        All intervals in an IntervalIndex share the same ``closed`` value,
+        so this describes the index as a whole rather than element-wise.
+
+        See Also
+        --------
+        IntervalIndex.open_left : Check if the intervals are open on the
+            left side.
+        IntervalIndex.closed_right : Boolean inverse of open_right.
+
+        Examples
+        --------
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="right")
+        >>> iv_idx.open_right
+        False
+
+        >>> iv_idx = pd.interval_range(start=0, end=2, closed="left")
+        >>> iv_idx.open_right
+        True
+        """
+        return self._data.open_right
+
+    @property
+    def is_empty(self) -> npt.NDArray[np.bool_]:
+        """
+        Indicates if an interval is empty, meaning it contains no points.
+
+        An interval is considered empty if its left and right endpoints are
+        equal, and it is not closed on both sides. Returns a boolean ndarray
+        positionally indicating the emptiness of each interval.
+
+        Returns
+        -------
+        numpy.ndarray[bool]
+            A boolean ndarray positionally indicating if an Interval is empty.
+
+        See Also
+        --------
+        Interval.is_empty : Indicates if a scalar Interval is empty.
+        IntervalIndex.length : Return the length of each interval.
+
+        Examples
+        --------
+        >>> ivs = [
+        ...     pd.Interval(0, 0, closed="neither"),
+        ...     pd.Interval(1, 2, closed="neither"),
+        ... ]
+        >>> pd.IntervalIndex(ivs).is_empty
+        array([ True, False])
+
+        Missing values are not considered empty:
+
+        >>> ivs = [pd.Interval(0, 0, closed="neither"), np.nan]
+        >>> pd.IntervalIndex(ivs).is_empty
+        array([ True, False])
+        """
+        # error: Incompatible return value type (got "bool", expected
+        # "ndarray[Any, dtype[bool_]]") -- the IntervalMixin stub only types
+        # the Interval scalar case, not the IntervalArray/IntervalIndex case
+        return self._data.is_empty  # type: ignore[return-value]
+
+    def set_closed(self, closed: IntervalClosedType) -> Self:
+        """
+        Return an identical IntervalIndex closed on the specified side.
+
+        This method creates a new IntervalIndex with the same bounds but with
+        a different closure specification.
+
+        Parameters
+        ----------
+        closed : {'left', 'right', 'both', 'neither'}
+            Whether the intervals are closed on the left-side, right-side, both
+            or neither.
+
+        Returns
+        -------
+        IntervalIndex
+            A new IntervalIndex with the specified side closures.
+
+        See Also
+        --------
+        IntervalIndex.closed : Returns inclusive side of the IntervalIndex.
+
+        Examples
+        --------
+        >>> index = pd.interval_range(0, 3)
+        >>> index
+        IntervalIndex([(0, 1], (1, 2], (2, 3]],
+                      dtype='interval[int64, right]')
+        >>> index.set_closed("both")
+        IntervalIndex([[0, 1], [1, 2], [2, 3]],
+                      dtype='interval[int64, both]')
+        """
+        array = self._data.set_closed(closed)
+        return type(self)._simple_new(array, name=self.name)
+
+    def to_tuples(self, na_tuple: bool = True) -> Index:
+        """
+        Return an Index of tuples of the form (left, right).
+
+        This method extracts the bounds of each interval as a tuple,
+        useful for iteration or conversion to other data structures.
+
+        Parameters
+        ----------
+        na_tuple : bool, default True
+            If ``True``, return ``NA`` as a tuple ``(nan, nan)``. If ``False``,
+            just return ``NA`` as ``nan``.
+
+        Returns
+        -------
+        Index
+            An Index of tuples representing the intervals.
+
+        See Also
+        --------
+        arrays.IntervalArray.to_tuples : Analogous method for IntervalArray.
+
+        Examples
+        --------
+        >>> idx = pd.interval_range(start=0, end=2)
+        >>> idx
+        IntervalIndex([(0, 1], (1, 2]], dtype='interval[int64, right]')
+        >>> idx.to_tuples()
+        Index([(0, 1), (1, 2)], dtype='object')
+        """
+        result = self._data.to_tuples(na_tuple=na_tuple)
+        return Index(result, name=self.name, dtype=result.dtype, copy=False)
+
+    def overlaps(self, other: Interval[Any]) -> npt.NDArray[np.bool_]:
+        """
+        Check elementwise if an Interval overlaps the values in the IntervalIndex.
+
+        Two intervals overlap if they share a common point, including closed
+        endpoints. Intervals that only have an open endpoint in common do not
+        overlap, and empty intervals contain no points at all, so they never
+        overlap.
+
+        Parameters
+        ----------
+        other : Interval
+            Interval to check against for an overlap.
+
+        Returns
+        -------
+        ndarray
+            Boolean array positionally indicating where an overlap occurs.
+
+        See Also
+        --------
+        Interval.overlaps : Check whether two Interval objects overlap.
+
+        Examples
+        --------
+        >>> data = [(0, 1), (1, 3), (2, 4)]
+        >>> intervals = pd.IntervalIndex.from_tuples(data)
+        >>> intervals
+        IntervalIndex([(0, 1], (1, 3], (2, 4]], dtype='interval[int64, right]')
+
+        >>> intervals.overlaps(pd.Interval(0.5, 1.5))
+        array([ True,  True, False])
+
+        Intervals that share closed endpoints overlap:
+
+        >>> intervals.overlaps(pd.Interval(1, 3, closed="left"))
+        array([ True,  True,  True])
+
+        Intervals that only have an open endpoint in common do not overlap:
+
+        >>> intervals.overlaps(pd.Interval(1, 2, closed="right"))
+        array([False,  True, False])
+        """
+        return self._data.overlaps(other)
+
+    def contains(self, other) -> npt.NDArray[np.bool_]:
+        """
+        Check elementwise if the Intervals contain the value.
+
+        Return a boolean mask whether the value is contained in the Intervals
+        of the IntervalIndex.
+
+        Parameters
+        ----------
+        other : scalar
+            The value to check whether it is contained in the Intervals.
+
+        Returns
+        -------
+        numpy.ndarray[bool]
+            A boolean mask whether the value is contained in the Intervals.
+
+        See Also
+        --------
+        IntervalIndex.__contains__ : Check whether an Interval is one of the
+            IntervalIndex's elements.
+        IntervalIndex.overlaps : Check if an Interval overlaps the values in
+            the IntervalIndex.
+
+        Examples
+        --------
+        >>> intervals = pd.IntervalIndex.from_tuples([(0, 1), (1, 3), (2, 4)])
+        >>> intervals
+        IntervalIndex([(0, 1], (1, 3], (2, 4]], dtype='interval[int64, right]')
+
+        >>> intervals.contains(0.5)
+        array([ True, False, False])
+        """
+        return self._data.contains(other)
 
     # --------------------------------------------------------------------
     # Constructors
@@ -252,11 +594,14 @@ class IntervalIndex(ExtensionIndex):
         data,
         closed: IntervalClosedType | None = None,
         dtype: Dtype | None = None,
-        copy: bool = False,
+        copy: bool | None = None,
         name: Hashable | None = None,
         verify_integrity: bool = True,
     ) -> Self:
         name = maybe_extract_name(name, data, cls)
+
+        # GH#63388
+        data, copy = cls._maybe_copy_array_input(data, copy, dtype)
 
         with rewrite_exception("IntervalArray", cls.__name__):
             array = IntervalArray(
@@ -280,6 +625,10 @@ class IntervalIndex(ExtensionIndex):
     ) -> IntervalIndex:
         """
         Construct an IntervalIndex from an array of splits.
+
+        The *breaks* array of length *N* is converted into *N-1* adjacent,
+        non-overlapping intervals whose endpoints are consecutive pairs of
+        break values.
 
         Parameters
         ----------
@@ -329,6 +678,10 @@ class IntervalIndex(ExtensionIndex):
     ) -> IntervalIndex:
         """
         Construct from two arrays defining the left and right bounds.
+
+        Each interval is formed by pairing the corresponding elements of
+        *left* and *right*, producing an :class:`IntervalIndex` of the same
+        length as the input arrays.
 
         Parameters
         ----------
@@ -396,6 +749,9 @@ class IntervalIndex(ExtensionIndex):
     ) -> IntervalIndex:
         """
         Construct an IntervalIndex from an array-like of tuples.
+
+        Each tuple in *data* should contain exactly two elements representing
+        the left and right bounds of an interval.
 
         Parameters
         ----------
@@ -571,6 +927,7 @@ class IntervalIndex(ExtensionIndex):
 
         Two intervals overlap if they share a common point, including closed
         endpoints. Intervals that only have an open endpoint in common do not
+        overlap, and empty intervals contain no points at all, so they never
         overlap.
 
         Returns
@@ -607,6 +964,15 @@ class IntervalIndex(ExtensionIndex):
         >>> index = pd.interval_range(0, 3, closed="left")
         >>> index
         IntervalIndex([[0, 1), [1, 2), [2, 3)],
+              dtype='interval[int64, left]')
+        >>> index.is_overlapping
+        False
+
+        Empty intervals never overlap, even when nested inside another interval:
+
+        >>> index = pd.IntervalIndex.from_tuples([(0, 3), (1, 1)], closed="left")
+        >>> index
+        IntervalIndex([[0, 3), [1, 1)],
               dtype='interval[int64, left]')
         >>> index.is_overlapping
         False
@@ -683,7 +1049,7 @@ class IntervalIndex(ExtensionIndex):
                 key_i8 = key_i8.view("i8")
         else:
             # DatetimeIndex/TimedeltaIndex
-            key_dtype, key_i8 = key.dtype, Index(key.asi8)
+            key_dtype, key_i8 = key.dtype, Index(key.asi8, copy=False)
             if key.hasnans:
                 # convert NaT from its i8 value to np.nan so it's not viewed
                 # as a valid value, maybe causing errors (e.g. is_overlapping)
@@ -804,7 +1170,7 @@ class IntervalIndex(ExtensionIndex):
         if matches == 0:
             raise KeyError(key)
         if matches == 1:
-            return mask.argmax()
+            return maybe_unbox_numpy_scalar(mask.argmax())
 
         res = lib.maybe_booleans_to_slice(mask.view("u1"))
         if isinstance(res, slice) and res.stop is None:
@@ -830,10 +1196,17 @@ class IntervalIndex(ExtensionIndex):
                 indexer = self._get_indexer_pointwise(target)[0]
 
         elif not (is_object_dtype(target.dtype) or is_string_dtype(target.dtype)):
-            # homogeneous scalar index: use IntervalTree
+            # homogeneous scalar index
             # we should always have self._should_partial_index(target) here
-            target = self._maybe_convert_i8(target)
-            indexer = self._engine.get_indexer(target.values)
+            if self.is_monotonic_increasing and self.right.is_monotonic_increasing:
+                # GH#47614 - use searchsorted for O(n*log(m)) instead of
+                # IntervalTree which scales poorly for large target arrays.
+                # right is checked too: an empty interval can nest inside
+                # another without overlapping it (GH#26893)
+                indexer = self._get_indexer_monotonic(target)
+            else:
+                target = self._maybe_convert_i8(target)
+                indexer = self._engine.get_indexer(cast("np.ndarray", target.values))
         else:
             # heterogeneous scalar index: defer elementwise to get_loc
             # we should always have self._should_partial_index(target) here
@@ -842,7 +1215,7 @@ class IntervalIndex(ExtensionIndex):
         return ensure_platform_int(indexer)
 
     def get_indexer_non_unique(
-        self, target: Index
+        self, target: Axes
     ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
         """
         Compute indexer and mask for new index given the current index.
@@ -896,7 +1269,7 @@ class IntervalIndex(ExtensionIndex):
         >>> index.get_indexer_non_unique(["f", "b", "s"])
         (array([-1,  1,  3,  4, -1]), array([0, 2]))
         """
-        target = ensure_index(target)
+        target = ensure_index(target, tupleize_list=False)
 
         if not self._should_compare(target) and not self._should_partial_index(target):
             # e.g. IntervalIndex with different closed or incompatible subtype
@@ -919,7 +1292,9 @@ class IntervalIndex(ExtensionIndex):
             # Note: this case behaves differently from other Index subclasses
             #  because IntervalIndex does partial-int indexing
             target = self._maybe_convert_i8(target)
-            indexer, missing = self._engine.get_indexer_non_unique(target.values)
+            indexer, missing = self._engine.get_indexer_non_unique(
+                cast("np.ndarray", target.values)  # type: ignore[union-attr]
+            )
 
         return ensure_platform_int(indexer), ensure_platform_int(missing)
 
@@ -934,6 +1309,36 @@ class IntervalIndex(ExtensionIndex):
         right_indexer = self.right.get_indexer(target.right)
         indexer = np.where(left_indexer == right_indexer, left_indexer, -1)
         return indexer
+
+    def _get_indexer_monotonic(self, target: Index) -> npt.NDArray[np.intp]:
+        """
+        Use searchsorted on endpoints for O(n*log(m)) scalar lookups on
+        a monotonic non-overlapping IntervalIndex, instead of IntervalTree
+        which scales poorly for large target arrays. See GH#47614.
+        """
+        # Caller is responsible for checking self.is_monotonic_increasing
+        closed_right = self.closed in ("right", "both")
+        closed_left = self.closed in ("left", "both")
+
+        # searchsorted on right endpoints to find candidate bin
+        side: Literal["left", "right"] = "left" if closed_right else "right"
+        indexer = self.right.searchsorted(target, side=side)
+
+        nbins = len(self)
+        past_end = indexer >= nbins
+        indexer = np.minimum(indexer, nbins - 1)
+
+        # Verify values fall within the candidate bin's left bound
+        left_values = self.left[indexer]
+        if closed_left:
+            left_miss = target < left_values
+        else:
+            left_miss = target <= left_values
+
+        na_mask = isna(target)
+        invalid = past_end | left_miss | na_mask
+        indexer = np.where(invalid, -1, indexer)
+        return ensure_platform_int(indexer)
 
     def _get_indexer_pointwise(
         self, target: Index
@@ -952,7 +1357,7 @@ class IntervalIndex(ExtensionIndex):
                     locs = np.array(locs, ndmin=1)
                 else:
                     # otherwise we have ndarray[bool]
-                    locs = np.where(locs)[0]
+                    locs = np.where(locs)[0]  # type: ignore[arg-type]
             except KeyError:
                 missing.append(i)
                 locs = np.array([-1])
@@ -964,8 +1369,8 @@ class IntervalIndex(ExtensionIndex):
 
             indexer.append(locs)
 
-        indexer = np.concatenate(indexer)
-        return ensure_platform_int(indexer), ensure_platform_int(missing)
+        concatenated_indexer = np.concatenate(indexer)
+        return ensure_platform_int(concatenated_indexer), ensure_platform_int(missing)
 
     @cache_readonly
     def _index_as_unique(self) -> bool:
@@ -988,14 +1393,6 @@ class IntervalIndex(ExtensionIndex):
                     raise ValueError(msg)
 
         return super()._convert_slice_indexer(key, kind)
-
-    @cache_readonly
-    def _should_fallback_to_positional(self) -> bool:
-        # integer lookups in Series.__getitem__ are unambiguously
-        #  positional in this case
-        # error: Item "ExtensionDtype"/"dtype[Any]" of "Union[dtype[Any],
-        # ExtensionDtype]" has no attribute "subtype"
-        return self.dtype.subtype.kind in "mM"  # type: ignore[union-attr]
 
     def _maybe_cast_slice_bound(self, label, side: str):
         return getattr(self, side)._maybe_cast_slice_bound(label, side)
@@ -1158,7 +1555,7 @@ class IntervalIndex(ExtensionIndex):
     # --------------------------------------------------------------------
     # Set Operations
 
-    def _intersection(self, other, sort: bool = False):
+    def _intersection(self, other, sort: bool | None = False):
         """
         intersection specialized to the case with matching dtypes.
         """
@@ -1274,6 +1671,28 @@ def _is_type_compatible(a, b) -> bool:
     )
 
 
+def _integer_breaks(start, end, freq, dtype: np.dtype) -> np.ndarray | None:
+    """
+    Helper for interval_range to generate integer breaks with exact arithmetic.
+
+    np.arange with a float ``stop`` and np.linspace both compute in float64, which
+    can't represent every integer above 2**53, and the float nudge used to include
+    ``end`` is lost for large ``end``. Returns None if the inputs aren't all integers
+    or don't fit in ``dtype``, so the caller can fall back to the float path.
+    """
+    if not all(is_integer(x) for x in (start, end, freq)) or dtype.kind not in "iu":
+        return None
+    start, end, freq = int(start), int(end), int(freq)
+    info = np.iinfo(dtype)
+    if freq <= 0 or start < info.min or end > info.max:
+        return None
+    # count the breaks with Python ints; numpy's own length computation for
+    # arange is a float division, so give it a stop that's an exact multiple
+    # of freq away from start
+    periods = max((end - start) // freq + 1, 0)
+    return np.arange(start, start + periods * freq, freq, dtype=dtype)
+
+
 @set_module("pandas")
 def interval_range(
     start=None,
@@ -1285,6 +1704,10 @@ def interval_range(
 ) -> IntervalIndex:
     """
     Return a fixed frequency IntervalIndex.
+
+    This function generates a sequence of evenly spaced intervals over a
+    specified range, supporting numeric, datetime-like, and timedelta
+    endpoints.
 
     Parameters
     ----------
@@ -1431,9 +1854,13 @@ def interval_range(
                 or isinstance(freq, (float, np.floating))
             ):
                 dtype = np.dtype("float64")
-            # 0.1 ensures we capture end
-            breaks = np.arange(start, end + (freq * 0.1), freq)
-            breaks = maybe_downcast_numeric(breaks, dtype)
+            int_breaks = _integer_breaks(start, end, freq, dtype)
+            if int_breaks is not None:
+                breaks = int_breaks
+            else:
+                # 0.1 ensures we capture end
+                breaks = np.arange(start, end + (freq * 0.1), freq)
+                breaks = maybe_downcast_numeric(breaks, dtype)
         else:
             # compute the period/start/end if unspecified (at most one)
             if periods is None:
@@ -1443,16 +1870,28 @@ def interval_range(
             elif end is None:
                 end = start + (periods - 1) * freq
 
-            breaks = np.linspace(start, end, periods)
+            step = freq
+            if step is None and periods > 1 and is_integer(start) and is_integer(end):
+                # start/end/periods with evenly spaced integer breaks; use
+                # Python ints so the span of NumPy integers can't overflow
+                span = int(end) - int(start)
+                if span % (periods - 1) == 0:
+                    step = span // (periods - 1)
+            int_breaks = None
+            if step is not None:
+                int_breaks = _integer_breaks(start, end, step, dtype)
+            if int_breaks is not None:
+                breaks = int_breaks
+            else:
+                breaks = np.linspace(start, end, periods)
         if all(is_integer(x) for x in com.not_none(start, end, freq)):
             # np.linspace always produces float output
             breaks = maybe_downcast_numeric(breaks, dtype)
+    # delegate to the appropriate range function
+    elif isinstance(endpoint, Timestamp):
+        breaks = date_range(start=start, end=end, periods=periods, freq=freq)
     else:
-        # delegate to the appropriate range function
-        if isinstance(endpoint, Timestamp):
-            breaks = date_range(start=start, end=end, periods=periods, freq=freq)
-        else:
-            breaks = timedelta_range(start=start, end=end, periods=periods, freq=freq)
+        breaks = timedelta_range(start=start, end=end, periods=periods, freq=freq)
 
     return IntervalIndex.from_breaks(
         breaks,

@@ -61,24 +61,28 @@ tree doesn't have cyclic references.
 
 // Max decimals to encode double floating point numbers with
 #ifndef JSON_DOUBLE_MAX_DECIMALS
-#define JSON_DOUBLE_MAX_DECIMALS 15
+#  define JSON_DOUBLE_MAX_DECIMALS 15
 #endif
+
+// Value of doublePrecision that encodes doubles with the shortest
+// representation that round-trips exactly
+#define JSON_DOUBLE_SHORTEST (-1)
 
 // Max recursion depth, default for encoder
 #ifndef JSON_MAX_RECURSION_DEPTH
-#define JSON_MAX_RECURSION_DEPTH 1024
+#  define JSON_MAX_RECURSION_DEPTH 1024
 #endif
 
 // Max recursion depth, default for decoder
 #ifndef JSON_MAX_OBJECT_DEPTH
-#define JSON_MAX_OBJECT_DEPTH 1024
+#  define JSON_MAX_OBJECT_DEPTH 1024
 #endif
 
 /*
 Dictates and limits how much stack space for buffers UltraJSON will use before
 resorting to provided heap functions */
 #ifndef JSON_MAX_STACK_BUFFER_SIZE
-#define JSON_MAX_STACK_BUFFER_SIZE 131072
+#  define JSON_MAX_STACK_BUFFER_SIZE 131072
 #endif
 
 #ifdef _WIN32
@@ -93,24 +97,24 @@ typedef unsigned __int16 JSUTF16;
 typedef unsigned __int32 JSUTF32;
 typedef __int64 JSLONG;
 
-#define EXPORTFUNCTION __declspec(dllexport)
+#  define EXPORTFUNCTION __declspec(dllexport)
 
-#define FASTCALL_MSVC __fastcall
+#  define FASTCALL_MSVC __fastcall
 
-#define INLINE_PREFIX static __inline
+#  define INLINE_PREFIX static __inline
 
 #else
 
-#include <stdint.h>
+#  include <stdint.h>
 typedef int64_t JSINT64;
 typedef uint64_t JSUINT64;
 
 typedef int32_t JSINT32;
 typedef uint32_t JSUINT32;
 
-#define FASTCALL_MSVC
+#  define FASTCALL_MSVC
 
-#define INLINE_PREFIX static inline
+#  define INLINE_PREFIX static inline
 
 typedef uint8_t JSUINT8;
 typedef uint16_t JSUTF16;
@@ -118,25 +122,25 @@ typedef uint32_t JSUTF32;
 
 typedef int64_t JSLONG;
 
-#define EXPORTFUNCTION
+#  define EXPORTFUNCTION
 #endif
 
 #if !(defined(__LITTLE_ENDIAN__) || defined(__BIG_ENDIAN__))
 
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#define __LITTLE_ENDIAN__
-#else
+#  if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#    define __LITTLE_ENDIAN__
+#  else
 
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-#define __BIG_ENDIAN__
-#endif
+#    if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#      define __BIG_ENDIAN__
+#    endif
 
-#endif
+#  endif
 
 #endif
 
 #if !defined(__LITTLE_ENDIAN__) && !defined(__BIG_ENDIAN__)
-#error "Endianness not supported"
+#  error "Endianness not supported"
 #endif
 
 enum JSTYPES {
@@ -146,6 +150,7 @@ enum JSTYPES {
   JT_INT,     // (JSINT32 (signed 32-bit))
   JT_LONG,    // (JSINT64 (signed 64-bit))
   JT_DOUBLE,  // (double)
+  JT_FLOAT,   // (double holding a float32 value)
   JT_BIGNUM,  // integer larger than sys.maxsize
   JT_UTF8,    // (char 8-bit)
   JT_ARRAY,   // Array structure
@@ -240,7 +245,7 @@ typedef struct __JSONObjectEncoder {
 
   /*
   Configuration for max decimals of double floating point numbers to encode
-  (0-9) */
+  (0-15), or JSON_DOUBLE_SHORTEST */
   int doublePrecision;
 
   /*
@@ -296,6 +301,7 @@ EXPORTFUNCTION char *JSON_EncodeObject(JSOBJ obj, JSONObjectEncoder *enc,
 
 typedef struct __JSONObjectDecoder {
   JSOBJ (*newString)(void *prv, wchar_t *start, wchar_t *end);
+  /* Takes ownership of name and value, even when it returns 0. */
   int (*objectAddKey)(void *prv, JSOBJ obj, JSOBJ name, JSOBJ value);
   int (*arrayAddItem)(void *prv, JSOBJ obj, JSOBJ value);
   JSOBJ (*newTrue)(void *prv);
@@ -310,6 +316,7 @@ typedef struct __JSONObjectDecoder {
   JSOBJ (*newInt)(void *prv, JSINT32 value);
   JSOBJ (*newLong)(void *prv, JSINT64 value);
   JSOBJ (*newUnsignedLong)(void *prv, JSUINT64 value);
+  JSOBJ (*newBigNum)(void *prv, const char *start, const char *end);
   JSOBJ (*newDouble)(void *prv, double value);
   void (*releaseObject)(void *prv, JSOBJ obj, void *decoder);
   JSPFN_MALLOC malloc;

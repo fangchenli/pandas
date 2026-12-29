@@ -6,8 +6,6 @@ import uuid
 
 import pytest
 
-import pandas.util._test_decorators as td
-
 import pandas as pd
 import pandas._testing as tm
 
@@ -39,7 +37,6 @@ def test_read_zipped_json(datapath):
     tm.assert_frame_equal(uncompressed_df, compressed_df)
 
 
-@td.skip_if_not_us_locale
 @pytest.mark.single_cpu
 @pytest.mark.network
 def test_with_s3_url(compression, s3_bucket_public, s3so, temp_file):
@@ -84,40 +81,47 @@ def test_write_unsupported_compression_type(temp_file):
         df.to_json(temp_file, compression="unsupported")
 
 
+def test_to_json_compression_without_path():
+    # GH#32326
+    df = pd.DataFrame({"A": [1]})
+    msg = "compression has no effect when no path or buffer is given"
+    with tm.assert_produces_warning(RuntimeWarning, match=msg):
+        result = df.to_json(compression="gzip")
+    assert result == df.to_json()
+    with tm.assert_produces_warning(RuntimeWarning, match=msg):
+        df["A"].to_json(compression={"method": "gzip", "mtime": 1})
+    with tm.assert_produces_warning(None):
+        df.to_json(compression="infer")
+        df.to_json(compression=None)
+    with pytest.raises(ValueError, match="Unrecognized compression type: unsupported"):
+        df.to_json(compression="unsupported")
+
+
 def test_read_unsupported_compression_type(temp_file):
     msg = "Unrecognized compression type: unsupported"
     with pytest.raises(ValueError, match=msg):
         pd.read_json(temp_file, compression="unsupported")
 
 
-@pytest.mark.parametrize(
-    "infer_string", [False, pytest.param(True, marks=td.skip_if_no("pyarrow"))]
-)
 @pytest.mark.parametrize("to_infer", [True, False])
 @pytest.mark.parametrize("read_infer", [True, False])
 def test_to_json_compression(
-    compression_only,
-    read_infer,
-    to_infer,
-    compression_to_extension,
-    infer_string,
-    tmp_path,
+    compression_only, read_infer, to_infer, compression_to_extension, tmp_path
 ):
-    with pd.option_context("future.infer_string", infer_string):
-        # see gh-15008
-        compression = compression_only
+    # see gh-15008
+    compression = compression_only
 
-        # We'll complete file extension subsequently.
-        filename = tmp_path / f"test.{compression_to_extension[compression]}"
+    # We'll complete file extension subsequently.
+    filename = tmp_path / f"test.{compression_to_extension[compression]}"
 
-        df = pd.DataFrame({"A": [1]})
+    df = pd.DataFrame({"A": [1]})
 
-        to_compression = "infer" if to_infer else compression
-        read_compression = "infer" if read_infer else compression
+    to_compression = "infer" if to_infer else compression
+    read_compression = "infer" if read_infer else compression
 
-        df.to_json(filename, compression=to_compression)
-        result = pd.read_json(filename, compression=read_compression)
-        tm.assert_frame_equal(result, df)
+    df.to_json(filename, compression=to_compression)
+    result = pd.read_json(filename, compression=read_compression)
+    tm.assert_frame_equal(result, df)
 
 
 def test_to_json_compression_mode(compression):

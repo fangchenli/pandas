@@ -7,6 +7,9 @@ Input/output
 ============
 .. currentmodule:: pandas
 
+.. note::
+   For an overview, see :ref:`io`.
+
 Pickling
 ~~~~~~~~
 .. autosummary::
@@ -24,6 +27,18 @@ Flat file
    read_csv
    DataFrame.to_csv
    read_fwf
+
+.. currentmodule:: pandas.io.parsers
+
+.. autosummary::
+   :toctree: api/
+
+   TextFileReader
+   TextFileReader.read
+   TextFileReader.get_chunk
+   TextFileReader.close
+
+.. currentmodule:: pandas
 
 Clipboard
 ~~~~~~~~~
@@ -77,6 +92,13 @@ JSON
 
    build_table_schema
 
+.. currentmodule:: pandas.api.typing
+
+.. autosummary::
+   :toctree: api/
+
+   JsonReader
+
 .. currentmodule:: pandas
 
 HTML
@@ -128,11 +150,21 @@ HDFStore: PyTables (HDF5)
    read_hdf
    HDFStore.put
    HDFStore.append
+   HDFStore.append_to_multiple
    HDFStore.get
    HDFStore.select
+   HDFStore.select_as_coordinates
+   HDFStore.select_as_multiple
+   HDFStore.select_column
+   HDFStore.remove
+   HDFStore.create_table_index
+   HDFStore.copy
+   HDFStore.flush
    HDFStore.info
+   HDFStore.is_open
    HDFStore.keys
    HDFStore.groups
+   HDFStore.get_storer
    HDFStore.walk
 
 .. warning::
@@ -198,6 +230,15 @@ SQL
    read_sql
    DataFrame.to_sql
 
+.. currentmodule:: pandas.io.sql
+
+.. autosummary::
+   :toctree: api/
+
+   has_table
+
+.. currentmodule:: pandas
+
 STATA
 ~~~~~
 .. autosummary::
@@ -205,6 +246,14 @@ STATA
 
    read_stata
    DataFrame.to_stata
+
+.. currentmodule:: pandas.api.typing
+
+.. autosummary::
+   :toctree: api/
+
+   StataReader
+   StataReader.read
 
 .. currentmodule:: pandas.io.stata
 
@@ -214,4 +263,5 @@ STATA
    StataReader.data_label
    StataReader.value_labels
    StataReader.variable_labels
+   StataWriter
    StataWriter.write_file

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,19 +14,27 @@ import numpy as np
 from pandas._libs import lib
 from pandas._libs.tslibs import is_supported_dtype
 from pandas.compat.numpy import function as nv
+from pandas.errors import LossySetitemError
+from pandas.errors.messages import INVALID_SETITEM_VALUE
 from pandas.util._decorators import set_module
+from pandas.util._validators import validate_min_count
 
 from pandas.core.dtypes.astype import (
     astype_array,
+    astype_float_to_int_nansafe,
     astype_is_view,
 )
 from pandas.core.dtypes.cast import (
     construct_1d_object_array_from_listlike,
     maybe_downcast_to_dtype,
+    np_can_hold_element,
 )
 from pandas.core.dtypes.common import pandas_dtype
 from pandas.core.dtypes.dtypes import NumpyEADtype
-from pandas.core.dtypes.missing import isna
+from pandas.core.dtypes.missing import (
+    is_valid_na_for_dtype,
+    isna,
+)
 
 from pandas.core import (
     arraylike,
@@ -35,6 +44,7 @@ from pandas.core import (
 )
 from pandas.core.arraylike import OpsMixin
 from pandas.core.arrays._mixins import NDArrayBackedExtensionArray
+from pandas.core.arrays._utils import warn_unitless_to_numpy_dtype
 from pandas.core.construction import ensure_wrapped_if_datetimelike
 from pandas.core.strings.object_array import ObjectStringArrayMixin
 
@@ -48,6 +58,8 @@ if TYPE_CHECKING:
         FillnaOptions,
         InterpolateOptions,
         NpDtype,
+        NumpySorter,
+        NumpyValueArrayLike,
         Scalar,
         TakeIndexer,
         npt,
@@ -55,6 +67,7 @@ if TYPE_CHECKING:
 
     from pandas import Index
     from pandas.arrays import StringArray
+    from pandas.core.arrays.base import ExtensionArray
 
 
 @set_module("pandas.arrays")
@@ -136,13 +149,18 @@ class NumpyExtensionArray(
     ) -> NumpyExtensionArray:
         if isinstance(dtype, NumpyEADtype):
             dtype = dtype._dtype
+        if dtype is not None:
+            dtype = np.dtype(dtype)  # type: ignore[arg-type]
 
-        # error: Argument "dtype" to "asarray" has incompatible type
-        # "Union[ExtensionDtype, str, dtype[Any], dtype[floating[_64Bit]], Type[object],
-        # None]"; expected "Union[dtype[Any], None, type, _SupportsDType, str,
-        # Union[Tuple[Any, int], Tuple[Any, Union[int, Sequence[int]]], List[Any],
-        # _DTypeDict, Tuple[Any, Any]]]"
-        result = np.asarray(scalars, dtype=dtype)  # type: ignore[arg-type]
+        if dtype is not None and dtype.kind in "iu":
+            # GH#41724 - validate NaN before casting float -> int
+            result = np.asarray(scalars)
+            if np.issubdtype(result.dtype, np.floating):
+                result = astype_float_to_int_nansafe(result, dtype, copy=copy)
+            else:
+                result = np.asarray(scalars, dtype=dtype)
+        else:
+            result = np.asarray(scalars, dtype=dtype)
         if (
             result.ndim > 1
             and not hasattr(scalars, "dtype")
@@ -155,6 +173,38 @@ class NumpyExtensionArray(
             result = result.copy()
         return cls(result)
 
+    def _validate_setitem_value(self, value):
+        if isinstance(value, type(self)):
+            value = value._ndarray
+
+        # Match Block._standardize_fill_value behavior
+        if self._ndarray.dtype.kind != "O" and is_valid_na_for_dtype(
+            value, self._ndarray.dtype
+        ):
+            value = self.dtype.na_value
+
+        try:
+            return np_can_hold_element(self._ndarray.dtype, value)
+        except LossySetitemError as err:
+            raise TypeError(
+                INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype)
+            ) from err
+        except NotImplementedError:
+            # np_can_hold_element doesn't handle all dtypes (e.g. "U"),
+            # fall back to no validation for those.
+            return value
+
+    def searchsorted(
+        self,
+        value: NumpyValueArrayLike | ExtensionArray,
+        side: Literal["left", "right"] = "left",
+        sorter: NumpySorter | None = None,
+    ) -> npt.NDArray[np.intp] | np.intp:
+        # Parent's searchsorted calls _validate_setitem_value, which is
+        # too strict for search (e.g. rejects float into int). Delegate
+        # directly to numpy which handles cross-dtype searches correctly.
+        return self._ndarray.searchsorted(value, side=side, sorter=sorter)
+
     def _cast_pointwise_result(self, values) -> ArrayLike:
         result = super()._cast_pointwise_result(values)
         lkind = self.dtype.kind
@@ -165,12 +215,16 @@ class NumpyExtensionArray(
             or (lkind == rkind == "c")
         ):
             result = maybe_downcast_to_dtype(result, self.dtype.numpy_dtype)
-        elif rkind == "M":
+        elif rkind in "Mm":
             # Ensure potential subsequent .astype(object) doesn't incorrectly
-            #  convert Timestamps to ints
+            #  convert Timestamps/Timedeltas to ints
             from pandas import array as pd_array
 
             result = pd_array(result, copy=False)
+        if isinstance(result, np.ndarray) and isinstance(self.dtype, NumpyEADtype):
+            # Subclasses like StringArray have their own validation;
+            # only wrap for plain NumpyEADtype.
+            result = type(self)(result)
         return result
 
     # ------------------------------------------------------------------------
@@ -203,10 +257,20 @@ class NumpyExtensionArray(
         return result
 
     def __array_ufunc__(self, ufunc: np.ufunc, method: str, *inputs, **kwargs):
+        result = arraylike.dispatch_where_only_ufunc(
+            self, ufunc, method, *inputs, **kwargs
+        )
+        if result is not NotImplemented:
+            return result
+
         # Lightly modified version of
         # https://numpy.org/doc/stable/reference/generated/numpy.lib.mixins.NDArrayOperatorsMixin.html
         # The primary modification is not boxing scalar return values
         # in NumpyExtensionArray, since pandas' ExtensionArrays are 1-d.
+
+        # this path never reaches ExtensionArray.__array_ufunc__
+        ops.disallow_datetimelike_logical_ufunc(ufunc, inputs)
+
         out = kwargs.get("out", ())
 
         result = arraylike.maybe_dispatch_ufunc_to_dunder_op(
@@ -442,6 +506,7 @@ class NumpyExtensionArray(
         **kwargs,
     ) -> Scalar:
         nv.validate_sum((), kwargs)
+        min_count = validate_min_count(min_count)
         result = nanops.nansum(
             self._ndarray, axis=axis, skipna=skipna, min_count=min_count
         )
@@ -456,6 +521,7 @@ class NumpyExtensionArray(
         **kwargs,
     ) -> Scalar:
         nv.validate_prod((), kwargs)
+        min_count = validate_min_count(min_count)
         result = nanops.nanprod(
             self._ndarray, axis=axis, skipna=skipna, min_count=min_count
         )
@@ -576,8 +642,8 @@ class NumpyExtensionArray(
         copy: bool = False,
         na_value: object = lib.no_default,
     ) -> np.ndarray:
-        mask = self.isna()
-        if na_value is not lib.no_default and mask.any():
+        warn_unitless_to_numpy_dtype(dtype)
+        if na_value is not lib.no_default and (mask := self.isna()).any():
             result = self._ndarray.copy()
             result[mask] = na_value
         else:
@@ -600,13 +666,13 @@ class NumpyExtensionArray(
         return type(self)(~self._ndarray)
 
     def __neg__(self) -> NumpyExtensionArray:
-        return type(self)(-self._ndarray)
+        return type(self)(ops.unary_op(self._ndarray, operator.neg))
 
     def __pos__(self) -> NumpyExtensionArray:
-        return type(self)(+self._ndarray)
+        return type(self)(ops.unary_op(self._ndarray, operator.pos))
 
     def __abs__(self) -> NumpyExtensionArray:
-        return type(self)(abs(self._ndarray))
+        return type(self)(ops.unary_op(self._ndarray, operator.abs))
 
     def _cmp_method(self, other, op):
         if isinstance(other, NumpyExtensionArray):
@@ -644,7 +710,8 @@ class NumpyExtensionArray(
 
     def _formatter(self, boxed: bool = False) -> Callable[[Any], str | None]:
         # NEP 51: https://github.com/numpy/numpy/pull/22449
-        if self.dtype.kind in "SU":
+        if self.dtype.kind == "U":
+            # not "S": str(np.bytes_(b"foo")) is already "b'foo'"
             return "'{}'".format
         elif self.dtype == "object":
             return repr

@@ -1,22 +1,46 @@
-name: Run tests and report results
+name: Run tests
+description: Run pytest, optionally collecting code coverage
+inputs:
+  environment:
+    description: Virtual environment in pixi.toml to run tests.
+    required: true
+  numprocesses:
+    description: pytest-xdist numprocesses value
+    required: true
+  pytest_marker_expression:
+    description: pytest marker expression to pass to -m.
+    required: true
+  pytest_target:
+    description: File or directory path to run tests
+    required: true
+  pandas_future:
+    description: >-
+      Value for the pandas_future argument of the ci-test-pandas task in
+      pixi.toml: "default", "legacy" or "upcoming".
+    default: 'default'
+  coverage:
+    description: >-
+      Value for the coverage argument of the ci-test-pandas task in
+      pixi.toml: "coverage" or "no-coverage".
+    default: 'no-coverage'
 runs:
   using: composite
   steps:
     - name: Test
-      run: ci/run_tests.sh
-      shell: bash -el {0}
-
-    - name: Publish test results
-      uses: actions/upload-artifact@v4
-      with:
-        name: Test results
-        path: test-data.xml
-      if: failure()
-
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v5
-      with:
-        flags: unittests
-        name: codecov-pandas
-        fail_ci_if_error: false
-      if: failure()
+      env:
+        INPUTS_ENVIRONMENT: ${{ inputs.environment }}
+        INPUTS_PYTEST_MARKER_EXPRESSION: ${{ inputs.pytest_marker_expression }}
+        INPUTS_NUMPROCESSES: ${{ inputs.numprocesses }}
+        INPUTS_PYTEST_TARGET: ${{ inputs.pytest_target }}
+        INPUTS_PANDAS_FUTURE: ${{ inputs.pandas_future }}
+        INPUTS_COVERAGE: ${{ inputs.coverage }}
+      run: |
+        pixi run \
+          --environment "${INPUTS_ENVIRONMENT}" \
+          ci-test-pandas \
+          "${INPUTS_PYTEST_MARKER_EXPRESSION}" \
+          "${INPUTS_NUMPROCESSES}" \
+          "${INPUTS_PYTEST_TARGET}" \
+          "${INPUTS_PANDAS_FUTURE}" \
+          "${INPUTS_COVERAGE}"
+      shell: bash -euox pipefail {0}

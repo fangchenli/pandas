@@ -41,7 +41,6 @@ https://www.opensource.apple.com/source/tcl/tcl-14/tcl/license.terms
 // Licence at LICENSES/ULTRAJSON_LICENSE
 
 #include "pandas/vendored/ujson/lib/ultrajson.h"
-#include <errno.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -49,12 +48,16 @@ https://www.opensource.apple.com/source/tcl/tcl-14/tcl/license.terms
 #include <string.h>
 #include <wchar.h>
 
+// Defined in pandas/_libs/src/parser/fast_float_wrappers.cpp
+int fast_float_strtod(const char *start, const char *end, double *value,
+                      const char **endptr, char decimal);
+
 #ifndef TRUE
-#define TRUE 1
-#define FALSE 0
+#  define TRUE 1
+#  define FALSE 0
 #endif
 #ifndef NULL
-#define NULL 0
+#  define NULL 0
 #endif
 
 struct DecoderState {
@@ -100,25 +103,39 @@ double createDouble(double intNeg, double intValue, double frcValue,
   return (intValue + (frcValue * g_pow10[frcDecimalCount])) * intNeg;
 }
 
+static int hasExponent(const char *start, const char *end) {
+  for (; start < end; start++) {
+    if (*start == 'e' || *start == 'E') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 JSOBJ FASTCALL_MSVC decodePreciseFloat(struct DecoderState *ds) {
-  char *end;
+  const char *end;
   double value;
-  errno = 0;
 
-  value = strtod(ds->start, &end);
-
-  if (errno == ERANGE) {
-    return SetError(ds, -1, "Range error when decoding numeric as double");
+  if (fast_float_strtod(ds->start, ds->end, &value, &end, '.') != 0) {
+    return SetError(ds, -1, "Unexpected character found when decoding double");
+  }
+  // fast_float stops at an exponent marker with no digits ("1e", "1e+");
+  // treat the empty exponent as 0
+  if ((*end == 'e' || *end == 'E') && !hasExponent(ds->start, end)) {
+    end++;
+    if (*end == '+' || *end == '-') {
+      end++;
+    }
   }
 
-  ds->start = end;
+  ds->lastType = JT_DOUBLE;
+  ds->start = (char *)end;
   return ds->dec->newDouble(ds->prv, value);
 }
 
 JSOBJ FASTCALL_MSVC decode_numeric(struct DecoderState *ds) {
   int intNeg = 1;
   JSUINT64 intValue;
-  JSUINT64 prevIntValue;
   int chr;
   int decimalCount = 0;
   double frcValue = 0.0;
@@ -135,7 +152,7 @@ JSOBJ FASTCALL_MSVC decode_numeric(struct DecoderState *ds) {
   } else if (*(offset) == '-') {
     offset++;
     intNeg = -1;
-    overflowLimit = LLONG_MIN;
+    overflowLimit = (JSUINT64)LLONG_MIN;
     if (*(offset) == 'I') {
       goto DECODE_INF;
     }
@@ -158,16 +175,15 @@ JSOBJ FASTCALL_MSVC decode_numeric(struct DecoderState *ds) {
     case '7':
     case '8':
     case '9': {
-      // PERF: Don't do 64-bit arithmetic here unless we have to
-      prevIntValue = intValue;
+      if (intValue > ULLONG_MAX / 10 ||
+          (intValue == ULLONG_MAX / 10 &&
+           (JSUINT64)(chr - 48) > ULLONG_MAX % 10)) {
+        goto DECODE_BIG;
+      }
       intValue = intValue * 10ULL + (JSLONG)(chr - 48);
 
-      if (intNeg == 1 && prevIntValue > intValue) {
-        return SetError(ds, -1, "Value is too big!");
-      } else if (intNeg == -1 && intValue > overflowLimit) {
-        return SetError(ds, -1,
-                        overflowLimit == LLONG_MAX ? "Value is too big!"
-                                                   : "Value is too small");
+      if (intNeg == -1 && intValue > overflowLimit) {
+        goto DECODE_BIG;
       }
 
       offset++;
@@ -200,9 +216,24 @@ BREAK_INT_LOOP:
   if (intNeg == 1 && (intValue & 0x8000000000000000ULL) != 0)
     return ds->dec->newUnsignedLong(ds->prv, intValue);
   else if ((intValue >> 31))
-    return ds->dec->newLong(ds->prv, (JSINT64)(intValue * (JSINT64)intNeg));
+    return ds->dec->newLong(ds->prv, (JSINT64)(intValue * (JSUINT64)intNeg));
   else
-    return ds->dec->newInt(ds->prv, (JSINT32)(intValue * intNeg));
+    return ds->dec->newInt(ds->prv, (JSINT32)(intValue * (JSUINT64)intNeg));
+
+DECODE_BIG:
+  // Integer part overflows int64/uint64, see GH#20599
+  while (*offset >= '0' && *offset <= '9') {
+    offset++;
+  }
+  if (*offset == '.' || *offset == 'e' || *offset == 'E') {
+    return decodePreciseFloat(ds);
+  }
+  {
+    JSOBJ ret = ds->dec->newBigNum(ds->prv, ds->start, offset);
+    ds->lastType = JT_INT;
+    ds->start = offset;
+    return ret;
+  }
 
 DECODE_FRACTION:
 
@@ -246,7 +277,6 @@ DECODE_FRACTION:
   }
 
 BREAK_FRC_LOOP:
-  // FIXME: Check for arithmetic overflow here
   ds->lastType = JT_DOUBLE;
   ds->start = offset;
   return ds->dec->newDouble(
@@ -345,7 +375,6 @@ SET_INF_ERROR:
   }
 
 BREAK_EXP_LOOP:
-  // FIXME: Check for arithmetic overflow here
   ds->lastType = JT_DOUBLE;
   ds->start = offset;
   return ds->dec->newDouble(
@@ -825,7 +854,7 @@ JSOBJ FASTCALL_MSVC decode_string(struct DecoderState *ds) {
           case '7':
           case '8':
           case '9':
-            sur[iSur] = (sur[iSur] << 4) + (JSUTF16)(*inputOffset - '0');
+            sur[iSur] = (JSUTF16)((sur[iSur] << 4) + (*inputOffset - '0'));
             break;
 
           case 'a':
@@ -834,7 +863,7 @@ JSOBJ FASTCALL_MSVC decode_string(struct DecoderState *ds) {
           case 'd':
           case 'e':
           case 'f':
-            sur[iSur] = (sur[iSur] << 4) + 10 + (JSUTF16)(*inputOffset - 'a');
+            sur[iSur] = (JSUTF16)((sur[iSur] << 4) + 10 + (*inputOffset - 'a'));
             break;
 
           case 'A':
@@ -843,7 +872,7 @@ JSOBJ FASTCALL_MSVC decode_string(struct DecoderState *ds) {
           case 'D':
           case 'E':
           case 'F':
-            sur[iSur] = (sur[iSur] << 4) + 10 + (JSUTF16)(*inputOffset - 'A');
+            sur[iSur] = (JSUTF16)((sur[iSur] << 4) + 10 + (*inputOffset - 'A'));
             break;
           }
 
@@ -996,6 +1025,7 @@ JSOBJ FASTCALL_MSVC decode_array(struct DecoderState *ds) {
       ds->objDepth--;
       if (len == 0) {
         ds->start++;
+        ds->lastType = JT_ARRAY;
         return ds->dec->endArray(ds->prv, newObj);
       }
 
@@ -1021,6 +1051,7 @@ JSOBJ FASTCALL_MSVC decode_array(struct DecoderState *ds) {
     switch (*(ds->start++)) {
     case ']': {
       ds->objDepth--;
+      ds->lastType = JT_ARRAY;
       return ds->dec->endArray(ds->prv, newObj);
     }
     case ',':
@@ -1056,6 +1087,7 @@ JSOBJ FASTCALL_MSVC decode_object(struct DecoderState *ds) {
     if ((*ds->start) == '}') {
       ds->objDepth--;
       ds->start++;
+      ds->lastType = JT_OBJECT;
       return ds->dec->endObject(ds->prv, newObj);
     }
 
@@ -1094,8 +1126,6 @@ JSOBJ FASTCALL_MSVC decode_object(struct DecoderState *ds) {
 
     if (!ds->dec->objectAddKey(ds->prv, newObj, itemName, itemValue)) {
       ds->dec->releaseObject(ds->prv, newObj, ds->dec);
-      ds->dec->releaseObject(ds->prv, itemName, ds->dec);
-      ds->dec->releaseObject(ds->prv, itemValue, ds->dec);
       return NULL;
     }
 
@@ -1104,6 +1134,7 @@ JSOBJ FASTCALL_MSVC decode_object(struct DecoderState *ds) {
     switch (*(ds->start++)) {
     case '}': {
       ds->objDepth--;
+      ds->lastType = JT_OBJECT;
       return ds->dec->endObject(ds->prv, newObj);
     }
     case ',':
@@ -1166,7 +1197,8 @@ JSOBJ JSON_DecodeObject(JSONObjectDecoder *dec, const char *buffer,
                         size_t cbBuffer) {
   /*
   FIXME: Base the size of escBuffer of that of cbBuffer so that the unicode
-  escaping doesn't run into the wall each time */
+  escaping doesn't run into the wall each time
+  (comment also present in upstream ultrajson) */
   char *locale;
   struct DecoderState ds;
   wchar_t escBuffer[(JSON_MAX_STACK_BUFFER_SIZE / sizeof(wchar_t))];

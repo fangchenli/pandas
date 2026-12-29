@@ -13,7 +13,6 @@
 *.dta binary
 *.xls binary
 *.xlsx binary
-pandas/_version.py export-subst
 
 
 *.bz2 export-ignore
@@ -62,23 +61,24 @@ pandas/_version.py export-subst
 
 # Ignoring stuff from the top level
 .github export-ignore
+.pre-commit-config.yaml export-ignore
+AGENTS.md export-ignore
+.agents export-ignore
+.claude export-ignore
 asv_bench export-ignore
 ci export-ignore
 doc export-ignore
 MANIFEST.in export-ignore
+pixi.lock export-ignore
+pixi.toml export-ignore
 scripts/** export-ignore
-typings export-ignore
 web export-ignore
 CITATION.cff export-ignore
 codecov.yml export-ignore
 environment.yml export-ignore
-setup.py export-ignore
 
 
 # GH 39321
 # csv_dir_path fixture checks the existence of the directory
 # exclude the whole directory to avoid running related tests in sdist
 pandas/tests/io/parser/data export-ignore
-
-# Include cibw script in sdist since it's needed for building wheels
-scripts/cibw_before_build.sh -export-ignore

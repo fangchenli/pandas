@@ -4,97 +4,212 @@ on:
   push:
     branches:
       - main
-      - 2.3.x
+      - 3.1.x
     tags:
       - '*'
   pull_request:
     branches:
       - main
-      - 2.3.x
+      - 3.1.x
+    paths-ignore:
+      # code-scanning workflows; checked by zizmor in security.yml
+      - ".github/workflows/codeql.yml"
+      - ".github/workflows/scorecard.yml"
+      - ".github/workflows/security.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'The pandas version to override'
+        required: false
+        type: string
+      publish_prod:
+        description: 'Publish to production'
+        type: boolean
+        default: false
 
-env:
-  ENV_FILE: environment.yml
-  PANDAS_CI: 1
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+defaults:
+  run:
+    shell: bash -euox pipefail {0}
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   web_and_docs:
-    name: Doc Build and Upload
-    runs-on: ubuntu-24.04
+    name: Doc Build and Upload (${{ matrix.os }})
+    strategy:
+      matrix:
+        # Windows catches platform-specific errors in the doc build, see GH#26574
+        os: [ubuntu-26.04, windows-2025-vs2026]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
 
     concurrency:
       # https://github.community/t/concurrecy-not-work-for-push/183068/7
-      group: ${{ github.event_name == 'push' && github.run_number || github.ref }}-web-docs
+      group: ${{ github.event_name == 'push' && github.run_number || github.ref }}-web-docs-${{ matrix.os }}
       cancel-in-progress: true
 
-    defaults:
-      run:
-        shell: bash -el {0}
-
     steps:
+    - name: Set pandas version
+      env:
+        INPUT_VERSION: ${{ github.event.inputs.version }}
+        EVENT_NAME: ${{ github.event_name }}
+        INPUT_PUBLISH_PROD: ${{ github.event.inputs.publish_prod }}
+      run: |
+        # tags include a `v` prefix.
+        tag_version_pat="^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$"
+        version_pat="^[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$"
+
+        if [[ -n "$INPUT_VERSION" ]]; then
+          PANDAS_VERSION="$INPUT_VERSION"
+          echo "PANDAS_VERSION=$PANDAS_VERSION" >> "$GITHUB_ENV"
+        elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME" =~ $tag_version_pat ]]; then
+          PANDAS_VERSION="${GITHUB_REF_NAME:1}"
+          echo "PANDAS_VERSION=$PANDAS_VERSION" >> "$GITHUB_ENV"
+        else
+          PANDAS_VERSION=""
+        fi
+
+        if [[ "$EVENT_NAME" == "push" && -n "$PANDAS_VERSION" ]]; then
+          PUBLISH_PROD="true"
+        elif [[ "$INPUT_PUBLISH_PROD" == "true" ]]; then
+          PUBLISH_PROD="true"
+        else
+          PUBLISH_PROD="false"
+        fi
+        echo "PUBLISH_PROD=$PUBLISH_PROD" >> "$GITHUB_ENV"
+
+        if [[ "$PUBLISH_PROD" == "true" ]] &&
+           [[ ! "$PANDAS_VERSION" =~ $version_pat ]]
+        then
+          echo "Invalid version $PANDAS_VERSION for publishing to prod."
+          exit 1
+        fi
+
+        # Docs for all patch releases of a minor series are published under
+        # the same major.minor path, e.g. 3.0.5 -> pandas-docs/version/3.0
+        if [[ -n "$PANDAS_VERSION" ]]; then
+          PANDAS_DOCS_VERSION=$(echo "$PANDAS_VERSION" | grep -oE '^[0-9]+\.[0-9]+')
+          echo "PANDAS_DOCS_VERSION=$PANDAS_DOCS_VERSION" >> "$GITHUB_ENV"
+        fi
+
     - name: Checkout
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
+        persist-credentials: false
 
-    - name: Set up Conda
-      uses: ./.github/actions/setup-conda
+    - name: Create virtual environment with Pixi
+      uses: ./.github/actions/setup-pixi
+      with:
+        environment: docs
 
-    - name: Build Pandas
-      uses: ./.github/actions/build_pandas
+    - name: Remove link.EXE for Windows
+      # https://github.com/Quansight-Labs/uarray/pull/310#issuecomment-3872989816
+      run: rm /c/Program\ Files/Git/usr/bin/link.EXE
+      if: ${{ matrix.os == 'windows-2025-vs2026' }}
 
-    - name: Extra installs
-      # https://pytest-qt.readthedocs.io/en/latest/troubleshooting.html#github-actions-azure-pipelines-travis-ci-and-gitlab-ci-cd
-      run: sudo apt-get update && sudo apt-get install -y libegl1 libopengl0
+    - name: Build pandas
+      run: |
+        pixi run \
+          --environment docs \
+          build-pandas
 
     - name: Test website
-      run: python -m pytest web/
+      run: |
+        pixi run \
+          ci-test-website
 
-    - name: Build website
-      run: python web/pandas_web.py web/pandas --target-path=web/build
+    - name: Test build single page doc
+      run: |
+        pixi run \
+          ci-test-single-page-doc pandas.Series.value_counts
+        pixi run \
+          ci-test-single-page-doc pandas.Series.str.split
+        # a page in a subdirectory that renders the {{ header }} ipython block
+        pixi run \
+          ci-test-single-page-doc development/internals.rst
+
+    - name: Test nbconvert doc notebooks
+      run: |
+        pixi run \
+          ci-test-nbconvert-doc-notebooks
 
     - name: Build documentation
-      run: doc/make.py --warnings-are-errors
+      run: |
+        pixi run \
+          ci-build-documentation \
+          html
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Build the interactive terminal
-      working-directory: web/interactive_terminal
-      run: jupyter lite build
+      run: |
+        pixi run \
+          ci-build-interactive_terminal
 
     - name: Build documentation zip
-      run: doc/make.py zip_html
-
-    - name: Install ssh key
       run: |
-        mkdir -m 700 -p ~/.ssh
-        echo "${{ secrets.server_ssh_key }}" > ~/.ssh/id_rsa
-        chmod 600 ~/.ssh/id_rsa
-        echo "${{ secrets.server_ip }} ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFjYkJBk7sos+r7yATODogQc3jUdW1aascGpyOD4bohj8dWjzwLJv/OJ/fyOQ5lmj81WKDk67tGtqNJYGL9acII=" > ~/.ssh/known_hosts
-      if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        pixi run \
+          ci-build-documentation \
+          zip_html
+      if: matrix.os == 'ubuntu-26.04'
 
-    - name: Copy cheatsheets into site directory
-      run: cp doc/cheatsheet/Pandas_Cheat_Sheet* web/build/
+    - name: Copy cheatsheets into site root directory
+      run: cp doc/cheatsheet/Pandas_Cheat_Sheet* doc/build/root/
 
-    - name: Upload web
-      run: rsync -az --delete --exclude='pandas-docs' --exclude='docs' --exclude='benchmarks' web/build/ web@${{ secrets.server_ip }}:/var/www/html
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    - name: Checkout pandas-dev.github.io
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: pandas-dev/pandas-dev.github.io
+        ssh-key: ${{ secrets.PANDAS_DEV_GITHUB_IO_DEPLOY_KEY }}
+        path: pandas-dev.github.io
+        persist-credentials: true
+      if: matrix.os == 'ubuntu-26.04' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || env.PUBLISH_PROD == 'true')
+
+    - name: Upload site root files
+      run: rsync -a doc/build/root/ pandas-dev.github.io/
+      if: matrix.os == 'ubuntu-26.04' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # The website pages are part of the documentation, published at /docs/
+    # so the redirects from their previous location are only
+    # published with a final release
+    - name: Upload site root with redirects
+      run: rsync -a --delete --exclude='.git' --exclude='README.md' --exclude='CNAME' --exclude='.nojekyll' --exclude='pandas-docs' --exclude='docs' --exclude='benchmarks' --exclude='/versions.json' doc/build/root/ doc/build/redirects/ pandas-dev.github.io/
+      if: matrix.os == 'ubuntu-26.04' && env.PUBLISH_PROD == 'true' && !contains(env.PANDAS_VERSION, 'rc')
 
     - name: Upload dev docs
-      run: rsync -az --delete doc/build/html/ web@${{ secrets.server_ip }}:/var/www/html/pandas-docs/dev
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      run: rsync -a --delete doc/build/html/ pandas-dev.github.io/pandas-docs/dev
+      if: matrix.os == 'ubuntu-26.04' && github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     - name: Upload prod docs
-      run: rsync -az --delete doc/build/html/ web@${{ secrets.server_ip }}:/var/www/html/pandas-docs/version/${GITHUB_REF_NAME:1}
-      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+      run: |
+        rsync -a --delete doc/build/html/ pandas-dev.github.io/pandas-docs/version/${PANDAS_DOCS_VERSION}
+        # /docs/dev resolves through the stable symlink into this directory, see GH#71510
+        ln -sfn ../../dev pandas-dev.github.io/pandas-docs/version/${PANDAS_DOCS_VERSION}/dev
+      if: matrix.os == 'ubuntu-26.04' && env.PUBLISH_PROD == 'true'
 
-    - name: Move docs into site directory
-      run: mv doc/build/html web/build/docs
+    - name: Commit and push to pandas-dev.github.io
+      working-directory: pandas-dev.github.io
+      env:
+        COMMIT_MSG: ${{ env.PUBLISH_PROD == 'true' && format('Update site for pandas {0} (pandas-dev/pandas@{1})', env.PANDAS_DOCS_VERSION, github.sha) || format('Update site from pandas-dev/pandas@{0}', github.sha) }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add -A
+        if git diff --cached --quiet; then
+          echo "No changes to publish"
+          exit 0
+        fi
+        git commit -m "${COMMIT_MSG}"
+        git push || (git pull --rebase && git push)
+      if: matrix.os == 'ubuntu-26.04' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || env.PUBLISH_PROD == 'true')
 
     - name: Save website as an artifact
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: website
-        path: web/build
+        path: doc/build/html
         retention-days: 14
+      if: matrix.os == 'ubuntu-26.04'

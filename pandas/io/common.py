@@ -7,22 +7,28 @@ from abc import (
     abstractmethod,
 )
 import codecs
-from collections import defaultdict
+from collections import (
+    defaultdict,
+    deque,
+)
 from collections.abc import (
     Hashable,
     Mapping,
     Sequence,
 )
+from contextlib import contextmanager
 import dataclasses
 import functools
 import gzip
 from io import (
     BufferedIOBase,
     BytesIO,
+    IOBase,
     RawIOBase,
     StringIO,
     TextIOBase,
     TextIOWrapper,
+    UnsupportedOperation,
 )
 import mmap
 import os
@@ -34,7 +40,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     AnyStr,
-    DefaultDict,
     Generic,
     Literal,
     TypeVar,
@@ -42,8 +47,11 @@ from typing import (
     overload,
 )
 from urllib.parse import (
+    quote,
     urljoin,
     urlparse as parse_url,
+    urlsplit,
+    urlunsplit,
     uses_netloc,
     uses_params,
     uses_relative,
@@ -51,12 +59,13 @@ from urllib.parse import (
 import warnings
 import zipfile
 
+from pandas._libs import lib
 from pandas._typing import (
     BaseBuffer,
     ReadCsvBuffer,
 )
 from pandas.compat._optional import import_optional_dependency
-from pandas.util._decorators import doc
+from pandas.errors import Pandas4Warning
 from pandas.util._exceptions import find_stack_level
 
 from pandas.core.dtypes.common import (
@@ -67,21 +76,23 @@ from pandas.core.dtypes.common import (
 )
 from pandas.core.dtypes.generic import ABCMultiIndex
 
-from pandas.core.shared_docs import _shared_docs
-
 _VALID_URLS = set(uses_relative + uses_netloc + uses_params)
 _VALID_URLS.discard("")
+# the _VALID_URLS schemes urllib can open; the rest (e.g. sftp) go to fsspec, GH#46765
+_URLLIB_SCHEMES = {"http", "https", "ftp", "file"}
 _FSSPEC_URL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+\-+.]*(::[A-Za-z0-9+\-+.]+)*://")
 
 BaseBufferT = TypeVar("BaseBufferT", bound=BaseBuffer)
 
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from types import TracebackType
 
     from pandas._typing import (
         CompressionDict,
         CompressionOptions,
+        DtypeArg,
         FilePath,
         ReadBuffer,
         StorageOptions,
@@ -102,6 +113,7 @@ class IOArgs:
     mode: str
     compression: CompressionDict
     should_close: bool = False
+    close_handles: list[Any] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -177,10 +189,14 @@ def _expand_user(filepath_or_buffer: str) -> str: ...
 
 
 @overload
-def _expand_user(filepath_or_buffer: BaseBufferT) -> BaseBufferT: ...
+def _expand_user[BaseBufferT: BaseBuffer](
+    filepath_or_buffer: BaseBufferT,
+) -> BaseBufferT: ...
 
 
-def _expand_user(filepath_or_buffer: str | BaseBufferT) -> str | BaseBufferT:
+def _expand_user[BaseBufferT: BaseBuffer](
+    filepath_or_buffer: str | BaseBufferT,
+) -> str | BaseBufferT:
     """
     Return the argument with an initial component of ~ or ~user
     replaced by that user's home directory.
@@ -203,7 +219,7 @@ def validate_header_arg(header: object) -> None:
     if header is None:
         return
     if is_integer(header):
-        header = cast(int, header)
+        header = cast("int", header)
         if header < 0:
             # GH 27779
             raise ValueError(
@@ -212,7 +228,7 @@ def validate_header_arg(header: object) -> None:
             )
         return
     if is_list_like(header, allow_sets=False):
-        header = cast(Sequence, header)
+        header = cast("Sequence[int]", header)
         if not all(map(is_integer, header)):
             raise ValueError("header must be integer or list of integers")
         if any(i < 0 for i in header):
@@ -235,12 +251,12 @@ def stringify_path(
 
 
 @overload
-def stringify_path(
+def stringify_path[BaseBufferT: BaseBuffer](
     filepath_or_buffer: BaseBufferT, convert_file_like: bool = ...
 ) -> BaseBufferT: ...
 
 
-def stringify_path(
+def stringify_path[BaseBufferT: BaseBuffer](
     filepath_or_buffer: FilePath | BaseBufferT,
     convert_file_like: bool = False,
 ) -> str | BaseBufferT:
@@ -263,11 +279,17 @@ def stringify_path(
     Any other object is passed through unchanged, which includes bytes,
     strings, buffers, or anything else that's not even path-like.
     """
-    if not convert_file_like and is_file_like(filepath_or_buffer):
+    if (
+        not convert_file_like
+        and is_file_like(filepath_or_buffer)
+        and hasattr(filepath_or_buffer, "__iter__")
+    ):
         # GH 38125: some fsspec objects implement os.PathLike but have already opened a
         # file. This prevents opening the file a second time. infer_compression calls
         # this function with convert_file_like=True to infer the compression.
-        return cast(BaseBufferT, filepath_or_buffer)
+        # Requiring __iter__ keeps py.path.local, whose read/write are convenience
+        # methods, on the path branch (GH#71769).
+        return cast("BaseBufferT", filepath_or_buffer)
 
     if isinstance(filepath_or_buffer, os.PathLike):
         filepath_or_buffer = filepath_or_buffer.__fspath__()
@@ -284,6 +306,26 @@ def urlopen(*args: Any, **kwargs: Any) -> Any:
     return urllib.request.urlopen(*args, **kwargs)  # noqa: TID251
 
 
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _quote_non_ascii_url(url: str) -> str:
+    """
+    Percent-encode non-ASCII characters in an HTTP(S) URL's path, query and fragment.
+
+    Other schemes already handle non-ASCII URLs and are returned unchanged.
+    """
+    if url.isascii():
+        return url
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return url
+    quoted = [
+        _NON_ASCII.sub(lambda match: quote(match.group()), part) for part in parts[2:]
+    ]
+    return urlunsplit((*parts[:2], *quoted))
+
+
 def is_fsspec_url(url: FilePath | BaseBuffer) -> bool:
     """
     Returns true if the given URL looks like
@@ -296,10 +338,6 @@ def is_fsspec_url(url: FilePath | BaseBuffer) -> bool:
     )
 
 
-@doc(
-    storage_options=_shared_docs["storage_options"],
-    compression_options=_shared_docs["compression_options"] % "filepath_or_buffer",
-)
 def _get_filepath_or_buffer(
     filepath_or_buffer: FilePath | BaseBuffer,
     encoding: str = "utf-8",
@@ -315,12 +353,37 @@ def _get_filepath_or_buffer(
     ----------
     filepath_or_buffer : a url, filepath (str or pathlib.Path),
                          or buffer
-    {compression_options}
+
+    compression : str or dict, default 'infer'
+        For on-the-fly compression of the output data. If 'infer' and
+        'filepath_or_buffer' is path-like, then detect compression from the
+        following extensions: '.gz',
+        '.bz2', '.zip', '.xz', '.zst', '.tar', '.tar.gz', '.tar.xz' or '.tar.bz2'
+        (otherwise no compression).
+        Set to ``None`` for no compression.
+        Can also be a dict with key ``'method'`` set
+        to one of {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to
+        ``zipfile.ZipFile``, ``gzip.GzipFile``,
+        ``bz2.BZ2File``, ``zstandard.ZstdCompressor``, ``lzma.LZMAFile`` or
+        ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for faster compression and to
+        create a reproducible gzip archive:
+        ``compression={'method': 'gzip', 'compresslevel': 1, 'mtime': 1}``.
 
     encoding : the encoding to use to decode bytes, default is 'utf-8'
     mode : str, optional
 
-    {storage_options}
+    storage_options : dict, optional
+        Extra options that make sense for a particular storage connection, e.g.
+        host, port, username, password, etc. For HTTP(S) URLs the key-value pairs
+        are forwarded to ``urllib.request.Request`` as header options. For other
+        URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
+        forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
+        <https://pandas.pydata.org/docs/user_guide/io.html?
+        highlight=storage_options#reading-writing-remote-files>`_.
 
 
     Returns the dataclass IOArgs.
@@ -332,11 +395,9 @@ def _get_filepath_or_buffer(
     compression_method = infer_compression(filepath_or_buffer, compression_method)
 
     # GH21227 internal compression is not used for non-binary handles.
-    if compression_method and hasattr(filepath_or_buffer, "write") and "b" not in mode:
-        warnings.warn(
-            "compression has no effect when passing a non-binary object as input.",
-            RuntimeWarning,
-            stacklevel=find_stack_level(),
+    if hasattr(filepath_or_buffer, "write") and "b" not in mode:
+        warn_unused_compression(
+            compression_method, "passing a non-binary object as input"
         )
         compression_method = None
 
@@ -350,7 +411,7 @@ def _get_filepath_or_buffer(
         and encoding in ["utf-16", "utf-32"]
     ):
         warnings.warn(
-            f"{compression} will not write the byte order mark for {encoding}",
+            f"{compression_method} will not write the byte order mark for {encoding}",
             UnicodeWarning,
             stacklevel=find_stack_level(),
         )
@@ -372,7 +433,22 @@ def _get_filepath_or_buffer(
     if "t" not in fsspec_mode and "b" not in fsspec_mode:
         fsspec_mode += "b"
 
-    if isinstance(filepath_or_buffer, str) and is_url(filepath_or_buffer):
+    if isinstance(filepath_or_buffer, str) and any(char in mode for char in "wax+"):
+        parsed = parse_url(filepath_or_buffer)
+        if parsed.scheme == "file" and parsed.netloc.lower() in ("", "localhost"):
+            # GH#55828 urlopen can only read; write to the path urllib reads from
+            import urllib.request
+
+            path = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+            filepath_or_buffer = urllib.request.url2pathname(path)
+        elif parsed.scheme in _URLLIB_SCHEMES:
+            # GH#55828 the urlopen branch below would silently discard the write
+            raise ValueError(f"Cannot write to URL: {filepath_or_buffer}")
+
+    if (
+        isinstance(filepath_or_buffer, str)
+        and parse_url(filepath_or_buffer).scheme in _URLLIB_SCHEMES
+    ):
         # TODO: fsspec can also handle HTTP via requests, but leaving this
         # unchanged. using fsspec appears to break the ability to infer if the
         # server responded with gzipped data
@@ -382,8 +458,10 @@ def _get_filepath_or_buffer(
         # urlopen function defined elsewhere in this module
         import urllib.request
 
+        # GH#21499 http.client requires an ASCII request line
+        url = _quote_non_ascii_url(filepath_or_buffer)
         # assuming storage_options is to be interpreted as headers
-        req_info = urllib.request.Request(filepath_or_buffer, headers=storage_options)
+        req_info = urllib.request.Request(url, headers=storage_options)
         with urlopen(req_info) as req:
             content_encoding = req.headers.get("Content-Encoding", None)
             if content_encoding == "gzip":
@@ -430,9 +508,10 @@ def _get_filepath_or_buffer(
             pass
 
         try:
-            file_obj = fsspec.open(
+            open_file = fsspec.open(
                 filepath_or_buffer, mode=fsspec_mode, **(storage_options or {})
-            ).open()
+            )
+            file_obj = open_file.open()
         # GH 34626 Reads from Public Buckets without Credentials needs anon=True
         except tuple(err_types_to_retry_with_anon):
             if storage_options is None:
@@ -441,14 +520,16 @@ def _get_filepath_or_buffer(
                 # don't mutate user input.
                 storage_options = dict(storage_options)
                 storage_options["anon"] = True
-            file_obj = fsspec.open(
+            open_file = fsspec.open(
                 filepath_or_buffer, mode=fsspec_mode, **(storage_options or {})
-            ).open()
+            )
+            file_obj = open_file.open()
 
         return IOArgs(
             filepath_or_buffer=file_obj,
             encoding=encoding,
             compression=compression,
+            close_handles=[open_file],
             should_close=True,
             mode=fsspec_mode,
         )
@@ -466,8 +547,6 @@ def _get_filepath_or_buffer(
             mode=mode,
         )
 
-    # is_file_like requires (read | write) & __iter__ but __iter__ is only
-    # needed for read_csv(engine=python)
     if not (
         hasattr(filepath_or_buffer, "read") or hasattr(filepath_or_buffer, "write")
     ):
@@ -516,7 +595,7 @@ _supported_compressions = set(extension_to_compression.values())
 
 
 def get_compression_method(
-    compression: CompressionOptions,
+    compression: str | CompressionDict | None,
 ) -> tuple[str | None, CompressionDict]:
     """
     Simplifies a compression argument to a compression method string and
@@ -550,7 +629,6 @@ def get_compression_method(
     return compression_method, compression_args
 
 
-@doc(compression_options=_shared_docs["compression_options"] % "filepath_or_buffer")
 def infer_compression(
     filepath_or_buffer: FilePath | BaseBuffer, compression: str | None
 ) -> str | None:
@@ -564,7 +642,23 @@ def infer_compression(
     ----------
     filepath_or_buffer : str or file handle
         File path or object.
-    {compression_options}
+
+    compression : str or dict, default 'infer'
+        For on-the-fly compression of the output data. If 'infer' and
+        'filepath_or_buffer' is path-like, then detect compression from the
+        following extensions: '.gz',
+        '.bz2', '.zip', '.xz', '.zst', '.tar', '.tar.gz', '.tar.xz' or '.tar.bz2'
+        (otherwise no compression).
+        Set to ``None`` for no compression.
+        Can also be a dict with key ``'method'`` set
+        to one of {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to
+        ``zipfile.ZipFile``, ``gzip.GzipFile``,
+        ``bz2.BZ2File``, ``zstandard.ZstdCompressor``, ``lzma.LZMAFile`` or
+        ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for faster compression and to
+        create a reproducible gzip archive:
+        ``compression={'method': 'gzip', 'compresslevel': 1, 'mtime': 1}``.
 
     Returns
     -------
@@ -598,12 +692,33 @@ def infer_compression(
     if compression in _supported_compressions:
         return compression
 
-    valid = ["infer", None] + sorted(_supported_compressions)
+    valid = ["infer", None, *sorted(_supported_compressions)]
     msg = (
         f"Unrecognized compression type: {compression}\n"
         f"Valid compression types are {valid}"
     )
     raise ValueError(msg)
+
+
+def warn_unused_compression(
+    compression: str | CompressionDict | None,
+    reason: str = "no path or buffer is given; the returned string is not compressed",
+) -> None:
+    """
+    Warn that ``compression`` has no effect because of ``reason``.
+
+    An unrecognized compression method still raises, as it would if it were used.
+    """
+    compression_method, _ = get_compression_method(compression)
+    if compression_method is None or compression_method == "infer":
+        return
+    # the path is only consulted for "infer"; here this only validates the method
+    infer_compression("", compression_method)
+    warnings.warn(
+        f"compression has no effect when {reason}.",
+        RuntimeWarning,
+        stacklevel=find_stack_level(),
+    )
 
 
 def check_parent_directory(path: Path | str) -> None:
@@ -618,6 +733,27 @@ def check_parent_directory(path: Path | str) -> None:
     parent = Path(path).parent
     if not parent.is_dir():
         raise OSError(rf"Cannot save file into a non-existent directory: '{parent}'")
+
+
+def resolve_deprecated_errors(
+    errors: str | lib.NoDefault,
+    encoding_errors: str | lib.NoDefault,
+    method_name: str,
+) -> str:
+    """
+    Resolve the deprecated ``errors`` keyword into ``encoding_errors``.
+    """
+    if errors is lib.no_default:
+        return "strict" if encoding_errors is lib.no_default else encoding_errors
+    if encoding_errors is not lib.no_default:
+        raise TypeError("Cannot pass both 'errors' and 'encoding_errors'.")
+    warnings.warn(
+        f"The 'errors' keyword in {method_name} is deprecated and will be removed "
+        f"in a future version. Use encoding_errors={errors!r} instead.",
+        Pandas4Warning,
+        stacklevel=find_stack_level(),
+    )
+    return errors
 
 
 @overload
@@ -662,7 +798,6 @@ def get_handle(
 ) -> IOHandles[str] | IOHandles[bytes]: ...
 
 
-@doc(compression_options=_shared_docs["compression_options"] % "path_or_buf")
 def get_handle(
     path_or_buf: FilePath | BaseBuffer,
     mode: str,
@@ -685,7 +820,21 @@ def get_handle(
         Mode to open path_or_buf with.
     encoding : str or None
         Encoding to use.
-    {compression_options}
+    compression : str or dict, default 'infer'
+        For on-the-fly compression of the output data. If 'infer' and 'path_or_buf'
+        is path-like, then detect compression from the following extensions: '.gz',
+        '.bz2', '.zip', '.xz', '.zst', '.tar', '.tar.gz', '.tar.xz' or '.tar.bz2'
+        (otherwise no compression).
+        Set to ``None`` for no compression.
+        Can also be a dict with key ``'method'`` set
+        to one of {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to
+        ``zipfile.ZipFile``, ``gzip.GzipFile``,
+        ``bz2.BZ2File``, ``zstandard.ZstdCompressor``, ``lzma.LZMAFile`` or
+        ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for faster compression and to
+        create a reproducible gzip archive:
+        ``compression={'method': 'gzip', 'compresslevel': 1, 'mtime': 1}``.
 
            May be a dict with key 'method' as compression mode
            and other keys as compression options if compression
@@ -733,204 +882,230 @@ def get_handle(
     )
 
     handle = ioargs.filepath_or_buffer
-    handles: list[BaseBuffer]
+    handles: list[BaseBuffer] = []
+    completed = False
 
-    # memory mapping needs to be the first step
-    # only used for read_csv
-    handle, memory_map, handles = _maybe_memory_map(handle, memory_map)
+    try:
+        # memory mapping needs to be the first step
+        # only used for read_csv
+        handle, memory_map, handles = _maybe_memory_map(handle, memory_map)
 
-    is_path = isinstance(handle, str)
-    compression_args = dict(ioargs.compression)
-    compression = compression_args.pop("method")
+        is_path = isinstance(handle, str)
+        compression_args = dict(ioargs.compression)
+        compression = compression_args.pop("method")
 
-    # Only for write methods
-    if "r" not in mode and is_path:
-        check_parent_directory(str(handle))
+        # Only for write methods
+        if "r" not in mode and is_path:
+            check_parent_directory(str(handle))
 
-    if compression:
-        if compression != "zstd":
-            # compression libraries do not like an explicit text-mode
-            ioargs.mode = ioargs.mode.replace("t", "")
-        elif compression == "zstd" and "b" not in ioargs.mode:
-            # python-zstandard defaults to text mode, but we always expect
-            # compression libraries to use binary mode.
-            ioargs.mode += "b"
+        if compression:
+            if compression != "zstd":
+                # compression libraries do not like an explicit text-mode
+                ioargs.mode = ioargs.mode.replace("t", "")
+            elif compression == "zstd" and "b" not in ioargs.mode:
+                # python-zstandard defaults to text mode, but we always expect
+                # compression libraries to use binary mode.
+                ioargs.mode += "b"
 
-        # GZ Compression
-        if compression == "gzip":
-            if isinstance(handle, str):
-                # error: Incompatible types in assignment (expression has type
-                # "GzipFile", variable has type "Union[str, BaseBuffer]")
-                handle = gzip.GzipFile(  # type: ignore[assignment]
-                    filename=handle,
+            # GZ Compression
+            if compression == "gzip":
+                if isinstance(handle, str):
+                    handle = gzip.GzipFile(
+                        filename=handle,
+                        mode=ioargs.mode,
+                        **compression_args,
+                    )
+                else:
+                    handle = gzip.GzipFile(
+                        # No overload variant of "GzipFile" matches argument types
+                        # "Union[str, BaseBuffer]", "str", "Dict[str, Any]"
+                        fileobj=handle,  # type: ignore[call-overload]
+                        mode=ioargs.mode,
+                        **compression_args,
+                    )
+
+            # BZ Compression
+            elif compression == "bz2":
+                import bz2
+
+                # Overload of "BZ2File" to handle pickle protocol 5
+                # "Union[str, BaseBuffer]", "str", "Dict[str, Any]"
+                handle = bz2.BZ2File(  # type: ignore[call-overload]
+                    handle,
                     mode=ioargs.mode,
                     **compression_args,
                 )
-            else:
-                handle = gzip.GzipFile(
-                    # No overload variant of "GzipFile" matches argument types
-                    # "Union[str, BaseBuffer]", "str", "Dict[str, Any]"
-                    fileobj=handle,  # type: ignore[call-overload]
+
+            # ZIP Compression
+            elif compression == "zip":
+                # error: Argument 1 to "_BytesZipFile" has incompatible type
+                # "Union[str, BaseBuffer]"; expected "Union[Union[str, PathLike[str]],
+                # ReadBuffer[bytes], WriteBuffer[bytes]]"
+                handle = _BytesZipFile(
+                    handle,  # type: ignore[arg-type]
+                    ioargs.mode,
+                    **compression_args,
+                )
+                if handle.buffer.mode == "r":
+                    handles.append(handle)
+                    zip_names = handle.buffer.namelist()
+                    if len(zip_names) == 1:
+                        # Read the entire zip entry into memory rather than
+                        # returning a streaming ZipExtFile via .open(). On
+                        # Python <3.12, ZipExtFile has poor buffering that
+                        # causes O(n²) performance with pickle.load() and
+                        # other consumers that issue many small reads
+                        # (GH#59279). Can be reverted to .open() once the
+                        # minimum Python version is 3.12.
+                        handle = BytesIO(handle.buffer.read(zip_names.pop()))
+                    elif not zip_names:
+                        raise ValueError(f"Zero files found in ZIP file {path_or_buf}")
+                    else:
+                        raise ValueError(
+                            "Multiple files found in ZIP file. "
+                            f"Only one file per ZIP: {zip_names}"
+                        )
+
+            # TAR Encoding
+            elif compression == "tar":
+                compression_args.setdefault("mode", ioargs.mode)
+                if isinstance(handle, str):
+                    handle = _BytesTarFile(name=handle, **compression_args)
+                else:
+                    # error: Argument "fileobj" to "_BytesTarFile" has incompatible
+                    # type "BaseBuffer"; expected "Union[ReadBuffer[bytes],
+                    # WriteBuffer[bytes], None]"
+                    handle = _BytesTarFile(
+                        fileobj=handle,  # type: ignore[arg-type]
+                        **compression_args,
+                    )
+                assert isinstance(handle, _BytesTarFile)
+                if "r" in handle.buffer.mode:
+                    handles.append(handle)
+                    files = handle.buffer.getnames()
+                    if len(files) == 1:
+                        file = handle.buffer.extractfile(files[0])
+                        assert file is not None
+                        handle = file
+                    elif not files:
+                        raise ValueError(
+                            f"Zero files found in TAR archive {path_or_buf}"
+                        )
+                    else:
+                        raise ValueError(
+                            "Multiple files found in TAR archive. "
+                            f"Only one file per TAR archive: {files}"
+                        )
+
+            # XZ Compression
+            elif compression == "xz":
+                # error: Argument 1 to "LZMAFile" has incompatible type
+                # "Union[str, BaseBuffer]"; expected "Optional[Union[Union[str,
+                # bytes, PathLike[str], PathLike[bytes]], IO[bytes]], None]"
+                import lzma
+
+                handle = lzma.LZMAFile(
+                    handle,  # type: ignore[arg-type]
+                    ioargs.mode,
+                    **compression_args,
+                )
+
+            # Zstd Compression
+            elif compression == "zstd":
+                zstd = import_optional_dependency("zstandard")
+                if "r" in ioargs.mode:
+                    open_args = {"dctx": zstd.ZstdDecompressor(**compression_args)}
+                else:
+                    open_args = {"cctx": zstd.ZstdCompressor(**compression_args)}
+                handle = zstd.open(
+                    handle,
                     mode=ioargs.mode,
-                    **compression_args,
+                    **open_args,
                 )
 
-        # BZ Compression
-        elif compression == "bz2":
-            import bz2
-
-            # Overload of "BZ2File" to handle pickle protocol 5
-            # "Union[str, BaseBuffer]", "str", "Dict[str, Any]"
-            handle = bz2.BZ2File(  # type: ignore[call-overload]
-                handle,
-                mode=ioargs.mode,
-                **compression_args,
-            )
-
-        # ZIP Compression
-        elif compression == "zip":
-            # error: Argument 1 to "_BytesZipFile" has incompatible type
-            # "Union[str, BaseBuffer]"; expected "Union[Union[str, PathLike[str]],
-            # ReadBuffer[bytes], WriteBuffer[bytes]]"
-            handle = _BytesZipFile(
-                handle,  # type: ignore[arg-type]
-                ioargs.mode,
-                **compression_args,
-            )
-            if handle.buffer.mode == "r":
-                handles.append(handle)
-                zip_names = handle.buffer.namelist()
-                if len(zip_names) == 1:
-                    handle = handle.buffer.open(zip_names.pop())
-                elif not zip_names:
-                    raise ValueError(f"Zero files found in ZIP file {path_or_buf}")
-                else:
-                    raise ValueError(
-                        "Multiple files found in ZIP file. "
-                        f"Only one file per ZIP: {zip_names}"
-                    )
-
-        # TAR Encoding
-        elif compression == "tar":
-            compression_args.setdefault("mode", ioargs.mode)
-            if isinstance(handle, str):
-                handle = _BytesTarFile(name=handle, **compression_args)
+            # Unrecognized Compression
             else:
-                # error: Argument "fileobj" to "_BytesTarFile" has incompatible
-                # type "BaseBuffer"; expected "Union[ReadBuffer[bytes],
-                # WriteBuffer[bytes], None]"
-                handle = _BytesTarFile(
-                    fileobj=handle,  # type: ignore[arg-type]
-                    **compression_args,
+                msg = f"Unrecognized compression type: {compression}"
+                raise ValueError(msg)
+
+            assert not isinstance(handle, str)
+            handles.append(handle)
+
+        elif isinstance(handle, str):
+            # Check whether the filename is to be opened in binary mode.
+            # Binary mode does not support 'encoding' and 'newline'.
+            if ioargs.encoding and "b" not in ioargs.mode:
+                # Encoding
+                handle = open(
+                    handle,
+                    ioargs.mode,
+                    encoding=ioargs.encoding,
+                    errors=errors,
+                    newline="",
                 )
-            assert isinstance(handle, _BytesTarFile)
-            if "r" in handle.buffer.mode:
-                handles.append(handle)
-                files = handle.buffer.getnames()
-                if len(files) == 1:
-                    file = handle.buffer.extractfile(files[0])
-                    assert file is not None
-                    handle = file
-                elif not files:
-                    raise ValueError(f"Zero files found in TAR archive {path_or_buf}")
-                else:
-                    raise ValueError(
-                        "Multiple files found in TAR archive. "
-                        f"Only one file per TAR archive: {files}"
-                    )
-
-        # XZ Compression
-        elif compression == "xz":
-            # error: Argument 1 to "LZMAFile" has incompatible type "Union[str,
-            # BaseBuffer]"; expected "Optional[Union[Union[str, bytes, PathLike[str],
-            # PathLike[bytes]], IO[bytes]], None]"
-            import lzma
-
-            handle = lzma.LZMAFile(
-                handle,  # type: ignore[arg-type]
-                ioargs.mode,
-                **compression_args,
-            )
-
-        # Zstd Compression
-        elif compression == "zstd":
-            zstd = import_optional_dependency("zstandard")
-            if "r" in ioargs.mode:
-                open_args = {"dctx": zstd.ZstdDecompressor(**compression_args)}
             else:
-                open_args = {"cctx": zstd.ZstdCompressor(**compression_args)}
-            handle = zstd.open(
+                # Binary mode
+                handle = open(handle, ioargs.mode)
+            handles.append(handle)
+
+        # Convert BytesIO or file objects passed with an encoding
+        is_wrapped = False
+        if not is_text and ioargs.mode == "rb" and isinstance(handle, TextIOBase):
+            # not added to handles as it does not open/buffer resources
+            handle = _BytesIOWrapper(
                 handle,
-                mode=ioargs.mode,
-                **open_args,
+                encoding=ioargs.encoding,
+                errors=errors,
             )
-
-        # Unrecognized Compression
-        else:
-            msg = f"Unrecognized compression type: {compression}"
-            raise ValueError(msg)
-
-        assert not isinstance(handle, str)
-        handles.append(handle)
-
-    elif isinstance(handle, str):
-        # Check whether the filename is to be opened in binary mode.
-        # Binary mode does not support 'encoding' and 'newline'.
-        if ioargs.encoding and "b" not in ioargs.mode:
-            # Encoding
-            handle = open(
-                handle,
-                ioargs.mode,
+        elif is_text and (
+            compression or memory_map or _is_binary_mode(handle, ioargs.mode)
+        ):
+            if (
+                not hasattr(handle, "readable")
+                or not hasattr(handle, "writable")
+                or not hasattr(handle, "seekable")
+            ):
+                handle = _IOWrapper(handle)
+            elif getattr(handle, "auto_close", False):
+                handle = _AutoCloseIOWrapper(handle)
+            # error: Value of type variable "_BufferT_co" of "TextIOWrapper" cannot
+            # be "_IOWrapper | BaseBuffer" [type-var]
+            handle = TextIOWrapper(
+                handle,  # type: ignore[type-var]
                 encoding=ioargs.encoding,
                 errors=errors,
                 newline="",
             )
-        else:
-            # Binary mode
-            handle = open(handle, ioargs.mode)
-        handles.append(handle)
+            handles.append(handle)
+            # only marked as wrapped when the caller provided a handle
+            is_wrapped = not (
+                isinstance(ioargs.filepath_or_buffer, str) or ioargs.should_close
+            )
 
-    # Convert BytesIO or file objects passed with an encoding
-    is_wrapped = False
-    if not is_text and ioargs.mode == "rb" and isinstance(handle, TextIOBase):
-        # not added to handles as it does not open/buffer resources
-        handle = _BytesIOWrapper(
-            handle,
-            encoding=ioargs.encoding,
-        )
-    elif is_text and (
-        compression or memory_map or _is_binary_mode(handle, ioargs.mode)
-    ):
-        if (
-            not hasattr(handle, "readable")
-            or not hasattr(handle, "writable")
-            or not hasattr(handle, "seekable")
-        ):
-            handle = _IOWrapper(handle)
-        # error: Value of type variable "_BufferT_co" of "TextIOWrapper" cannot
-        # be "_IOWrapper | BaseBuffer" [type-var]
-        handle = TextIOWrapper(
-            handle,  # type: ignore[type-var]
-            encoding=ioargs.encoding,
-            errors=errors,
-            newline="",
-        )
-        handles.append(handle)
-        # only marked as wrapped when the caller provided a handle
-        is_wrapped = not (
-            isinstance(ioargs.filepath_or_buffer, str) or ioargs.should_close
-        )
+        if "r" in ioargs.mode and not hasattr(handle, "read"):
+            raise TypeError(
+                "Expected file path name or file-like object, "
+                f"got {type(ioargs.filepath_or_buffer)} type"
+            )
 
-    if "r" in ioargs.mode and not hasattr(handle, "read"):
-        raise TypeError(
-            "Expected file path name or file-like object, "
-            f"got {type(ioargs.filepath_or_buffer)} type"
-        )
+        completed = True
+    finally:
+        if not completed:
+            # Do not leak the handles that were opened before the failure; the
+            # caller never receives an IOHandles to close them with (GH#58131)
+            for created_handle in reversed(handles):
+                created_handle.close()  # type: ignore[attr-defined]
+            if ioargs.should_close:
+                assert not isinstance(ioargs.filepath_or_buffer, str)
+                ioargs.filepath_or_buffer.close()  # type: ignore[attr-defined]
+                for close_handle in ioargs.close_handles:
+                    close_handle.close()
 
     handles.reverse()  # close the most recently added buffer first
     if ioargs.should_close:
         assert not isinstance(ioargs.filepath_or_buffer, str)
         handles.append(ioargs.filepath_or_buffer)
+        handles.extend(ioargs.close_handles)
 
     return IOHandles(
         # error: Argument "handle" to "IOHandles" has incompatible type
@@ -976,7 +1151,7 @@ class _BytesTarFile(_BufferedWriter):
         name: str | None = None,
         mode: Literal["r", "a", "w", "x"] = "r",
         fileobj: ReadBuffer[bytes] | WriteBuffer[bytes] | None = None,
-        archive_name: str | None = None,
+        archive_name: FilePath | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -1020,8 +1195,8 @@ class _BytesTarFile(_BufferedWriter):
         return filename.name
 
     def write_to_buffer(self) -> None:
-        # TarFile needs a non-empty string
-        archive_name = self.archive_name or self.infer_filename() or "tar"
+        # TarFile needs a non-empty string, not a PathLike (GH#31934)
+        archive_name = os.fspath(self.archive_name or self.infer_filename() or "tar")
         tarinfo = tarfile.TarInfo(name=archive_name)
         tarinfo.size = len(self.getvalue())
         self.buffer.addfile(tarinfo, self)
@@ -1032,7 +1207,7 @@ class _BytesZipFile(_BufferedWriter):
         self,
         file: FilePath | ReadBuffer[bytes] | WriteBuffer[bytes],
         mode: str,
-        archive_name: str | None = None,
+        archive_name: FilePath | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -1062,8 +1237,8 @@ class _BytesZipFile(_BufferedWriter):
         return None
 
     def write_to_buffer(self) -> None:
-        # ZipFile needs a non-empty string
-        archive_name = self.archive_name or self.infer_filename() or "zip"
+        # ZipFile needs a non-empty string, not a PathLike (GH#31934)
+        archive_name = os.fspath(self.archive_name or self.infer_filename() or "zip")
         self.buffer.writestr(archive_name, self.getvalue())
 
 
@@ -1072,7 +1247,7 @@ class _IOWrapper:
     # and writable. If we have a read-only buffer, we shouldn't need writable and vice
     # versa. Some buffers, are seek/read/writ-able but they do not have the "-able"
     # methods, e.g., tempfile.SpooledTemporaryFile.
-    # If a buffer does not have the above "-able" methods, we simple assume they are
+    # If a buffer does not have the above "-able" methods, we simply assume they are
     # seek/read/writ-able.
     def __init__(self, buffer: BaseBuffer) -> None:
         self.buffer = buffer
@@ -1096,12 +1271,26 @@ class _IOWrapper:
         return True
 
 
+class _AutoCloseIOWrapper(_IOWrapper):
+    # urllib3 responses (e.g. requests' Response.raw) close themselves at EOF
+    # when auto_close is set, after which TextIOWrapper raises on every read
+    @property
+    def closed(self) -> bool:
+        return False
+
+
 class _BytesIOWrapper:
     # Wrapper that wraps a StringIO buffer and reads bytes from it
     # Created for compat with pyarrow read_csv
-    def __init__(self, buffer: StringIO | TextIOBase, encoding: str = "utf-8") -> None:
+    def __init__(
+        self,
+        buffer: StringIO | TextIOBase,
+        encoding: str = "utf-8",
+        errors: str = "strict",
+    ) -> None:
         self.buffer = buffer
         self.encoding = encoding
+        self.errors = errors
         # Because a character can be represented by more than 1 byte,
         # it is possible that reading will produce more bytes than n
         # We store the extra bytes in this overflow variable, and append the
@@ -1111,9 +1300,14 @@ class _BytesIOWrapper:
     def __getattr__(self, attr: str) -> Any:
         return getattr(self.buffer, attr)
 
+    def seek(self, *args: Any, **kwargs: Any) -> int:
+        # Bytes read ahead of the buffer's own position are stale once it moves.
+        self.overflow = b""
+        return self.buffer.seek(*args, **kwargs)
+
     def read(self, n: int | None = -1) -> bytes:
         assert self.buffer is not None
-        bytestring = self.buffer.read(n).encode(self.encoding)
+        bytestring = self.buffer.read(n).encode(self.encoding, self.errors)
         # When n=-1/n greater than remaining bytes: Read entire file/rest of file
         combined_bytestring = self.overflow + bytestring
         if n is None or n < 0 or n >= len(combined_bytestring):
@@ -1123,6 +1317,77 @@ class _BytesIOWrapper:
             to_return = combined_bytestring[:n]
             self.overflow = combined_bytestring[n:]
             return to_return
+
+
+def can_rewind(handle: Any) -> bool:
+    """
+    Whether ``rewound`` can restore ``handle`` exactly.
+
+    Only an io stream's position covers what it has read ahead; e.g. a
+    ``codecs`` reader drops the text it has decoded but not handed out.
+    """
+    inner = handle
+    # a non-UTF-8 encoding puts a TextIOWrapper over any decompressor
+    while isinstance(inner, (_BytesIOWrapper, _IOWrapper, TextIOWrapper)):
+        inner = inner.buffer
+    if not isinstance(inner, (IOBase, mmap.mmap)) or isinstance(
+        inner, tarfile.ExFileObject
+    ):
+        return False
+    # A decompressor rewinds the stream under it to byte 0, which is where the
+    # compressed data starts only if it opened that file itself.
+    if isinstance(inner, gzip.GzipFile):
+        if inner.myfileobj is None:
+            return False
+    elif type(inner).__name__ in ("BZ2File", "LZMAFile"):
+        if not getattr(inner, "_closefp", False):
+            return False
+    try:
+        return bool(handle.seekable())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+@contextmanager
+def rewound(handle: Any, start: int) -> Generator[None]:
+    """
+    Read ``handle`` from ``start``, then restore it exactly as it was.
+
+    A ``_BytesIOWrapper`` also holds decoded bytes it has not handed out yet,
+    which ``tell()`` does not count and ``seek()`` drops, so the position alone
+    does not describe where the caller had got to.
+    """
+    overflow = handle.overflow if isinstance(handle, _BytesIOWrapper) else None
+    resume = handle.tell()
+    try:
+        handle.seek(start)
+        yield
+    finally:
+        handle.seek(resume)
+        if overflow is not None:
+            handle.overflow = overflow
+
+
+class ReplayHandle:
+    """
+    Serve ``chunks`` and then the rest of ``handle`` through ``read``, the only
+    method the c engine calls on its source; it accepts reads of any length.
+
+    ``start`` is where ``handle`` stood before ``chunks`` were read from it (None
+    if unknown), so that a reader can still replay the whole source.
+    """
+
+    def __init__(
+        self, chunks: list[bytes | str], handle: IO[Any], start: int | None
+    ) -> None:
+        self._chunks = deque(chunks)
+        self.handle = handle
+        self.start = start
+
+    def read(self, size: int) -> bytes | str:
+        if self._chunks:
+            return self._chunks.popleft()
+        return self.handle.read(size)
 
 
 def _maybe_memory_map(
@@ -1135,7 +1400,7 @@ def _maybe_memory_map(
         return handle, memory_map, handles
 
     # mmap used by only read_csv
-    handle = cast(ReadCsvBuffer, handle)
+    handle = cast("ReadCsvBuffer[bytes]", handle)
 
     # need to open the file first
     if isinstance(handle, str):
@@ -1153,6 +1418,14 @@ def _maybe_memory_map(
                 access=mmap.ACCESS_READ,  # type: ignore[arg-type]
             )
         )
+    except UnsupportedOperation as err:
+        # GH#45630 in-memory buffers like BytesIO/StringIO have a fileno
+        # method but raise UnsupportedOperation when it is called
+        raise ValueError(
+            "memory_map=True is only supported when reading from a file path "
+            "or a file-like object backed by a real file descriptor; "
+            "in-memory buffers (e.g. BytesIO, StringIO) are not supported."
+        ) from err
     finally:
         for handle in reversed(handles):
             # error: "BaseBuffer" has no attribute "close"
@@ -1187,18 +1460,26 @@ def _is_binary_mode(handle: FilePath | BaseBuffer, mode: str) -> bool:
         codecs.StreamWriter,
         codecs.StreamReader,
         codecs.StreamReaderWriter,
+        TextIOBase,
     )
     if issubclass(type(handle), text_classes):
         return False
 
-    return isinstance(handle, _get_binary_io_classes()) or "b" in getattr(
-        handle, "mode", mode
-    )
+    if isinstance(handle, _get_binary_io_classes()):
+        return True
+
+    if hasattr(handle, "mode"):
+        return "b" in handle.mode
+
+    # GH#52252 buffers without a "mode" attribute that are not covered by the
+    # classes above, e.g. mmap.mmap and botocore's StreamingBody, which is an
+    # IOBase subclass without being a Raw/BufferedIOBase subclass.
+    return isinstance(handle, (mmap.mmap, IOBase))
 
 
 @functools.lru_cache
 def _get_binary_io_classes() -> tuple[type, ...]:
-    """IO classes that that expect bytes"""
+    """IO classes that expect bytes"""
     binary_classes: tuple[type, ...] = (BufferedIOBase, RawIOBase)
 
     # python-zstandard doesn't use any of the builtin base classes; instead we
@@ -1260,7 +1541,7 @@ def dedup_names(
     ['x', 'y', 'x.1', 'x.2']
     """
     names = list(names)  # so we can index
-    counts: DefaultDict[Hashable, int] = defaultdict(int)
+    counts: defaultdict[Hashable, int] = defaultdict(int)
 
     for i, col in enumerate(names):
         cur_count = counts[col]
@@ -1271,10 +1552,72 @@ def dedup_names(
             if is_potential_multiindex:
                 # for mypy
                 assert isinstance(col, tuple)
-                col = col[:-1] + (f"{col[-1]}.{cur_count}",)
+                col = (*col[:-1], f"{col[-1]}.{cur_count}")
             else:
                 col = f"{col}.{cur_count}"
             cur_count = counts[col]
+
+        names[i] = col
+        counts[col] = cur_count + 1
+
+    return names
+
+
+def mangle_dupe_names(
+    names: Sequence[Hashable],
+    unnamed_col_indices: Sequence[int] = (),
+    dtype: DtypeArg | None = None,
+) -> list[Hashable]:
+    """
+    De-duplicate column names, matching ``pandas._libs.parsers.TextReader``.
+
+    This is the header-mangling used by the read_csv engines, and it differs
+    from :func:`dedup_names` in three ways (see GH#50371):
+
+    - a mangled name that would collide with a name already present in
+      ``names`` is skipped, so ``["x", "x", "x.1"]`` becomes
+      ``["x", "x.2", "x.1"]`` rather than ``["x", "x.1", "x.1.1"]``;
+    - columns whose position is listed in ``unnamed_col_indices`` are mangled
+      only after the named columns, so the named columns keep their name;
+    - a dict ``dtype`` is updated in place so that a renamed column keeps the
+      dtype requested for its original name.
+
+    Examples
+    --------
+    >>> mangle_dupe_names(["x", "x", "x.1"])
+    ['x', 'x.2', 'x.1']
+    """
+    names = list(names)  # so we can index
+    present = set(names)
+    unnamed = set(unnamed_col_indices)
+    # Ensure that regular columns are used before unnamed ones
+    # to keep given names and mangle unnamed columns
+    col_loop_order = [i for i in range(len(names)) if i not in unnamed] + list(
+        unnamed_col_indices
+    )
+    counts: dict[Hashable, int] = {}
+
+    for i in col_loop_order:
+        col = old_col = names[i]
+        cur_count = counts.get(col, 0)
+
+        if cur_count > 0:
+            while cur_count > 0:
+                counts[old_col] = cur_count + 1
+                col = f"{old_col}.{cur_count}"
+                if col in present:
+                    cur_count += 1
+                else:
+                    cur_count = counts.get(col, 0)
+
+            if (
+                isinstance(dtype, dict)
+                and dtype.get(old_col) is not None
+                and dtype.get(col) is None
+            ):
+                dtype[col] = dtype[old_col]
+
+            present.add(col)
 
         names[i] = col
         counts[col] = cur_count + 1

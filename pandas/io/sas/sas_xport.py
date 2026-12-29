@@ -17,11 +17,17 @@ import warnings
 
 import numpy as np
 
+from pandas._libs import lib
+from pandas.errors import Pandas4Warning
 from pandas.util._exceptions import find_stack_level
 
 import pandas as pd
 
 from pandas.io.common import get_handle
+from pandas.io.sas.sas_dates import (
+    convert_datetimes,
+    convert_type_for_format,
+)
 from pandas.io.sas.sasreader import SASReader
 
 if TYPE_CHECKING:
@@ -29,6 +35,7 @@ if TYPE_CHECKING:
         CompressionOptions,
         DatetimeNaTType,
         FilePath,
+        ListLike,
         ReadBuffer,
     )
 _correct_line1 = (
@@ -73,9 +80,13 @@ _params2_doc = """\
 index : identifier of index column
     Identifier of column that should be used as index of the DataFrame.
 encoding : str
-    Encoding for text data.
+    Encoding for text data.  XPORT files do not record an encoding, so
+    'infer' is equivalent to the default ISO-8859-1.
 chunksize : int
-    Read file `chunksize` lines at a time, returns iterator."""
+    Read file `chunksize` lines at a time, returns iterator.
+columns : list-like, optional
+    Names of the columns to read, in the order to return them; the others are
+    skipped during parsing."""
 
 _format_params_doc = """\
 format : str
@@ -103,7 +114,7 @@ Read a SAS Xport file:
 
 >>> df = pd.read_sas('filename.XPT')
 
-Read a Xport file in 10,000 line chunks:
+Read an Xport file in 10,000 line chunks:
 
 >>> itr = pd.read_sas('filename.XPT', chunksize=10000)
 >>> for chunk in itr:
@@ -224,6 +235,12 @@ def _parse_float_vec(vec):
         xport1 & 0x80000000
     )
 
+    # A zero fraction is zero; the conversion above assumes a normalized
+    # fraction (GH#50670)
+    zero = ((xport1 & 0x00FFFFFF) == 0) & (xport2 == 0)
+    ieee1[zero] = xport1[zero] & 0x80000000
+    ieee2[zero] = 0
+
     ieee = np.empty((len(ieee1),), dtype=">u4,>u4")
     ieee["f0"] = ieee1
     ieee["f1"] = ieee2
@@ -236,14 +253,27 @@ def _parse_float_vec(vec):
 class XportReader(SASReader):
     __doc__ = _xport_reader_doc
 
+    _default_encoding = "ISO-8859-1"
+
     def __init__(
         self,
         filepath_or_buffer: FilePath | ReadBuffer[bytes],
         index=None,
-        encoding: str | None = "ISO-8859-1",
+        encoding: str | lib.NoDefault | None = _default_encoding,
         chunksize: int | None = None,
         compression: CompressionOptions = "infer",
+        columns: ListLike | None = None,
     ) -> None:
+        self._columns = columns
+        # lib.no_default is only passed by read_sas, whose default is still
+        # None (raw bytes) but is deprecated in favor of _default_encoding.
+        # XPORT files record no encoding of their own, so "infer" just means
+        # _default_encoding.
+        self._encoding_specified = encoding is not lib.no_default
+        if encoding is lib.no_default:
+            encoding = None
+        elif encoding == "infer":
+            encoding = self._default_encoding
         self._encoding = encoding
         self._lines_read = 0
         self._index = index
@@ -366,11 +396,37 @@ class XportReader(SASReader):
             raise ValueError("Observation header not found.")
 
         self.fields = fields
+        self.columns = [x["name"].decode() for x in self.fields]
+        positions = self._column_positions(self._columns, self.columns, self._index)
+        self._used_columns = sorted(positions)
+        self._output_columns = [self.columns[j] for j in positions]
+        if not self._encoding_specified and any(
+            fields[j]["ntype"] == "char" for j in self._used_columns
+        ):
+            warnings.warn(
+                "The default value of 'encoding' in read_sas is deprecated. In a "
+                "future version the default will change from None to 'infer', and "
+                "character columns will be decoded rather than returned as bytes "
+                f"(XPORT files record no encoding, so 'infer' means "
+                f"{self._default_encoding!r}). Pass encoding='infer' to adopt the "
+                "future behavior, or encoding=None to keep the current one.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
         self.record_length = obs_length
         self.record_start = self.filepath_or_buffer.tell()
 
         self.nobs = self._record_count()
-        self.columns = [x["name"].decode() for x in self.fields]
+
+        # The format name (nform) is recorded without its width or decimals,
+        # so DATE9. is stored as b"DATE"; it is ascii in any XPORT file SAS
+        # writes, and a non-ascii name simply matches no date format.
+        self._column_convert_types: list[str | None] = [
+            convert_type_for_format(field["nform"].decode(self._default_encoding))
+            if field["ntype"] == "numeric"
+            else None
+            for field in self.fields
+        ]
 
         # Setup the dtype.
         dtypel = [
@@ -474,7 +530,8 @@ class XportReader(SASReader):
         data = np.frombuffer(raw, dtype=self._dtype, count=read_lines)
 
         df_data = {}
-        for j, x in enumerate(self.columns):
+        for j in self._used_columns:
+            x = self.columns[j]
             vec = data["s" + str(j)]
             ntype = self.fields[j]["ntype"]
             if ntype == "numeric":
@@ -482,6 +539,9 @@ class XportReader(SASReader):
                 miss = self._missing_double(vec)
                 v = _parse_float_vec(vec)
                 v[miss] = np.nan
+                convert_type = self._column_convert_types[j]
+                if convert_type is not None:
+                    v = convert_datetimes(v, convert_type)
             elif self.fields[j]["ntype"] == "char":
                 v = [y.rstrip() for y in vec]
 
@@ -489,7 +549,7 @@ class XportReader(SASReader):
                     v = [y.decode(self._encoding) for y in v]
 
             df_data.update({x: v})
-        df = pd.DataFrame(df_data)
+        df = pd.DataFrame(df_data, columns=self._output_columns)
 
         if self._index is None:
             df.index = pd.Index(range(self._lines_read, self._lines_read + read_lines))

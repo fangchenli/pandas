@@ -29,7 +29,7 @@ class Constructor:
         self.datetimes_with_nat = self.datetimes.copy()
         self.datetimes_with_nat.iloc[-1] = pd.NaT
 
-        self.values_some_nan = list(np.tile(self.categories + [np.nan], N))
+        self.values_some_nan = list(np.tile([*self.categories, np.nan], N))
         self.values_all_nan = [np.nan] * len(self.values)
         self.values_all_int8 = np.ones(N, "int8")
         self.categorical = pd.Categorical(self.values, self.categories)
@@ -106,7 +106,7 @@ class AsType:
         ]
 
     def astype_datetime(self):
-        self.df["float"].astype(pd.DatetimeTZDtype(tz="US/Pacific"))
+        self.df["float"].astype(pd.DatetimeTZDtype(tz="America/Los_Angeles"))
 
 
 class Concat:

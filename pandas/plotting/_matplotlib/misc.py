@@ -73,16 +73,15 @@ def scatter_matrix(
             ax = axes[i, j]
 
             if i == j:
-                values = df[a].values[mask[a].values]
-
                 # Deal with the diagonal by drawing a histogram there.
                 if diagonal == "hist":
-                    ax.hist(values, **hist_kwds)
+                    # matplotlib drops NaN rows along with per-row weights
+                    ax.hist(df[a], **hist_kwds)
 
                 elif diagonal in ("kde", "density"):
                     from scipy.stats import gaussian_kde
 
-                    y = values
+                    y = df[a].values[mask[a].values]
                     gkde = gaussian_kde(y)
                     ind = np.linspace(y.min(), y.max(), 1000)
                     ax.plot(ind, gkde.evaluate(ind), **density_kwds)
@@ -90,11 +89,9 @@ def scatter_matrix(
                 ax.set_xlim(boundaries_list[i])
 
             else:
-                common = (mask[a] & mask[b]).values
-
-                ax.scatter(
-                    df[b][common], df[a][common], marker=marker, alpha=alpha, **kwds
-                )
+                # Pass NaN rows through: matplotlib drops them along with the
+                # matching entries of per-point kwds like c and s, GH#34470
+                ax.scatter(df[b], df[a], marker=marker, alpha=alpha, **kwds)
 
                 ax.set_xlim(boundaries_list[j])
                 ax.set_ylim(boundaries_list[i])
@@ -102,10 +99,33 @@ def scatter_matrix(
             ax.set_xlabel(b)
             ax.set_ylabel(a)
 
+            # hide inner ticks and labels, not the axis: a hidden axis draws
+            # no gridlines (GH#50818)
             if j != 0:
-                ax.yaxis.set_visible(False)
+                ax.tick_params(
+                    axis="y",
+                    which="both",
+                    left=False,
+                    right=False,
+                    labelleft=False,
+                    labelright=False,
+                )
+                ax.yaxis.label.set_visible(False)
             if i != n - 1:
-                ax.xaxis.set_visible(False)
+                ax.tick_params(
+                    axis="x",
+                    which="both",
+                    bottom=False,
+                    top=False,
+                    labelbottom=False,
+                    labeltop=False,
+                )
+                ax.xaxis.label.set_visible(False)
+            if grid:
+                ax.grid(True)
+            if i == j and i != 0:
+                # hist/density y-ticks don't line up with the rest of the row
+                ax.yaxis.grid(False, which="both")
 
     if len(df.columns) > 1:
         lim1 = boundaries_list[0]
@@ -158,7 +178,7 @@ def radviz(
         ax.set_xlim(-1, 1)
         ax.set_ylim(-1, 1)
 
-    to_plot: dict[Hashable, list[list]] = {}
+    to_plot: dict[Hashable, list[list[float]]] = {}
     colors = get_standard_colors(
         num_colors=len(classes), colormap=colormap, color_type="random", color=color
     )
@@ -271,7 +291,7 @@ def andrews_curves(
         ax = plt.gca()
         ax.set_xlim(-np.pi, np.pi)
     for i in range(n):
-        row = df.iloc[i].values
+        row = np.asarray(df.iloc[i]._values)
         f = function(row)
         y = f(t)
         kls = class_col.iat[i]
@@ -296,10 +316,8 @@ def bootstrap_plot(
 ) -> Figure:
     import matplotlib.pyplot as plt
 
-    # TODO: is the failure mentioned below still relevant?
-    # random.sample(ndarray, int) fails on python 3.3, sigh
-    data = list(series.values)
-    samplings = [random.sample(data, size) for _ in range(samples)]
+    data = list(np.asarray(series._values))
+    samplings = [random.choices(data, k=size) for _ in range(samples)]
 
     means = np.array([np.mean(sampling) for sampling in samplings])
     medians = np.array([np.median(sampling) for sampling in samplings])
@@ -402,7 +420,7 @@ def parallel_coordinates(
     colors = dict(zip(classes, color_values, strict=True))
 
     for i in range(n):
-        y = df.iloc[i].values
+        y = np.asarray(df.iloc[i]._values)
         kls = class_col.iat[i]
         label = pprint_thing(kls)
         if label not in used_legends:
@@ -429,7 +447,7 @@ def lag_plot(series: Series, lag: int = 1, ax: Axes | None = None, **kwds) -> Ax
 
     kwds.setdefault("c", plt.rcParams["patch.facecolor"])
 
-    data = series.values
+    data = np.asarray(series._values)
     y1 = data[:-lag]
     y2 = data[lag:]
     if ax is None:

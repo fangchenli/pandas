@@ -3,39 +3,34 @@ import pytest
 
 import pandas.util._test_decorators as td
 
-from pandas import (
-    DataFrame,
-    Index,
-    MultiIndex,
-    Series,
-    _testing as tm,
-)
+import pandas as pd
+import pandas._testing as tm
 
 
 def test_get_dummies(any_string_dtype):
-    s = Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
+    s = pd.Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
     result = s.str.get_dummies("|")
-    expected = DataFrame([[1, 1, 0], [1, 0, 1], [0, 0, 0]], columns=list("abc"))
+    expected = pd.DataFrame([[1, 1, 0], [1, 0, 1], [0, 0, 0]], columns=list("abc"))
     tm.assert_frame_equal(result, expected)
 
-    s = Series(["a;b", "a", 7], dtype=any_string_dtype)
+    s = pd.Series(["a;b", "a", 7], dtype=any_string_dtype)
     result = s.str.get_dummies(";")
-    expected = DataFrame([[0, 1, 1], [0, 1, 0], [1, 0, 0]], columns=list("7ab"))
+    expected = pd.DataFrame([[0, 1, 1], [0, 1, 0], [1, 0, 0]], columns=list("7ab"))
     tm.assert_frame_equal(result, expected)
 
 
 def test_get_dummies_index():
     # GH9980, GH8028
-    idx = Index(["a|b", "a|c", "b|c"])
+    idx = pd.Index(["a|b", "a|c", "b|c"])
     result = idx.str.get_dummies("|")
 
-    expected = MultiIndex.from_tuples(
+    expected = pd.MultiIndex.from_tuples(
         [(1, 1, 0), (1, 0, 1), (0, 1, 1)], names=("a", "b", "c")
     )
     tm.assert_index_equal(result, expected)
 
 
-# GH#47872
+# GH#47872, GH#72087
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -54,11 +49,18 @@ def test_get_dummies_index():
         "boolean",
     ],
 )
-def test_get_dummies_with_dtype(any_string_dtype, dtype):
-    s = Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
+@pytest.mark.parametrize(
+    "index",
+    [pd.RangeIndex(3), pd.Index([101, 205, 101], name="product_id")],
+)
+def test_get_dummies_with_dtype(any_string_dtype, dtype, index):
+    s = pd.Series(["a|b", "a|c", np.nan], dtype=any_string_dtype, index=index)
     result = s.str.get_dummies("|", dtype=dtype)
-    expected = DataFrame(
-        [[1, 1, 0], [1, 0, 1], [0, 0, 0]], columns=list("abc"), dtype=dtype
+    expected = pd.DataFrame(
+        [[1, 1, 0], [1, 0, 1], [0, 0, 0]],
+        columns=list("abc"),
+        dtype=dtype,
+        index=index,
     )
     tm.assert_frame_equal(result, expected)
 
@@ -80,9 +82,9 @@ def test_get_dummies_with_dtype(any_string_dtype, dtype):
     ],
 )
 def test_get_dummies_with_pyarrow_dtype(any_string_dtype, dtype):
-    s = Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
+    s = pd.Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
     result = s.str.get_dummies("|", dtype=dtype)
-    expected = DataFrame(
+    expected = pd.DataFrame(
         [[1, 1, 0], [1, 0, 1], [0, 0, 0]],
         columns=list("abc"),
         dtype=dtype,
@@ -92,7 +94,7 @@ def test_get_dummies_with_pyarrow_dtype(any_string_dtype, dtype):
 
 # GH#47872
 def test_get_dummies_with_str_dtype(any_string_dtype):
-    s = Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
+    s = pd.Series(["a|b", "a|c", np.nan], dtype=any_string_dtype)
 
     msg = "Only numeric or boolean dtypes are supported for 'dtype'"
     with pytest.raises(ValueError, match=msg):
@@ -100,3 +102,37 @@ def test_get_dummies_with_str_dtype(any_string_dtype):
 
     with pytest.raises(ValueError, match=msg):
         s.str.get_dummies("|", dtype="datetime64[ns]")
+
+
+@pytest.mark.parametrize("sep", [" | ", "||", ".*", "[,;]", r"\s+", "[[", "::"])
+@pytest.mark.parametrize("categorical", [False, True])
+def test_get_dummies_literal_separator(any_string_dtype, sep, categorical):
+    # GH#70811
+    s = pd.Series([f"Remote{sep}On site", "Remote", "On site"], dtype=any_string_dtype)
+    if categorical:
+        s = s.astype("category")
+
+    result = s.str.get_dummies(sep=sep)
+    expected = pd.DataFrame([[1, 1], [0, 1], [1, 0]], columns=["On site", "Remote"])
+    tm.assert_frame_equal(result, expected)
+
+
+def test_get_dummies_literal_separator_index():
+    # GH#70811
+    idx = pd.Index(["Remote | On site", "Remote", "On site"], dtype=object)
+    result = idx.str.get_dummies(sep=" | ")
+    expected = pd.MultiIndex.from_tuples(
+        [(1, 1), (0, 1), (1, 0)], names=["On site", "Remote"]
+    )
+    tm.assert_index_equal(result, expected)
+
+
+@pytest.mark.parametrize("categorical", [False, True])
+def test_get_dummies_empty_separator(any_string_dtype, categorical):
+    # GH#70811
+    s = pd.Series(["ab", "a"], dtype=any_string_dtype)
+    if categorical:
+        s = s.astype("category")
+
+    with pytest.raises(ValueError, match="[Ee]mpty separator"):
+        s.str.get_dummies(sep="")

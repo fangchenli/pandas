@@ -6,9 +6,8 @@
  Essential basic functionality
 ==============================
 
-Here we discuss a lot of the essential functionality common to the pandas data
-structures. To begin, let's create some example objects like we did in
-the :ref:`10 minutes to pandas <10min>` section:
+This section covers common operations on pandas data structures. First, create
+the example objects from :ref:`10min`:
 
 .. ipython:: python
 
@@ -36,14 +35,14 @@ of elements to display is five, but you may pass a custom number.
 Attributes and underlying data
 ------------------------------
 
-pandas objects have a number of attributes enabling you to access the metadata.
+pandas objects have attributes that describe their data.
 
 * **shape**: gives the axis dimensions of the object, consistent with ndarray
 * Axis labels
     * **Series**: *index* (only axis)
     * **DataFrame**: *index* (rows) and *columns*
 
-Note, **these attributes can be safely assigned to**!
+You can assign new labels to the axes.
 
 .. ipython:: python
 
@@ -51,24 +50,22 @@ Note, **these attributes can be safely assigned to**!
    df.columns = [x.lower() for x in df.columns]
    df
 
-pandas objects (:class:`Index`, :class:`Series`, :class:`DataFrame`) can be
-thought of as containers for arrays, which hold the actual data and do the
-actual computation. For many types, the underlying array is a
+pandas objects (:class:`Index`, :class:`Series`, and :class:`DataFrame`) store
+their data in arrays. For many types, the underlying array is a
 :class:`numpy.ndarray`. However, pandas and 3rd party libraries may *extend*
 NumPy's type system to add support for custom arrays
 (see :ref:`basics.dtypes`).
 
-To get the actual data inside a :class:`Index` or :class:`Series`, use
-the ``.array`` property.
+Use the ``.array`` property to access the data in an :class:`Index` or
+:class:`Series`.
 
 .. ipython:: python
 
    s.array
    s.index.array
 
-:attr:`~Series.array` will always be an :class:`~pandas.api.extensions.ExtensionArray`.
-The exact details of what an :class:`~pandas.api.extensions.ExtensionArray` is and why pandas uses them are a bit
-beyond the scope of this introduction. See :ref:`basics.dtypes` for more.
+:attr:`~Series.array` always returns an :class:`~pandas.api.extensions.ExtensionArray`.
+For details on extension arrays and why pandas uses them, see :ref:`basics.dtypes`.
 
 If you know you need a NumPy array, use :meth:`~Series.to_numpy`
 or :meth:`numpy.asarray`.
@@ -177,8 +174,8 @@ of interest:
   lower-dimensional (e.g. Series) objects.
 * Missing data in computations.
 
-We will demonstrate how to manage these issues independently, though they can
-be handled simultaneously.
+The sections below cover each of these separately, though they can happen
+together.
 
 Matching / broadcasting behavior
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -218,6 +215,10 @@ Furthermore you can align a level of a MultiIndexed DataFrame with a Series.
        [(1, "a"), (1, "b"), (1, "c"), (2, "a")], names=["first", "second"]
    )
    dfmi.sub(column, axis=0, level="second")
+
+When operating with a plain Python list, pandas aligns it to the **columns**
+of the DataFrame (not the rows); to broadcast row-wise, pass ``axis=0`` to
+the explicit method, e.g. ``df.add([1, 2, 3, 4], axis=0)``.
 
 Series and Index also support the :func:`divmod` builtin. This function takes
 the floor division and modulo operation at the same time returning a two-tuple
@@ -280,7 +281,7 @@ arithmetic operations described above:
 
 These operations produce a pandas object of the same type as the left-hand-side
 input that is of dtype ``bool``. These ``boolean`` objects can be used in
-indexing operations, see the section on :ref:`Boolean indexing<indexing.boolean>`.
+indexing operations; see :ref:`Boolean indexing<indexing.boolean>`.
 
 .. _basics.reductions:
 
@@ -702,6 +703,55 @@ We can also pass infinite values to define the bins:
    factor = pd.cut(arr, [-np.inf, 0, np.inf])
    factor
 
+.. _basics.float_precision:
+
+Floating-point precision
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+pandas stores real-valued data using 64-bit floating point by default.
+Floating-point numbers can represent only a finite set of values: a decimal
+number like ``0.03`` is stored as the nearest representable binary fraction,
+and the result of every arithmetic operation is rounded to the nearest
+representable value. As a consequence, computations that would give identical
+results in exact arithmetic can differ, typically around the 16th significant
+digit, depending on how they are carried out:
+
+.. ipython:: python
+
+   ser = pd.Series(0.03, index=range(60))
+   ser.head(20).mean() == ser.mean()
+
+Both means display as ``0.03`` by default, but they are not identical:
+
+.. ipython:: python
+
+   means = pd.Series([ser.head(20).mean(), ser.mean()])
+   with pd.option_context("display.precision", 20):
+       print(means)
+
+This is not specific to pandas: it is inherent to `IEEE 754
+<https://en.wikipedia.org/wiki/IEEE_754>`__ floating-point arithmetic, which
+is used by virtually all modern hardware and software. See the `Python
+tutorial <https://docs.python.org/3/tutorial/floatingpoint.html>`__ for an
+accessible introduction.
+
+For this reason, avoid relying on exact equality of *computed* floating-point
+values. In particular, using computed floats as labels — for example grouping
+on a column produced by a ``mean`` — can split what displays as a single
+value into multiple groups:
+
+.. ipython:: python
+
+   means.nunique()
+
+If you need to compare or group on computed floats, round them first with
+:meth:`~Series.round`, compare with :func:`numpy.isclose`, or bin the values
+with :func:`~pandas.cut`:
+
+.. ipython:: python
+
+   means.round(10).nunique()
+
 .. _basics.apply:
 
 Function application
@@ -848,6 +898,36 @@ statistics methods, takes an optional ``axis`` argument:
    df.apply(np.cumsum)
    df.apply(np.exp)
 
+.. warning::
+
+   For a general Python callable, :meth:`~DataFrame.apply` invokes it once per
+   column (or once per row with ``axis=1``) in a Python-level loop. It is a
+   tool for flexibility, not speed: when a vectorized equivalent exists, it
+   will generally be much faster. Every example above can be written more
+   directly without ``apply``:
+
+   .. ipython:: python
+
+      df.mean()            # df.apply(lambda x: np.mean(x))
+      df.mean(axis=1)      # df.apply(lambda x: np.mean(x), axis=1)
+      df.max() - df.min()  # df.apply(lambda x: x.max() - x.min())
+      df.cumsum()          # df.apply(np.cumsum)
+      np.exp(df)           # df.apply(np.exp)
+
+   The first four avoid the per-column loop and are several times faster on a
+   wide frame. The last is a NumPy ufunc, which ``apply`` recognizes and
+   applies to the whole frame at once, so the two are equally fast; the
+   direct spelling is simply clearer.
+
+   Before reaching for ``apply``, look for a vectorized alternative: a
+   DataFrame or Series method, an arithmetic or comparison operation
+   (see :ref:`basics.binop`), or an accessor method such as the
+   :ref:`vectorized string methods <text.string_methods>` under ``.str`` or
+   the :ref:`datetime properties <basics.dt_accessors>` under ``.dt``.
+   Reserve ``apply`` for logic with no vectorized equivalent, such as a
+   function from a third-party library that operates on one row or column
+   at a time.
+
 The :meth:`~DataFrame.apply` method will also dispatch on a string method name.
 
 .. ipython:: python
@@ -879,6 +959,9 @@ maximum value for each column occurred:
    )
    tsdf.apply(lambda x: x.idxmax())
 
+(In this case the built-in ``tsdf.idxmax()`` gives the same result more
+simply; ``apply`` is shown for illustration.)
+
 You may also pass additional arguments and keyword arguments to the :meth:`~DataFrame.apply`
 method.
 
@@ -904,6 +987,7 @@ Series operation on each column or row:
    tsdf
    tsdf.apply(pd.Series.interpolate)
 
+(Here too, ``tsdf.interpolate()`` is the idiomatic spelling.)
 
 Finally, :meth:`~DataFrame.apply` takes an argument ``raw`` which is False by default, which
 converts each row or column into a Series before applying the function. When
@@ -922,7 +1006,7 @@ This API is similar across pandas objects, see :ref:`groupby API <groupby.aggreg
 The entry point for aggregation is :meth:`DataFrame.aggregate`, or the alias
 :meth:`DataFrame.agg`.
 
-We will use a similar starting frame from above:
+Start with a frame similar to the one above:
 
 .. ipython:: python
 
@@ -1018,8 +1102,8 @@ not noted for a particular column will be ``NaN``:
 Custom describe
 +++++++++++++++
 
-With ``.agg()`` it is possible to easily create a custom describe function, similar
-to the built in :ref:`describe function <basics.describe>`.
+With ``.agg()``, you can create a custom describe function, similar
+to the built-in :ref:`describe function <basics.describe>`.
 
 .. ipython:: python
 
@@ -1206,7 +1290,7 @@ where you specify a single ``labels`` argument and the ``axis`` it applies to.
 
 .. seealso::
 
-   :ref:`MultiIndex / Advanced Indexing <advanced>` is an even more concise way of
+   :ref:`advanced` is an even more concise way of
    doing reindexing.
 
 .. note::
@@ -1245,10 +1329,10 @@ Aligning objects with each other with ``align``
 The :meth:`~Series.align` method is the fastest way to simultaneously align two objects. It
 supports a ``join`` argument (related to :ref:`joining and merging <merging>`):
 
-  - ``join='outer'``: take the union of the indexes (default)
-  - ``join='left'``: use the calling object's index
-  - ``join='right'``: use the passed object's index
-  - ``join='inner'``: intersect the indexes
+- ``join='outer'``: take the union of the indexes (default)
+- ``join='left'``: use the calling object's index
+- ``join='right'``: use the passed object's index
+- ``join='inner'``: intersect the indexes
 
 It returns a tuple with both of the reindexed Series:
 
@@ -1450,7 +1534,7 @@ In short, basic iteration (``for i in object``) produces:
 * **Series**: values
 * **DataFrame**: column labels
 
-Thus, for example, iterating over a DataFrame gives you the column names:
+For example, iterating over a DataFrame gives you the column names:
 
 .. ipython:: python
 
@@ -1465,15 +1549,8 @@ Thus, for example, iterating over a DataFrame gives you the column names:
 pandas objects also have the dict-like :meth:`~DataFrame.items` method to
 iterate over the (key, value) pairs.
 
-To iterate over the rows of a DataFrame, you can use the following methods:
-
-* :meth:`~DataFrame.iterrows`: Iterate over the rows of a DataFrame as (index, Series) pairs.
-  This converts the rows to Series objects, which can change the dtypes and has some
-  performance implications.
-* :meth:`~DataFrame.itertuples`: Iterate over the rows of a DataFrame
-  as namedtuples of the values.  This is a lot faster than
-  :meth:`~DataFrame.iterrows`, and is in most cases preferable to use
-  to iterate over the values of a DataFrame.
+To iterate over the rows of a DataFrame, you can use :meth:`~DataFrame.itertuples`,
+which iterates over the rows as namedtuples of the values.
 
 .. warning::
 
@@ -1500,17 +1577,6 @@ To iterate over the rows of a DataFrame, you can use the following methods:
   data types, the iterator returns a copy and not a view, and writing
   to it will have no effect!
 
-  For example, in the following case setting the value has no effect:
-
-  .. ipython:: python
-
-    df = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
-
-    for index, row in df.iterrows():
-        row["a"] = 10
-
-    df
-
 items
 ~~~~~
 
@@ -1524,59 +1590,13 @@ For example:
 
 .. ipython:: python
 
+   df = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
+
    for label, ser in df.items():
        print(label)
        print(ser)
 
 .. _basics.iterrows:
-
-iterrows
-~~~~~~~~
-
-:meth:`~DataFrame.iterrows` allows you to iterate through the rows of a
-DataFrame as Series objects. It returns an iterator yielding each
-index value along with a Series containing the data in each row:
-
-.. ipython:: python
-
-   for row_index, row in df.iterrows():
-       print(row_index, row, sep="\n")
-
-.. note::
-
-   Because :meth:`~DataFrame.iterrows` returns a Series for each row,
-   it does **not** preserve dtypes across the rows (dtypes are
-   preserved across columns for DataFrames). For example,
-
-   .. ipython:: python
-
-      df_orig = pd.DataFrame([[1, 1.5]], columns=["int", "float"])
-      df_orig.dtypes
-      row = next(df_orig.iterrows())[1]
-      row
-
-   All values in ``row``, returned as a Series, are now upcasted
-   to floats, also the original integer value in column ``x``:
-
-   .. ipython:: python
-
-      row["int"].dtype
-      df_orig["int"].dtype
-
-   To preserve dtypes while iterating over the rows, it is better
-   to use :meth:`~DataFrame.itertuples` which returns namedtuples of the values
-   and which is generally much faster than :meth:`~DataFrame.iterrows`.
-
-For instance, a contrived way to transpose the DataFrame would be:
-
-.. ipython:: python
-
-   df2 = pd.DataFrame({"x": [1, 2, 3], "y": [4, 5, 6]})
-   print(df2)
-   print(df2.T)
-
-   df2_t = pd.DataFrame({idx: values for idx, values in df2.iterrows()})
-   print(df2_t)
 
 itertuples
 ~~~~~~~~~~
@@ -1595,8 +1615,7 @@ For instance:
 
 This method does not convert the row to a Series object; it merely
 returns the values inside a namedtuple. Therefore,
-:meth:`~DataFrame.itertuples` preserves the data type of the values
-and is generally faster than :meth:`~DataFrame.iterrows`.
+:meth:`~DataFrame.itertuples` preserves the data type of the values.
 
 .. note::
 
@@ -1628,11 +1647,11 @@ This enables nice expressions like this:
 
    s[s.dt.day == 2]
 
-You can easily produces tz aware transformations:
+You can easily produce tz aware transformations:
 
 .. ipython:: python
 
-   stz = s.dt.tz_localize("US/Eastern")
+   stz = s.dt.tz_localize("America/New_York")
    stz
    stz.dt.tz
 
@@ -1640,7 +1659,7 @@ You can also chain these types of operations:
 
 .. ipython:: python
 
-   s.dt.tz_localize("UTC").dt.tz_convert("US/Eastern")
+   s.dt.tz_localize("UTC").dt.tz_convert("America/New_York")
 
 You can also format datetime values as strings with :meth:`Series.dt.strftime` which
 supports the same format as the standard :meth:`~datetime.datetime.strftime`.
@@ -1699,8 +1718,8 @@ built-in string methods. For example:
   s.str.lower()
 
 Powerful pattern-matching methods are provided as well, but note that
-pattern-matching generally uses `regular expressions
-<https://docs.python.org/3/library/re.html>`__ by default (and in some cases
+pattern-matching generally uses :external+python:py:mod:`regular expressions <re>`
+by default (and in some cases
 always uses them).
 
 .. note::
@@ -1965,7 +1984,7 @@ does not support timezone-aware datetimes).
 pandas and third-party libraries *extend* NumPy's type system in a few places.
 This section describes the extensions pandas has made internally.
 See :ref:`extending.extension-types` for how to write your own extension that
-works with pandas. See `the ecosystem page <https://pandas.pydata.org/community/ecosystem.html>`_ for a list of third-party
+works with pandas. See :doc:`the ecosystem page </community/ecosystem>` for a list of third-party
 libraries that have implemented an extension.
 
 The following table lists all of pandas extension types. For methods requiring ``dtype``
@@ -2284,7 +2303,7 @@ gotchas
 
 Performing selection operations on ``integer`` type data can easily upcast the data to ``floating``.
 The dtype of the input data will be preserved in cases where ``nans`` are not introduced.
-See also :ref:`Support for integer NA <gotchas.intna>`.
+See also :ref:`gotchas.intna`.
 
 .. ipython:: python
 
@@ -2337,7 +2356,7 @@ dtypes:
    df["tdeltas"] = df.dates.diff()
    df["uint64"] = np.arange(3, 6).astype("u8")
    df["other_dates"] = pd.date_range("20130101", periods=3)
-   df["tz_aware_dates"] = pd.date_range("20130101", periods=3, tz="US/Eastern")
+   df["tz_aware_dates"] = pd.date_range("20130101", periods=3, tz="America/New_York")
    df
 
 And the dtypes:
@@ -2363,14 +2382,14 @@ You can also pass the name of a dtype in the `NumPy dtype hierarchy
 
    df.select_dtypes(include=["bool"])
 
-:meth:`~pandas.DataFrame.select_dtypes` also works with generic dtypes as well.
+:meth:`~pandas.DataFrame.select_dtypes` also works with generic dtypes.
 
 For example, to select all numeric and boolean columns while excluding unsigned
-integers:
+integers (``"number"`` currently also matches timedelta64 columns, which is deprecated):
 
 .. ipython:: python
 
-   df.select_dtypes(include=["number", "bool"], exclude=["unsignedinteger"])
+   df.select_dtypes(include=["number", "bool"], exclude=["unsignedinteger", "timedelta"])
 
 To select string columns include ``str``:
 

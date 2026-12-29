@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,25 +13,45 @@ import warnings
 
 import numpy as np
 
-from pandas._config import is_nan_na
+from pandas._config import (
+    is_nan_na,
+    using_python_scalars,
+)
 
 from pandas._libs import (
     algos as libalgos,
+    groupby as libgroupby,
     lib,
     missing as libmissing,
 )
-from pandas._libs.tslibs import is_supported_dtype
+from pandas._libs.tslibs import (
+    is_supported_dtype,
+    is_unitless,
+)
 from pandas.compat import (
     IS64,
     is_platform_windows,
 )
-from pandas.errors import AbstractMethodError
+from pandas.errors import (
+    AbstractMethodError,
+    Pandas4Warning,
+)
+from pandas.errors.messages import INVALID_SETITEM_VALUE
+from pandas.util._exceptions import find_stack_level
+from pandas.util._validators import validate_min_count
 
-from pandas.core.dtypes.astype import astype_is_view
+from pandas.core.dtypes.astype import (
+    astype_is_view,
+    raise_if_float_outside_int64,
+)
 from pandas.core.dtypes.base import ExtensionDtype
-from pandas.core.dtypes.cast import maybe_downcast_to_dtype
+from pandas.core.dtypes.cast import (
+    construct_1d_object_array_from_listlike,
+    maybe_downcast_to_dtype,
+)
 from pandas.core.dtypes.common import (
     is_bool,
+    is_float_dtype,
     is_integer_dtype,
     is_list_like,
     is_scalar,
@@ -58,7 +79,6 @@ from pandas.core import (
 from pandas.core.algorithms import (
     factorize_array,
     isin,
-    map_array,
     mode,
     take,
 )
@@ -69,7 +89,10 @@ from pandas.core.array_algos import (
 from pandas.core.array_algos.quantile import quantile_with_mask
 from pandas.core.array_algos.transforms import shift
 from pandas.core.arraylike import OpsMixin
-from pandas.core.arrays._utils import to_numpy_dtype_inference
+from pandas.core.arrays._utils import (
+    to_numpy_dtype_inference,
+    warn_unitless_to_numpy_dtype,
+)
 from pandas.core.arrays.base import ExtensionArray
 from pandas.core.construction import (
     array as pd_array,
@@ -84,34 +107,78 @@ from pandas.core.ops import invalid_comparison
 from pandas.core.util.hashing import hash_array
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from collections.abc import (
+        Callable,
         Iterator,
         Sequence,
     )
-    from pandas import Series
-    from pandas.core.arrays import BooleanArray
+
+    from pandas._libs.missing import NAType
     from pandas._typing import (
-        NumpySorter,
-        NumpyValueArrayLike,
         ArrayLike,
         AstypeArg,
         AxisInt,
+        Dtype,
         DtypeObj,
         FillnaOptions,
         InterpolateOptions,
         NpDtype,
+        NumpySorter,
+        NumpyValueArrayLike,
         PositionalIndexer,
+        RankMethod,
+        RankNaOption,
         Scalar,
         ScalarIndexer,
         SequenceIndexer,
         Shape,
         npt,
     )
-    from pandas._libs.missing import NAType
-    from pandas.core.arrays import FloatingArray
+
+    from pandas import Series
+    from pandas.core.arrays import (
+        BooleanArray,
+        FloatingArray,
+    )
 
 from pandas.compat.numpy import function as nv
+
+
+@cache
+def _integer_bounds(dtype: np.dtype) -> tuple[int, int]:
+    """
+    The inclusive bounds of an integer dtype, memoized: np.iinfo is slow to
+    construct.
+    """
+    info = np.iinfo(dtype)
+    return info.min, info.max
+
+
+def _warn_if_out_of_bounds(value, dtype: BaseMaskedDtype) -> None:
+    """
+    Warn for a numpy scalar that was stored altered to fit rather than rejected.
+
+    Called *after* the assignment: numpy range-checks a numpy scalar only for a
+    signed dtype under an integer or slice key, and casts it unchecked for an
+    unsigned dtype or a fancy or boolean key.  Rather than model that, rely on
+    having got here at all: numpy did not reject the value.
+    """
+    # python scalars are always range-checked by numpy
+    if dtype.kind not in "iu" or not isinstance(value, np.generic):
+        return
+
+    # int() keeps the comparison exact against a float, which would otherwise
+    #  demote the python-int bounds and let np.float64(2**64) through for UInt64.
+    low, high = _integer_bounds(dtype.numpy_dtype)
+    if not low <= int(value) <= high:
+        warnings.warn(
+            f"Setting the out-of-bounds value {value!s} into an array of dtype "
+            f"{dtype} is deprecated: it is currently stored altered to fit, and "
+            "will raise in a future version, as a python integer already does. "
+            "Cast the array to a dtype that can hold the value first.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
 
 
 class BaseMaskedArray(OpsMixin, ExtensionArray):
@@ -158,13 +225,18 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
 
     def _cast_pointwise_result(self, values) -> ArrayLike:
         if isna(values).all():
-            return type(self)._from_sequence(values, dtype=self.dtype)
-        values = np.asarray(values, dtype=object)
+            # NA-ness depends only on type, so check one value per type;
+            #  others (e.g. NaT) go through inference below, GH#70233
+            by_type = {type(x): x for x in values}
+            if all(is_valid_na_for_dtype(x, self.dtype) for x in by_type.values()):
+                return type(self)._from_sequence(values, dtype=self.dtype)
+        if not (isinstance(values, np.ndarray) and values.dtype == object):
+            values = construct_1d_object_array_from_listlike(values)
         result = lib.maybe_convert_objects(values, convert_to_nullable_dtype=True)
         lkind = self.dtype.kind
         rkind = result.dtype.kind
         if (lkind in "iu" and rkind in "iu") or (lkind == rkind == "f"):
-            result = cast(BaseMaskedArray, result)
+            result = cast("BaseMaskedArray", result)
             new_data = maybe_downcast_to_dtype(
                 result._data, dtype=self.dtype.numpy_dtype
             )
@@ -181,7 +253,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         ExtensionDtype.empty
             ExtensionDtype.empty is the 'official' public version of this API.
         """
-        dtype = cast(BaseMaskedDtype, dtype)
+        dtype = cast("BaseMaskedDtype", dtype)
         values: np.ndarray = np.empty(shape, dtype=dtype.type)
         values.fill(dtype._internal_fill_value)
         mask = np.ones(shape, dtype=bool)
@@ -239,8 +311,11 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             if copy:
                 npvalues = npvalues.copy()
                 new_mask = new_mask.copy()
-            elif limit_area is not None:
-                mask = mask.copy()
+            else:
+                if self._readonly:
+                    raise ValueError("Cannot modify read-only array")
+                if limit_area is not None:
+                    mask = mask.copy()
             func(npvalues, limit=limit, mask=new_mask)
 
             if limit_area is not None and not mask.all():
@@ -258,11 +333,10 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
                 return self._simple_new(npvalues.T, new_mask.T)
             else:
                 return self
+        elif copy:
+            new_values = self.copy()
         else:
-            if copy:
-                new_values = self.copy()
-            else:
-                new_values = self
+            new_values = self
         return new_values
 
     def fillna(self, value, limit: int | None = None, copy: bool = True) -> Self:
@@ -304,6 +378,45 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         Length: 6, dtype: Int64
         """
         mask = self._mask
+
+        # Fast path: single-pass Cython for scalar fill values. GH#42147
+        # Skip when fill value is itself NA — filling NAs with NA is a no-op,
+        # and the Cython path would incorrectly clear mask bits.
+        if lib.is_scalar(value) and not is_valid_na_for_dtype(value, self.dtype):
+            if not mask.any():
+                return self.copy() if copy else self[:]
+            try:
+                casted = self._validate_setitem_value(value)
+            except TypeError:
+                pass
+            else:
+                if copy:
+                    new_data = self._data.copy()
+                    new_mask = mask.copy()
+                else:
+                    if self._readonly:
+                        raise ValueError("Cannot modify read-only array")
+                    new_data = self._data
+                    new_mask = mask
+
+                if new_data.dtype.kind == "b":
+                    # bool arrays need uint8 view for Cython memoryview
+                    libalgos.scalar_fillna_inplace(
+                        new_data.view("u1"),
+                        np.uint8(casted),
+                        mask=new_mask.view("u1"),
+                        limit=limit,
+                    )
+                else:
+                    libalgos.scalar_fillna_inplace(
+                        new_data,
+                        casted,
+                        mask=new_mask.view("u1"),
+                        limit=limit,
+                    )
+
+                return type(self)(new_data, new_mask, copy=False)
+
         if limit is not None and limit < len(self):
             modify = mask.cumsum() > limit
             if modify.any():
@@ -320,11 +433,10 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             else:
                 new_values = self[:]
             new_values[mask] = value
+        elif copy:
+            new_values = self.copy()
         else:
-            if copy:
-                new_values = self.copy()
-            else:
-                new_values = self[:]
+            new_values = self[:]
         return new_values
 
     @classmethod
@@ -351,14 +463,62 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             if lib.is_integer(value) or lib.is_float(value):
                 return value
 
-        else:
-            if lib.is_integer(value) or (lib.is_float(value) and value.is_integer()):
-                return value
-            # TODO: unsigned checks
+        elif lib.is_integer(value) or (lib.is_float(value) and value.is_integer()):
+            # TODO(4.0): range check belongs here once GH#48867 is enforced; raise
+            #  OverflowError, not TypeError, which Index.where catches and upcasts
+            return value
 
-        # Note: without the "str" here, the f-string rendering raises in
-        #  py38 builds.
-        raise TypeError(f"Invalid value '{value!s}' for dtype '{self.dtype}'")
+        raise TypeError(INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype))
+
+    def insert(self, loc: int, item) -> Self:
+        if not is_valid_na_for_dtype(item, self.dtype):
+            self._validate_setitem_value(item)
+        return super().insert(loc, item)
+
+    def _validate_listlike(self, value) -> tuple[np.ndarray, npt.NDArray[np.bool_]]:
+        """
+        Validate a non-scalar setitem value and return ``(data, mask)``.
+
+        Raises
+        ------
+        TypeError
+            If `value` cannot be losslessly stored in self.dtype.
+        """
+        kind = self.dtype.kind
+
+        if hasattr(value, "dtype"):
+            their_kind = value.dtype.kind
+            # Compatible numeric/bool arrays (ndarray or masked) defer to
+            # _coerce_to_array, which handles precision/NaN checks via
+            # _safe_cast.  Bool values are accepted for numeric targets to
+            # preserve the long-standing bool-as-int treatment exercised by
+            # Series.mask.
+            if (kind == "b" and their_kind == "b") or (
+                kind in "iuf" and their_kind in "iufb"
+            ):
+                return self._coerce_to_array(value, dtype=self.dtype)
+        elif not is_list_like(value):
+            # is_scalar in __setitem__ misses some non-listlike inputs
+            # (e.g. an opaque ``object()`` instance); route them through
+            # the scalar validator, which will raise.
+            self._validate_setitem_value(value)
+        else:
+            # Materialize other list-likes (e.g. a tuple, for which isna
+            # returns a scalar) as an object ndarray so that
+            # _cast_pointwise_result infers their type element-wise.
+            value = np.asarray(value, dtype=object)
+
+        # Otherwise let _cast_pointwise_result infer the natural type of
+        # `value` (without the silent string-/bool-to-numeric coercions
+        # that _coerce_to_array performs).  A kind-mismatch is invalid.
+        casted = self._cast_pointwise_result(value)
+        casted_kind = casted.dtype.kind
+        if not (
+            (kind == "b" and casted_kind == "b")
+            or (kind in "iuf" and casted_kind in "iuf")
+        ):
+            raise TypeError(INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype))
+        return self._coerce_to_array(casted, dtype=self.dtype)
 
     def __setitem__(self, key, value) -> None:
         if self._readonly:
@@ -367,17 +527,16 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         key = check_array_indexer(self, key)
 
         if is_scalar(value):
-            if is_valid_na_for_dtype(value, self.dtype) and not (
-                lib.is_float(value) and not is_nan_na()
-            ):
+            if is_valid_na_for_dtype(value, self.dtype):
                 self._mask[key] = True
             else:
                 value = self._validate_setitem_value(value)
                 self._data[key] = value
                 self._mask[key] = False
+                _warn_if_out_of_bounds(value, self.dtype)
             return
 
-        value, mask = self._coerce_to_array(value, dtype=self.dtype)
+        value, mask = self._validate_listlike(value)
 
         self._data[key] = value
         self._mask[key] = mask
@@ -392,7 +551,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
 
         return bool(super().__contains__(key))
 
-    def __iter__(self) -> Iterator:
+    def __iter__(self) -> Iterator[Any]:
         if self.ndim == 1:
             if not self._hasna:
                 for val in self._data:
@@ -429,6 +588,13 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         mask = np.delete(self._mask, loc, axis=axis)
         return self._simple_new(data, mask)
 
+    def repeat(self, repeats: int | Sequence[int], axis: AxisInt | None = None) -> Self:
+        if axis is None:
+            axis = 0
+        data = self._data.repeat(repeats, axis=axis)
+        mask = self._mask.repeat(repeats, axis=axis)
+        return self._simple_new(data, mask)
+
     def reshape(self, *args, **kwargs) -> Self:
         data = self._data.reshape(*args, **kwargs)
         mask = self._mask.reshape(*args, **kwargs)
@@ -441,14 +607,13 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         return type(self)(data, mask)
 
     def shift(self, periods: int = 1, fill_value=None) -> Self:
-        # NB: shift is always along axis=0
-        axis = 0
+        # NB: shift is always along axis=self.ndim-1
         if fill_value is None:
-            new_data = shift(self._data, periods, axis, 0)
-            new_mask = shift(self._mask, periods, axis, True)
+            new_data = shift(self._data, periods, 0)
+            new_mask = shift(self._mask, periods, True)
         else:
-            new_data = shift(self._data, periods, axis, fill_value)
-            new_mask = shift(self._mask, periods, axis, False)
+            new_data = shift(self._data, periods, fill_value)
+            new_mask = shift(self._mask, periods, False)
         return type(self)(new_data, new_mask)
 
     @property
@@ -505,6 +670,10 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     # ------------------------------------------------------------------
 
     def _values_for_json(self) -> np.ndarray:
+        if self.dtype.kind == "f":
+            # Keep the float dtype so float32 is written as float32; NA and NaN
+            # are both written as null
+            return self.to_numpy(dtype=self.dtype.numpy_dtype, na_value=np.nan)
         return np.asarray(self, dtype=object)
 
     def to_numpy(
@@ -524,12 +693,11 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         dtype : dtype, default object
             The numpy dtype to convert to.
         copy : bool, default False
-            Whether to ensure that the returned value is a not a view on
-            the array. Note that ``copy=False`` does not *ensure* that
-            ``to_numpy()`` is no-copy. Rather, ``copy=True`` ensure that
-            a copy is made, even if not strictly necessary. This is typically
-            only possible when no missing values are present and `dtype`
-            is the equivalent numpy dtype.
+            Whether to ensure that the returned value is not a view on
+            the array. ``copy=False`` avoids a copy when possible but
+            does not guarantee a view. A view is typically only possible
+            when no missing values are present and `dtype` is the
+            equivalent numpy dtype.
         na_value : scalar, optional
              Scalar missing value indicator to use in numpy array. Defaults
              to the native missing value indicator of this array (pd.NA).
@@ -573,6 +741,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         >>> a.to_numpy(dtype="bool", na_value=False)
         array([ True, False, False])
         """
+        warn_unitless_to_numpy_dtype(dtype)
         hasna = self._hasna
         dtype, na_value = to_numpy_dtype_inference(self, dtype, na_value, hasna)
         if dtype is None:
@@ -603,7 +772,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
                 data.flags.writeable = False
         return data
 
-    def tolist(self) -> list:
+    def tolist(self) -> list[Any]:
         """
         Return a list of the values.
 
@@ -673,9 +842,19 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             # In astype, we consider dtype=float to also mean na_value=np.nan
             na_value = np.nan
         elif dtype.kind == "M":
-            na_value = np.datetime64("NaT")
+            unit = np.datetime_data(dtype)[0]
+            if unit == "generic":
+                # numpy deprecates a unitless NaT; the cast is rejected
+                #  downstream, so the sentinel goes unused
+                na_value = lib.no_default
+            else:
+                na_value = np.datetime64("NaT", unit)  # type: ignore[call-overload]
         else:
             na_value = lib.no_default
+
+        if self.dtype.kind == "f" and dtype.kind in "mM":
+            # to_numpy narrows through int64 unchecked (GH#68926)
+            raise_if_float_outside_int64(self._data, dtype, mask=self._mask)
 
         # to_numpy will also raise, but we get somewhat nicer exception messages here
         if dtype.kind in "iu" and self._hasna:
@@ -683,6 +862,15 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         if dtype.kind == "b" and self._hasna:
             # careful: astype_nansafe converts np.nan to True
             raise ValueError("cannot convert float NaN to bool")
+
+        if dtype.kind in "mM" and is_unitless(dtype):
+            # the unit-less deprecation is for to_numpy, not astype; Series and
+            #  Index.astype reject a unit-less dtype already
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", "Passing a unit-less dtype", Pandas4Warning
+                )
+                return self.to_numpy(dtype=dtype, na_value=na_value, copy=copy)
 
         data = self.to_numpy(dtype=dtype, na_value=na_value, copy=copy)
         return data
@@ -716,13 +904,23 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     _HANDLED_TYPES: tuple[type, ...]
 
     def __array_ufunc__(self, ufunc: np.ufunc, method: str, *inputs, **kwargs):
+        result = arraylike.dispatch_where_only_ufunc(
+            self, ufunc, method, *inputs, **kwargs
+        )
+        if result is not NotImplemented:
+            return result
+
         # For MaskedArray inputs, we apply the ufunc to ._data
         # and mask the result.
+
+        # this path never reaches ExtensionArray.__array_ufunc__, and a datetimelike
+        #  scalar is not in _HANDLED_TYPES, so this has to precede that loop
+        ops.disallow_datetimelike_logical_ufunc(ufunc, inputs)
 
         out = kwargs.get("out", ())
 
         for x in inputs + out:
-            if not isinstance(x, self._HANDLED_TYPES + (BaseMaskedArray,)):
+            if not isinstance(x, (*self._HANDLED_TYPES, BaseMaskedArray)):
                 return NotImplemented
 
         # for binary ops, use our custom dunder methods
@@ -827,6 +1025,20 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     def _arith_method(self, other, op):
         op_name = op.__name__
         omask = None
+
+        if (
+            is_list_like(other)
+            and not isinstance(other, (list, np.ndarray, ExtensionArray))
+            and not ops.has_castable_attr(other)
+        ):
+            warnings.warn(
+                f"Operation with {type(other).__name__} is deprecated. "
+                "In a future version these will be treated as scalar-like. "
+                "To retain the old behavior, explicitly wrap in a Series "
+                "instead.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
 
         if (
             not hasattr(other, "dtype")
@@ -940,11 +1152,24 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             other, mask = other._data, other._mask
 
         elif is_list_like(other):
+            if not isinstance(
+                other, (list, np.ndarray, ExtensionArray)
+            ) and not ops.has_castable_attr(other):
+                warnings.warn(
+                    f"Operation with {type(other).__name__} is deprecated. "
+                    "In a future version these will be treated as scalar-like. "
+                    "To retain the old behavior, explicitly wrap in a Series "
+                    "instead.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
             other = np.asarray(other)
             if other.ndim > 1:
                 raise NotImplementedError("can only perform ops with 1-d structures")
             if len(self) != len(other):
                 raise ValueError("Lengths must match to compare")
+
+        ops.maybe_warn_complex_ordering(self._data, other, op)
 
         if other is libmissing.NA:
             # numpy does not handle pd.NA well as "other" scalar (it returns
@@ -1005,7 +1230,8 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             # e.g. test_numeric_arr_mul_tdscalar_numexpr_path
             from pandas.core.arrays import TimedeltaArray
 
-            result[mask] = result.dtype.type("NaT")
+            unit = np.datetime_data(result.dtype)[0]
+            result[mask] = np.timedelta64("NaT", unit)  # type: ignore[call-overload]
 
             if not isinstance(result, TimedeltaArray):
                 return TimedeltaArray._simple_new(result, dtype=result.dtype)
@@ -1117,12 +1343,57 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         mask = self._mask.copy()
         return self._simple_new(data, mask)
 
+    def _where(self, mask: npt.NDArray[np.bool_], value) -> Self:
+        if (
+            isinstance(value, BaseMaskedArray)
+            and value.dtype == self.dtype
+            and value.shape == self.shape
+            and mask.shape == self.shape
+        ):
+            # Pick the data and the mask in one pass each, rather than the
+            #  boolean getitem and setitem of the base class
+            data = np.where(mask, self._data, value._data)
+            new_mask = np.where(mask, self._mask, value._mask)
+            return self._simple_new(data, new_mask)
+        return super()._where(mask, value)
+
+    @overload
+    def view(self, dtype: None = ...) -> Self: ...
+
+    @overload
+    def view(self, dtype: Dtype | None = ...) -> ArrayLike: ...
+
+    def view(self, dtype: Dtype | None = None) -> ArrayLike:
+        if dtype is not None:
+            return super().view(dtype)
+        result = self._simple_new(self._data[:], self._mask[:])
+        result._readonly = self._readonly
+        return result
+
+    @property
+    def _is_monotonic_increasing(self) -> bool:
+        if self._hasna:
+            return False
+        data = self._data
+        if data.dtype.kind == "b":
+            data = data.view("uint8")
+        return libalgos.is_monotonic(data, timelike=False)[0]
+
+    @property
+    def _is_monotonic_decreasing(self) -> bool:
+        if self._hasna:
+            return False
+        data = self._data
+        if data.dtype.kind == "b":
+            data = data.view("uint8")
+        return libalgos.is_monotonic(data, timelike=False)[1]
+
     def _rank(
         self,
         *,
         axis: AxisInt = 0,
-        method: str = "average",
-        na_option: str = "keep",
+        method: RankMethod = "average",
+        na_option: RankNaOption = "keep",
         ascending: bool = True,
         pct: bool = False,
     ):
@@ -1403,21 +1674,22 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         )
         from pandas.arrays import IntegerArray
 
-        keys, value_counts, na_counter = algos.value_counts_arraylike(
+        keys, value_counts, na_pos = algos.value_counts_arraylike(
             self._data, dropna=dropna, mask=self._mask
         )
         mask_index = np.zeros((len(value_counts),), dtype=np.bool_)
         mask = mask_index.copy()
 
-        if na_counter > 0:
-            mask_index[-1] = True
+        if na_pos != -1:
+            mask_index[na_pos] = True
 
         arr = IntegerArray(value_counts, mask)
         index = Index(
             self.dtype.construct_array_type()(
                 keys,  # type: ignore[arg-type]
                 mask_index,
-            )
+            ),
+            copy=False,
         )
         return Series(arr, index=index, name="count", copy=False)
 
@@ -1469,7 +1741,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
 
         # GH#44382 if e.g. self[1] is np.nan and other[1] is pd.NA, we are NOT
         #  equal.
-        if not np.array_equal(self._mask, other._mask):
+        if not lib.array_equivalent_bytes(self._mask, other._mask):
             return False
 
         left = self._data[~self._mask]
@@ -1521,23 +1793,42 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     # Reductions
 
     def _reduce(
-        self, name: str, *, skipna: bool = True, keepdims: bool = False, **kwargs
+        self,
+        name: str,
+        *,
+        skipna: bool = True,
+        keepdims: bool = False,
+        axis: int | None = 0,
+        **kwargs,
     ):
-        if name in {"any", "all", "min", "max", "sum", "prod", "mean", "var", "std"}:
-            result = getattr(self, name)(skipna=skipna, **kwargs)
+        result: Any
+        if name == "count":
+            result = self.count()
+        elif name in {"any", "all", "min", "max", "sum", "prod", "mean", "var", "std"}:
+            result = getattr(self, name)(skipna=skipna, axis=axis, **kwargs)
         else:
             # median, skew, kurt, sem
             data = self._data
             mask = self._mask
             op = getattr(nanops, f"nan{name}")
-            axis = kwargs.pop("axis", None)
             result = op(data, axis=axis, skipna=skipna, mask=mask, **kwargs)
+
+        if self.ndim == 2 and axis is not None:
+            if keepdims:
+                raise NotImplementedError(
+                    "keepdims=True is not implemented for 2D MaskedArray "
+                    "reductions with axis"
+                )
+            return result
 
         if keepdims:
             if isna(result):
                 return self._wrap_na_result(name=name, axis=0, mask_size=(1,))
             else:
-                result = result.reshape(1)
+                if using_python_scalars():
+                    result = np.array([result])
+                else:
+                    result = result.reshape(1)
                 mask = np.zeros(1, dtype=bool)
                 return self._maybe_mask_result(result, mask)
 
@@ -1546,13 +1837,18 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         else:
             return result
 
-    def _wrap_reduction_result(self, name: str, result, *, skipna, axis):
+    def _wrap_reduction_result(
+        self, name: str, result, *, skipna, axis, ddof: int | None = None
+    ):
         if isinstance(result, np.ndarray):
             if skipna:
                 # we only retain mask for all-NA rows/columns
                 mask = self._mask.all(axis=axis)
             else:
                 mask = self._mask.any(axis=axis)
+            if ddof is not None:
+                # GH#72259 var/std with no more valid values than ddof are NA
+                mask |= self._mask.shape[axis] - self._mask.sum(axis=axis) <= ddof
 
             return self._maybe_mask_result(result, mask)
         return result
@@ -1561,7 +1857,9 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         mask = np.ones(mask_size, dtype=bool)
 
         float_dtyp = "float32" if self.dtype == "Float32" else "float64"
-        if name in ["mean", "median", "var", "std", "skew", "kurt", "sem"]:
+        if name in ("any", "all"):
+            np_dtype = "bool"
+        elif name in ["mean", "median", "var", "std", "skew", "kurt", "sem"]:
             np_dtype = float_dtyp
         elif name in ["min", "max"] or self.dtype.itemsize == 8:
             np_dtype = self.dtype.numpy_dtype.name
@@ -1579,7 +1877,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     def _wrap_min_count_reduction_result(
         self, name: str, result, *, skipna, min_count, axis
     ):
-        if min_count == 0 and isinstance(result, np.ndarray):
+        if min_count == 0 and skipna and isinstance(result, np.ndarray):
             return self._maybe_mask_result(result, np.zeros(result.shape, dtype=bool))
         return self._wrap_reduction_result(name, result, skipna=skipna, axis=axis)
 
@@ -1592,6 +1890,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         **kwargs,
     ):
         nv.validate_sum((), kwargs)
+        min_count = validate_min_count(min_count)
 
         result = masked_reductions.sum(
             self._data,
@@ -1613,6 +1912,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         **kwargs,
     ):
         nv.validate_prod((), kwargs)
+        min_count = validate_min_count(min_count)
 
         result = masked_reductions.prod(
             self._data,
@@ -1635,6 +1935,28 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         )
         return self._wrap_reduction_result("mean", result, skipna=skipna, axis=axis)
 
+    def median(self, *, skipna: bool = True, axis: AxisInt | None = 0, **kwargs):
+        nv.validate_median((), kwargs)
+        result = self._reduce("median", skipna=skipna, axis=axis, **kwargs)
+        return self._wrap_reduction_result("median", result, skipna=skipna, axis=axis)
+
+    def kurt(self, *, skipna: bool = True, axis: AxisInt | None = 0, **kwargs):
+        nv.validate_stat_ddof_func((), kwargs, fname="kurt")
+        result = self._reduce("kurt", skipna=skipna, axis=axis, **kwargs)
+        return self._wrap_reduction_result("kurt", result, skipna=skipna, axis=axis)
+
+    def sem(
+        self, *, skipna: bool = True, axis: AxisInt | None = 0, ddof: int = 1, **kwargs
+    ):
+        nv.validate_stat_ddof_func((), kwargs, fname="sem")
+        result = self._reduce("sem", skipna=skipna, axis=axis, ddof=ddof, **kwargs)
+        return self._wrap_reduction_result("sem", result, skipna=skipna, axis=axis)
+
+    def skew(self, *, skipna: bool = True, axis: AxisInt | None = 0, **kwargs):
+        nv.validate_stat_ddof_func((), kwargs, fname="skew")
+        result = self._reduce("skew", skipna=skipna, axis=axis, **kwargs)
+        return self._wrap_reduction_result("skew", result, skipna=skipna, axis=axis)
+
     def var(
         self, *, skipna: bool = True, axis: AxisInt | None = 0, ddof: int = 1, **kwargs
     ):
@@ -1646,7 +1968,9 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             axis=axis,
             ddof=ddof,
         )
-        return self._wrap_reduction_result("var", result, skipna=skipna, axis=axis)
+        return self._wrap_reduction_result(
+            "var", result, skipna=skipna, axis=axis, ddof=ddof
+        )
 
     def std(
         self, *, skipna: bool = True, axis: AxisInt | None = 0, ddof: int = 1, **kwargs
@@ -1659,7 +1983,9 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             axis=axis,
             ddof=ddof,
         )
-        return self._wrap_reduction_result("std", result, skipna=skipna, axis=axis)
+        return self._wrap_reduction_result(
+            "std", result, skipna=skipna, axis=axis, ddof=ddof
+        )
 
     def min(self, *, skipna: bool = True, axis: AxisInt | None = 0, **kwargs):
         nv.validate_min((), kwargs)
@@ -1681,8 +2007,8 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         )
         return self._wrap_reduction_result("max", result, skipna=skipna, axis=axis)
 
-    def map(self, mapper, na_action: Literal["ignore"] | None = None):
-        return map_array(self.to_numpy(), mapper, na_action=na_action)
+    def count(self) -> np.int64:
+        return (~self._mask).sum()
 
     @overload
     def any(
@@ -1716,7 +2042,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         axis : int, optional, default 0
         **kwargs : any, default None
             Additional keywords have no effect but might be accepted for
-            compatibility with NumPy.
+            compatibility with NumPy. See :ref:`gotchas.numpy_kwargs` for more.
 
         Returns
         -------
@@ -1761,14 +2087,22 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
 
         values = self._data.copy()
         np.putmask(values, self._mask, self.dtype._falsey_value)
-        result = values.any()
+        result = values.any(axis=axis)
+
+        if isinstance(result, np.ndarray):
+            if skipna:
+                mask = np.zeros(result.shape, dtype=bool)
+            else:
+                # Kleene logic: False | NA = NA, True | NA = True
+                mask = ~result & self._mask.any(axis=axis)
+            return self._maybe_mask_result(result, mask)
+
         if skipna:
             return result
+        elif result or len(self) == 0 or not self._mask.any():
+            return result
         else:
-            if result or len(self) == 0 or not self._mask.any():
-                return result
-            else:
-                return self.dtype.na_value
+            return self.dtype.na_value
 
     @overload
     def all(
@@ -1802,7 +2136,7 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         axis : int, optional, default 0
         **kwargs : any, default None
             Additional keywords have no effect but might be accepted for
-            compatibility with NumPy.
+            compatibility with NumPy. See :ref:`gotchas.numpy_kwargs` for more.
 
         Returns
         -------
@@ -1849,13 +2183,20 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
         np.putmask(values, self._mask, self.dtype._truthy_value)
         result = values.all(axis=axis)
 
-        if skipna:
-            return result  # type: ignore[return-value]
-        else:
-            if not result or len(self) == 0 or not self._mask.any():
-                return result  # type: ignore[return-value]
+        if isinstance(result, np.ndarray):
+            if skipna:
+                mask = np.zeros(result.shape, dtype=bool)
             else:
-                return self.dtype.na_value
+                # Kleene logic: True & NA = NA, False & NA = False
+                mask = result & self._mask.any(axis=axis)
+            return self._maybe_mask_result(result, mask)
+
+        if skipna:
+            return result
+        elif not result or len(self) == 0 or not self._mask.any():
+            return result
+        else:
+            return self.dtype.na_value
 
     def interpolate(
         self,
@@ -1935,15 +2276,14 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
     ):
         from pandas.core.groupby.ops import WrappedCythonOp
 
-        kind = WrappedCythonOp.get_kind_from_how(how)
-        op = WrappedCythonOp(how=how, kind=kind, has_dropped_na=has_dropped_na)
+        op = WrappedCythonOp(how=how, has_dropped_na=has_dropped_na)
 
         # libgroupby functions are responsible for NOT altering mask
         mask = self._mask
         if op.kind != "aggregate":
             result_mask = mask.copy()
         else:
-            result_mask = np.zeros(ngroups, dtype=bool)
+            result_mask = np.zeros((*self.shape[:-1], ngroups), dtype=bool)
 
         if how == "rank" and kwargs.get("na_option") in ["top", "bottom"]:
             result_mask[:] = False
@@ -1969,6 +2309,47 @@ class BaseMaskedArray(OpsMixin, ExtensionArray):
             # res_values should already have the correct dtype, we just need to
             #  wrap in a MaskedArray
             return self._maybe_mask_result(res_values, result_mask)
+
+    def _groupby_quantile(
+        self,
+        *,
+        qs: npt.NDArray[np.float64],
+        interpolation: Literal["linear", "lower", "higher", "nearest", "midpoint"],
+        sort_idx: npt.NDArray[np.intp] | None,
+        ngroups: int,
+        starts: npt.NDArray[np.int64],
+        ends: npt.NDArray[np.int64],
+    ) -> ArrayLike:
+        mask = self._mask
+        nqs = len(qs)
+        result_mask = np.zeros((ngroups, nqs), dtype=np.bool_)
+
+        vals = self.to_numpy(dtype=float, na_value=np.nan)
+
+        out = np.empty((ngroups, nqs), dtype=np.float64)
+        libgroupby.group_quantile(
+            out,
+            values=vals,
+            mask=mask,  # type: ignore[arg-type]
+            sort_idx=sort_idx,
+            qs=qs,
+            interpolation=interpolation,
+            starts=starts,
+            ends=ends,
+            result_mask=result_mask,
+            is_datetimelike=False,
+        )
+        out = out.ravel("K")  # type: ignore[assignment]
+        result_mask = result_mask.ravel("K")  # type: ignore[assignment]
+
+        if not (interpolation in {"linear", "midpoint"} and not is_float_dtype(self)):
+            # For non-interpolating methods on non-float dtypes, cast back
+            # to the original numpy dtype (e.g. float64 -> int64).
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=RuntimeWarning)
+                out = out.astype(self.dtype.numpy_dtype)
+
+        return self._maybe_mask_result(out, result_mask)
 
 
 def transpose_homogeneous_masked_arrays(

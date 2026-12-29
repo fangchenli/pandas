@@ -100,6 +100,17 @@ static JSOBJ Object_newUnsignedLong(void *Py_UNUSED(prv), JSUINT64 value) {
   return PyLong_FromUnsignedLongLong(value);
 }
 
+static JSOBJ Object_newBigNum(void *Py_UNUSED(prv), const char *start,
+                              const char *end) {
+  PyObject *str = PyUnicode_FromStringAndSize(start, end - start);
+  if (str == NULL) {
+    return NULL;
+  }
+  PyObject *ret = PyLong_FromUnicodeObject(str, 10);
+  Py_DECREF(str);
+  return ret;
+}
+
 static JSOBJ Object_newDouble(void *Py_UNUSED(prv), double value) {
   return PyFloat_FromDouble(value);
 }
@@ -126,6 +137,7 @@ PyObject *JSONToObj(PyObject *Py_UNUSED(self), PyObject *args,
                            .newInt = Object_newInteger,
                            .newLong = Object_newLong,
                            .newUnsignedLong = Object_newUnsignedLong,
+                           .newBigNum = Object_newBigNum,
                            .newDouble = Object_newDouble,
                            .releaseObject = Object_releaseObject,
                            .malloc = PyObject_Malloc,
@@ -133,13 +145,13 @@ PyObject *JSONToObj(PyObject *Py_UNUSED(self), PyObject *args,
                            .realloc = PyObject_Realloc,
                            .errorStr = NULL,
                            .errorOffset = NULL,
-                           .preciseFloat = 0,
+                           .preciseFloat = 1,
                            .prv = NULL};
 
   char *kwlist[] = {"obj", "precise_float", NULL};
   char *buf;
   Py_ssize_t len;
-  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s#|b", kwlist, &buf, &len,
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s#|p", kwlist, &buf, &len,
                                    &dec.preciseFloat)) {
     return NULL;
   }
@@ -154,11 +166,13 @@ PyObject *JSONToObj(PyObject *Py_UNUSED(self), PyObject *args,
   }
 
   if (dec.errorStr) {
-    /*
-    FIXME: It's possible to give a much nicer error message here with actual
-    failing element in input etc*/
-
-    PyErr_Format(PyExc_ValueError, "%s", dec.errorStr);
+    if (dec.errorOffset != NULL && dec.errorOffset >= buf &&
+        dec.errorOffset <= buf + len) {
+      Py_ssize_t pos = (Py_ssize_t)(dec.errorOffset - buf);
+      PyErr_Format(PyExc_ValueError, "%s at position %zd", dec.errorStr, pos);
+    } else {
+      PyErr_Format(PyExc_ValueError, "%s", dec.errorStr);
+    }
 
     if (ret) {
       Py_DECREF((PyObject *)ret);

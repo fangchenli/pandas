@@ -5,12 +5,7 @@ from pandas.compat import is_platform_arm
 from pandas.errors import NumbaUtilError
 import pandas.util._test_decorators as td
 
-from pandas import (
-    DataFrame,
-    Series,
-    option_context,
-    to_datetime,
-)
+import pandas as pd
 import pandas._testing as tm
 from pandas.api.indexers import BaseIndexer
 from pandas.util.version import Version
@@ -51,7 +46,7 @@ def arithmetic_numba_supported_operators(request):
 
 @pytest.fixture
 def roll_frame():
-    return DataFrame({"A": [1] * 20 + [2] * 12 + [3] * 8, "B": np.arange(40)})
+    return pd.DataFrame({"A": [1] * 20 + [2] * 12 + [3] * 8, "B": np.arange(40)})
 
 
 @td.skip_if_no("numba")
@@ -59,7 +54,7 @@ def roll_frame():
 # Filter warnings when parallel=True and the function can't be parallelized by Numba
 class TestEngine:
     @pytest.mark.parametrize("jit", [True, False])
-    def test_numba_vs_cython_apply(self, jit, nogil, parallel, nopython, center, step):
+    def test_numba_vs_cython_apply(self, jit, nogil, parallel, center, step):
         def f(x, *args):
             arg_sum = 0
             for arg in args:
@@ -71,10 +66,10 @@ class TestEngine:
 
             f = numba.jit(f)
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
         args = (2,)
 
-        s = Series(range(10))
+        s = pd.Series(range(10))
         result = s.rolling(2, center=center, step=step).apply(
             f, args=args, engine="numba", engine_kwargs=engine_kwargs, raw=True
         )
@@ -89,7 +84,7 @@ class TestEngine:
         def func(sr, a=0):
             return sr.sum() + a
 
-        data = DataFrame(range(10))
+        data = pd.DataFrame(range(10))
 
         result = data.rolling(5).apply(func, engine="numba", raw=True, kwargs={"a": 1})
         expected = data.rolling(5).sum() + 1
@@ -145,29 +140,29 @@ class TestEngine:
             assert len(x) == 3
             return x[-1]
 
-        df = DataFrame([[1, 2], [3, 4], [5, 6], [7, 8]])
+        df = pd.DataFrame([[1, 2], [3, 4], [5, 6], [7, 8]])
 
         result = df.rolling(3, method="table", min_periods=3).apply(
             last_row, raw=True, engine="numba"
         )
 
-        expected = DataFrame([[np.nan, np.nan], [np.nan, np.nan], [5, 6], [7, 8]])
+        expected = pd.DataFrame([[np.nan, np.nan], [np.nan, np.nan], [5, 6], [7, 8]])
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize(
         "data",
         [
-            DataFrame(np.eye(5)),
-            DataFrame(
+            pd.DataFrame(np.eye(5)),
+            pd.DataFrame(
                 [
                     [5, 7, 7, 7, np.nan, np.inf, 4, 3, 3, 3],
                     [5, 7, 7, 7, np.nan, np.inf, 7, 3, 3, 3],
                     [np.nan, np.nan, 5, 6, 7, 5, 5, 5, 5, 5],
                 ]
             ).T,
-            Series(range(5), name="foo"),
-            Series([20, 10, 10, np.inf, 1, 1, 2, 3]),
-            Series([20, 10, 10, np.nan, 10, 1, 2, 3]),
+            pd.Series(range(5), name="foo"),
+            pd.Series([20, 10, 10, np.inf, 1, 1, 2, 3]),
+            pd.Series([20, 10, 10, np.nan, 10, 1, 2, 3]),
         ],
     )
     def test_numba_vs_cython_rolling_methods(
@@ -175,13 +170,12 @@ class TestEngine:
         data,
         nogil,
         parallel,
-        nopython,
         arithmetic_numba_supported_operators,
         step,
     ):
         method, kwargs = arithmetic_numba_supported_operators
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
         roll = data.rolling(3, step=step)
         result = getattr(roll, method)(
@@ -191,16 +185,16 @@ class TestEngine:
         tm.assert_equal(result, expected)
 
     @pytest.mark.parametrize(
-        "data", [DataFrame(np.eye(5)), Series(range(5), name="foo")]
+        "data", [pd.DataFrame(np.eye(5)), pd.Series(range(5), name="foo")]
     )
     def test_numba_vs_cython_expanding_methods(
-        self, data, nogil, parallel, nopython, arithmetic_numba_supported_operators
+        self, data, nogil, parallel, arithmetic_numba_supported_operators
     ):
         method, kwargs = arithmetic_numba_supported_operators
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
-        data = DataFrame(np.eye(5))
+        data = pd.DataFrame(np.eye(5))
         expand = data.expanding()
         result = getattr(expand, method)(
             engine="numba", engine_kwargs=engine_kwargs, **kwargs
@@ -209,7 +203,7 @@ class TestEngine:
         tm.assert_equal(result, expected)
 
     @pytest.mark.parametrize("jit", [True, False])
-    def test_cache_apply(self, jit, nogil, parallel, nopython, step):
+    def test_cache_apply(self, jit, nogil, parallel, step):
         # Test that the functions are cached correctly if we switch functions
         def func_1(x):
             return np.mean(x) + 4
@@ -223,9 +217,9 @@ class TestEngine:
             func_1 = numba.jit(func_1)
             func_2 = numba.jit(func_2)
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
-        roll = Series(range(10)).rolling(2, step=step)
+        roll = pd.Series(range(10)).rolling(2, step=step)
         result = roll.apply(
             func_1, engine="numba", engine_kwargs=engine_kwargs, raw=True
         )
@@ -251,26 +245,24 @@ class TestEngine:
             ["expanding", {}],
         ],
     )
-    def test_dont_cache_args(
-        self, window, window_kwargs, nogil, parallel, nopython, method
-    ):
+    def test_dont_cache_args(self, window, window_kwargs, nogil, parallel, method):
         # GH 42287
 
         def add(values, x):
             return np.sum(values) + x
 
-        engine_kwargs = {"nopython": nopython, "nogil": nogil, "parallel": parallel}
-        df = DataFrame({"value": [0, 0, 0]})
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
+        df = pd.DataFrame({"value": [0, 0, 0]})
         result = getattr(df, window)(method=method, **window_kwargs).apply(
             add, raw=True, engine="numba", engine_kwargs=engine_kwargs, args=(1,)
         )
-        expected = DataFrame({"value": [1.0, 1.0, 1.0]})
+        expected = pd.DataFrame({"value": [1.0, 1.0, 1.0]})
         tm.assert_frame_equal(result, expected)
 
         result = getattr(df, window)(method=method, **window_kwargs).apply(
             add, raw=True, engine="numba", engine_kwargs=engine_kwargs, args=(2,)
         )
-        expected = DataFrame({"value": [2.0, 2.0, 2.0]})
+        expected = pd.DataFrame({"value": [2.0, 2.0, 2.0]})
         tm.assert_frame_equal(result, expected)
 
     def test_dont_cache_engine_kwargs(self):
@@ -278,25 +270,24 @@ class TestEngine:
         # jitted function
         nogil = False
         parallel = True
-        nopython = True
 
         def func(x):
-            return nogil + parallel + nopython
+            return nogil + parallel
 
-        engine_kwargs = {"nopython": nopython, "nogil": nogil, "parallel": parallel}
-        df = DataFrame({"value": [0, 0, 0]})
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
+        df = pd.DataFrame({"value": [0, 0, 0]})
         result = df.rolling(1).apply(
             func, raw=True, engine="numba", engine_kwargs=engine_kwargs
         )
-        expected = DataFrame({"value": [2.0, 2.0, 2.0]})
+        expected = pd.DataFrame({"value": [1.0, 1.0, 1.0]})
         tm.assert_frame_equal(result, expected)
 
         parallel = False
-        engine_kwargs = {"nopython": nopython, "nogil": nogil, "parallel": parallel}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
         result = df.rolling(1).apply(
             func, raw=True, engine="numba", engine_kwargs=engine_kwargs
         )
-        expected = DataFrame({"value": [1.0, 1.0, 1.0]})
+        expected = pd.DataFrame({"value": [0.0, 0.0, 0.0]})
         tm.assert_frame_equal(result, expected)
 
 
@@ -307,7 +298,7 @@ class TestEWM:
     )
     @pytest.mark.parametrize("method", ["mean", "sum"])
     def test_invalid_engine(self, grouper, method):
-        df = DataFrame({"A": ["a", "b", "a", "b"], "B": range(4)})
+        df = pd.DataFrame({"A": ["a", "b", "a", "b"], "B": range(4)})
         with pytest.raises(ValueError, match="engine must be either"):
             getattr(grouper(df).ewm(com=1.0), method)(engine="foo")
 
@@ -316,18 +307,16 @@ class TestEWM:
     )
     @pytest.mark.parametrize("method", ["mean", "sum"])
     def test_invalid_engine_kwargs(self, grouper, method):
-        df = DataFrame({"A": ["a", "b", "a", "b"], "B": range(4)})
+        df = pd.DataFrame({"A": ["a", "b", "a", "b"], "B": range(4)})
         with pytest.raises(ValueError, match="cython engine does not"):
             getattr(grouper(df).ewm(com=1.0), method)(
-                engine="cython", engine_kwargs={"nopython": True}
+                engine="cython", engine_kwargs={"parallel": True}
             )
 
     @pytest.mark.parametrize("grouper", ["None", "groupby"])
     @pytest.mark.parametrize("method", ["mean", "sum"])
-    def test_cython_vs_numba(
-        self, grouper, method, nogil, parallel, nopython, ignore_na, adjust
-    ):
-        df = DataFrame({"B": range(4)})
+    def test_cython_vs_numba(self, grouper, method, nogil, parallel, ignore_na, adjust):
+        df = pd.DataFrame({"B": range(4)})
         if grouper == "None":
             grouper = lambda x: x
         else:
@@ -337,17 +326,30 @@ class TestEWM:
             adjust = True
         ewm = grouper(df).ewm(com=1.0, adjust=adjust, ignore_na=ignore_na)
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
         result = getattr(ewm, method)(engine="numba", engine_kwargs=engine_kwargs)
         expected = getattr(ewm, method)(engine="cython")
 
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("method", ["single", "table"])
+    def test_ewm_nan_adjust_false_com1(self, method, nogil, parallel):
+        # GH#31178 compare to the value, not cython, which had the same bug
+        df = pd.DataFrame({"B": [1.0, np.nan, 5.0]})
+        ewm = df.ewm(com=1, adjust=False, ignore_na=False, method=method)
+
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
+        result = ewm.mean(engine="numba", engine_kwargs=engine_kwargs)
+        # alpha = 0.5, so y[2] = (0.5**2 * 1 + 0.5 * 5) / (0.5**2 + 0.5)
+        expected = pd.DataFrame({"B": [1.0, 1.0, 11 / 3]})
+
+        tm.assert_frame_equal(result, expected)
+
     @pytest.mark.parametrize("grouper", ["None", "groupby"])
-    def test_cython_vs_numba_times(self, grouper, nogil, parallel, nopython, ignore_na):
+    def test_cython_vs_numba_times(self, grouper, nogil, parallel, ignore_na, adjust):
         # GH 40951
 
-        df = DataFrame({"B": [0, 0, 1, 1, 2, 2]})
+        df = pd.DataFrame({"B": [0, 0, 1, 1, 2, 2]})
         if grouper == "None":
             grouper = lambda x: x
         else:
@@ -355,7 +357,7 @@ class TestEWM:
             df["A"] = ["a", "b", "a", "b", "b", "a"]
 
         halflife = "23 days"
-        times = to_datetime(
+        times = pd.to_datetime(
             [
                 "2020-01-01",
                 "2020-01-01",
@@ -366,10 +368,10 @@ class TestEWM:
             ]
         )
         ewm = grouper(df).ewm(
-            halflife=halflife, adjust=True, ignore_na=ignore_na, times=times
+            halflife=halflife, adjust=adjust, ignore_na=ignore_na, times=times
         )
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
         result = ewm.mean(engine="numba", engine_kwargs=engine_kwargs)
         expected = ewm.mean(engine="cython")
@@ -382,8 +384,8 @@ def test_use_global_config():
     def f(x):
         return np.mean(x) + 2
 
-    s = Series(range(10))
-    with option_context("compute.use_numba", True):
+    s = pd.Series(range(10))
+    with pd.option_context("compute.use_numba", True):
         result = s.rolling(2).apply(f, engine=None, raw=True)
     expected = s.rolling(2).apply(f, engine="numba", raw=True)
     tm.assert_series_equal(expected, result)
@@ -392,19 +394,19 @@ def test_use_global_config():
 @td.skip_if_no("numba")
 def test_invalid_kwargs_nopython():
     with pytest.raises(TypeError, match="got an unexpected keyword argument 'a'"):
-        Series(range(1)).rolling(1).apply(
+        pd.Series(range(1)).rolling(1).apply(
             lambda x: x, kwargs={"a": 1}, engine="numba", raw=True
         )
     with pytest.raises(
         NumbaUtilError, match="numba does not support keyword-only arguments"
     ):
-        Series(range(1)).rolling(1).apply(
+        pd.Series(range(1)).rolling(1).apply(
             lambda x, *, a: x, kwargs={"a": 1}, engine="numba", raw=True
         )
 
     tm.assert_series_equal(
-        Series(range(1), dtype=float) + 1,
-        Series(range(1))
+        pd.Series(range(1), dtype=float) + 1,
+        pd.Series(range(1))
         .rolling(1)
         .apply(lambda x, a: (x + a).sum(), kwargs={"a": 1}, engine="numba", raw=True),
     )
@@ -422,7 +424,7 @@ class TestTableMethod:
         with pytest.raises(
             ValueError, match="method='table' not applicable for Series objects."
         ):
-            Series(range(1)).rolling(1, method="table").apply(
+            pd.Series(range(1)).rolling(1, method="table").apply(
                 f, engine="numba", raw=True
             )
 
@@ -430,15 +432,14 @@ class TestTableMethod:
         self,
         nogil,
         parallel,
-        nopython,
         arithmetic_numba_supported_operators,
         step,
     ):
         method, kwargs = arithmetic_numba_supported_operators
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
-        df = DataFrame(np.eye(3))
+        df = pd.DataFrame(np.eye(3))
         roll_table = df.rolling(2, method="table", min_periods=0, step=step)
         if method in ("var", "std"):
             with pytest.raises(NotImplementedError, match=f"{method} not supported"):
@@ -455,13 +456,13 @@ class TestTableMethod:
             )
             tm.assert_frame_equal(result, expected)
 
-    def test_table_method_rolling_apply(self, nogil, parallel, nopython, step):
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+    def test_table_method_rolling_apply(self, nogil, parallel, step):
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
         def f(x):
             return np.sum(x, axis=0) + 1
 
-        df = DataFrame(np.eye(3))
+        df = pd.DataFrame(np.eye(3))
         result = df.rolling(2, method="table", min_periods=0, step=step).apply(
             f, raw=True, engine_kwargs=engine_kwargs, engine="numba"
         )
@@ -475,7 +476,7 @@ class TestTableMethod:
         def f(x):
             return np.nanmean(x[:, 0] - x[:, 1])
 
-        df = DataFrame(
+        df = pd.DataFrame(
             {
                 "a": [1, 2, 3, 4, 5, 6],
                 "b": [6, 7, 8, 5, 6, 7],
@@ -484,7 +485,7 @@ class TestTableMethod:
         result = df.rolling(3, method="table", min_periods=0)[["a", "b"]].apply(
             f, raw=True, engine="numba"
         )
-        expected = DataFrame(
+        expected = pd.DataFrame(
             {
                 "a": [-5, -5, -5, -3.66667, -2.33333, -1],
                 "b": [-5, -5, -5, -3.66667, -2.33333, -1],
@@ -494,7 +495,7 @@ class TestTableMethod:
         result = df.rolling(3, method="table", min_periods=0)[["b", "a"]].apply(
             f, raw=True, engine="numba"
         )
-        expected = DataFrame(
+        expected = pd.DataFrame(
             {
                 "b": [5, 5, 5, 3.66667, 2.33333, 1],
                 "a": [5, 5, 5, 3.66667, 2.33333, 1],
@@ -508,11 +509,11 @@ class TestTableMethod:
             arr[:, :2] = (x[:, :2] * x[:, 2]).sum(axis=0) / x[:, 2].sum()
             return arr
 
-        df = DataFrame([[1, 2, 0.6], [2, 3, 0.4], [3, 4, 0.2], [4, 5, 0.7]])
+        df = pd.DataFrame([[1, 2, 0.6], [2, 3, 0.4], [3, 4, 0.2], [4, 5, 0.7]])
         result = df.rolling(2, method="table", min_periods=0, step=step).apply(
             weighted_mean, raw=True, engine="numba"
         )
-        expected = DataFrame(
+        expected = pd.DataFrame(
             [
                 [1.0, 2.0, 1.0],
                 [1.8, 2.0, 1.0],
@@ -522,13 +523,16 @@ class TestTableMethod:
         )[::step]
         tm.assert_frame_equal(result, expected)
 
-    def test_table_method_expanding_apply(self, nogil, parallel, nopython):
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+    def test_table_method_expanding_apply(self, nogil, parallel):
+        engine_kwargs = {
+            "nogil": nogil,
+            "parallel": parallel,
+        }
 
         def f(x):
             return np.sum(x, axis=0) + 1
 
-        df = DataFrame(np.eye(3))
+        df = pd.DataFrame(np.eye(3))
         result = df.expanding(method="table").apply(
             f, raw=True, engine_kwargs=engine_kwargs, engine="numba"
         )
@@ -538,13 +542,16 @@ class TestTableMethod:
         tm.assert_frame_equal(result, expected)
 
     def test_table_method_expanding_methods(
-        self, nogil, parallel, nopython, arithmetic_numba_supported_operators
+        self, nogil, parallel, arithmetic_numba_supported_operators
     ):
         method, kwargs = arithmetic_numba_supported_operators
 
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+        engine_kwargs = {
+            "nogil": nogil,
+            "parallel": parallel,
+        }
 
-        df = DataFrame(np.eye(3))
+        df = pd.DataFrame(np.eye(3))
         expand_table = df.expanding(method="table")
         if method in ("var", "std"):
             with pytest.raises(NotImplementedError, match=f"{method} not supported"):
@@ -563,10 +570,10 @@ class TestTableMethod:
 
     @pytest.mark.parametrize("data", [np.eye(3), np.ones((2, 3)), np.ones((3, 2))])
     @pytest.mark.parametrize("method", ["mean", "sum"])
-    def test_table_method_ewm(self, data, method, nogil, parallel, nopython):
-        engine_kwargs = {"nogil": nogil, "parallel": parallel, "nopython": nopython}
+    def test_table_method_ewm(self, data, method, nogil, parallel):
+        engine_kwargs = {"nogil": nogil, "parallel": parallel}
 
-        df = DataFrame(data)
+        df = pd.DataFrame(data)
 
         result = getattr(df.ewm(com=1, method="table"), method)(
             engine_kwargs=engine_kwargs, engine="numba"
@@ -579,7 +586,7 @@ class TestTableMethod:
 
 @td.skip_if_no("numba")
 def test_npfunc_no_warnings():
-    df = DataFrame({"col1": [1, 2, 3, 4, 5]})
+    df = pd.DataFrame({"col1": [1, 2, 3, 4, 5]})
     with tm.assert_produces_warning(False):
         df.col1.rolling(2).apply(np.prod, raw=True, engine="numba")
 
@@ -613,7 +620,7 @@ class TestMinMaxNumba:
     )
     def test_minmax(self, is_max, has_nan, exp_list):
         nan_idx = [0, 5, 8]
-        df = DataFrame(
+        df = pd.DataFrame(
             {
                 "data": [5.0, 4.0, 3.0, 2.0, 1.0, 0.0, 6.0, 7.0, 8.0, 9.0],
                 "start": [2, 0, 3, 0, 4, 0, 5, 5, 7, 3],
@@ -622,7 +629,7 @@ class TestMinMaxNumba:
         )
         if has_nan:
             df.loc[nan_idx, "data"] = np.nan
-        expected = Series(exp_list, name="data")
+        expected = pd.Series(exp_list, name="data")
         r = df.data.rolling(
             PrescribedWindowIndexer(df.start.to_numpy(), df.end.to_numpy())
         )
@@ -639,7 +646,7 @@ class TestMinMaxNumba:
         end[3] = end[2]
         start[3] = start[2] - 1
 
-        df = DataFrame({"data": start * 1.0, "start": start, "end": end})
+        df = pd.DataFrame({"data": start * 1.0, "start": start, "end": end})
 
         r = df.data.rolling(PrescribedWindowIndexer(start, end))
         with pytest.raises(

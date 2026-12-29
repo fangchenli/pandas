@@ -94,11 +94,14 @@ class JSONArray(ExtensionArray):
         return cls([UserDict(x) for x in values if x != ()])
 
     def _cast_pointwise_result(self, values):
-        result = super()._cast_pointwise_result(values)
         try:
-            return type(self)._from_sequence(result, dtype=self.dtype)
+            return type(self)._from_sequence(values, dtype=self.dtype)
         except (ValueError, TypeError):
-            return result
+            # TODO replace with public function
+            from pandas._libs import lib
+
+            values = construct_1d_object_array_from_listlike(values)
+            return lib.maybe_convert_objects(values, convert_non_numeric=True)
 
     def __getitem__(self, item):
         if isinstance(item, tuple):
@@ -140,6 +143,9 @@ class JSONArray(ExtensionArray):
         if isinstance(key, numbers.Integral):
             self.data[key] = value
         else:
+            if isinstance(key, slice):
+                key = range(*key.indices(len(self)))
+
             if not isinstance(value, (type(self), abc.Sequence)):
                 # broadcast value
                 value = itertools.cycle([value])
@@ -243,6 +249,7 @@ class JSONArray(ExtensionArray):
         # a 2-dim object.
         return type(self)([dict(x) for x in {tuple(d.items()) for d in self.data}])
 
+    # no axis keyword, to test third-party EAs that lack it (GH#47514)
     @classmethod
     def _concat_same_type(cls, to_concat):
         data = list(itertools.chain.from_iterable(x.data for x in to_concat))

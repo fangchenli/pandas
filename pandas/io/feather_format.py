@@ -8,17 +8,21 @@ from typing import (
 )
 import warnings
 
-from pandas._config import using_string_dtype
-
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 from pandas.errors import Pandas4Warning
-from pandas.util._decorators import set_module
+from pandas.util._decorators import (
+    deprecate_first_arg_keyword,
+    set_module,
+)
 from pandas.util._validators import check_dtype_backend
 
 from pandas.core.api import DataFrame
 
-from pandas.io._util import arrow_table_to_pandas
+from pandas.io._util import (
+    arrow_table_to_pandas,
+    suppress_pyarrow_values_warning,
+)
 from pandas.io.common import get_handle
 
 if TYPE_CHECKING:
@@ -55,7 +59,8 @@ def to_feather(
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
     **kwargs :
@@ -71,12 +76,22 @@ def to_feather(
     with get_handle(
         path, "wb", storage_options=storage_options, is_text=False
     ) as handles:
-        feather.write_feather(df, handles.handle, **kwargs)
+        # pyarrow>=24 deprecates feather.write_feather in favor of pyarrow.ipc;
+        # suppress until we migrate the implementation (GH#66177)
+        with warnings.catch_warnings(), suppress_pyarrow_values_warning():
+            warnings.filterwarnings(
+                "ignore",
+                "pyarrow.feather.write_feather is deprecated",
+                FutureWarning,
+            )
+            feather.write_feather(df, handles.handle, **kwargs)
 
 
 @set_module("pandas")
+@deprecate_first_arg_keyword(Pandas4Warning, "path")
 def read_feather(
-    path: FilePath | ReadBuffer[bytes],
+    source: FilePath | ReadBuffer[bytes],
+    /,
     columns: Sequence[Hashable] | None = None,
     use_threads: bool = True,
     storage_options: StorageOptions | None = None,
@@ -84,6 +99,9 @@ def read_feather(
 ) -> DataFrame:
     """
     Load a feather-format object from the file path.
+
+    This function requires the `pyarrow <https://arrow.apache.org/docs/python/>`_
+    library.
 
     Feather is particularly useful for scenarios that require efficient
     serialization and deserialization of tabular data. It supports
@@ -95,11 +113,19 @@ def read_feather(
 
     Parameters
     ----------
-    path : str, path object, or file-like object
+    source : str, path object, or file-like object
         String, path object (implementing ``os.PathLike[str]``), or file-like
         object implementing a binary ``read()`` function. The string could be a URL.
         Valid URL schemes include http, ftp, s3, gs and file. For file URLs, a host is
         expected. A local file could be: ``file://localhost/path/to/table.feather``.
+
+        Certain URL schemes may require additional packages. For example, S3
+        URLs require the ``s3fs`` library. See
+        :ref:`install.optional_dependencies` for a full list.
+
+        .. versionchanged:: 3.2.0
+
+            Renamed from ``path``. Passing it by keyword is deprecated.
     columns : sequence, default None
         If not provided, all columns are read.
     use_threads : bool, default True
@@ -110,11 +136,12 @@ def read_feather(
         are forwarded to ``urllib.request.Request`` as header options. For other
         URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
         forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
-        details, and for more examples on storage options refer `here
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
         <https://pandas.pydata.org/docs/user_guide/io.html?
         highlight=storage_options#reading-writing-remote-files>`_.
 
-    dtype_backend : {{'numpy_nullable', 'pyarrow'}}
+    dtype_backend : {'numpy_nullable', 'pyarrow'}
         Back-end data type applied to the resultant :class:`DataFrame`
         (still experimental). If not specified, the default behavior
         is to not use nullable data types. If specified, the behavior
@@ -152,21 +179,17 @@ def read_feather(
     check_dtype_backend(dtype_backend)
 
     with get_handle(
-        path, "rb", storage_options=storage_options, is_text=False
+        source, "rb", storage_options=storage_options, is_text=False
     ) as handles:
-        if dtype_backend is lib.no_default and not using_string_dtype():
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    "make_block is deprecated",
-                    Pandas4Warning,
-                )
-
-                return feather.read_feather(
-                    handles.handle, columns=columns, use_threads=bool(use_threads)
-                )
-
-        pa_table = feather.read_table(
-            handles.handle, columns=columns, use_threads=bool(use_threads)
-        )
+        # pyarrow>=24 deprecates feather.read_table in favor of pyarrow.ipc;
+        # suppress until we migrate the implementation (GH#66177)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                "pyarrow.feather.read_table is deprecated",
+                FutureWarning,
+            )
+            pa_table = feather.read_table(
+                handles.handle, columns=columns, use_threads=bool(use_threads)
+            )
         return arrow_table_to_pandas(pa_table, dtype_backend=dtype_backend)

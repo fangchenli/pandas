@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     NamedTuple,
 )
@@ -20,7 +21,6 @@ from pandas.core.dtypes.missing import remove_na_arraylike
 
 import pandas as pd
 import pandas.core.common as com
-from pandas.util.version import Version
 
 from pandas.io.formats.printing import pprint_thing
 from pandas.plotting._matplotlib.core import (
@@ -54,9 +54,7 @@ def _set_ticklabels(ax: Axes, labels: list[str], is_vertical: bool, **kwargs) ->
     """
     ticks = ax.get_xticks() if is_vertical else ax.get_yticks()
     if len(ticks) != len(labels):
-        i, remainder = divmod(len(ticks), len(labels))
-        if Version(mpl.__version__) < Version("3.10"):
-            assert remainder == 0, remainder
+        i, _ = divmod(len(ticks), len(labels))
         labels *= i
     if is_vertical:
         ax.set_xticklabels(labels, **kwargs)
@@ -212,9 +210,10 @@ class BoxPlot(LinePlot):
 
                     # When `by` is assigned, the ticklabels will become unique grouped
                     # values, instead of label which is used as subtitle in this case.
-                    # error: "Index" has no attribute "levels"; maybe "nlevels"?
-                    levels = self.data.columns.levels  # type: ignore[attr-defined]
-                    ticklabels = [pprint_thing(col) for col in levels[0]]
+                    # Take them from this subplot's columns, not the sorted MultiIndex
+                    # levels, so they follow the box order, see GH#50427
+                    groups = data[label].columns.get_level_values(0)
+                    ticklabels = [pprint_thing(col) for col in groups]
                 else:
                     ticklabels = [pprint_thing(label)]
 
@@ -227,7 +226,9 @@ class BoxPlot(LinePlot):
                 _set_ticklabels(
                     ax=ax, labels=ticklabels, is_vertical=self.orientation == "vertical"
                 )
-            self._return_obj = pd.Series(obj_axes, index=obj_labels, dtype=object)
+            # GH#18484 keep tuple column labels flat
+            index = pd.Index(obj_labels, tupleize_cols=False)
+            self._return_obj = pd.Series(obj_axes, index=index, dtype=object)
         else:
             y = self.data.values.T
             ax = self._get_ax(0)
@@ -302,6 +303,16 @@ def _grouped_plot_by_column(
         if not isinstance(by, (list, tuple)):
             by = [by]
         columns = data._get_numeric_data().columns.difference(by)
+
+    # label with the grouping keys' names, not ``by`` itself, which may be an
+    # array (GH#23007)
+    names = grouped._grouper.names
+    if all(name is None for name in names):
+        by_label = title_label = None
+    else:
+        # as a string, so a falsy name like 0 still survives ``xlabel or by_label``
+        by_label = pprint_thing(names if isinstance(by, list) else names[0])
+        title_label = names[0] if len(names) == 1 else names
     naxes = len(columns)
     fig, axes = create_subplots(
         naxes=naxes,
@@ -315,9 +326,9 @@ def _grouped_plot_by_column(
     # GH 45465: move the "by" label based on "vert"
     xlabel, ylabel = kwargs.pop("xlabel", None), kwargs.pop("ylabel", None)
     if kwargs.get("vert", True):
-        xlabel = xlabel or by
+        xlabel = xlabel or by_label
     else:
-        ylabel = ylabel or by
+        ylabel = ylabel or by_label
 
     ax_values = []
 
@@ -335,8 +346,8 @@ def _grouped_plot_by_column(
     if return_type is None:
         result = axes
 
-    byline = by[0] if len(by) == 1 else by
-    fig.suptitle(f"Boxplot grouped by {byline}")
+    if title_label is not None:
+        fig.suptitle(f"Boxplot grouped by {title_label}")
     maybe_adjust_figure(fig, bottom=0.15, top=0.9, left=0.1, right=0.9, wspace=0.2)
 
     return result
@@ -452,7 +463,8 @@ def boxplot(
             raise ValueError("The 'layout' keyword is not supported when 'by' is None")
 
         if ax is None:
-            rc = {"figure.figsize": figsize} if figsize is not None else {}
+            # Any: rc_context's accepted key type narrowed in matplotlib 3.11
+            rc: Any = {"figure.figsize": figsize} if figsize is not None else {}
             with mpl.rc_context(rc):
                 ax = plt.gca()
         data = data._get_numeric_data()

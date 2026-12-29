@@ -6,30 +6,24 @@
 Indexing and selecting data
 ***************************
 
-The axis labeling information in pandas objects serves many purposes:
+Labels on pandas objects serve several purposes:
 
-* Identifies data (i.e. provides *metadata*) using known indicators,
-  important for analysis, visualization, and interactive console display.
-* Enables automatic and explicit data alignment.
-* Allows intuitive getting and setting of subsets of the data set.
+* They identify data and provide context for analysis, charts, and display.
+* They let pandas align data automatically or explicitly.
+* They let you select and change parts of a dataset.
 
-In this section, we will focus on the final point: namely, how to slice, dice,
-and generally get and set subsets of pandas objects. The primary focus will be
-on Series and DataFrame as they have received more development attention in
-this area.
+This section focuses on selecting and changing parts of pandas objects,
+especially ``Series`` and ``DataFrame``.
 
 .. note::
 
-   The Python and NumPy indexing operators ``[]`` and attribute operator ``.``
-   provide quick and easy access to pandas data structures across a wide range
-   of use cases. This makes interactive work intuitive, as there's little new
-   to learn if you already know how to deal with Python dictionaries and NumPy
-   arrays. However, since the type of the data to be accessed isn't known in
-   advance, directly using standard operators has some optimization limits. For
-   production code, we recommended that you take advantage of the optimized
-   pandas data access methods exposed in this chapter.
+   The Python operators ``[]`` and ``.`` provide quick access to pandas data.
+   If you know Python dictionaries or NumPy arrays, these operators will feel
+   familiar. However, because they must handle many kinds of input, they
+   are harder to optimize. For production code, use the optimized pandas
+   access methods described in this chapter.
 
-See the :ref:`MultiIndex / Advanced Indexing <advanced>` for ``MultiIndex`` and more advanced indexing documentation.
+See :ref:`advanced` for ``MultiIndex`` and more advanced indexing documentation.
 
 See the :ref:`cookbook<cookbook.selection>` for some advanced strategies.
 
@@ -38,27 +32,25 @@ See the :ref:`cookbook<cookbook.selection>` for some advanced strategies.
 Different choices for indexing
 ------------------------------
 
-Object selection has had a number of user-requested additions in order to
-support more explicit location based indexing. pandas now supports three types
-of multi-axis indexing.
+pandas supports three types of multi-axis indexing.
 
 * ``.loc`` is primarily label based, but may also be used with a boolean array. ``.loc`` will raise ``KeyError`` when the items are not found. Allowed inputs are:
 
-    * A single label, e.g. ``5`` or ``'a'`` (Note that ``5`` is interpreted as a
-      *label* of the index. This use is **not** an integer position along the
-      index.).
-    * A list or array of labels ``['a', 'b', 'c']``.
-    * A slice object with labels ``'a':'f'`` (Note that contrary to usual Python
-      slices, **both** the start and the stop are included, when present in the
-      index! See :ref:`Slicing with labels <indexing.slicing_with_labels>`
-      and :ref:`Endpoints are inclusive <advanced.endpoints_are_inclusive>`.)
-    * A boolean array (any ``NA`` values will be treated as ``False``).
-    * A ``callable`` function with one argument (the calling Series or DataFrame) and
-      that returns valid output for indexing (one of the above).
-    * A tuple of row (and column) indices whose elements are one of the
-      above inputs.
+  * A single label, e.g. ``5`` or ``'a'`` (Note that ``5`` is interpreted as a
+    *label* of the index. This use is **not** an integer position along the
+    index.).
+  * A list or array of labels ``['a', 'b', 'c']``.
+  * A slice object with labels ``'a':'f'`` (Note that contrary to usual Python
+    slices, **both** the start and the stop are included, when present in the
+    index! See :ref:`indexing.slicing_with_labels`
+    and :ref:`advanced.endpoints_are_inclusive`.)
+  * A boolean array (any ``NA`` values will be treated as ``False``).
+  * A ``callable`` function with one argument (the calling Series or DataFrame) and
+    that returns valid output for indexing (one of the above).
+  * A tuple of row (and column) indices whose elements are one of the
+    above inputs.
 
-  See more at :ref:`Selection by Label <indexing.label>`.
+  See more at :ref:`indexing.label`.
 
 * ``.iloc`` is primarily integer position based (from ``0`` to
   ``length-1`` of the axis), but may also be used with a boolean
@@ -67,20 +59,20 @@ of multi-axis indexing.
   out-of-bounds indexing.  (this conforms with Python/NumPy *slice*
   semantics).  Allowed inputs are:
 
-    * An integer e.g. ``5``.
-    * A list or array of integers ``[4, 3, 0]``.
-    * A slice object with ints ``1:7``.
-    * A boolean array (any ``NA`` values will be treated as ``False``).
-    * A ``callable`` function with one argument (the calling Series or DataFrame) and
-      that returns valid output for indexing (one of the above).
-    * A tuple of row (and column) indices whose elements are one of the
-      above inputs.
+  * An integer e.g. ``5``.
+  * A list or array of integers ``[4, 3, 0]``.
+  * A slice object with ints ``1:7``.
+  * A boolean array (any ``NA`` values will be treated as ``False``).
+  * A ``callable`` function with one argument (the calling Series or DataFrame) and
+    that returns valid output for indexing (one of the above).
+  * A tuple of row (and column) indices whose elements are one of the
+    above inputs.
 
-  See more at :ref:`Selection by Position <indexing.integer>`,
-  :ref:`Advanced Indexing <advanced>` and :ref:`Advanced
-  Hierarchical <advanced.advanced_hierarchical>`.
+  See more at :ref:`indexing.integer`,
+  :ref:`Advanced indexing <advanced>` and :ref:`Advanced
+  hierarchical <advanced.advanced_hierarchical>`.
 
-* ``.loc``, ``.iloc``, and also ``[]`` indexing can accept a ``callable`` as indexer. See more at :ref:`Selection By Callable <indexing.callable>`.
+* ``.loc``, ``.iloc``, and also ``[]`` indexing can accept a ``callable`` as indexer. See more at :ref:`indexing.callable`.
 
   .. note::
 
@@ -120,6 +112,16 @@ indexing pandas objects with ``[]``:
 
     Series, ``series[label]``, scalar value
     DataFrame, ``frame[colname]``, ``Series`` corresponding to colname
+    DataFrame, ``frame[[colname]]``, ``DataFrame`` with columns corresponding to ``[colname]``
+    DataFrame, ``frame[list_of_colnames]``, ``DataFrame`` with columns corresponding to ``list_of_colnames``
+
+The same principle applies to label-based selection with ``.loc``: a
+list-like of labels preserves the corresponding axis (so
+``df.loc[:, ["A"]]`` returns a ``DataFrame``, even when the list contains a
+single label), while a scalar label reduces the axis when labels on that
+axis are unique (so ``df.loc[:, "A"]`` typically returns a ``Series``; if
+``"A"`` is duplicated on the axis, a ``DataFrame`` is returned instead).
+See :ref:`indexing.label` for details.
 
 Here we construct a simple time series data set to use for illustrating the
 indexing functionality:
@@ -136,7 +138,7 @@ indexing functionality:
    None of the indexing functionality is time series specific unless
    specifically stated.
 
-Thus, as per above, we have the most basic indexing using ``[]``:
+Here is the most basic indexing, using ``[]``:
 
 .. ipython:: python
 
@@ -186,6 +188,38 @@ columns.
       df.iloc[:, [1, 0]] = df[['A', 'B']]
       df[['A','B']]
 
+.. _indexing.select:
+
+Selecting columns with ``select``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`DataFrame.select` returns a DataFrame with the requested columns in the
+given order, similar to passing a list of columns to ``[]``. As a method, it
+can be used within a chain of operations. Columns can be given as individual
+arguments or as a single list:
+
+.. ipython:: python
+
+   df.select('B', 'A')
+   df.select(['B', 'A'])
+
+In addition to existing columns, computed columns can be included via
+:func:`pandas.col` expressions or callables. A positional expression keeps the
+name of the underlying column, while a keyword argument names the resulting
+column. Later arguments can refer to columns computed earlier in the same call:
+
+.. ipython:: python
+
+   df.select('A', pd.col('B') * 2, C=pd.col('A') + pd.col('B'), D=pd.col('C') > 0)
+
+A computed column with the same name as an existing column replaces it for
+later arguments. It does not replace a column that was already selected, so
+the result can contain duplicate column labels:
+
+.. ipython:: python
+
+   df.select('A', A=pd.col('A') * 2, E=pd.col('A'))
+
 
 Attribute access
 ----------------
@@ -221,8 +255,7 @@ as an attribute:
 .. warning::
 
    - You can use this access only if the index element is a valid Python identifier, e.g. ``s.1`` is not allowed.
-     See `here for an explanation of valid identifiers
-     <https://docs.python.org/3/reference/lexical_analysis.html#identifiers>`__.
+     See :external+python:ref:`an explanation of valid identifiers <identifiers>`.
 
    - The attribute will not be available if it conflicts with an existing method name, e.g. ``s.min`` is not allowed, but ``s['min']`` is possible.
 
@@ -259,7 +292,7 @@ Slicing ranges
 --------------
 
 The most robust and consistent way of slicing ranges along arbitrary axes is
-described in the :ref:`Selection by Position <indexing.integer>` section
+described in the :ref:`indexing.integer` section
 detailing the ``.iloc`` method. For now, we explain the semantics of slicing using the ``[]`` operator.
 
     .. note::
@@ -316,7 +349,7 @@ Selection by label
 
      dfl.loc['20130102':'20130104']
 
-pandas provides a suite of methods in order to have **purely label based indexing**. This is a strict inclusion based protocol.
+pandas provides a suite of methods to have **purely label based indexing**. This is a strict inclusion based protocol.
 Every label asked for must be in the index, or a ``KeyError`` will be raised.
 When slicing, both the start bound **AND** the stop bound are *included*, if present in the index.
 Integers are valid labels, but they refer to the label **and not the position**.
@@ -327,9 +360,9 @@ The ``.loc`` attribute is the primary access method. The following are valid inp
 * A list or array of labels ``['a', 'b', 'c']``.
 * A slice object with labels ``'a':'f'``. Note that contrary to usual Python
   slices, **both** the start and the stop are included, when present in the
-  index! See :ref:`Slicing with labels <indexing.slicing_with_labels>`.
+  index! See :ref:`indexing.slicing_with_labels`.
 * A boolean array.
-* A ``callable``, see :ref:`Selection By Callable <indexing.callable>`.
+* A ``callable``, see :ref:`indexing.callable`.
 
 .. ipython:: python
 
@@ -418,7 +451,7 @@ as well as potentially ambiguous for mixed type indexes). For instance, in the
 above example, ``s.loc[1:6]`` would raise ``KeyError``.
 
 For the rationale behind this behavior, see
-:ref:`Endpoints are inclusive <advanced.endpoints_are_inclusive>`.
+:ref:`advanced.endpoints_are_inclusive`.
 
 .. ipython:: python
 
@@ -429,7 +462,7 @@ Also, if the index has duplicate labels *and* either the start or the stop label
 an error will be raised. For instance, in the above example, ``s.loc[2:5]`` would raise a ``KeyError``.
 
 For more information about duplicate labels, see
-:ref:`Duplicate Labels <duplicates>`.
+:ref:`duplicates`.
 
 When using a slice with a step, such as ``.loc[start:stop:step]``, note that
 *start* and *stop* are interpreted as **labels**, while *step* is applied over
@@ -442,7 +475,7 @@ For example, in a ``Series`` with a non-contiguous integer index:
 .. ipython:: python
 
     s = pd.Series(range(10), index=[0, 5, 10, 15, 20, 25, 30, 35, 40, 45])
-    s.loc[10:50:5]              # (10), then skip 3 positions → 35 only
+    s.loc[10:50:5]              # (10), then skip 5 positions → 35 only
     s.loc[[10, 15, 20, 25]]     # explicit label selection
 
 The first applies *step* across **positional locations** between the start/stop
@@ -466,7 +499,7 @@ while *step* skips positions within that range, regardless of the index type.
 Selection by position
 ---------------------
 
-pandas provides a suite of methods in order to get **purely integer based indexing**. The semantics follow closely Python and NumPy slicing. These are ``0-based`` indexing. When slicing, the start bound is *included*, while the upper bound is *excluded*. Trying to use a non-integer, even a **valid** label will raise an ``IndexError``.
+pandas provides a suite of methods to get **purely integer based indexing**. The semantics follow closely Python and NumPy slicing. These are ``0-based`` indexing. When slicing, the start bound is *included*, while the upper bound is *excluded*. Trying to use a non-integer, even a **valid** label will raise an ``IndexError``.
 
 The ``.iloc`` attribute is the primary access method. The following are valid inputs:
 
@@ -474,7 +507,7 @@ The ``.iloc`` attribute is the primary access method. The following are valid in
 * A list or array of integers ``[4, 3, 0]``.
 * A slice object with ints ``1:7``.
 * A boolean array.
-* A ``callable``, see :ref:`Selection By Callable <indexing.callable>`.
+* A ``callable``, see :ref:`indexing.callable`.
 * A tuple of row (and column) indexes, whose elements are one of the
   above types.
 
@@ -649,7 +682,7 @@ For getting *multiple* indexers, using ``.get_indexer``:
 Reindexing
 ~~~~~~~~~~
 
-The idiomatic way to achieve selecting potentially not-found elements is via ``.reindex()``. See also the section on :ref:`reindexing <basics.reindexing>`.
+The idiomatic way to achieve selecting potentially not-found elements is via ``.reindex()``. See also :ref:`reindexing <basics.reindexing>`.
 
 .. ipython:: python
 
@@ -796,14 +829,19 @@ This is like an ``append`` operation on the ``DataFrame``.
    dfi.loc[3] = 5
    dfi
 
+.. note::
+
+   Enlarging by a row copies the existing data, so adding many rows one at a
+   time is slow. See :ref:`merging.append.row` for adding several rows at once.
+
 .. _indexing.basics.get_value:
 
 Fast scalar value getting and setting
 -------------------------------------
 
-Since indexing with ``[]`` must handle a lot of cases (single-label access,
-slicing, boolean indexing, etc.), it has a bit of overhead in order to figure
-out what you're asking for. If you only want to access a scalar value, the
+Indexing with ``[]`` handles many cases (single labels, slicing, boolean
+indexing, etc.), so it takes a little extra time to work out what you're
+asking for. If you only want to access a scalar value, the
 fastest way is to use the ``at`` and ``iat`` methods, which are implemented on
 all of the data structures.
 
@@ -819,14 +857,16 @@ You can also set using these same indexers.
 
 .. ipython:: python
 
-   df.at[dates[5], 'E'] = 7
+   df.at[dates[5], 'A'] = 7
    df.iat[3, 0] = 7
 
-``at`` may enlarge the object in-place as above if the indexer is missing.
+``at`` previously could enlarge the object in-place if the indexer was missing,
+but this behavior is deprecated. Use ``.loc`` instead for setting values with
+new keys:
 
 .. ipython:: python
 
-   df.at[dates[-1] + pd.Timedelta('1 day'), 0] = 7
+   df.loc[dates[-1] + pd.Timedelta('1 day'), 0] = 7
    df
 
 Boolean indexing
@@ -879,8 +919,8 @@ more complex criteria:
    # Multiple criteria
    df2[criterion & (df2['b'] == 'x')]
 
-With the choice methods :ref:`Selection by Label <indexing.label>`, :ref:`Selection by Position <indexing.integer>`,
-and :ref:`Advanced Indexing <advanced>` you may select along more than one axis using boolean vectors combined with other indexing expressions.
+With the choice methods :ref:`indexing.label`, :ref:`indexing.integer`,
+and :ref:`Advanced indexing <advanced>` you may select along more than one axis using boolean vectors combined with other indexing expressions.
 
 .. ipython:: python
 
@@ -904,6 +944,49 @@ and :ref:`Advanced Indexing <advanced>` you may select along more than one axis 
       df.loc[s, 'B']
 
       df.iloc[s.values, 1]
+
+.. _indexing.boolean.filter:
+
+Filtering with ``DataFrame.filter``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 3.1.0
+
+:meth:`DataFrame.filter` and :meth:`Series.filter` also accept a boolean mask
+through the ``cond`` keyword, keeping the rows where the mask is True. A
+:class:`Series` mask is aligned on the index; any other array-like must have
+the same length as the index.
+
+.. ipython:: python
+
+   df = pd.DataFrame({'A': [1, 2, 3], 'B': [4, 5, 6]}, index=list('abc'))
+   df.filter(cond=df['A'] > 1)
+
+``cond`` may also be a callable that returns a boolean mask, or an expression
+created with :func:`pandas.col`. These two forms may be passed positionally,
+which is convenient in a method chain where the intermediate object has no
+name:
+
+.. ipython:: python
+
+   df.filter(pd.col('A') > 1)
+   df.assign(C=pd.col('A') + pd.col('B')).filter(lambda df: df['C'] > 5)
+
+Pass ``axis=1`` to filter columns instead of rows:
+
+.. ipython:: python
+
+   df.filter(cond=df.columns.str.startswith('A'), axis=1)
+
+Missing values in the mask are treated as False by default, matching
+``df[mask]`` for a mask with nullable boolean dtype. Pass ``na=True`` to keep
+the corresponding rows instead, or ``na="raise"`` to raise an error:
+
+.. ipython:: python
+
+   mask = pd.array([True, None, False], dtype="boolean")
+   df.filter(cond=mask)
+   df.filter(cond=mask, na=True)
 
 .. _indexing.basics.indexing_isin:
 
@@ -1398,6 +1481,7 @@ large frames.
     The eval-perf.png figure below was generated with /doc/scripts/eval_performance.py
 
 .. image:: ../_static/query-perf.png
+   :alt: Line chart comparing DataFrame.query execution time for Python and numexpr engines
 
 
 
@@ -1583,7 +1667,7 @@ The name, if set, will be shown in the console display:
 Setting metadata
 ~~~~~~~~~~~~~~~~
 
-Indexes are "mostly immutable", but it is possible to set and change their
+Indexes are "mostly immutable", but you can set and change their
 ``name`` attribute. You can use the ``rename``, ``set_names`` to set these attributes
 directly, and they default to returning a copy.
 
@@ -1780,6 +1864,9 @@ Key Points:
 * Missing index labels result in NaN values
 * This behavior is consistent across df[col] = series and df.loc[:, col] = series
 
+You can think of this as reindexing the Series to the DataFrame index before
+assignment (for example, ``df[col] = series.reindex(df.index)``).
+
 Examples:
 .. ipython:: python
 
@@ -1808,3 +1895,47 @@ Examples:
    #If you want positional assignment instead of index alignment:
    # reset the Series index to match DataFrame index
    df['s1_values'] = s1.reindex(df.index)
+
+.. _indexing.column_assignment_vs_in_place:
+
+Column assignment vs. in-place setting
+--------------------------------------
+
+While index alignment is consistent between ``df[col] = value`` and
+``df.loc[:, col] = value`` (see the previous section), the two forms differ in
+how they treat the column's existing dtype:
+
+* ``df[col] = value`` **replaces** the column. The new column's dtype is
+  inferred from ``value``, regardless of what dtype the old column had.
+* ``df.loc[:, col] = value`` (and ``df.iloc[:, i] = value``) **sets the values
+  in place** in the existing column. The original dtype is preserved, and the
+  assignment will raise ``TypeError`` if ``value`` is not compatible with it.
+
+This is most visible for :class:`~pandas.api.types.ExtensionDtype` columns
+such as ``category``, ``Int64``, ``boolean``, or ``string``, where the
+replacing form silently drops the extension dtype:
+
+.. ipython:: python
+
+   df = pd.DataFrame({"a": pd.Categorical(["x", "y"], categories=["x", "y", "z"])})
+   df["a"] = "z"          # replaces the column
+   df.dtypes
+
+   df = pd.DataFrame({"a": pd.Categorical(["x", "y"], categories=["x", "y", "z"])})
+   df.loc[:, "a"] = "z"   # sets values in place
+   df.dtypes
+
+The same distinction applies to nullable numeric and boolean dtypes:
+
+.. ipython:: python
+
+   df = pd.DataFrame({"a": pd.array([1, 2], dtype="Int64")})
+   df["a"] = 5
+   df.dtypes
+
+   df = pd.DataFrame({"a": pd.array([1, 2], dtype="Int64")})
+   df.loc[:, "a"] = 5
+   df.dtypes
+
+Use ``df.loc[:, col] = value`` (or ``.iloc``) when you want to update every
+value of an existing column while keeping its dtype.

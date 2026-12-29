@@ -9,11 +9,12 @@ Working with missing data
 Values considered "missing"
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-pandas uses different sentinel values to represent a missing (also referred to as NA)
+pandas uses different sentinel values for missing data (also called NA),
 depending on the data type.
 
-``numpy.nan`` for NumPy data types. The disadvantage of using NumPy data types
-is that the original data type will be coerced to ``np.float64`` or ``object``.
+For NumPy data types, pandas uses ``numpy.nan``. This can change the original
+data type: for example, an integer array with a missing value becomes
+``np.float64``, and a boolean array becomes ``object``.
 
 .. ipython:: python
 
@@ -39,7 +40,7 @@ For typing applications, use :class:`api.typing.NAType`.
    pd.Series([1, 2], dtype="Int64").reindex([0, 1, 2])
    pd.Series([True, False], dtype="boolean[pyarrow]").reindex([0, 1, 2])
 
-To detect these missing value, use the :func:`isna` or :func:`notna` methods.
+To detect missing values, use :func:`isna` or :func:`notna`.
 
 .. ipython:: python
 
@@ -86,14 +87,15 @@ To detect these missing value, use the :func:`isna` or :func:`notna` methods.
 :class:`NA` semantics
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. warning::
+.. note::
 
-   Experimental: the behaviour of :class:`NA` can still change without warning.
+   :class:`NA` is the missing-value sentinel for nullable dtypes. Its
+   behaviour in some edge cases may still change in future releases.
 
-Starting from pandas 1.0, an experimental :class:`NA` value (singleton) is
-available to represent scalar missing values. The goal of :class:`NA` is provide a
-"missing" indicator that can be used consistently across data types
-(instead of ``np.nan``, ``None`` or ``pd.NaT`` depending on the data type).
+:class:`NA` is a scalar (singleton) used to represent missing values for
+nullable dtypes. The goal of :class:`NA` is to provide a "missing" indicator
+that can be used consistently across data types (instead of ``np.nan``,
+``None`` or ``pd.NaT`` depending on the data type).
 
 For example, when having missing values in a :class:`Series` with the nullable integer
 dtype, it will use :class:`NA`:
@@ -218,8 +220,44 @@ potentially be :class:`NA`. In such cases, :func:`isna` can be used to check
 for :class:`NA` or ``condition`` being :class:`NA` can be avoided, for example by
 filling missing values beforehand.
 
+For the same reason, the Python keywords ``and``, ``or``, and ``not`` cannot be
+used with :class:`NA`: these keywords always call ``bool()`` on their operands
+and cannot be overridden, so they will raise the same ``TypeError``. This
+manifests as an asymmetry depending on operand position, since ``and`` and
+``or`` only call ``bool()`` on the left operand:
+
+.. ipython:: python
+   :okexcept:
+
+   True and pd.NA
+   pd.NA and True
+
+Use the bitwise operators ``&``, ``|``, and ``~`` instead, which dispatch to
+``__and__``, ``__or__``, and ``__invert__`` and follow Kleene logic as
+described above.
+
 A similar situation occurs when using :class:`Series` or :class:`DataFrame` objects in ``if``
 statements, see :ref:`gotchas.truth`.
+
+Converting a nullable array to NumPy keeps :class:`NA` in the resulting
+object-dtype array, so NumPy operations that must produce a boolean result hit
+the same ``TypeError``. Elementwise comparison is the common case: NumPy
+compares each pair of elements, gets :class:`NA` back for the missing entries,
+and then fails when casting the result to bool dtype.
+
+.. ipython:: python
+   :okexcept:
+
+   arr = pd.array(["a", "b", None], dtype="string")
+   np.asarray(arr)
+   np.asarray(arr) == np.array(["a", "z"])[:, None]
+
+Pass an explicit ``na_value`` to :meth:`~api.extensions.ExtensionArray.to_numpy`
+to substitute a value NumPy can compare, such as ``None`` or ``np.nan``:
+
+.. ipython:: python
+
+   arr.to_numpy(dtype=object, na_value=None) == np.array(["a", "z"])[:, None]
 
 NumPy ufuncs
 ------------
@@ -315,9 +353,22 @@ Missing values propagate through arithmetic operations between pandas objects.
    ser1 + ser2
 
 The descriptive statistics and computational methods discussed in the
-:ref:`data structure overview <basics.stats>` (and listed :ref:`here
-<api.series.stats>` and :ref:`here <api.dataframe.stats>`) all
-account for missing data.
+:ref:`data structure overview <basics.stats>` all account for missing data.
+They are also listed in the :ref:`Series statistics reference <api.series.stats>`
+and :ref:`DataFrame statistics reference <api.dataframe.stats>`.
+
+The default behavior differs from many NumPy reduction functions. For example,
+pandas reductions such as :meth:`Series.std` and :meth:`DataFrame.std`
+skip missing values by default, while :func:`numpy.std` returns ``nan``
+when the input contains ``nan`` values. To include missing values in
+pandas reductions, pass ``skipna=False``.
+
+.. ipython:: python
+
+   ser = pd.Series([1.0, np.nan, 3.0])
+   ser.std()
+   ser.std(skipna=False)
+   np.std(ser.to_numpy(), ddof=1)
 
 When summing data, NA values or empty data will be treated as zero.
 
@@ -380,6 +431,12 @@ Replace NA with a scalar value
    df = pd.DataFrame(data)
    df
    df.fillna(0)
+
+Replace NA with column-specific values using a dict
+
+.. ipython:: python
+
+   df.fillna({"np": 0, "arrow": 1})
 
 When the data has object dtype, you can control what type of NA values are present.
 
@@ -463,13 +520,13 @@ using various interpolation methods.
    ts.iloc[[1, 2, 5, 6, 9]] = np.nan
 
    ts
-   @savefig series_before_interpolate.png
+   @savefig series_before_interpolate.svg
    ts.plot()
 
 .. ipython:: python
 
    ts.interpolate()
-   @savefig series_interpolate.png
+   @savefig series_interpolate.svg
    ts.interpolate().plot()
 
 Interpolation relative to a :class:`Timestamp` in the :class:`DatetimeIndex`
@@ -539,7 +596,7 @@ Comparing several methods.
    methods = ["linear", "quadratic", "cubic"]
 
    df = pd.DataFrame({m: ser.interpolate(method=m) for m in methods})
-   @savefig compare_interpolations.png
+   @savefig compare_interpolations.svg
    df.plot()
 
 Interpolating new observations from expanding data with :meth:`Series.reindex`.
@@ -572,6 +629,12 @@ filled since the last valid observation
    ser
    ser.interpolate()
    ser.interpolate(limit=1)
+
+Note that ``limit`` caps how many consecutive ``NaN`` values are filled within
+each gap; it does not skip gaps that are longer than the limit. A gap with more
+consecutive ``NaN`` values than ``limit`` is filled *partially*, as with the
+three ``NaN`` values between ``5`` and ``13`` above. To leave such gaps
+untouched entirely, mask them out afterwards.
 
 By default, ``NaN`` values are filled in a ``forward`` direction. Use
 ``limit_direction`` parameter to fill ``backward`` or from ``both`` directions.

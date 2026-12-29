@@ -1,11 +1,9 @@
 import numpy as np
 import pytest
 
-from pandas import (
-    NA,
-    Categorical,
-    Series,
-)
+from pandas.errors import Pandas4Warning
+
+import pandas as pd
 import pandas._testing as tm
 
 
@@ -18,10 +16,10 @@ import pandas._testing as tm
     ],
 )
 def test_duplicated_keep(keep, expected):
-    ser = Series(["a", "b", "b", "c", "a"], name="name")
+    ser = pd.Series(["a", "b", "b", "c", "a"], name="name")
 
     result = ser.duplicated(keep=keep)
-    expected = Series(expected, name="name")
+    expected = pd.Series(expected, name="name")
     tm.assert_series_equal(result, expected)
 
 
@@ -34,24 +32,24 @@ def test_duplicated_keep(keep, expected):
     ],
 )
 def test_duplicated_nan_none(keep, expected):
-    ser = Series([np.nan, 3, 3, None, np.nan], dtype=object)
+    ser = pd.Series([np.nan, 3, 3, None, np.nan], dtype=object)
 
     result = ser.duplicated(keep=keep)
-    expected = Series(expected)
+    expected = pd.Series(expected)
     tm.assert_series_equal(result, expected)
 
 
 def test_duplicated_categorical_bool_na(nulls_fixture):
     # GH#44351
-    ser = Series(
-        Categorical(
+    ser = pd.Series(
+        pd.Categorical(
             [True, False, True, False, nulls_fixture],
             categories=[True, False],
             ordered=True,
         )
     )
     result = ser.duplicated()
-    expected = Series([False, False, True, True, False])
+    expected = pd.Series([False, False, True, True, False])
     tm.assert_series_equal(result, expected)
 
 
@@ -65,15 +63,23 @@ def test_duplicated_categorical_bool_na(nulls_fixture):
 )
 def test_duplicated_mask(keep, vals):
     # GH#48150
-    ser = Series([1, 2, NA, NA, NA], dtype="Int64")
+    ser = pd.Series([1, 2, pd.NA, pd.NA, pd.NA], dtype="Int64")
     result = ser.duplicated(keep=keep)
-    expected = Series([False, False] + vals)
+    expected = pd.Series([False, False, *vals])
     tm.assert_series_equal(result, expected)
 
 
 def test_duplicated_mask_no_duplicated_na(keep):
     # GH#48150
-    ser = Series([1, 2, NA], dtype="Int64")
+    ser = pd.Series([1, 2, pd.NA], dtype="Int64")
     result = ser.duplicated(keep=keep)
-    expected = Series([False, False, False])
+    expected = pd.Series([False, False, False])
     tm.assert_series_equal(result, expected)
+
+
+def test_duplicated_non_keyword_deprecated():
+    ser = pd.Series([1, 1, 2])
+    msg = r"all arguments of Series\.duplicated will be keyword-only"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = ser.duplicated("last")
+    tm.assert_series_equal(result, ser.duplicated(keep="last"))

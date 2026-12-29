@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import abc
 from collections import defaultdict
-from collections.abc import Callable
 import functools
 from functools import partial
 import inspect
@@ -13,28 +12,27 @@ from typing import (
     TypeAlias,
     cast,
 )
+import warnings
 
 import numpy as np
 
+from pandas._libs import lib
 from pandas._libs.internals import BlockValuesRefs
-from pandas._typing import (
-    AggFuncType,
-    AggFuncTypeBase,
-    AggFuncTypeDict,
-    AggObjType,
-    Axis,
-    AxisInt,
-    NDFrameT,
-    npt,
-)
 from pandas.compat._optional import import_optional_dependency
-from pandas.errors import SpecificationError
+from pandas.errors import (
+    Pandas4Warning,
+    SpecificationError,
+)
 from pandas.util._decorators import (
     cache_readonly,
     set_module,
 )
+from pandas.util._exceptions import find_stack_level
 
-from pandas.core.dtypes.cast import is_nested_object
+from pandas.core.dtypes.cast import (
+    find_common_type,
+    is_nested_object,
+)
 from pandas.core.dtypes.common import (
     is_dict_like,
     is_extension_array_dtype,
@@ -42,7 +40,13 @@ from pandas.core.dtypes.common import (
     is_numeric_dtype,
     is_sequence,
 )
-from pandas.core.dtypes.dtypes import ExtensionDtype
+from pandas.core.dtypes.dtypes import (
+    ArrowDtype,
+    BaseMaskedDtype,
+    CategoricalDtype,
+    ExtensionDtype,
+    SparseDtype,
+)
 from pandas.core.dtypes.generic import (
     ABCDataFrame,
     ABCNDFrame,
@@ -52,6 +56,8 @@ from pandas.core.dtypes.generic import (
 from pandas.core._numba.executor import generate_apply_looper
 import pandas.core.common as com
 from pandas.core.construction import ensure_wrapped_if_datetimelike
+from pandas.core.indexes.api import ensure_index
+from pandas.core.reshape.concat import concat
 from pandas.core.util.numba_ import (
     get_jit_arguments,
     prepare_function_arguments,
@@ -59,11 +65,26 @@ from pandas.core.util.numba_ import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Generator,
         Hashable,
         Iterable,
+        Mapping,
         MutableMapping,
         Sequence,
+    )
+
+    from pandas._typing import (
+        AggFuncType,
+        AggFuncTypeBase,
+        AggFuncTypeDict,
+        AggObjType,
+        ArrayLike,
+        Axis,
+        AxisInt,
+        DtypeObj,
+        NDFrameT,
+        npt,
     )
 
     from pandas import (
@@ -71,11 +92,57 @@ if TYPE_CHECKING:
         Index,
         Series,
     )
+    from pandas.core.arrays import (
+        ArrowExtensionArray,
+        BaseMaskedArray,
+        ExtensionArray,
+    )
     from pandas.core.groupby import GroupBy
+    from pandas.core.groupby.groupby import BaseGroupBy
     from pandas.core.resample import Resampler
     from pandas.core.window.rolling import BaseWindow
 
 ResType: TypeAlias = dict[int, Any]
+
+# DataFrame methods that reduce column-wise to a Series indexed by the
+# columns, making them eligible for the fast path in
+# FrameApply._agg_list_like_frame_reductions.
+_frame_reduction_names = frozenset(
+    {
+        "all",
+        "any",
+        "count",
+        "idxmax",
+        "idxmin",
+        "kurt",
+        "kurtosis",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "nunique",
+        "prod",
+        "product",
+        "quantile",
+        "sem",
+        "skew",
+        "std",
+        "sum",
+        "var",
+    }
+)
+
+
+def _stack_as_object(dtypes: list[DtypeObj]) -> bool:
+    """
+    Whether results of these dtypes must be stacked as object to keep their
+    values: bools mixed with other dtypes can be cast to numbers, and signed
+    with unsigned integers to a float, which rounds values above 2**53.
+    """
+    kinds = {dtype.kind for dtype in dtypes}
+    if "b" in kinds and len(kinds) > 1:
+        return True
+    return {"i", "u"} <= kinds and find_common_type(dtypes).kind == "f"
 
 
 @set_module("pandas.api.executors")
@@ -97,9 +164,9 @@ class BaseExecutionEngine(abc.ABC):
     def map(
         data: Series | DataFrame | np.ndarray,
         func: AggFuncType,
-        args: tuple,
+        args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        decorator: Callable | None,
+        decorator: Callable[..., Any] | None,
         skip_na: bool,
     ):
         """
@@ -140,9 +207,9 @@ class BaseExecutionEngine(abc.ABC):
     def apply(
         data: Series | DataFrame | np.ndarray,
         func: AggFuncType,
-        args: tuple,
+        args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        decorator: Callable,
+        decorator: Callable[..., Any],
         axis: Axis,
     ):
         """
@@ -196,7 +263,10 @@ def frame_apply(
     kwargs=None,
 ) -> FrameApply:
     """construct and return a row or column based frame apply object"""
-    _, func, columns, _ = reconstruct_func(func, **kwargs)
+    relabeling, func, columns, _ = reconstruct_func(func, **kwargs)
+    if relabeling:
+        # kwargs held the named aggregation spec, now consumed into func
+        kwargs = {}
 
     axis = obj._get_axis_number(axis)
     klass: type[FrameApply]
@@ -327,7 +397,13 @@ class Apply(metaclass=abc.ABCMeta):
             return obj.T.transform(func, 0, *args, **kwargs).T
 
         if is_list_like(func) and not is_dict_like(func):
-            func = cast(list[AggFuncTypeBase], func)
+            func = cast("list[AggFuncTypeBase]", func)
+            # GH#54929 - raise if duplicate function names are passed
+            if len(func) > len(set(func)):
+                raise SpecificationError(
+                    "Function names must be unique if there is no new column names "
+                    "assigned"
+                )
             # Convert func equivalent dict
             if is_series:
                 func = {com.get_callable_name(v) or v: v for v in func}
@@ -335,11 +411,11 @@ class Apply(metaclass=abc.ABCMeta):
                 func = dict.fromkeys(obj, func)
 
         if is_dict_like(func):
-            func = cast(AggFuncTypeDict, func)
+            func = cast("AggFuncTypeDict", func)
             return self.transform_dict_like(func)
 
         # func is either str or callable
-        func = cast(AggFuncTypeBase, func)
+        func = cast("AggFuncTypeBase", func)
         try:
             result = self.transform_str_or_callable(func)
         except TypeError:
@@ -366,7 +442,6 @@ class Apply(metaclass=abc.ABCMeta):
         """
         Compute transform in the case of a dict-like func
         """
-        from pandas.core.reshape.concat import concat
 
         obj = self.obj
         args = self.args
@@ -411,7 +486,10 @@ class Apply(metaclass=abc.ABCMeta):
         -------
         Result of aggregation.
         """
-        return self.agg_or_apply_list_like(op_name="agg")
+        result = self.agg_or_apply_list_like(op_name="agg")
+        # per-column results are concatenated one block per column; consolidate so
+        #  a later insert (e.g. reset_index) does not warn about fragmentation, GH#61628
+        return result._consolidate() if isinstance(result, ABCDataFrame) else result
 
     def compute_list_like(
         self,
@@ -439,11 +517,11 @@ class Apply(metaclass=abc.ABCMeta):
             Data for result. When aggregating with a Series, this can contain any
             Python objects.
         """
-        func = cast(list[AggFuncTypeBase], self.func)
+        func = cast("list[AggFuncTypeBase]", self.func)
         obj = self.obj
 
         results = []
-        keys = []
+        keys: list[Hashable] = []
 
         # degenerate case
         if selected_obj.ndim == 1:
@@ -482,9 +560,32 @@ class Apply(metaclass=abc.ABCMeta):
     def wrap_results_list_like(
         self, keys: Iterable[Hashable], results: list[Series | DataFrame]
     ):
-        from pandas.core.reshape.concat import concat
+        from pandas import (
+            Index,
+            MultiIndex,
+        )
+        from pandas.core.groupby.groupby import BaseGroupBy
 
         obj = self.obj
+
+        if not results:
+            # GH#39609
+            if isinstance(obj, ABCSeries):
+                return obj._constructor(index=Index([]), name=obj.name)
+            elif isinstance(obj, BaseGroupBy):
+                index = _groupby_result_index(obj)
+                selected = obj._selected_obj
+                if selected.ndim == 1:
+                    return selected._constructor_expanddim(
+                        index=index, columns=Index([])
+                    )
+                # (column, func) levels, as in a non-empty result
+                cols = selected.columns[:0]
+                arrays = [cols.get_level_values(i) for i in range(cols.nlevels)]
+                columns = MultiIndex.from_arrays(
+                    [*arrays, Index([])], names=[*cols.names, None]
+                )
+                return selected._constructor(index=index, columns=columns)
 
         try:
             return concat(results, keys=keys, axis=1, sort=False)
@@ -508,7 +609,9 @@ class Apply(metaclass=abc.ABCMeta):
         -------
         Result of aggregation.
         """
-        return self.agg_or_apply_dict_like(op_name="agg")
+        result = self.agg_or_apply_dict_like(op_name="agg")
+        # see agg_list_like
+        return result._consolidate() if isinstance(result, ABCDataFrame) else result
 
     def compute_dict_like(
         self,
@@ -546,8 +649,14 @@ class Apply(metaclass=abc.ABCMeta):
 
         obj = self.obj
         is_groupby = isinstance(obj, (DataFrameGroupBy, SeriesGroupBy))
-        func = cast(AggFuncTypeDict, self.func)
+        func = cast("AggFuncTypeDict", self.func)
         func = self.normalize_dictlike_arg(op_name, selected_obj, func)
+
+        def call(colg, how):
+            if op_name == "apply":
+                return colg.apply(how, **kwargs)
+            args = [self.axis, *self.args] if include_axis(op_name, colg) else self.args
+            return colg.agg(how, *args, **kwargs)
 
         is_non_unique_col = (
             selected_obj.ndim == 2
@@ -557,7 +666,7 @@ class Apply(metaclass=abc.ABCMeta):
         if selected_obj.ndim == 1:
             # key only used for output
             colg = obj._gotitem(selection, ndim=1)
-            results = [getattr(colg, op_name)(how, **kwargs) for _, how in func.items()]
+            results = [call(colg, how) for _, how in func.items()]
             keys = list(func.keys())
         elif not is_groupby and is_non_unique_col:
             # key used for column selection and output
@@ -572,7 +681,7 @@ class Apply(metaclass=abc.ABCMeta):
                     label_to_indices[label].append(index)
 
                 key_data = [
-                    getattr(selected_obj._ixs(indice, axis=1), op_name)(how, **kwargs)
+                    call(selected_obj._ixs(indice, axis=1), how)
                     for label, indices in label_to_indices.items()
                     for indice in indices
                 ]
@@ -589,17 +698,16 @@ class Apply(metaclass=abc.ABCMeta):
 
                 if cols.ndim == 1:
                     series = obj._gotitem(key, ndim=1, subset=cols)
-                    results.append(getattr(series, op_name)(how, **kwargs))
+                    results.append(call(series, how))
                     keys.append(key)
                 else:
                     for _, col in cols.items():
                         series = obj._gotitem(key, ndim=1, subset=col)
-                        results.append(getattr(series, op_name)(how, **kwargs))
+                        results.append(call(series, how))
                         keys.append(key)
         else:
             results = [
-                getattr(obj._gotitem(key, ndim=1), op_name)(how, **kwargs)
-                for key, how in func.items()
+                call(obj._gotitem(key, ndim=1), how) for key, how in func.items()
             ]
             keys = list(func.keys())
 
@@ -609,12 +717,27 @@ class Apply(metaclass=abc.ABCMeta):
         self,
         selected_obj: Series | DataFrame,
         result_index: list[Hashable],
-        result_data: list,
+        result_data: list[Any],
     ):
         from pandas import Index
-        from pandas.core.reshape.concat import concat
+        from pandas.core.groupby.groupby import BaseGroupBy
 
         obj = self.obj
+
+        if not result_data:
+            # GH#39609
+            if isinstance(obj, ABCSeries):
+                return obj._constructor(index=Index([]), name=obj.name)
+            elif isinstance(obj, ABCDataFrame):
+                return obj._constructor(index=Index([]), columns=obj.columns[:0])
+            elif isinstance(obj, BaseGroupBy):
+                index = _groupby_result_index(obj)
+                if selected_obj.ndim == 2:
+                    frame = cast("DataFrame", selected_obj)
+                    return frame._constructor(index=index, columns=frame.columns[:0])
+                return selected_obj._constructor_expanddim(
+                    index=index, columns=Index([])
+                )
 
         # Avoid making two isinstance calls in all and any below
         is_ndframe = [isinstance(r, ABCNDFrame) for r in result_data]
@@ -661,7 +784,9 @@ class Apply(metaclass=abc.ABCMeta):
             else:
                 name = None
 
-            result = Series(result_data, index=result_index, name=name)
+            # GH#18484 dict keys are labels, not a passed axis
+            index = ensure_index(result_index, tupleize_list=False)
+            result = Series(result_data, index=index, name=name)
 
         return result
 
@@ -674,7 +799,7 @@ class Apply(metaclass=abc.ABCMeta):
         result: Series or DataFrame
         """
         # Caller is responsible for checking isinstance(self.f, str)
-        func = cast(str, self.func)
+        func = cast("str", self.func)
 
         obj = self.obj
 
@@ -840,6 +965,11 @@ class NDFrameApply(Apply):
         if getattr(obj, "axis", 0) == 1:
             raise NotImplementedError("axis other than 0 is not supported")
 
+        if op_name == "agg" and isinstance(self, FrameApply):
+            result = self._agg_list_like_frame_reductions()
+            if result is not None:
+                return result
+
         keys, results = self.compute_list_like(op_name, obj, kwargs)
         result = self.wrap_results_list_like(keys, results)
         return result
@@ -850,10 +980,13 @@ class NDFrameApply(Apply):
         assert op_name in ["agg", "apply"]
         obj = self.obj
 
-        kwargs = {}
         if op_name == "apply":
+            # TODO: dropping args/kwargs here is a bug, but forwarding them makes
+            #  apply_compat map reducers elementwise instead of reducing
             by_row = "_compat" if self.by_row else False
-            kwargs.update({"by_row": by_row})
+            kwargs = {"by_row": by_row}
+        else:
+            kwargs = dict(self.kwargs)
 
         if getattr(obj, "axis", 0) == 1:
             raise NotImplementedError("axis other than 0 is not supported")
@@ -918,8 +1051,8 @@ class FrameApply(NDFrameApply):
     @functools.cache
     @abc.abstractmethod
     def generate_numba_apply_func(
-        func, nogil=True, nopython=True, parallel=False
-    ) -> Callable[[npt.NDArray, Index, Index], dict[int, Any]]:
+        func, nogil: bool = True, parallel: bool = False
+    ) -> Callable[[npt.NDArray[Any], Index, Index], dict[int, Any]]:
         pass
 
     @abc.abstractmethod
@@ -927,7 +1060,7 @@ class FrameApply(NDFrameApply):
         pass
 
     def validate_values_for_numba(self) -> None:
-        # Validate column dtyps all OK
+        # Validate column dtypes all OK
         for colname, dtype in self.obj.dtypes.items():
             if not is_numeric_dtype(dtype):
                 raise ValueError(
@@ -1034,7 +1167,93 @@ class FrameApply(NDFrameApply):
 
         if result is None:
             result = self.obj.apply(self.func, axis, args=self.args, **self.kwargs)
+            if isinstance(result, ABCDataFrame):
+                # GH#49673
+                warnings.warn(
+                    "DataFrame.agg with a single callable producing a DataFrame "
+                    "result is deprecated. In a future version, this will return "
+                    "a Series with one entry per column (per row with axis=1). "
+                    "Use DataFrame.apply instead to retain the current behavior.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
 
+        return result
+
+    def _agg_list_like_frame_reductions(self) -> DataFrame | None:
+        """
+        Aggregate a list of named functions using DataFrame-level reductions.
+
+        Instead of extracting each column as a Series and calling
+        Series.agg per column, call DataFrame-level reductions directly.
+        Operates per dtype group to preserve per-column dtypes.
+
+        Returns None if the fast path cannot be used (e.g. non-string
+        functions or functions that aren't known column-wise reductions).
+        """
+        func = cast("list[AggFuncTypeBase]", self.func)
+
+        if not all(isinstance(f, str) for f in func):
+            return None
+
+        obj = self.obj
+        func_names = cast("list[str]", func)
+
+        # Cannot reindex with duplicate column names
+        if not obj.columns.is_unique:
+            return None
+
+        for func_name in func_names:
+            if func_name not in _frame_reduction_names:
+                # GH#65031 anything that isn't a known column-wise reduction
+                # (e.g. value_counts, duplicated) must use the per-column
+                # fallback; a Series-returning method could otherwise slip
+                # through the shape checks below and give wrong results.
+                return None
+
+        if self.kwargs.get("numeric_only"):
+            obj = obj._get_numeric_data()
+        elif self.kwargs.get("bool_only"):
+            obj = obj._get_bool_data()
+
+        if obj.columns.empty or len(func_names) == 0:
+            return obj._constructor(index=func_names, columns=obj.columns)
+
+        # Compute reductions per dtype group to preserve per-column dtypes.
+        groups = obj.columns.groupby(obj.dtypes)
+        pieces: list[DataFrame] = []
+        for dtype in groups:
+            cols = groups[dtype]
+            sub = obj[cols]
+            rows: list[Series] = []
+            for func_name in func_names:
+                try:
+                    row = getattr(sub, func_name)(*self.args, **self.kwargs)
+                except TypeError:
+                    return None
+                if not isinstance(row, ABCSeries):
+                    # Not a reduction result for these args (e.g. quantile
+                    # with a list q returns a DataFrame); fall back
+                    return None
+                if not row.index.equals(sub.columns):
+                    # Backstop: a genuine column-wise reduction is indexed
+                    # by the columns; anything else would silently misalign
+                    # in the concat below.
+                    return None
+                rows.append(row)
+
+            # to_frame().T avoids the slow DataFrame(list-of-Series) path
+            frames = [
+                row.to_frame(name).T for name, row in zip(func_names, rows, strict=True)
+            ]
+            if _stack_as_object([row.dtype for row in rows]):
+                # GH#65031 see test_agg_list_like_unsigned_and_signed_is_object
+                # and test_agg_list_like_bool_with_numeric_is_object
+                frames = [frame.astype(object) for frame in frames]
+            pieces.append(concat(frames))
+
+        result = concat(pieces, axis=1)
+        result = result.reindex(columns=obj.columns)
         return result
 
     def apply_empty_result(self):
@@ -1086,21 +1305,6 @@ class FrameApply(NDFrameApply):
     def apply_raw(self, engine="python", engine_kwargs=None):
         """apply to the values as a numpy array"""
 
-        def wrap_function(func):
-            """
-            Wrap user supplied function to work around numpy issue.
-
-            see https://github.com/numpy/numpy/issues/8352
-            """
-
-            def wrapper(*args, **kwargs):
-                result = func(*args, **kwargs)
-                if isinstance(result, str):
-                    result = np.array(result, dtype=object)
-                return result
-
-            return wrapper
-
         if engine == "numba":
             args, kwargs = prepare_function_arguments(
                 self.func,  # type: ignore[arg-type]
@@ -1120,17 +1324,32 @@ class FrameApply(NDFrameApply):
             # If we made the result 2-D, squeeze it back to 1-D
             result = np.squeeze(result)
         else:
-            result = np.apply_along_axis(
-                wrap_function(self.func),
-                self.axis,
-                self.values,
-                *self.args,
-                **self.kwargs,
-            )
+            func = cast("Callable[..., Any]", self.func)
+            values = self.values.T if self.axis == 0 else self.values
+            res = func(values[0], *self.args, **self.kwargs)
+            first = lib.item_from_zerodim(res)
+            if lib.is_scalar(first):
+                # infer the dtype from all results, as with raw=False
+                results = [first]
+                for arr in values[1:]:
+                    res = func(arr, *self.args, **self.kwargs)
+                    results.append(lib.item_from_zerodim(res))
+                return self.obj._constructor_sliced(results, index=self.agg_axis)
+            first = np.asanyarray(res)
+            result = np.zeros_like(first, shape=(len(values), *first.shape))
+            result[0, ...] = first
+            for i, arr in enumerate(values[1:], start=1):
+                # write now, as func may reuse its output array between calls
+                result[i, ...] = np.asanyarray(func(arr, *self.args, **self.kwargs))
+            if self.axis == 0:
+                result = np.moveaxis(result, 0, -1)
 
         # TODO: mixed type case
         if result.ndim == 2:
-            return self.obj._constructor(result, index=self.index, columns=self.columns)
+            # keep the original labels only where the lengths match, GH#34822
+            index = self.index if len(result) == len(self.index) else None
+            columns = self.columns if result.shape[1] == len(self.columns) else None
+            return self.obj._constructor(result, index=index, columns=columns)
         else:
             return self.obj._constructor_sliced(result, index=self.agg_axis)
 
@@ -1217,10 +1436,52 @@ class FrameApply(NDFrameApply):
         if len(results) == 0 and constructor_sliced is Series:
             result = constructor_sliced(results, dtype=np.float64)
         else:
-            result = constructor_sliced(results)
+            values = self._pointwise_cast_results(results)
+            if values is None:
+                result = constructor_sliced(results)
+            else:
+                # GH#61812 retain the frame's extension dtype instead of
+                #  inferring one from the scalar results, as groupby.agg does
+                result = constructor_sliced(values, copy=False)
         result.index = res_index
 
         return result
+
+    def _pointwise_cast_results(self, results: ResType) -> ArrayLike | None:
+        """
+        The scalar results cast back to the frame's extension dtype, or None if
+        there is no dtype to retain and they should be inferred as before.
+
+        Only a frame with a single extension dtype qualifies: every value handed
+        to the function then had that dtype, so one result dtype is well-defined
+        for either axis.
+        """
+        dtypes = self.obj._mgr.get_dtypes()
+        if not isinstance(dtypes[0], ExtensionDtype):
+            return None
+        if isinstance(dtypes[0], SparseDtype):
+            # sparsity is a storage layout rather than a result dtype, and
+            #  SparseArray's cast drops a tz, see test_apply_sparse_not_retained
+            return None
+        if isinstance(dtypes[0], CategoricalDtype):
+            # the cast keeps category only if every result is a category, so the
+            #  dtype would depend on the values, see test_apply_categorical_not_retained
+            return None
+        if any(dtype != dtypes[0] for dtype in dtypes[1:]):
+            return None
+        # cast: a single ExtensionDtype implies an ExtensionArray
+        arr = cast("ExtensionArray", self.obj._get_column_array(0))
+        try:
+            values = arr._cast_pointwise_result(list(results.values()))
+        except Exception:
+            # Deliberately broad: retaining a dtype must not make a working
+            #  apply raise, see test_apply_ea_dtype_falls_back_when_cast_raises
+            return None
+        if not isinstance(values.dtype, ExtensionDtype):
+            # the cast fell back to inference; leave that to the constructor so
+            #  a frame with nothing to retain behaves exactly as before
+            return None
+        return values
 
     def apply_str(self) -> DataFrame | Series:
         # Caller is responsible for checking isinstance(self.func, str)
@@ -1243,8 +1504,8 @@ class FrameRowApply(FrameApply):
     @staticmethod
     @functools.cache
     def generate_numba_apply_func(
-        func, nogil=True, nopython=True, parallel=False
-    ) -> Callable[[npt.NDArray, Index, Index], dict[int, Any]]:
+        func, nogil: bool = True, parallel: bool = False
+    ) -> Callable[[npt.NDArray[Any], Index, Index], dict[int, Any]]:
         numba = import_optional_dependency("numba")
         from pandas import Series
 
@@ -1256,7 +1517,7 @@ class FrameRowApply(FrameApply):
 
         # Currently the parallel argument doesn't get passed through here
         # (it's disabled) since the dicts in numba aren't thread-safe.
-        @numba.jit(nogil=nogil, nopython=nopython, parallel=parallel)
+        @numba.jit(nogil=nogil, parallel=parallel)
         def numba_func(values, col_names, df_index, *args):
             results = {}
             for j in range(values.shape[1]):
@@ -1270,7 +1531,7 @@ class FrameRowApply(FrameApply):
         return numba_func
 
     def apply_with_numba(self) -> dict[int, Any]:
-        func = cast(Callable, self.func)
+        func = cast("Callable[..., Any]", self.func)
         args, kwargs = prepare_function_arguments(
             func, self.args, self.kwargs, num_required_args=1
         )
@@ -1347,9 +1608,7 @@ class FrameColumnApply(FrameApply):
 
     @property
     def series_generator(self) -> Generator[Series]:
-        values = self.values
-        values = ensure_wrapped_if_datetimelike(values)
-        assert len(values) > 0
+        assert len(self.obj) > 0
 
         # We create one Series object, and will swap out the data inside
         #  of it.  Kids: don't do this at home.
@@ -1359,40 +1618,104 @@ class FrameColumnApply(FrameApply):
         is_view = mgr.blocks[0].refs.has_reference()
 
         if isinstance(ser.dtype, ExtensionDtype):
-            # values will be incorrect for this block
-            # TODO(EA2D): special case would be unnecessary with 2D EAs
+            # GH#61747 - Pre-extract column arrays and reuse a template
+            # Series to avoid the per-row block traversal and
+            # Series/manager construction overhead in fast_xs.
             obj = self.obj
-            for i in range(len(obj)):
-                yield obj._ixs(i, axis=0)
+            col_arrays = [obj._get_column_array(i) for i in range(len(obj.columns))]
+            dtype = ser.dtype
+            cls = dtype.construct_array_type()
+            mgr = ser._mgr
+
+            build_row = self._make_ea_row_builder(col_arrays, dtype, cls)
+
+            blk = mgr.blocks[0]
+            for row_idx in range(len(obj)):
+                ser._mgr = mgr
+                mgr.set_values(build_row(row_idx))
+                # EABackedBlock.array_values is @cache_readonly;
+                # clear it so Series.array sees the new values.
+                blk._cache.pop("array_values", None)
+                object.__setattr__(ser, "_name", obj.index[row_idx])
+                blk.refs = BlockValuesRefs(blk)
+                yield ser
 
         else:
+            values = self.values
+            values = ensure_wrapped_if_datetimelike(values)
+
             for arr, name in zip(values, self.index, strict=True):
                 # GH#35462 re-pin mgr in case setitem changed it
                 ser._mgr = mgr
                 mgr.set_values(arr)
                 object.__setattr__(ser, "_name", name)
                 if not is_view:
-                    # In apply_series_generator we store the a shallow copy of the
+                    # In apply_series_generator we store a shallow copy of the
                     # result, which potentially increases the ref count of this reused
                     # `ser` object (depending on the result of the applied function)
                     # -> if that happened and `ser` is already a copy, then we reset
-                    # the refs here to avoid triggering a unnecessary CoW inside the
+                    # the refs here to avoid triggering an unnecessary CoW inside the
                     # applied function (https://github.com/pandas-dev/pandas/pull/56212)
                     mgr.blocks[0].refs = BlockValuesRefs(mgr.blocks[0])
                 yield ser
 
     @staticmethod
+    def _make_ea_row_builder(
+        col_arrays: Sequence[Any], dtype: ExtensionDtype, cls: type[ExtensionArray]
+    ) -> Callable[[int], ExtensionArray]:
+        """Build a callable that constructs an EA row for a given row index.
+
+        Special-cases BaseMaskedArray and ArrowExtensionArray to avoid the
+        overhead of _from_sequence per row. The fast paths require all columns
+        to share ``dtype``; mixed-dtype frames fall through to the generic
+        ``_from_sequence`` path (GH#65097).
+        """
+        homogeneous = all(col_arr.dtype == dtype for col_arr in col_arrays)
+
+        if homogeneous and isinstance(dtype, BaseMaskedDtype):
+            col_data = [col_arr._data for col_arr in col_arrays]
+            col_masks = [col_arr._mask for col_arr in col_arrays]
+            np_dtype = dtype.numpy_dtype
+            masked_cls = cast("type[BaseMaskedArray]", cls)
+
+            def build_row(row_idx: int) -> ExtensionArray:
+                data = np.array([cd[row_idx] for cd in col_data], dtype=np_dtype)
+                mask = np.array([cm[row_idx] for cm in col_masks], dtype=np.bool_)
+                return masked_cls._simple_new(data, mask)
+
+        elif homogeneous and isinstance(dtype, ArrowDtype):
+            import pyarrow as pa
+
+            pa_arrays = [col_arr._pa_array for col_arr in col_arrays]
+            pa_type = dtype.pyarrow_dtype
+            arrow_cls = cast("type[ArrowExtensionArray]", cls)
+
+            def build_row(row_idx: int) -> ExtensionArray:
+                pa_scalars = [pa_col[row_idx] for pa_col in pa_arrays]
+                return arrow_cls(pa.array(pa_scalars, type=pa_type))
+
+        else:
+
+            def build_row(row_idx: int) -> ExtensionArray:
+                row_data = np.array(
+                    [col_arr[row_idx] for col_arr in col_arrays], dtype=object
+                )
+                return cls._from_sequence(row_data, dtype=dtype)
+
+        return build_row
+
+    @staticmethod
     @functools.cache
     def generate_numba_apply_func(
-        func, nogil=True, nopython=True, parallel=False
-    ) -> Callable[[npt.NDArray, Index, Index], dict[int, Any]]:
+        func, nogil: bool = True, parallel: bool = False
+    ) -> Callable[[npt.NDArray[Any], Index, Index], dict[int, Any]]:
         numba = import_optional_dependency("numba")
         from pandas import Series
         from pandas.core._numba.extensions import maybe_cast_str
 
         jitted_udf = numba.extending.register_jitable(func)
 
-        @numba.jit(nogil=nogil, nopython=nopython, parallel=parallel)
+        @numba.jit(nogil=nogil, parallel=parallel)
         def numba_func(values, col_names_index, index, *args):
             results = {}
             # Currently the parallel argument doesn't get passed through here
@@ -1412,7 +1735,7 @@ class FrameColumnApply(FrameApply):
         return numba_func
 
     def apply_with_numba(self) -> dict[int, Any]:
-        func = cast(Callable, self.func)
+        func = cast("Callable[..., Any]", self.func)
         args, kwargs = prepare_function_arguments(
             func, self.args, self.kwargs, num_required_args=1
         )
@@ -1559,7 +1882,7 @@ class SeriesApply(NDFrameApply):
 
     def apply_standard(self) -> DataFrame | Series:
         # caller is responsible for ensuring that f is Callable
-        func = cast(Callable, self.func)
+        func = cast("Callable[..., Any]", self.func)
         obj = self.obj
 
         if isinstance(func, np.ufunc):
@@ -1588,7 +1911,7 @@ class SeriesApply(NDFrameApply):
 
 
 class GroupByApply(Apply):
-    obj: GroupBy | Resampler | BaseWindow
+    obj: GroupBy[Any] | Resampler | BaseWindow
 
     def __init__(
         self,
@@ -1618,6 +1941,8 @@ class GroupByApply(Apply):
     def agg_or_apply_list_like(
         self, op_name: Literal["agg", "apply"]
     ) -> DataFrame | Series:
+        from pandas.core.groupby.groupby import BaseGroupBy
+
         obj = self.obj
         kwargs = self.kwargs
         if op_name == "apply":
@@ -1631,6 +1956,9 @@ class GroupByApply(Apply):
             selected_obj = obj._selected_obj
         else:
             selected_obj = obj._obj_with_exclusions
+            if kwargs.get("numeric_only") and isinstance(obj, BaseGroupBy):
+                # match DataFrameGroupBy reductions, GH#53839
+                selected_obj = selected_obj._get_numeric_data()
 
         # Only set as_index=True on groupby objects, not Window or Resample
         # that inherit from this class.
@@ -1644,15 +1972,10 @@ class GroupByApply(Apply):
     def agg_or_apply_dict_like(
         self, op_name: Literal["agg", "apply"]
     ) -> DataFrame | Series:
-        from pandas.core.groupby.generic import (
-            DataFrameGroupBy,
-            SeriesGroupBy,
-        )
-
         assert op_name in ["agg", "apply"]
 
         obj = self.obj
-        kwargs: dict[str, Any] = {}
+        kwargs = dict(self.kwargs)
         if op_name == "apply":
             by_row = "_compat" if self.by_row else False
             kwargs.update({"by_row": by_row})
@@ -1662,14 +1985,6 @@ class GroupByApply(Apply):
 
         selected_obj = obj._selected_obj
         selection = obj._selection
-
-        is_groupby = isinstance(obj, (DataFrameGroupBy, SeriesGroupBy))
-
-        # Numba Groupby engine/engine-kwargs passthrough
-        if is_groupby:
-            engine = self.kwargs.get("engine", None)
-            engine_kwargs = self.kwargs.get("engine_kwargs", None)
-            kwargs.update({"engine": engine, "engine_kwargs": engine_kwargs})
 
         with com.temp_setattr(
             obj, "as_index", True, condition=hasattr(obj, "as_index")
@@ -1709,8 +2024,20 @@ class ResamplerWindowApply(GroupByApply):
         raise NotImplementedError
 
 
+def _groupby_result_index(obj: BaseGroupBy[Any]) -> Index:
+    """
+    Index of a groupby aggregation result, used when there is nothing to aggregate.
+    """
+    from pandas.core.resample import Resampler
+
+    if isinstance(obj, Resampler):
+        # a groupby-resample has no single grouper to take the index from
+        return obj.size().index
+    return obj._grouper.result_index
+
+
 def reconstruct_func(
-    func: AggFuncType | None, **kwargs
+    func: AggFuncType | None, allow_skip_normalization: bool = False, /, **kwargs
 ) -> tuple[bool, AggFuncType, tuple[str, ...] | None, npt.NDArray[np.intp] | None]:
     """
     This is the internal function to reconstruct func given if there is relabeling
@@ -1726,10 +2053,22 @@ def reconstruct_func(
     names, and the reconstructed order of columns.
     If relabeling is False, the columns and order will be None.
 
+    Named aggregation is the one exception: when ``allow_skip_normalization`` is
+    True, every output name equals its source column name, and every aggfunc
+    reduces to a scalar, relabeling is reported as False (and columns/order as
+    None) even though named aggregation was used, because the caller can consume
+    the un-normalized func directly.
+
     Parameters
     ----------
     func: agg function (e.g. 'min' or Callable) or list of agg functions
         (e.g. ['min', np.max]) or dictionary (e.g. {'A': ['min', np.max]}).
+    allow_skip_normalization: bool, default False
+        Whether the caller can handle the un-normalized ``{column: aggfunc}`` form
+        that named aggregation reduces to when every output name equals its source
+        column name and every aggfunc is a scalar reduction. Callers that rely on
+        ``columns``/``order`` being returned whenever named aggregation was used
+        must leave this False.
     **kwargs: dict, kwargs used in is_multi_agg_with_relabel and
         normalize_keyword_aggregation function for relabelling
 
@@ -1748,6 +2087,9 @@ def reconstruct_func(
     >>> reconstruct_func("min")
     (False, 'min', None, None)
     """
+    # deferred: pandas.core.groupby.generic imports from this module at import
+    #  time, so a top-level import here would be circular
+    from pandas.core.groupby.base import reduction_kernels
     from pandas.core.groupby.generic import NamedAgg
 
     relabeling = func is None and (
@@ -1757,6 +2099,9 @@ def reconstruct_func(
 
     columns: tuple[str, ...] | None = None
     order: npt.NDArray[np.intp] | None = None
+    invalid_named_agg_msg = (
+        "Named aggregation {!r} must be a tuple of (column, aggfunc) or a NamedAgg."
+    )
 
     if not relabeling:
         if isinstance(func, list) and len(func) > len(set(func)):
@@ -1767,9 +2112,13 @@ def reconstruct_func(
             )
         if func is None:
             # nicer error message
+            for key, val in kwargs.items():
+                if not (isinstance(val, tuple) and len(val) == 2):
+                    raise TypeError(invalid_named_agg_msg.format(key))
             raise TypeError("Must provide 'func' or tuples of '(column, aggfunc).")
 
     if relabeling:
+        normalization_needed = not allow_skip_normalization
         # error: Incompatible types in assignment (expression has type
         # "MutableMapping[Hashable, list[Callable[..., Any] | str]]", variable has type
         # "Callable[..., Any] | str | list[Callable[..., Any] | str] |
@@ -1778,18 +2127,45 @@ def reconstruct_func(
         converted_kwargs = {}
         for key, val in kwargs.items():
             if isinstance(val, NamedAgg):
+                column = val.column
                 aggfunc = val.aggfunc
                 if val.args or val.kwargs:
                     aggfunc = lambda x, func=aggfunc, a=val.args, kw=val.kwargs: func(
                         x, *a, **kw
                     )
-                converted_kwargs[key] = (val.column, aggfunc)
             else:
-                converted_kwargs[key] = val
+                # GH#43838 invalid values only get here when mixed with a NamedAgg
+                if not is_list_like(val) or len(val) != 2:
+                    raise TypeError(invalid_named_agg_msg.format(key))
+                column, aggfunc = val
 
-        func, columns, order = normalize_keyword_aggregation(  # type: ignore[assignment]
-            converted_kwargs
-        )
+            # The un-normalized {column: aggfunc} form only matches the normalized
+            #  one when the aggfunc reduces each group to a single scalar. A
+            #  list-like aggfunc, or a string naming a non-reduction groupby method
+            #  (e.g. "describe"/"ohlc", which give a frame per group), would widen
+            #  the result past the one output column per keyword named aggregation
+            #  promises.
+            if (
+                column != key
+                or is_list_like(aggfunc)
+                or (isinstance(aggfunc, str) and aggfunc not in reduction_kernels)
+            ):
+                normalization_needed = True
+            converted_kwargs[key] = column, aggfunc
+
+        if normalization_needed:
+            func, columns, order = normalize_keyword_aggregation(  # type: ignore[assignment]
+                converted_kwargs
+            )
+        else:
+            # When names match, convert to dict format {column: aggfunc}
+            # and disable relabeling since no reordering is needed
+            func = {
+                column: aggfunc for key, (column, aggfunc) in converted_kwargs.items()
+            }
+            # Normalization is skipped if all kwargs keys are the same as their
+            # corresponding column name.
+            relabeling = False
 
     assert func is not None
 
@@ -1823,7 +2199,7 @@ def is_multi_agg_with_relabel(**kwargs) -> bool:
 
 
 def normalize_keyword_aggregation(
-    kwargs: dict,
+    kwargs: Mapping[str, Any],
 ) -> tuple[
     MutableMapping[Hashable, list[AggFuncTypeBase]],
     tuple[str, ...],
@@ -1879,7 +2255,7 @@ def normalize_keyword_aggregation(
     uniquified_aggspec = _make_unique_kwarg_list(aggspec_order)
 
     # get the new index of columns by comparison
-    col_idx_order = Index(uniquified_aggspec).get_indexer(uniquified_order)
+    col_idx_order = Index(uniquified_aggspec).get_indexer(uniquified_order)  # type: ignore[arg-type]
     return aggspec, columns, col_idx_order
 
 
@@ -1903,7 +2279,7 @@ def _make_unique_kwarg_list(
 
 def relabel_result(
     result: DataFrame | Series,
-    func: dict[str, list[Callable | str]],
+    func: dict[str, list[Callable[..., Any] | str]],
     columns: Iterable[Hashable],
     order: Iterable[int],
 ) -> dict[Hashable, Series]:
@@ -1970,9 +2346,10 @@ def relabel_result(
         # mean  1.5
         if reorder_mask:
             fun = [
-                com.get_callable_name(f) if not isinstance(f, str) else f for f in fun
+                com.get_callable_name(f) if not isinstance(f, str) else f  # type: ignore[misc]
+                for f in fun
             ]
-            col_idx_order = Index(s.index).get_indexer(fun)
+            col_idx_order = Index(s.index, copy=False).get_indexer(fun)
             valid_idx = col_idx_order != -1
             if valid_idx.any():
                 s = s.iloc[col_idx_order[valid_idx]]
@@ -2091,7 +2468,7 @@ def maybe_mangle_lambdas(agg_spec: Any) -> Any:
 
 
 def validate_func_kwargs(
-    kwargs: dict,
+    kwargs: Mapping[str, Any],
 ) -> tuple[list[str], list[str | Callable[..., Any]]]:
     """
     Validates types of user-provided "named aggregation" kwargs.

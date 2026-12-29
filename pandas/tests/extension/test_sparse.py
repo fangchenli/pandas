@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 
 import pandas as pd
-from pandas import SparseDtype
 import pandas._testing as tm
 from pandas.arrays import SparseArray
 from pandas.tests.extension import base
@@ -39,7 +38,7 @@ def make_data(fill_value, n: int):
 
 @pytest.fixture
 def dtype():
-    return SparseDtype()
+    return pd.SparseDtype()
 
 
 @pytest.fixture(params=[0, np.nan])
@@ -96,63 +95,37 @@ def data_for_compare(request):
     return SparseArray([0, 0, np.nan, -2, -1, 4, 2, 3, 0, 0], fill_value=request.param)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:SparseArray uses the default:pandas.errors.PerformanceWarning"
+)
 class TestSparseArray(base.ExtensionTests):
+    def _honors_copy_keyword(self, data) -> bool:
+        return False
+
+    def _get_expected_reduction_dtype(self, arr, op_name: str, skipna: bool):
+        if op_name in ["mean", "median", "var", "std", "sem", "skew", "kurt"]:
+            # not closed over the subtype, so the result widens to float64
+            return pd.SparseDtype("float64", arr.fill_value)
+        return arr.dtype
+
+    def _supports_accumulation(self, ser: pd.Series, op_name: str) -> bool:
+        return True
+
     def _supports_reduction(self, obj, op_name: str) -> bool:
         return True
 
-    @pytest.mark.parametrize("skipna", [True, False])
-    def test_reduce_series_numeric(self, data, all_numeric_reductions, skipna, request):
-        if all_numeric_reductions in [
-            "prod",
-            "median",
-            "var",
-            "std",
-            "sem",
-            "skew",
-            "kurt",
-        ]:
-            mark = pytest.mark.xfail(
-                reason="This should be viable but is not implemented"
-            )
-            request.node.add_marker(mark)
-        elif (
-            all_numeric_reductions in ["sum", "max", "min", "mean"]
-            and data.dtype.kind == "f"
-            and not skipna
-        ):
-            mark = pytest.mark.xfail(reason="getting a non-nan float")
-            request.node.add_marker(mark)
-
-        super().test_reduce_series_numeric(data, all_numeric_reductions, skipna)
-
-    @pytest.mark.parametrize("skipna", [True, False])
-    def test_reduce_frame(self, data, all_numeric_reductions, skipna, request):
-        if all_numeric_reductions in [
-            "prod",
-            "median",
-            "var",
-            "std",
-            "sem",
-            "skew",
-            "kurt",
-        ]:
-            mark = pytest.mark.xfail(
-                reason="This should be viable but is not implemented"
-            )
-            request.node.add_marker(mark)
-        elif (
-            all_numeric_reductions in ["sum", "max", "min", "mean"]
-            and data.dtype.kind == "f"
-            and not skipna
-        ):
-            mark = pytest.mark.xfail(reason="ExtensionArray NA mask are different")
-            request.node.add_marker(mark)
-
-        super().test_reduce_frame(data, all_numeric_reductions, skipna)
-
     def _check_unsupported(self, data):
-        if data.dtype == SparseDtype(int, 0):
+        if data.dtype == pd.SparseDtype(int, 0):
             pytest.skip("Can't store nan in int array.")
+
+    @pytest.mark.xfail(
+        reason="SparseArray.value_counts returns a dense index and puts the "
+        "fill_value first"
+    )
+    @pytest.mark.parametrize("dropna", [True, False])
+    @pytest.mark.parametrize("sort", [True, False])
+    def test_value_counts_sort(self, data_for_grouping, sort, dropna):
+        super().test_value_counts_sort(data_for_grouping, sort, dropna)
 
     def test_concat_mixed_dtypes(self, data):
         # https://github.com/pandas-dev/pandas/issues/20762
@@ -223,34 +196,34 @@ class TestSparseArray(base.ExtensionTests):
 
     def test_isna(self, data_missing):
         sarr = SparseArray(data_missing)
-        expected_dtype = SparseDtype(bool, pd.isna(data_missing.dtype.fill_value))
+        expected_dtype = pd.SparseDtype(bool, pd.isna(data_missing.dtype.fill_value))
         expected = SparseArray([True, False], dtype=expected_dtype)
         result = sarr.isna()
         tm.assert_sp_array_equal(result, expected)
 
         # test isna for arr without na
         sarr = sarr.fillna(0)
-        expected_dtype = SparseDtype(bool, pd.isna(data_missing.dtype.fill_value))
+        expected_dtype = pd.SparseDtype(bool, pd.isna(data_missing.dtype.fill_value))
         expected = SparseArray([False, False], fill_value=False, dtype=expected_dtype)
         tm.assert_equal(sarr.isna(), expected)
 
-    def test_fillna_no_op_returns_copy(self, data, request):
-        super().test_fillna_no_op_returns_copy(data)
+    def test_fillna_no_op_returns_copy(self, data):
+        data = data[~data.isna()]
 
-    def test_fillna_readonly(self, data_missing):
-        # copy keyword is ignored by SparseArray.fillna
-        # -> copy=True vs False doesn't make a difference
-        data = data_missing.copy()
-        data._readonly = True
+        valid = data[0]
+        result = data.fillna(valid)
+        assert result is not data
+        if pd.isna(data.dtype.fill_value):
+            # GH#68582 filling an NA-filled array moves the fill value to the
+            #  fill scalar, see the fillna docstring
+            assert result.dtype == pd.SparseDtype(data.dtype.subtype, valid)
+            tm.assert_numpy_array_equal(result.to_dense(), data.to_dense())
+        else:
+            tm.assert_extension_array_equal(result, data)
 
-        result = data.fillna(data_missing[1])
-        assert result[0] == data_missing[1]
-        tm.assert_extension_array_equal(data, data_missing)
-
-        # fillna(copy=False) is ignored -> so same result as above
-        result = data.fillna(data_missing[1], copy=False)
-        assert result[0] == data_missing[1]
-        tm.assert_extension_array_equal(data, data_missing)
+        result = data._pad_or_backfill(method="backfill")
+        assert result is not data
+        tm.assert_extension_array_equal(result, data)
 
     @pytest.mark.xfail(reason="Unsupported")
     def test_fillna_series(self, data_missing):
@@ -266,7 +239,7 @@ class TestSparseArray(base.ExtensionTests):
         result = pd.DataFrame({"A": data_missing, "B": [1, 2]}).fillna(fill_value)
 
         if pd.isna(data_missing.fill_value):
-            dtype = SparseDtype(data_missing.dtype, fill_value)
+            dtype = pd.SparseDtype(data_missing.dtype, fill_value)
         else:
             dtype = data_missing.dtype
 
@@ -316,6 +289,10 @@ class TestSparseArray(base.ExtensionTests):
     def test_fillna_length_mismatch(self, data_missing):
         super().test_fillna_length_mismatch(data_missing)
 
+    @pytest.mark.xfail(reason="SparseArray does not support item assignment")
+    def test_mask_listlike_other_inplace(self, data):
+        super().test_mask_listlike_other_inplace(data)
+
     def test_where_series(self, data, na_value):
         assert data[0] != data[1]
         cls = type(data)
@@ -326,11 +303,18 @@ class TestSparseArray(base.ExtensionTests):
         cond = np.array([True, True, False, False])
         result = ser.where(cond)
 
-        new_dtype = SparseDtype("float", 0.0)
+        # GH#68582 where() promotes the subtype to float but keeps the
+        #  fill_value
+        new_dtype = pd.SparseDtype("float64", data.dtype.fill_value)
         expected = pd.Series(
             cls._from_sequence([a, a, na_value, na_value], dtype=new_dtype)
         )
         tm.assert_series_equal(result, expected)
+
+    def test_where_series_array_other(self, data):
+        cls = type(data)
+        a, b = data[:2]
+        ser = pd.Series(cls._from_sequence([a, a, b, b], dtype=data.dtype))
 
         other = cls._from_sequence([a, b, a, b], dtype=data.dtype)
         cond = np.array([True, False, True, True])
@@ -339,8 +323,27 @@ class TestSparseArray(base.ExtensionTests):
         tm.assert_series_equal(result, expected)
 
     def test_searchsorted(self, performance_warning, data_for_sorting, as_series):
-        with tm.assert_produces_warning(performance_warning, check_stacklevel=False):
+        msg = "searchsorted requires high memory usage"
+        with tm.assert_produces_warning(
+            performance_warning, check_stacklevel=False, match=msg
+        ):
             super().test_searchsorted(data_for_sorting, as_series)
+
+    def test_sort_inplace(self, data_for_sorting):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        with pytest.raises(NotImplementedError):
+            data_for_sorting.sort()
+
+    def test_sort_inplace_descending(self, data_for_sorting):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        with pytest.raises(NotImplementedError):
+            data_for_sorting.sort(ascending=False)
+
+    @pytest.mark.parametrize("na_position", ["first", "last"])
+    def test_sort_inplace_na_position(self, data_missing_for_sorting, na_position):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        with pytest.raises(NotImplementedError):
+            data_missing_for_sorting.sort(na_position=na_position)
 
     def test_shift_0_periods(self, data):
         # GH#33856 shifting with periods=0 should return a copy, not same obj
@@ -355,15 +358,10 @@ class TestSparseArray(base.ExtensionTests):
         self._check_unsupported(data)
         super().test_argmin_argmax_all_na(method, data, na_value)
 
-    @pytest.mark.fails_arm_wheels
     @pytest.mark.parametrize("box", [pd.array, pd.Series, pd.DataFrame])
     def test_equals(self, data, na_value, as_series, box):
         self._check_unsupported(data)
         super().test_equals(data, na_value, as_series, box)
-
-    @pytest.mark.fails_arm_wheels
-    def test_equals_same_data_different_object(self, data):
-        super().test_equals_same_data_different_object(data)
 
     @pytest.mark.parametrize(
         "func, na_action, expected",
@@ -421,8 +419,6 @@ class TestSparseArray(base.ExtensionTests):
             "rmul",
             "floordiv",
             "rfloordiv",
-            "truediv",
-            "rtruediv",
             "pow",
             "mod",
             "rmod",
@@ -439,7 +435,7 @@ class TestSparseArray(base.ExtensionTests):
         result = op(data_for_compare, other)
         if isinstance(other, pd.Series):
             assert isinstance(result, pd.Series)
-            assert isinstance(result.dtype, SparseDtype)
+            assert isinstance(result.dtype, pd.SparseDtype)
         else:
             assert isinstance(result, SparseArray)
         assert result.dtype.subtype == np.bool_

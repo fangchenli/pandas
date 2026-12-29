@@ -1,10 +1,7 @@
 import numpy as np
 import pytest
 
-from pandas import (
-    DataFrame,
-    MultiIndex,
-)
+import pandas as pd
 
 pytest.importorskip("jinja2")
 from pandas.io.formats.style import Styler
@@ -12,7 +9,7 @@ from pandas.io.formats.style import Styler
 
 @pytest.fixture
 def df():
-    return DataFrame(
+    return pd.DataFrame(
         data=[[0, 1, 2], [3, 4, 5], [6, 7, 8]],
         columns=["A", "B", "C"],
         index=["x", "y", "z"],
@@ -34,7 +31,7 @@ def styler(df):
     ],
 )
 def test_tooltip_render(data, columns, index, styler):
-    ttips = DataFrame(data=data, columns=columns, index=index)
+    ttips = pd.DataFrame(data=data, columns=columns, index=index)
 
     # GH 21266
     result = styler.set_tooltips(ttips).to_html()
@@ -71,7 +68,7 @@ def test_tooltip_ignored(styler):
 def test_tooltip_css_class(styler):
     # GH 21266
     result = styler.set_tooltips(
-        DataFrame([["tooltip"]], index=["x"], columns=["A"]),
+        pd.DataFrame([["tooltip"]], index=["x"], columns=["A"]),
         css_class="other-class",
         props=[("color", "green")],
     ).to_html()
@@ -80,7 +77,7 @@ def test_tooltip_css_class(styler):
 
     # GH 39563
     result = styler.set_tooltips(  # set_tooltips overwrites previous
-        DataFrame([["tooltip"]], index=["x"], columns=["A"]),
+        pd.DataFrame([["tooltip"]], index=["x"], columns=["A"]),
         css_class="another-class",
         props="color:green;color:red;",
     ).to_html()
@@ -97,7 +94,7 @@ def test_tooltip_css_class(styler):
     ],
 )
 def test_tooltip_render_as_title(data, columns, index, styler):
-    ttips = DataFrame(data=data, columns=columns, index=index)
+    ttips = pd.DataFrame(data=data, columns=columns, index=index)
     # GH 56605
     result = styler.set_tooltips(ttips, as_title_attribute=True).to_html()
 
@@ -130,19 +127,19 @@ def test_tooltip_render_as_title(data, columns, index, styler):
 
 
 def test_tooltip_render_as_title_with_hidden_index_level():
-    df = DataFrame(
+    df = pd.DataFrame(
         data=[[0, 1, 2], [3, 4, 5], [6, 7, 8]],
         columns=["A", "B", "C"],
-        index=MultiIndex.from_arrays(
+        index=pd.MultiIndex.from_arrays(
             [["x", "y", "z"], [1, 2, 3], ["aa", "bb", "cc"]],
             names=["alpha", "num", "char"],
         ),
     )
-    ttips = DataFrame(
+    ttips = pd.DataFrame(
         # Test basic reindex and ignoring blank, and hide level 2 (num) from index
         data=[["Min", "Max"], [np.nan, ""]],
         columns=["A", "C"],
-        index=MultiIndex.from_arrays(
+        index=pd.MultiIndex.from_arrays(
             [["x", "y"], [1, 2], ["aa", "bb"]], names=["alpha", "num", "char"]
         ),
     )
@@ -177,3 +174,58 @@ def test_tooltip_render_as_title_with_hidden_index_level():
     assert 'class="data row2 col0" >6</td>' in result
     assert 'class="data row2 col1" >7</td>' in result
     assert 'class="data row2 col2" >8</td>' in result
+
+
+def _titles(html):
+    return [line.strip() for line in html.splitlines() if "title=" in line]
+
+
+@pytest.fixture
+def hide_df():
+    df = pd.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]}, index=["a", "b", "c"])
+    tt = pd.DataFrame({"A": ["ta", "tb", ""], "B": ["", "", ""]}, index=df.index)
+    return df, tt
+
+
+@pytest.mark.parametrize(
+    "hidden, expected",
+    [
+        # the title of the hidden row used to land on the next visible row
+        (
+            ["a"],
+            ['<td id="T__row1_col0" class="data row1 col0"  title="tb">2</td>'],
+        ),
+        # used to raise IndexError
+        (
+            ["c"],
+            [
+                '<td id="T__row0_col0" class="data row0 col0"  title="ta">1</td>',
+                '<td id="T__row1_col0" class="data row1 col0"  title="tb">2</td>',
+            ],
+        ),
+    ],
+)
+def test_tooltip_title_hidden_row(hide_df, hidden, expected):
+    # GH#71281
+    df, tt = hide_df
+    styler = Styler(df, uuid_len=0).hide(hidden)
+    result = styler.set_tooltips(tt, as_title_attribute=True).to_html()
+    assert _titles(result) == expected
+
+
+@pytest.mark.parametrize("kwargs", [{"max_rows": 2}, {"max_columns": 1}])
+def test_tooltip_title_trimmed(kwargs):
+    # GH#71281 used to raise IndexError
+    df = pd.DataFrame(np.arange(15).reshape(5, 3), columns=["A", "B", "C"])
+    tt = df.astype(str)
+    styler = Styler(df, uuid_len=0).set_tooltips(tt, as_title_attribute=True)
+    result = styler.to_html(**kwargs)
+    n_rows = kwargs.get("max_rows", 5)
+    n_cols = kwargs.get("max_columns", 3)
+    expected = [
+        f'<td id="T__row{i}_col{j}" class="data row{i} col{j}"  '
+        f'title="{tt.iloc[i, j]}">{df.iloc[i, j]}</td>'
+        for i in range(n_rows)
+        for j in range(n_cols)
+    ]
+    assert _titles(result) == expected

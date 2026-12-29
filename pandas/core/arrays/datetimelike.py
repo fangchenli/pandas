@@ -12,7 +12,6 @@ from typing import (
     Literal,
     Self,
     TypeAlias,
-    Union,
     cast,
     final,
     overload,
@@ -22,11 +21,13 @@ import warnings
 import numpy as np
 
 from pandas._config import using_string_dtype
-from pandas._config.config import get_option
+from pandas._config.config import _global_config as config
 
 from pandas._libs import (
     algos,
+    groupby as libgroupby,
     lib,
+    missing as libmissing,
 )
 from pandas._libs.tslibs import (
     BaseOffset,
@@ -35,7 +36,6 @@ from pandas._libs.tslibs import (
     NaT,
     NaTType,
     Period,
-    Resolution,
     Tick,
     Timedelta,
     Timestamp,
@@ -46,8 +46,7 @@ from pandas._libs.tslibs import (
     ints_to_pydatetime,
     ints_to_pytimedelta,
     periods_per_day,
-    timezones,
-    to_offset,
+    tz_compare,
 )
 from pandas._libs.tslibs.fields import (
     RoundTo,
@@ -69,7 +68,6 @@ from pandas._typing import (
     PositionalIndexerTuple,
     ScalarIndexer,
     SequenceIndexer,
-    TakeIndexer,
     TimeAmbiguous,
     TimeNonexistent,
     npt,
@@ -78,7 +76,15 @@ from pandas.compat.numpy import function as nv
 from pandas.errors import (
     AbstractMethodError,
     InvalidComparison,
+    OutOfBoundsDatetime,
+    OutOfBoundsTimedelta,
+    Pandas4Warning,
     PerformanceWarning,
+)
+from pandas.errors.messages import (
+    INVALID_SETITEM_LISTLIKE,
+    INVALID_SETITEM_VALUE,
+    REDUCTION_MESSAGE,
 )
 from pandas.util._decorators import (
     cache_readonly,
@@ -106,6 +112,7 @@ from pandas.core.dtypes.generic import (
     ABCMultiIndex,
 )
 from pandas.core.dtypes.missing import (
+    array_equivalent,
     is_valid_na_for_dtype,
     isna,
 )
@@ -130,16 +137,12 @@ from pandas.core.arrays._mixins import (
 from pandas.core.arrays.arrow.array import ArrowExtensionArray
 from pandas.core.arrays.base import ExtensionArray
 from pandas.core.arrays.integer import IntegerArray
-import pandas.core.common as com
 from pandas.core.construction import (
     array as pd_array,
     ensure_wrapped_if_datetimelike,
     extract_array,
 )
-from pandas.core.indexers import (
-    check_array_indexer,
-    check_setitem_lengths,
-)
+from pandas.core.indexers import check_setitem_lengths
 from pandas.core.ops.common import unpack_zerodim_and_defer
 from pandas.core.ops.invalid import (
     invalid_comparison,
@@ -194,7 +197,7 @@ def _period_dispatch(meth: F) -> F:
         res_i8 = result.view("i8")
         return self._from_backing_data(res_i8)
 
-    return cast(F, new_meth)
+    return cast("F", new_meth)
 
 
 class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
@@ -203,17 +206,11 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
 
     Assumes that __new__/__init__ defines:
         _ndarray
-
-    and that inheriting subclass implements:
-        freq
     """
 
-    # _infer_matches -> which infer_dtype strings are close enough to our own
-    _infer_matches: tuple[str, ...]
     _is_recognized_dtype: Callable[[DtypeObj], bool]
     _recognized_scalars: tuple[type, ...]
     _ndarray: np.ndarray
-    freq: BaseOffset | None
 
     @cache_readonly
     def _can_hold_na(self) -> bool:
@@ -312,7 +309,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         """
         return lib.map_infer(values, self._box_func, convert=False)
 
-    def __iter__(self) -> Iterator:
+    def __iter__(self) -> Iterator[Any]:
         if self.ndim > 1:
             return (self[n] for n in range(len(self)))
         else:
@@ -390,43 +387,13 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         # Use cast as we know we will get back a DatetimeLikeArray or DTScalar,
         # but skip evaluating the Union at runtime for performance
         # (see https://github.com/pandas-dev/pandas/pull/44624)
-        result = cast(Union[Self, DTScalarOrNaT], super().__getitem__(key))
+        result = cast("Self | DTScalarOrNaT", super().__getitem__(key))
         if lib.is_scalar(result):
             return result
         else:
             # At this point we know the result is an array.
-            result = cast(Self, result)
-        # error: Incompatible types in assignment (expression has type
-        # "BaseOffset | None", variable has type "None")
-        result._freq = self._get_getitem_freq(key)  # type: ignore[assignment]
+            result = cast("Self", result)
         return result
-
-    def _get_getitem_freq(self, key) -> BaseOffset | None:
-        """
-        Find the `freq` attribute to assign to the result of a __getitem__ lookup.
-        """
-        is_period = isinstance(self.dtype, PeriodDtype)
-        if is_period:
-            freq = self.freq
-        elif self.ndim != 1:
-            freq = None
-        else:
-            key = check_array_indexer(self, key)  # maybe ndarray[bool] -> slice
-            freq = None
-            if isinstance(key, slice):
-                if self.freq is not None and key.step is not None:
-                    freq = key.step * self.freq
-                else:
-                    freq = self.freq
-            elif key is Ellipsis:
-                # GH#21282 indexing with Ellipsis is similar to a full slice,
-                #  should preserve `freq` attribute
-                freq = self.freq
-            elif com.is_bool_indexer(key):
-                new_key = lib.maybe_booleans_to_slice(key.view(np.uint8))
-                if isinstance(new_key, slice):
-                    return self._get_getitem_freq(new_key)
-        return freq
 
     # error: Argument 1 of "__setitem__" is incompatible with supertype
     # "ExtensionArray"; supertype defines the argument type as "Union[int,
@@ -442,21 +409,11 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         # I don't know if mypy can do that, possibly with Generics.
         # https://mypy.readthedocs.io/en/latest/generics.html
 
-        no_op = check_setitem_lengths(key, value, self)
+        check_setitem_lengths(key, value, self)
 
         # Calling super() before the no_op short-circuit means that we raise
         #  on invalid 'value' even if this is a no-op, e.g. wrong-dtype empty array.
         super().__setitem__(key, value)
-
-        if no_op:
-            return
-
-        self._maybe_clear_freq()
-
-    def _maybe_clear_freq(self) -> None:
-        # inplace operations like __setitem__ may invalidate the freq of
-        # DatetimeArray and TimedeltaArray
-        pass
 
     def astype(self, dtype, copy: bool = True):
         # Some notes on cases we don't have to handle here in the base class:
@@ -532,10 +489,6 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         #  are present in this file.
         return super().view(dtype)
 
-    def _putmask(self, mask: npt.NDArray[np.bool_], value) -> None:
-        super()._putmask(mask, value)
-        self._freq = None  # GH#24555
-
     # ------------------------------------------------------------------
     # Validation Methods
     # TODO: try to de-duplicate these, ensure identical behavior
@@ -550,7 +503,9 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
                 raise InvalidComparison(other) from err
 
         if isinstance(other, self._recognized_scalars) or other is NaT:
-            other = self._scalar_type(other)
+            # error: No overload variant of "Timestamp" matches argument type
+            # "object"  [call-overload]
+            other = self._scalar_type(other)  # type: ignore[call-overload]
             try:
                 self._check_compatible_with(other)
             except TypeError as err:
@@ -622,9 +577,9 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             raise TypeError(msg)
 
         elif isinstance(value, self._recognized_scalars):
-            # error: Argument 1 to "Timestamp" has incompatible type "object"; expected
-            # "integer[Any] | float | str | date | datetime | datetime64"
-            value = self._scalar_type(value)  # type: ignore[arg-type]
+            # error: No overload variant of "Timestamp" matches argument type
+            # "object"  [call-overload]
+            value = self._scalar_type(value)  # type: ignore[call-overload]
 
         else:
             msg = self._validation_error_message(value, allow_listlike)
@@ -653,22 +608,27 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         str
         """
         if hasattr(value, "dtype") and getattr(value, "ndim", 0) > 0:
+            prefix = INVALID_SETITEM_LISTLIKE.format(dtype=self.dtype)
             msg_got = f"{value.dtype} array"
         else:
+            if libmissing.checknull(value):
+                # a wrong-kind NA prints as e.g. 'NaT', contradicting the hint below
+                prefix = INVALID_SETITEM_LISTLIKE.format(dtype=self.dtype)
+            else:
+                prefix = INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype)
             msg_got = f"'{type(value).__name__}'"
         if allow_listlike:
-            msg = (
-                f"value should be a '{self._scalar_type.__name__}', 'NaT', "
-                f"or array of those. Got {msg_got} instead."
-            )
+            expected = f"a '{self._scalar_type.__name__}', 'NaT', or array of those"
         else:
-            msg = (
-                f"value should be a '{self._scalar_type.__name__}' or 'NaT'. "
-                f"Got {msg_got} instead."
-            )
-        return msg
+            expected = f"a '{self._scalar_type.__name__}' or 'NaT'"
+        return f"{prefix}. Value should be {expected}, got {msg_got} instead."
 
     def _validate_listlike(self, value, allow_object: bool = False):
+        if isinstance(value, np.ndarray) and value.ndim == 2:
+            # the 1-D path below parses strings, which pd_array cannot do in 2-D
+            result = self._validate_listlike(value.ravel(), allow_object)
+            return result.reshape(value.shape)
+
         if isinstance(value, type(self)):
             if self.dtype.kind in "mM" and not allow_object and self.unit != value.unit:  # type: ignore[attr-defined]
                 # error: "DatetimeLikeArrayMixin" has no attribute "as_unit"
@@ -682,15 +642,43 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         if hasattr(value, "dtype") and value.dtype == object:
             # `array` below won't do inference if value is an Index or Series.
             #  so do so here.  in the Index case, inferred_type may be cached.
-            if lib.infer_dtype(value) in self._infer_matches:
-                try:
-                    value = type(self)._from_sequence(value)
-                except (ValueError, TypeError) as err:
-                    if allow_object:
-                        return value
-                    msg = self._validation_error_message(value, True)
-                    raise TypeError(msg) from err
+            arr = np.asarray(value)
+            flat = arr.ravel() if arr.ndim != 1 else arr
+            converted = lib.maybe_convert_objects(
+                flat, convert_non_numeric=True, dtype_if_all_nat=self.dtype
+            )
+            converted = ensure_wrapped_if_datetimelike(converted)
+            if isinstance(converted, type(self)):
+                if (
+                    self.dtype.kind in "mM"
+                    and not allow_object
+                    and self.unit != converted.unit  # type: ignore[attr-defined]
+                ):
+                    converted = converted.as_unit(self.unit, round_ok=False)  # type: ignore[attr-defined]
+                if arr.ndim != 1:
+                    converted = converted.reshape(arr.shape)
+                return converted
+            elif self.dtype.kind == "M" and lib.infer_dtype(value) == "date":
+                # GH#65056
+                warnings.warn(
+                    "Inferring datetime64 from data containing datetime.date "
+                    "objects is deprecated. In a future version, these will "
+                    "be left as object dtype. Use "
+                    "pd.to_datetime to explicitly convert "
+                    "to datetime64.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
+                value = type(self)._from_sequence(value)
 
+        if isinstance(value, list):
+            value = construct_1d_object_array_from_listlike(value)
+        if isinstance(value, np.ndarray) and value.dtype == object:
+            # We need to call maybe_convert_objects here instead of in pd_array
+            #  so we can specify dtype_if_all_nat.
+            value = lib.maybe_convert_objects(
+                value, convert_non_numeric=True, dtype_if_all_nat=self.dtype
+            )
         # Do type inference if necessary up front (after unpacking
         # NumpyExtensionArray)
         # e.g. we passed PeriodIndex.values and got an ndarray of Periods
@@ -747,6 +735,34 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             other = other._ndarray
         return other
 
+    def fillna(self, value, limit: int | None = None, copy: bool = True) -> Self:
+        # Fast path: single-pass Cython using iNaT sentinel. GH#42147
+        if lib.is_scalar(value):
+            try:
+                validated = self._validate_setitem_value(value)
+            except (ValueError, TypeError):
+                # super().fillna raises, even when there is nothing to fill
+                pass
+            else:
+                if not self._hasna:
+                    return self.copy() if copy else self[:]
+                if copy:
+                    new_ndarray = self._ndarray.copy()
+                else:
+                    if self._readonly:
+                        raise ValueError("Cannot modify read-only array")
+                    new_ndarray = self._ndarray
+
+                arr_i8 = new_ndarray.view("i8")
+                fill_i8 = np.array(validated, dtype=new_ndarray.dtype).view("i8")[()]
+                algos.scalar_fillna_inplace(
+                    arr_i8, fill_i8, is_datetimelike=True, limit=limit
+                )
+
+                return type(self)._simple_new(new_ndarray, dtype=self.dtype)
+
+        return super().fillna(value, limit=limit, copy=copy)
+
     # ------------------------------------------------------------------
     # Additional array methods
     #  These are not part of the EA API, but we implement them because
@@ -757,12 +773,12 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         from pandas import Index
 
         result = map_array(self, mapper, na_action=na_action)
-        result = Index(result)
+        result = Index(result, copy=False)
 
         if isinstance(result, ABCMultiIndex):
             return result.to_numpy()
         else:
-            return result.array
+            return result._data
 
     def isin(self, values: ArrayLike) -> npt.NDArray[np.bool_]:
         """
@@ -795,13 +811,18 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
                 else:
                     # TODO: Deprecate this case
                     # https://github.com/pandas-dev/pandas/pull/58645/files#r1604055791
+                    kind = self.dtype.kind
+                    values = construct_1d_object_array_from_listlike(
+                        [_box_numpy_datetimelike(val, kind) for val in values]
+                    )
                     return isin(self.astype(object), values)
             return np.zeros(self.shape, dtype=bool)
 
         if self.dtype.kind in "mM":
             self = cast("DatetimeArray | TimedeltaArray", self)
-            # error: "DatetimeLikeArrayMixin" has no attribute "as_unit"
-            values = values.as_unit(self.unit)  # type: ignore[attr-defined]
+            # Cast to the higher resolution to avoid silently truncating
+            #  finer-resolution values, which could lead to false matches.
+            self, values = self._ensure_matching_resos(values)
 
         try:
             # error: Argument 1 to "_check_compatible_with" of "DatetimeLikeArrayMixin"
@@ -866,46 +887,28 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
     # ------------------------------------------------------------------
     # Frequency Properties/Methods
 
-    @property
-    def freqstr(self) -> str | None:
+    @property  # NB: override with cache_readonly in immutable subclasses
+    def _inferred_freq_str(self) -> str | None:
         """
-        Return the frequency object as a string if it's set, otherwise None.
-
-        See Also
-        --------
-        DatetimeIndex.inferred_freq : Returns a string representing a frequency
-            generated by infer_freq.
-
-        Examples
-        --------
-        For DatetimeIndex:
-
-        >>> idx = pd.DatetimeIndex(["1/1/2020 10:00:00+00:00"], freq="D")
-        >>> idx.freqstr
-        'D'
-
-        The frequency can be inferred if there are more than 2 points:
-
-        >>> idx = pd.DatetimeIndex(
-        ...     ["2018-01-01", "2018-01-03", "2018-01-05"], freq="infer"
-        ... )
-        >>> idx.freqstr
-        '2D'
-
-        For PeriodIndex:
-
-        >>> idx = pd.PeriodIndex(["2023-1", "2023-2", "2023-3"], freq="M")
-        >>> idx.freqstr
-        'M'
+        Internal version of inferred_freq without deprecation warning.
         """
-        if self.freq is None:
+        if self.ndim != 1:
             return None
-        return self.freq.freqstr
+        try:
+            return frequencies.infer_freq_str(self)
+        except ValueError:
+            return None
 
     @property  # NB: override with cache_readonly in immutable subclasses
-    def inferred_freq(self) -> str | None:
+    def inferred_freq(self) -> str | BaseOffset | None:
         """
         Tries to return a string representing a frequency generated by infer_freq.
+
+        .. deprecated:: 3.1.0
+            A future version of pandas will return a :class:`BaseOffset` instead of
+            a string. Use
+            ``pd.set_option('future.infer_freq_returns_offset', True)`` to opt
+            in to the future behavior.
 
         Returns None if it can't autodetect the frequency.
 
@@ -919,7 +922,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         For DatetimeIndex:
 
         >>> idx = pd.DatetimeIndex(["2018-01-01", "2018-01-03", "2018-01-05"])
-        >>> idx.inferred_freq
+        >>> idx.inferred_freq  # doctest: +SKIP
         '2D'
 
         For TimedeltaIndex:
@@ -928,33 +931,12 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         >>> tdelta_idx
         TimedeltaIndex(['0 days', '10 days', '20 days'],
                        dtype='timedelta64[us]', freq=None)
-        >>> tdelta_idx.inferred_freq
+        >>> tdelta_idx.inferred_freq  # doctest: +SKIP
         '10D'
         """
-        if self.ndim != 1:
-            return None
-        try:
-            return frequencies.infer_freq(self)
-        except ValueError:
-            return None
-
-    @property  # NB: override with cache_readonly in immutable subclasses
-    def _resolution_obj(self) -> Resolution | None:
-        freqstr = self.freqstr
-        if freqstr is None:
-            return None
-        try:
-            return Resolution.get_reso_from_freqstr(freqstr)
-        except KeyError:
-            return None
-
-    @property  # NB: override with cache_readonly in immutable subclasses
-    def resolution(self) -> str:
-        """
-        Returns day, hour, minute, second, millisecond or microsecond
-        """
-        # error: Item "None" of "Optional[Any]" has no attribute "attrname"
-        return self._resolution_obj.attrname  # type: ignore[union-attr]
+        return frequencies.maybe_convert_inferred_freq(
+            self._inferred_freq_str, "inferred_freq"
+        )
 
     # monotonicity/uniqueness properties are called via frequencies.infer_freq,
     #  see GH#23789
@@ -979,6 +961,19 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             # TODO: handle 2D-like listlikes
             return op(self.ravel(), other.ravel()).reshape(self.shape)
 
+        if is_list_like(other):
+            if not isinstance(
+                other, (list, np.ndarray, ExtensionArray)
+            ) and not ops.has_castable_attr(other):
+                warnings.warn(
+                    f"Operation with {type(other).__name__} is deprecated. "
+                    "In a future version these will be treated as scalar-like. "
+                    "To retain the old behavior, explicitly wrap in a Series "
+                    "instead.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
+
         try:
             other = self._validate_comparison_value(other)
         except InvalidComparison:
@@ -1002,7 +997,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             return result
 
         if not isinstance(self.dtype, PeriodDtype):
-            self = cast(TimelikeOps, self)
+            self = cast("TimelikeOps", self)
             if self._creso != other._creso:
                 if not isinstance(other, type(self)):
                     # i.e. Timedelta/Timestamp, cast to ndarray and let
@@ -1049,7 +1044,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
     @final
     def _get_i8_values_and_mask(
         self, other
-    ) -> tuple[int | npt.NDArray[np.int64], None | npt.NDArray[np.bool_]]:
+    ) -> tuple[int | npt.NDArray[np.int64], npt.NDArray[np.bool_] | None]:
         """
         Get the int64 values and b_mask to pass to add_overflowsafe.
         """
@@ -1064,48 +1059,6 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             mask = other._isnan
             i8values = other.asi8
         return i8values, mask
-
-    @final
-    def _get_arithmetic_result_freq(self, other) -> BaseOffset | None:
-        """
-        Check if we can preserve self.freq in addition or subtraction.
-        """
-        # Adding or subtracting a Timedelta/Timestamp scalar is freq-preserving
-        #  whenever self.freq is a Tick
-        if isinstance(self.dtype, PeriodDtype):
-            return self.freq
-        elif not lib.is_scalar(other):
-            return None
-        elif isinstance(self.freq, Tick):
-            # In these cases
-            return self.freq
-        elif self.dtype.kind == "m" and isinstance(other, Timedelta):
-            return self.freq
-        elif (
-            self.dtype.kind == "m"
-            and isinstance(other, Timestamp)
-            and (other.tz is None or timezones.is_utc(other.tz))
-        ):
-            # e.g. test_td64arr_add_sub_datetimelike_scalar tdarr + timestamp
-            #  gives a DatetimeArray. As long as the timestamp has no timezone
-            #  or UTC, the result can retain a Day freq.
-            return self.freq
-        elif (
-            lib.is_np_dtype(self.dtype, "M")
-            and isinstance(self.freq, Day)
-            and isinstance(other, Timedelta)
-        ):
-            # e.g. TestTimedelta64ArithmeticUnsorted::test_timedelta
-            # Day is unambiguously 24h
-            return self.freq
-        elif (
-            lib.is_np_dtype(self.dtype, "M")
-            and isinstance(other, Timestamp)
-            and isinstance(self.freq, Day)
-        ):
-            return self.freq
-
-        return None
 
     @final
     def _add_datetimelike_scalar(self, other) -> DatetimeArray:
@@ -1138,8 +1091,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
 
         dtype = tz_to_dtype(tz=other.tz, unit=self.unit)
         res_values = result.view(f"M8[{self.unit}]")
-        new_freq = self._get_arithmetic_result_freq(other)
-        return DatetimeArray._simple_new(res_values, dtype=dtype, freq=new_freq)
+        return DatetimeArray._simple_new(res_values, dtype=dtype)
 
     @final
     def _add_datetime_arraylike(self, other: DatetimeArray) -> DatetimeArray:
@@ -1199,9 +1151,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         res_values = add_overflowsafe(self.asi8, np.asarray(-other_i8, dtype="i8"))
         res_m8 = res_values.view(f"timedelta64[{self.unit}]")
 
-        new_freq = self._get_arithmetic_result_freq(other)
-        new_freq = cast("Tick | None", new_freq)
-        return TimedeltaArray._simple_new(res_m8, dtype=res_m8.dtype, freq=new_freq)
+        return TimedeltaArray._simple_new(res_m8, dtype=res_m8.dtype)
 
     @final
     def _add_period(self, other: Period) -> PeriodArray:
@@ -1263,14 +1213,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         new_values = add_overflowsafe(self.asi8, np.asarray(other_i8, dtype="i8"))
         res_values = new_values.view(self._ndarray.dtype)
 
-        new_freq = self._get_arithmetic_result_freq(other)
-
-        # error: Unexpected keyword argument "freq" for "_simple_new" of "NDArrayBacked"
-        return type(self)._simple_new(
-            res_values,
-            dtype=self.dtype,
-            freq=new_freq,  # type: ignore[call-arg]
-        )
+        return type(self)._simple_new(res_values, dtype=self.dtype)
 
     @final
     def _add_nat(self) -> Self:
@@ -1287,12 +1230,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         result = np.empty(self.shape, dtype=np.int64)
         result.fill(iNaT)
         result = result.view(self._ndarray.dtype)  # preserve reso
-        # error: Unexpected keyword argument "freq" for "_simple_new" of "NDArrayBacked"
-        return type(self)._simple_new(
-            result,
-            dtype=self.dtype,
-            freq=None,  # type: ignore[call-arg]
-        )
+        return type(self)._simple_new(result, dtype=self.dtype)
 
     @final
     def _sub_nat(self) -> np.ndarray:
@@ -1327,8 +1265,19 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         self._check_compatible_with(other)
 
         other_i8, o_mask = self._get_i8_values_and_mask(other)
-        new_i8_data = add_overflowsafe(self.asi8, np.asarray(-other_i8, dtype="i8"))
-        new_data = np.array([self.freq.base * x for x in new_i8_data])
+        # GH#66552 the difference is a count of periods, not an ordinal, so
+        #  INT64_MIN is a legitimate answer here and not the NaT sentinel.
+        new_i8_data = add_overflowsafe(
+            self.asi8, np.asarray(-other_i8, dtype="i8"), sentinel_ok=True
+        )
+        # multiply by python ints: numpy's scalar multiply spuriously reports
+        #  overflow for a np.int64 count of INT64_MIN on Windows
+        counts = new_i8_data.ravel().tolist()
+        # dtype=object is necessary for the length-zero case, where numpy
+        #  would otherwise infer float64 (GH#40624)
+        new_data = np.array(
+            [self.freq.base * count for count in counts], dtype=object
+        ).reshape(new_i8_data.shape)
 
         if o_mask is None:
             # i.e. Period scalar
@@ -1362,7 +1311,10 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             # If both 1D then broadcasting is unambiguous
             return op(self, other[0])
 
-        if get_option("performance_warnings"):
+        if self.shape != other.shape:
+            raise ValueError("cannot add indices of unequal length")
+
+        if config["mode"]["performance_warnings"]:
             warnings.warn(
                 "Adding/subtracting object-dtype array to "
                 f"{type(self).__name__} not vectorized.",
@@ -1370,15 +1322,12 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
                 stacklevel=find_stack_level(),
             )
 
-        # Caller is responsible for broadcasting if necessary
-        assert self.shape == other.shape, (self.shape, other.shape)
-
         res_values = op(self.astype("O"), np.asarray(other))
         return res_values
 
     def _accumulate(self, name: str, *, skipna: bool = True, **kwargs) -> Self:
         if name not in {"cummin", "cummax"}:
-            raise TypeError(f"Accumulation {name} not supported for {type(self)}")
+            raise TypeError(REDUCTION_MESSAGE.format(dtype=self.dtype, name=name))
 
         op = getattr(datetimelike_accumulations, name)
         result = op(self.copy(), skipna=skipna, **kwargs)
@@ -1431,6 +1380,13 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
                 raise integer_op_not_supported(self)
             obj = cast("PeriodArray", self)
             result = obj._addsub_int_array_or_scalar(other * obj.dtype._n, operator.add)
+        elif other_dtype is not None and other_dtype.kind == "b":
+            # GH#68452 is_integer_dtype is False for bool, so without this bool
+            #  operands fall through to numpy, which reads True as a one-unit
+            #  timedelta.  Period, where ints are legal, keeps its object-path raise
+            if isinstance(self.dtype, PeriodDtype):
+                return NotImplemented
+            raise integer_op_not_supported(self)
         else:
             # Includes Categorical, other ExtensionArrays
             # For PeriodDtype, if self is a TimedeltaArray and other is a
@@ -1499,6 +1455,11 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
                 raise integer_op_not_supported(self)
             obj = cast("PeriodArray", self)
             result = obj._addsub_int_array_or_scalar(other * obj.dtype._n, operator.sub)
+        elif other_dtype is not None and other_dtype.kind == "b":
+            # GH#68452, see __add__
+            if isinstance(self.dtype, PeriodDtype):
+                return NotImplemented
+            raise integer_op_not_supported(self)
         else:
             # Includes ExtensionArrays, float_dtype
             return NotImplemented
@@ -1553,19 +1514,11 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
     def __iadd__(self, other) -> Self:
         result = self + other
         self[:] = result[:]
-
-        if not isinstance(self.dtype, PeriodDtype):
-            # restore freq, which is invalidated by setitem
-            self._freq = result.freq
         return self
 
     def __isub__(self, other) -> Self:
         result = self - other
         self[:] = result[:]
-
-        if not isinstance(self.dtype, PeriodDtype):
-            # restore freq, which is invalidated by setitem
-            self._freq = result.freq
         return self
 
     # --------------------------------------------------------------
@@ -1656,7 +1609,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         >>> tdelta_idx = pd.to_timedelta([1, 2, 3], unit="D")
         >>> tdelta_idx
         TimedeltaIndex(['1 days', '2 days', '3 days'],
-                        dtype='timedelta64[ns]', freq=None)
+                        dtype='timedelta64[us]', freq=None)
         >>> tdelta_idx.mean()
         Timedelta('2 days 00:00:00')
         """
@@ -1690,7 +1643,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
 
         i8modes, _ = algorithms.mode(self.view("i8"), mask=mask)
         npmodes = i8modes.view(self._ndarray.dtype)
-        npmodes = cast(np.ndarray, npmodes)
+        npmodes = cast("np.ndarray", npmodes)
         return self._from_backing_data(npmodes)
 
     # ------------------------------------------------------------------
@@ -1710,28 +1663,24 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         if dtype.kind == "M":
             # Adding/multiplying datetimes is not valid
             if how in ["sum", "prod", "cumsum", "cumprod", "var", "skew", "kurt"]:
-                raise TypeError(f"datetime64 type does not support operation '{how}'")
+                raise TypeError(REDUCTION_MESSAGE.format(dtype=dtype, name=how))
             if how in ["any", "all"]:
                 # GH#34479
-                raise TypeError(
-                    f"'{how}' with datetime64 dtypes is no longer supported. "
-                    f"Use (obj != pd.Timestamp(0)).{how}() instead."
-                )
+                raise TypeError(nanops.dt64_any_all_msg(how))
 
         elif isinstance(dtype, PeriodDtype):
             # Adding/multiplying Periods is not valid
             if how in ["sum", "prod", "cumsum", "cumprod", "var", "skew", "kurt"]:
-                raise TypeError(f"Period type does not support {how} operations")
+                raise TypeError(REDUCTION_MESSAGE.format(dtype=dtype, name=how))
             if how in ["any", "all"]:
                 # GH#34479
                 raise TypeError(
                     f"'{how}' with PeriodDtype is no longer supported. "
-                    f"Use (obj != pd.Period(0, freq)).{how}() instead."
+                    f"Use (obj != pd.Period(ordinal=0, freq=freq)).{how}() instead."
                 )
-        else:
-            # timedeltas we can add but not multiply
-            if how in ["prod", "cumprod", "skew", "kurt", "var"]:
-                raise TypeError(f"timedelta64 type does not support {how} operations")
+        # timedeltas we can add but not multiply
+        elif how in ["prod", "cumprod", "skew", "kurt", "var"]:
+            raise TypeError(REDUCTION_MESSAGE.format(dtype=dtype, name=how))
 
         # All of the functions implemented here are ordinal, so we can
         #  operate on the tz-naive equivalents
@@ -1739,8 +1688,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
 
         from pandas.core.groupby.ops import WrappedCythonOp
 
-        kind = WrappedCythonOp.get_kind_from_how(how)
-        op = WrappedCythonOp(how=how, kind=kind, has_dropped_na=has_dropped_na)
+        op = WrappedCythonOp(how=how, has_dropped_na=has_dropped_na)
 
         res_values = op._cython_op_ndim_compat(
             npvalues,
@@ -1762,7 +1710,7 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
             from pandas.core.arrays import TimedeltaArray
 
             if isinstance(self.dtype, PeriodDtype):
-                raise TypeError("'std' and 'sem' are not valid for PeriodDtype")
+                raise TypeError(REDUCTION_MESSAGE.format(dtype=self.dtype, name=how))
             self = cast("DatetimeArray | TimedeltaArray", self)
             new_dtype = f"m8[{self.unit}]"
             res_values = res_values.view(new_dtype)
@@ -1771,19 +1719,78 @@ class DatetimeLikeArrayMixin(OpsMixin, NDArrayBackedExtensionArray):
         res_values = res_values.view(self._ndarray.dtype)
         return self._from_backing_data(res_values)
 
+    def _groupby_quantile(
+        self,
+        *,
+        qs: npt.NDArray[np.float64],
+        interpolation: Literal["linear", "lower", "higher", "nearest", "midpoint"],
+        sort_idx: npt.NDArray[np.intp] | None,
+        ngroups: int,
+        starts: npt.NDArray[np.int64],
+        ends: npt.NDArray[np.int64],
+    ) -> ArrayLike:
+        nqs = len(qs)
+        mask = self.isna() if self._hasna else None
+        i8vals = self.asi8
+
+        # Block manager may store DatetimeArray/TimedeltaArray as 2D (1, N)
+        ncols = 1
+        if self.ndim == 2:
+            ncols = self._ndarray.shape[0]
+
+        out = np.empty((ncols, ngroups, nqs), dtype=np.float64)
+        for col in range(ncols):
+            if self.ndim == 2:
+                col_mask = mask[col] if mask is not None else None
+                col_vals = i8vals[col]
+            else:
+                col_mask = mask
+                col_vals = i8vals
+
+            libgroupby.group_quantile(
+                out[col],
+                values=col_vals,
+                mask=col_mask,
+                sort_idx=sort_idx,
+                qs=qs,
+                interpolation=interpolation,
+                starts=starts,
+                ends=ends,
+                result_mask=None,
+                is_datetimelike=True,
+            )
+
+        if self.ndim == 1:
+            out = out.ravel("K")  # type: ignore[assignment]
+        else:
+            out = out.reshape(ncols, ngroups * nqs)  # type: ignore[assignment]
+
+        # All-NA groups come back as NaN; casting NaN to i8 is platform
+        # dependent (0 on some architectures), so map them to iNaT explicitly.
+        na_mask = np.isnan(out)
+        out[na_mask] = 0
+        out = out.astype("i8")
+        out[na_mask] = iNaT
+        out = out.view(self._ndarray.dtype)
+        return self._from_backing_data(out)
+
 
 class DatelikeOps(DatetimeLikeArrayMixin):
     """
     Common ops for DatetimeIndex/PeriodIndex, but not TimedeltaIndex.
     """
 
-    def strftime(self, date_format: str) -> npt.NDArray[np.object_]:
+    def strftime(
+        self,
+        format: str | lib.NoDefault | None = lib.no_default,
+        *,
+        date_format: str | lib.NoDefault | None = lib.no_default,
+    ) -> npt.NDArray[np.object_]:
         """
-        Convert to Index using specified date_format.
+        Format the values as strings using the specified format.
 
-        Return an Index of formatted strings specified by date_format, which
-        supports the same string format as the python standard library. Details
-        of the string format can be found in `python string format
+        The format supports the same string format as the python standard
+        library. Details of the string format can be found in `python string format
         doc <https://docs.python.org/3/library/datetime.html
         #strftime-and-strptime-behavior>`__.
 
@@ -1792,42 +1799,64 @@ class DatelikeOps(DatetimeLikeArrayMixin):
         preferably replaced with their supported equivalents (such as `"%H:%M"`,
         `"%I:%M:%S %p"`).
 
-        Note that `PeriodIndex` support additional directives, detailed in
+        Period values support additional directives, detailed in
         `Period.strftime`.
 
         Parameters
         ----------
-        date_format : str
-            Date format string (e.g. "%%Y-%%m-%%d").
+        format : str or None
+            Date format string (e.g. "%Y-%m-%d"). If ``None``, use the default
+            format.
+        date_format : str or None
+            Date format string (e.g. "%Y-%m-%d").
+
+            .. deprecated:: 3.2.0
+               Use ``format`` instead.
 
         Returns
         -------
-        ndarray[object]
-            NumPy ndarray of formatted strings.
+        Series or array
+            The formatted strings.
 
         See Also
         --------
         to_datetime : Convert the given argument to datetime.
-        DatetimeIndex.normalize : Return DatetimeIndex with times to midnight.
-        DatetimeIndex.round : Round the DatetimeIndex to the specified freq.
-        DatetimeIndex.floor : Floor the DatetimeIndex to the specified freq.
+        DatetimeIndex.strftime : Format a DatetimeIndex as strings.
         Timestamp.strftime : Format a single Timestamp.
         Period.strftime : Format a single Period.
 
         Examples
         --------
-        >>> rng = pd.date_range(pd.Timestamp("2018-03-10 09:00"), periods=3, freq="s")
-        >>> rng.strftime("%B %d, %Y, %r")
-        Index(['March 10, 2018, 09:00:00 AM', 'March 10, 2018, 09:00:01 AM',
-               'March 10, 2018, 09:00:02 AM'],
-              dtype='str')
+        >>> ser = pd.Series(
+        ...     pd.date_range(pd.Timestamp("2018-03-10 09:00"), periods=3, freq="s")
+        ... )
+        >>> ser.dt.strftime("%B %d, %Y, %r")
+        0    March 10, 2018, 09:00:00 AM
+        1    March 10, 2018, 09:00:01 AM
+        2    March 10, 2018, 09:00:02 AM
+        dtype: str
         """
-        result = self._format_native_types(date_format=date_format, na_rep=np.nan)
+        if date_format is not lib.no_default:
+            if format is not lib.no_default:
+                raise TypeError("Cannot pass both 'format' and 'date_format'.")
+            warnings.warn(
+                "The 'date_format' keyword in strftime is deprecated and will be "
+                "removed in a future version. Use 'format' instead.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
+            format = date_format
+        elif format is lib.no_default:
+            raise TypeError("strftime() missing required argument: 'format'")
+        result = self._format_native_types(date_format=format, na_rep=np.nan)
         if using_string_dtype():
             from pandas import StringDtype
 
             return pd_array(result, dtype=StringDtype(na_value=np.nan))  # type: ignore[return-value]
         return result.astype(object, copy=False)
+
+
+_ITER_CHUNKSIZE = 10_000
 
 
 class TimelikeOps(DatetimeLikeArrayMixin):
@@ -1839,85 +1868,27 @@ class TimelikeOps(DatetimeLikeArrayMixin):
     def _validate_dtype(cls, values, dtype):
         raise AbstractMethodError(cls)
 
-    @property
-    def freq(self):
-        """
-        Return the frequency object if it is set, otherwise None.
+    def _iter_convert_chunk(self, data: np.ndarray) -> np.ndarray:
+        raise AbstractMethodError(self)
 
-        To learn more about the frequency strings, please see
-        :ref:`this link<timeseries.offset_aliases>`.
-
-        See Also
-        --------
-        DatetimeIndex.freq : Return the frequency object if it is set, otherwise None.
-        PeriodIndex.freq : Return the frequency object if it is set, otherwise None.
-
-        Examples
-        --------
-        >>> datetimeindex = pd.date_range(
-        ...     "2022-02-22 02:22:22", periods=10, tz="America/Chicago", freq="h"
-        ... )
-        >>> datetimeindex
-        DatetimeIndex(['2022-02-22 02:22:22-06:00', '2022-02-22 03:22:22-06:00',
-                       '2022-02-22 04:22:22-06:00', '2022-02-22 05:22:22-06:00',
-                       '2022-02-22 06:22:22-06:00', '2022-02-22 07:22:22-06:00',
-                       '2022-02-22 08:22:22-06:00', '2022-02-22 09:22:22-06:00',
-                       '2022-02-22 10:22:22-06:00', '2022-02-22 11:22:22-06:00'],
-                      dtype='datetime64[us, America/Chicago]', freq='h')
-        >>> datetimeindex.freq
-        <Hour>
-        """
-        return self._freq
-
-    @freq.setter
-    def freq(self, value) -> None:
-        if value is not None:
-            value = to_offset(value)
-            self._validate_frequency(self, value)
-            if self.dtype.kind == "m" and not isinstance(value, (Tick, Day)):
-                raise TypeError("TimedeltaArray/Index freq must be a Tick")
-
-            if self.ndim > 1:
-                raise ValueError("Cannot set freq with ndim > 1")
-
-        self._freq = value
-
-    @final
-    def _maybe_pin_freq(self, freq, validate_kwds: dict) -> None:
-        """
-        Constructor helper to pin the appropriate `freq` attribute.  Assumes
-        that self._freq is currently set to any freq inferred in
-        _from_sequence_not_strict.
-        """
-        if freq is None:
-            # user explicitly passed None -> override any inferred_freq
-            self._freq = None
-        elif freq == "infer":
-            # if self._freq is *not* None then we already inferred a freq
-            #  and there is nothing left to do
-            if self._freq is None:
-                # Set _freq directly to bypass duplicative _validate_frequency
-                # check.
-                self._freq = to_offset(self.inferred_freq)  # type: ignore[assignment]
-        elif freq is lib.no_default:
-            # user did not specify anything, keep inferred freq if the original
-            #  data had one, otherwise do nothing
-            pass
-        elif self._freq is None:
-            # We cannot inherit a freq from the data, so we need to validate
-            #  the user-passed freq
-            freq = to_offset(freq)
-            type(self)._validate_frequency(self, freq, **validate_kwds)
-            self._freq = freq
+    def __iter__(self) -> Iterator[Any]:
+        if self.ndim > 1:
+            for i in range(len(self)):
+                yield self[i]
         else:
-            # Otherwise we just need to check that the user-passed freq
-            #  doesn't conflict with the one we already have.
-            freq = to_offset(freq)
-            _validate_inferred_freq(freq, self._freq)
+            # convert in chunks of 10k for efficiency
+            data = self._ndarray
+            length = len(self)
+            chunksize = _ITER_CHUNKSIZE
+            chunks = (length // chunksize) + 1
+            for i in range(chunks):
+                start_i = i * chunksize
+                end_i = min((i + 1) * chunksize, length)
+                yield from self._iter_convert_chunk(data[start_i:end_i])
 
     @final
     @classmethod
-    def _validate_frequency(cls, index, freq: BaseOffset, **kwargs) -> None:
+    def _validate_frequency(cls, index, freq: BaseOffset) -> None:
         """
         Validate that a frequency is compatible with the values of a given
         Datetime Array/Index or Timedelta Array/Index
@@ -1929,9 +1900,14 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         freq : DateOffset
             The frequency to validate
         """
-        inferred = index.inferred_freq
+        inferred = index._inferred_freq_str
         if index.size == 0 or inferred == freq.freqstr:
             return None
+
+        if getattr(index.dtype, "tz", None) is not None and not isinstance(freq, Tick):
+            # GH#55499 non-tick offsets do wall-time arithmetic, so validate
+            #  against wall times; avoids raising on ambiguous times.
+            index = index.tz_localize(None)
 
         try:
             on_freq = cls._generate_range(
@@ -1940,9 +1916,8 @@ class TimelikeOps(DatetimeLikeArrayMixin):
                 periods=len(index),
                 freq=freq,
                 unit=index.unit,
-                **kwargs,
             )
-            if not np.array_equal(index.asi8, on_freq.asi8):
+            if not lib.array_equivalent_bytes(index.asi8, on_freq.asi8):
                 raise ValueError
         except ValueError as err:
             if "non-fixed" in str(err):
@@ -1974,7 +1949,7 @@ class TimelikeOps(DatetimeLikeArrayMixin):
     @cache_readonly
     def unit(self) -> TimeUnit:
         """
-        The precision unit of the datetime data.
+        The precision unit of the datetime or timedelta data.
 
         Returns the precision unit for the dtype.
         It means the smallest time frame that can be stored within this dtype.
@@ -1986,14 +1961,14 @@ class TimelikeOps(DatetimeLikeArrayMixin):
 
         See Also
         --------
-        TimelikeOps.as_unit : Converts to a specific unit.
+        Series.dt.as_unit : Converts to a specific unit.
 
         Examples
         --------
-        >>> idx = pd.DatetimeIndex(["2020-01-02 01:02:03.004005006"])
-        >>> idx.unit
+        >>> ser = pd.Series(pd.to_datetime(["2020-01-02 01:02:03.004005006"]))
+        >>> ser.dt.unit
         'ns'
-        >>> idx.as_unit("s").unit
+        >>> ser.dt.as_unit("s").dt.unit
         's'
         """
         # error: Incompatible return value type (got "str", expected
@@ -2024,23 +1999,25 @@ class TimelikeOps(DatetimeLikeArrayMixin):
 
         Examples
         --------
-        For :class:`pandas.DatetimeIndex`:
+        For datetime values:
 
-        >>> idx = pd.DatetimeIndex(["2020-01-02 01:02:03.004005006"])
-        >>> idx
-        DatetimeIndex(['2020-01-02 01:02:03.004005006'],
-                      dtype='datetime64[ns]', freq=None)
-        >>> idx.as_unit("s")
-        DatetimeIndex(['2020-01-02 01:02:03'], dtype='datetime64[s]', freq=None)
+        >>> ser = pd.Series(pd.to_datetime(["2020-01-02 01:02:03.004005006"]))
+        >>> ser
+        0   2020-01-02 01:02:03.004005006
+        dtype: datetime64[ns]
+        >>> ser.dt.as_unit("s")
+        0   2020-01-02 01:02:03
+        dtype: datetime64[s]
 
-        For :class:`pandas.TimedeltaIndex`:
+        For timedelta values:
 
-        >>> tdelta_idx = pd.to_timedelta(["1 day 3 min 2 us 42 ns"])
-        >>> tdelta_idx
-        TimedeltaIndex(['1 days 00:03:00.000002042'],
-                        dtype='timedelta64[ns]', freq=None)
-        >>> tdelta_idx.as_unit("s")
-        TimedeltaIndex(['1 days 00:03:00'], dtype='timedelta64[s]', freq=None)
+        >>> tdelta_ser = pd.Series(pd.to_timedelta(["1 day 3 min 2 us 42 ns"]))
+        >>> tdelta_ser
+        0   1 days 00:03:00.000002042
+        dtype: timedelta64[ns]
+        >>> tdelta_ser.dt.as_unit("s")
+        0   1 days 00:03:00
+        dtype: timedelta64[s]
         """
         if unit not in ["s", "ms", "us", "ns"]:
             raise ValueError("Supported units are 's', 'ms', 'us', 'ns'")
@@ -2054,13 +2031,24 @@ class TimelikeOps(DatetimeLikeArrayMixin):
             tz = cast("DatetimeArray", self).tz
             new_dtype = DatetimeTZDtype(tz=tz, unit=unit)
 
-        # error: Unexpected keyword argument "freq" for "_simple_new" of
-        # "NDArrayBacked"  [call-arg]
         return type(self)._simple_new(
             new_values,
             dtype=new_dtype,
-            freq=self.freq,  # type: ignore[call-arg]
         )
+
+    def equals(self, other) -> bool:
+        if type(self) is not type(other):
+            return False
+        left, right = self, other
+        if self.dtype != other.dtype:
+            if self.dtype.kind == "M" and not tz_compare(self.tz, other.tz):  # type: ignore[attr-defined]
+                return False
+            # GH#55694 values differing only in resolution compare as equal
+            try:
+                left, right = self._ensure_matching_resos(other)
+            except (OutOfBoundsDatetime, OutOfBoundsTimedelta):
+                return False
+        return bool(array_equivalent(left._ndarray, right._ndarray, dtype_equal=True))
 
     # TODO: annotate other as DatetimeArray | TimedeltaArray | Timestamp | Timedelta
     #  with the return type matching input type.  TypeVar?
@@ -2098,7 +2086,7 @@ class TimelikeOps(DatetimeLikeArrayMixin):
             )
 
         values = self.view("i8")
-        values = cast(np.ndarray, values)
+        values = cast("np.ndarray", values)
         nanos = get_unit_for_round(freq, self._creso)
         if nanos == 0:
             # GH 52761
@@ -2108,7 +2096,7 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         result = result.view(self._ndarray.dtype)
         return self._simple_new(result, dtype=self.dtype)
 
-    def round(
+    def round(  # type: ignore[override]
         self,
         freq,
         ambiguous: TimeAmbiguous = "raise",
@@ -2116,6 +2104,10 @@ class TimelikeOps(DatetimeLikeArrayMixin):
     ) -> Self:
         """
         Perform round operation on the data to the specified `freq`.
+
+        This method rounds each datetime value in the Series/Index to the
+        nearest specified frequency using standard rounding rules (round half
+        to even).
 
         Parameters
         ----------
@@ -2125,10 +2117,10 @@ class TimelikeOps(DatetimeLikeArrayMixin):
             :ref:`frequency aliases <timeseries.offset_aliases>` for
             a list of possible `freq` values.
         ambiguous : 'infer', bool-ndarray, 'NaT', default 'raise'
-            Only relevant for DatetimeIndex:
+            Only relevant for datetime values:
 
             - 'infer' will attempt to infer fall dst-transition hours based on
-              order
+              order. Requires that the timestamps are monotonically increasing.
             - bool-ndarray where True signifies a DST time, False designates
               a non-DST time (note that this flag is only applicable for
               ambiguous times)
@@ -2164,8 +2156,6 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         --------
         DatetimeIndex.floor :
             Perform floor operation on the data to the specified `freq`.
-        DatetimeIndex.snap :
-            Snap time stamps to nearest occurring frequency.
 
         Notes
         -----
@@ -2200,13 +2190,13 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         When rounding near a daylight savings time transition, use ``ambiguous`` or
         ``nonexistent`` to control how the timestamp should be re-localized.
 
-        >>> rng_tz = pd.DatetimeIndex(["2021-10-31 03:30:00"], tz="Europe/Amsterdam")
+        >>> rng_tz = pd.DatetimeIndex(["2021-10-31 01:30:00"], tz="Europe/Amsterdam")
 
-        >>> rng_tz.floor("2h", ambiguous=False)
+        >>> rng_tz.round("2h", ambiguous=False)
         DatetimeIndex(['2021-10-31 02:00:00+01:00'],
                       dtype='datetime64[us, Europe/Amsterdam]', freq=None)
 
-        >>> rng_tz.floor("2h", ambiguous=True)
+        >>> rng_tz.round("2h", ambiguous=True)
         DatetimeIndex(['2021-10-31 02:00:00+02:00'],
                       dtype='datetime64[us, Europe/Amsterdam]', freq=None)
         """
@@ -2221,18 +2211,22 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         """
         Perform floor operation on the data to the specified `freq`.
 
+        This method rounds each datetime value in the Series/Index down to
+        the specified frequency (i.e., towards negative infinity).
+
         Parameters
         ----------
         freq : str or Offset
             The frequency level to floor the index to. Must be a fixed
-            frequency like 's' (second) not 'ME' (month end). See
+            frequency like 's' (second), or for datetimes a single step of
+            a date-anchored frequency like 'MS' (month start). See
             :ref:`frequency aliases <timeseries.offset_aliases>` for
             a list of possible `freq` values.
         ambiguous : 'infer', bool-ndarray, 'NaT', default 'raise'
-            Only relevant for DatetimeIndex:
+            Only relevant for datetime values:
 
             - 'infer' will attempt to infer fall dst-transition hours based on
-              order
+              order. Requires that the timestamps are monotonically increasing.
             - bool-ndarray where True signifies a DST time, False designates
               a non-DST time (note that this flag is only applicable for
               ambiguous times)
@@ -2268,8 +2262,6 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         --------
         DatetimeIndex.floor :
             Perform floor operation on the data to the specified `freq`.
-        DatetimeIndex.snap :
-            Snap time stamps to nearest occurring frequency.
 
         Notes
         -----
@@ -2325,18 +2317,22 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         """
         Perform ceil operation on the data to the specified `freq`.
 
+        This method rounds each datetime value in the Series/Index up to
+        the specified frequency (i.e., towards positive infinity).
+
         Parameters
         ----------
         freq : str or Offset
             The frequency level to ceil the index to. Must be a fixed
-            frequency like 's' (second) not 'ME' (month end). See
+            frequency like 's' (second), or for datetimes a single step of
+            a date-anchored frequency like 'MS' (month start). See
             :ref:`frequency aliases <timeseries.offset_aliases>` for
             a list of possible `freq` values.
         ambiguous : 'infer', bool-ndarray, 'NaT', default 'raise'
-            Only relevant for DatetimeIndex:
+            Only relevant for datetime values:
 
             - 'infer' will attempt to infer fall dst-transition hours based on
-              order
+              order. Requires that the timestamps are monotonically increasing.
             - bool-ndarray where True signifies a DST time, False designates
               a non-DST time (note that this flag is only applicable for
               ambiguous times)
@@ -2372,8 +2368,6 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         --------
         DatetimeIndex.floor :
             Perform floor operation on the data to the specified `freq`.
-        DatetimeIndex.snap :
-            Snap time stamps to nearest occurring frequency.
 
         Notes
         -----
@@ -2433,48 +2427,10 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         return nanops.nanall(self._ndarray, axis=axis, skipna=skipna, mask=self.isna())
 
     # --------------------------------------------------------------
-    # Frequency Methods
-
-    def _maybe_clear_freq(self) -> None:
-        self._freq = None
-
-    def _with_freq(self, freq) -> Self:
-        """
-        Helper to get a view on the same data, with a new freq.
-
-        Parameters
-        ----------
-        freq : DateOffset, None, or "infer"
-
-        Returns
-        -------
-        Same type as self
-        """
-        # GH#29843
-        if freq is None:
-            # Always valid
-            pass
-        elif len(self) == 0 and isinstance(freq, BaseOffset):
-            # Always valid.  In the TimedeltaArray case, we require a Tick offset
-            if self.dtype.kind == "m" and not isinstance(freq, (Tick, Day)):
-                raise TypeError("TimedeltaArray/Index freq must be a Tick")
-        else:
-            # As an internal method, we can ensure this assertion always holds
-            assert freq == "infer"
-            freq = to_offset(self.inferred_freq)
-
-        arr = self.view()
-        arr._freq = freq
-        return arr
-
-    # --------------------------------------------------------------
     # ExtensionArray Interface
 
     def _values_for_json(self) -> np.ndarray:
         # Small performance bump vs the base class which calls np.asarray(self)
-        if self.unit != "ns":
-            # GH#55827
-            return self.as_unit("ns")._values_for_json()
         if isinstance(self.dtype, np.dtype):
             return self._ndarray
         return super()._values_for_json()
@@ -2484,52 +2440,13 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         use_na_sentinel: bool = True,
         sort: bool = False,
     ):
-        if self.freq is not None:
-            # We must be unique, so can short-circuit (and retain freq)
-            if sort and self.freq.n < 0:
-                codes = np.arange(len(self) - 1, -1, -1, dtype=np.intp)
-                uniques = self[::-1]
-            else:
-                codes = np.arange(len(self), dtype=np.intp)
-                uniques = self.copy()  # TODO: copy or view?
-            return codes, uniques
-
         if sort:
-            # algorithms.factorize only passes sort=True here when freq is
-            #  not None, so this should not be reached.
             raise NotImplementedError(
-                f"The 'sort' keyword in {type(self).__name__}.factorize is "
-                "ignored unless arr.freq is not None. To factorize with sort, "
-                "call pd.factorize(obj, sort=True) instead."
+                f"The 'sort' keyword in {type(self).__name__}.factorize is not "
+                "supported. To factorize with sort, call pd.factorize(obj, sort=True) "
+                "instead."
             )
         return super().factorize(use_na_sentinel=use_na_sentinel)
-
-    @classmethod
-    def _concat_same_type(
-        cls,
-        to_concat: Sequence[Self],
-        axis: AxisInt = 0,
-    ) -> Self:
-        new_obj = super()._concat_same_type(to_concat, axis)
-
-        obj = to_concat[0]
-
-        if axis == 0:
-            # GH 3232: If the concat result is evenly spaced, we can retain the
-            # original frequency
-            to_concat = [x for x in to_concat if len(x)]
-
-            if obj.freq is not None and all(x.freq == obj.freq for x in to_concat):
-                pairs = zip(to_concat[:-1], to_concat[1:], strict=True)
-                if all(pair[0][-1] + obj.freq == pair[1][0] for pair in pairs):
-                    new_freq = obj.freq
-                    new_obj._freq = new_freq
-        return new_obj
-
-    def copy(self, order: str = "C") -> Self:
-        new_obj = super().copy(order=order)
-        new_obj._freq = self.freq
-        return new_obj
 
     def interpolate(
         self,
@@ -2568,27 +2485,6 @@ class TimelikeOps(DatetimeLikeArrayMixin):
         if not copy:
             return self
         return type(self)._simple_new(out_data, dtype=self.dtype)
-
-    def take(
-        self,
-        indices: TakeIndexer,
-        *,
-        allow_fill: bool = False,
-        fill_value: Any = None,
-        axis: AxisInt = 0,
-    ) -> Self:
-        result = super().take(
-            indices=indices, allow_fill=allow_fill, fill_value=fill_value, axis=axis
-        )
-
-        indices = np.asarray(indices, dtype=np.intp)
-        maybe_slice = lib.maybe_indices_to_slice(indices, len(self))  # type: ignore[arg-type]
-
-        if isinstance(maybe_slice, slice):
-            freq = self._get_getitem_freq(maybe_slice)
-            result._freq = freq  # type: ignore[assignment]
-
-        return result
 
     # --------------------------------------------------------------
     # Unsorted
@@ -2652,8 +2548,11 @@ def ensure_arraylike_for_datetimelike(
         # GH#18664 preserve tz in going DTI->Categorical->DTI
         # TODO: cases where we need to do another pass through maybe_convert_dtype,
         #  e.g. the categories are timedelta64s
-        data = data.categories.take(data.codes, fill_value=NaT)._values
+        data = data.categories.take(data.codes, allow_fill=True, fill_value=NaT)._values
         copy = False
+
+    if data.ndim == 0:
+        raise ValueError(f"Cannot construct {cls_name} from 0-dim input")
 
     return data, copy
 
@@ -2691,35 +2590,6 @@ def validate_periods(periods: int | None) -> int | None:
     return periods  # type: ignore[return-value]
 
 
-def _validate_inferred_freq(
-    freq: BaseOffset | None, inferred_freq: BaseOffset | None
-) -> BaseOffset | None:
-    """
-    If the user passes a freq and another freq is inferred from passed data,
-    require that they match.
-
-    Parameters
-    ----------
-    freq : DateOffset or None
-    inferred_freq : DateOffset or None
-
-    Returns
-    -------
-    freq : DateOffset or None
-    """
-    if inferred_freq is not None:
-        if freq is not None and freq != inferred_freq:
-            raise ValueError(
-                f"Inferred frequency {inferred_freq} from passed "
-                "values does not conform to passed frequency "
-                f"{freq.freqstr}"
-            )
-        if freq is None:
-            freq = inferred_freq
-
-    return freq
-
-
 def dtype_to_unit(dtype: DatetimeTZDtype | np.dtype | ArrowDtype) -> str:
     """
     Return the unit str corresponding to the dtype's resolution.
@@ -2740,3 +2610,27 @@ def dtype_to_unit(dtype: DatetimeTZDtype | np.dtype | ArrowDtype) -> str:
             raise ValueError(f"{dtype=} does not have a resolution.")
         return dtype.pyarrow_dtype.unit
     return np.datetime_data(dtype)[0]
+
+
+def _box_numpy_datetimelike(val, kind: str):
+    """
+    Box np.datetime64/np.timedelta64 of dtype kind ``kind`` as
+    Timestamp/Timedelta where exact.
+
+    Hash-based matching otherwise misses them: before numpy 2.2 their hashes
+    differ from Timestamp/Timedelta, and NaT does not match ``pd.NaT``. The other
+    kind is left alone, as it could only match via NaT.
+    """
+    if isinstance(val, (np.datetime64, np.timedelta64)) and val.dtype.kind == kind:
+        unit = np.datetime_data(val.dtype)[0]
+        if unit in ("ps", "fs", "as") or (unit == "generic" and not np.isnat(val)):
+            # truncated by Timestamp, or ambiguous unless NaT
+            return val
+        try:
+            if isinstance(val, np.datetime64):
+                return Timestamp(val)
+            return Timedelta(val)
+        except ValueError:
+            # out of bounds, or Timedelta with "Y"/"M" units
+            return val
+    return val

@@ -12,10 +12,8 @@ import pytest
 
 from pandas._libs.tslibs.offsets import CDay
 
-from pandas import (
-    _testing as tm,
-    read_pickle,
-)
+import pandas as pd
+import pandas._testing as tm
 from pandas.tests.tseries.offsets.common import assert_offset_equal
 
 from pandas.tseries.holiday import USFederalHolidayCalendar
@@ -76,15 +74,14 @@ class TestCustomBusinessDay:
         xp_egypt = datetime(2013, 5, 5)
         assert xp_egypt == dt + 2 * bday_egypt
 
-    @pytest.mark.filterwarnings("ignore:Non:pandas.errors.PerformanceWarning")
     def test_calendar(self):
         calendar = USFederalHolidayCalendar()
         dt = datetime(2014, 1, 17)
         assert_offset_equal(CDay(calendar=calendar), dt, datetime(2014, 1, 21))
 
-    def test_roundtrip_pickle(self, offset, offset2):
+    def test_roundtrip_pickle(self, offset, offset2, temp_file):
         def _check_roundtrip(obj):
-            unpickled = tm.round_trip_pickle(obj)
+            unpickled = tm.round_trip_pickle(obj, temp_file)
             assert unpickled == obj
 
         _check_roundtrip(offset)
@@ -94,6 +91,12 @@ class TestCustomBusinessDay:
     def test_pickle_compat_0_14_1(self, datapath):
         hdays = [datetime(2013, 1, 1) for ele in range(4)]
         pth = datapath("tseries", "offsets", "data", "cday-0.14.1.pickle")
-        cday0_14_1 = read_pickle(pth)
+        cday0_14_1 = pd.read_pickle(pth)
         cday = CDay(holidays=hdays)
         assert cday == cday0_14_1
+
+    def test_cbd_raises_if_calendar_not_busdaycalendar(self):
+        # GH#60647
+        msg = "Custom subclasses only accept np.busdaycalendar."
+        with pytest.raises(TypeError, match=msg):
+            CDay(calendar=object())

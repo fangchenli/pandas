@@ -72,7 +72,7 @@ class NumericDtype(BaseMaskedDtype):
         """
         import pyarrow
 
-        from pandas.core.arrays.arrow._arrow_utils import (
+        from pandas.core.arrays.arrow.util import (
             pyarrow_array_to_numpy_and_mask,
         )
 
@@ -95,12 +95,7 @@ class NumericDtype(BaseMaskedDtype):
             array = array.cast(pyarrow_type)
 
         if isinstance(array, pyarrow.ChunkedArray):
-            # TODO this "if" can be removed when requiring pyarrow >= 10.0, which fixed
-            # combine_chunks for empty arrays https://github.com/apache/arrow/pull/13757
-            if array.num_chunks == 0:
-                array = pyarrow.array([], type=array.type)
-            else:
-                array = array.combine_chunks()
+            array = array.combine_chunks()
 
         data, mask = pyarrow_array_to_numpy_and_mask(array, dtype=self.numpy_dtype)
         if data.dtype.kind == "f" and is_nan_na():
@@ -156,8 +151,15 @@ def _coerce_to_data_and_mask(values, dtype, copy: bool, dtype_cls: type[NumericD
     cls = dtype_cls().construct_array_type()
     if isinstance(values, cls):
         values, mask = values._data, values._mask
-        if dtype is not None:
-            values = values.astype(dtype.numpy_dtype, copy=False)
+        if dtype is not None and values.dtype != dtype.numpy_dtype:
+            if mask.any():
+                # values behind the mask are meaningless, so exclude them from
+                #  the lossiness check below
+                values = values.copy()
+                values[mask] = dtype_cls._internal_fill_value
+            # GH#55232 raise instead of silently wrapping around, matching
+            #  the behavior when constructing from a list or ndarray
+            values = dtype_cls._safe_cast(values, dtype.numpy_dtype, copy=False)
 
         if copy:
             values = values.copy()
@@ -192,6 +194,22 @@ def _coerce_to_data_and_mask(values, dtype, copy: bool, dtype_cls: type[NumericD
     if values.ndim != 1:
         raise TypeError("values must be a 1D list-like")
 
+    # infer dtype if needed
+    if dtype is None:
+        dtype = default_dtype
+    else:
+        dtype = dtype.numpy_dtype
+
+    was_object = values.dtype == object
+    if values.dtype.kind in "SU" and (
+        inferred_type in ("string", "unicode") or dtype.kind == "f"
+    ):
+        # casts from str/bytes are safe here because invalid values raise
+        if dtype.kind == "f":
+            values = dtype_cls._safe_cast(values, dtype, copy=copy)
+        else:
+            values = values.astype(dtype, copy=copy)
+
     if mask is None:
         if values.dtype.kind in "iu":
             # fastpath
@@ -207,24 +225,17 @@ def _coerce_to_data_and_mask(values, dtype, copy: bool, dtype_cls: type[NumericD
                     wrong = np.isnan(values)
                     if wrong.any():
                         raise ValueError("Cannot cast NaN value to Integer dtype.")
+        elif is_nan_na():
+            mask = libmissing.is_numeric_na(values)
         else:
-            if is_nan_na():
-                mask = libmissing.is_numeric_na(values)
-            else:
-                # is_numeric_na will raise on non-numeric NAs
-                libmissing.is_numeric_na(values)
-                mask = libmissing.is_pdna_or_none(values)
+            # is_numeric_na will raise on non-numeric NAs
+            libmissing.is_numeric_na(values)
+            mask = libmissing.is_pdna_or_none(values)
     else:
         assert len(mask) == len(values)
 
     if mask.ndim != 1:
         raise TypeError("mask must be a 1D list-like")
-
-    # infer dtype if needed
-    if dtype is None:
-        dtype = default_dtype
-    else:
-        dtype = dtype.numpy_dtype
 
     if is_integer_dtype(dtype) and values.dtype.kind == "f" and len(values) > 0:
         if mask.all():
@@ -246,12 +257,17 @@ def _coerce_to_data_and_mask(values, dtype, copy: bool, dtype_cls: type[NumericD
     if mask.any():
         values = values.copy()
         values[mask] = dtype_cls._internal_fill_value
-    if inferred_type in ("string", "unicode"):
-        # casts from str are always safe since they raise
-        # a ValueError if the str cannot be parsed into a float
-        values = values.astype(dtype, copy=copy)
-    else:
-        values = dtype_cls._safe_cast(values, dtype, copy=False)
+    if values.dtype != dtype:
+        if inferred_type in ("string", "unicode") and dtype.kind != "f":
+            # casts from str are always safe since they raise
+            # a ValueError if the str cannot be parsed into an integer
+            values = values.astype(dtype, copy=copy)
+        else:
+            values = dtype_cls._safe_cast(values, dtype, copy=False)
+    if was_object and values.dtype.kind == "f" and is_nan_na():
+        # GH#71918: string literals like "nan" in object arrays only become NaN
+        # after casting above, so synchronize the mask once here
+        mask = np.isnan(values)
     return values, mask
 
 

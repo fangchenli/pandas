@@ -48,8 +48,6 @@ def table(ax: Axes, data: DataFrame | Series, **kwargs) -> Table:
         Data for table contents.
     **kwargs
         Keyword arguments to be passed to matplotlib.table.table.
-        If `rowLabels` or `colLabels` is not specified, data index or column
-        names will be used.
 
     Returns
     -------
@@ -77,9 +75,7 @@ def table(ax: Axes, data: DataFrame | Series, **kwargs) -> Table:
             ... )
     """
     plot_backend = _get_plot_backend("matplotlib")
-    return plot_backend.table(
-        ax=ax, data=data, rowLabels=None, colLabels=None, **kwargs
-    )
+    return plot_backend.table(ax=ax, data=data, **kwargs)
 
 
 @set_module("pandas.plotting")
@@ -242,7 +238,8 @@ def scatter_matrix(
     .. plot::
         :context: close-figs
 
-        >>> df = pd.DataFrame(np.random.randn(1000, 4), columns=["A", "B", "C", "D"])
+        >>> data = np.random.default_rng(42).standard_normal((1000, 4))
+        >>> df = pd.DataFrame(data, columns=["A", "B", "C", "D"])
         >>> pd.plotting.scatter_matrix(df, alpha=0.2)
         array([[<Axes: xlabel='A', ylabel='A'>, <Axes: xlabel='B', ylabel='A'>,
                 <Axes: xlabel='C', ylabel='A'>, <Axes: xlabel='D', ylabel='A'>],
@@ -287,9 +284,9 @@ def radviz(
     the value on each Series. Highly correlated `Series` in the `DataFrame`
     are placed closer on the unit circle.
 
-    RadViz allow to project an N-dimensional data set into a 2D space where the
-    influence of each dimension can be interpreted as a balance between the
-    influence of all dimensions.
+    RadViz allows you to project an N-dimensional data set into a 2D space
+    where the influence of each dimension can be interpreted as a balance
+    between the influence of all dimensions.
 
     More info available at the `original article
     <https://doi.org/10.1145/331770.331775>`_
@@ -417,10 +414,26 @@ def andrews_curves(
     .. plot::
         :context: close-figs
 
-        >>> df = pd.read_csv(
-        ...     "https://raw.githubusercontent.com/pandas-dev/"
-        ...     "pandas/main/pandas/tests/io/data/csv/iris.csv"
-        ... )  # doctest: +SKIP
+        >>> df = pd.DataFrame(
+        ...     {
+        ...         "SepalLength": [6.5, 7.7, 5.1, 5.8, 7.6, 5.0, 5.4, 4.6, 6.7, 4.6],
+        ...         "SepalWidth": [3.0, 3.8, 3.8, 2.7, 3.0, 2.3, 3.0, 3.2, 3.3, 3.6],
+        ...         "PetalLength": [5.5, 6.7, 1.9, 5.1, 6.6, 3.3, 4.5, 1.4, 5.7, 1.0],
+        ...         "PetalWidth": [1.8, 2.2, 0.4, 1.9, 2.1, 1.0, 1.5, 0.2, 2.1, 0.2],
+        ...         "Name": [
+        ...             "virginica",
+        ...             "virginica",
+        ...             "setosa",
+        ...             "virginica",
+        ...             "virginica",
+        ...             "versicolor",
+        ...             "versicolor",
+        ...             "setosa",
+        ...             "virginica",
+        ...             "setosa",
+        ...         ],
+        ...     }
+        ... )
         >>> pd.plotting.andrews_curves(df, "Name")  # doctest: +SKIP
     """
     plot_backend = _get_plot_backend("matplotlib")
@@ -462,8 +475,7 @@ def bootstrap_plot(
         If given, it will use the `fig` reference for plotting instead of
         creating a new one with default parameters.
     size : int, default 50
-        Number of data points to consider during each sampling. It must be
-        less than or equal to the length of the `series`.
+        Number of data points to consider during each sampling.
     samples : int, default 500
         Number of times the bootstrap procedure is performed.
     **kwds
@@ -486,7 +498,8 @@ def bootstrap_plot(
     .. plot::
         :context: close-figs
 
-        >>> s = pd.Series(np.random.uniform(size=100))
+        >>> rng = np.random.default_rng(42)
+        >>> s = pd.Series(rng.uniform(size=100))
         >>> pd.plotting.bootstrap_plot(s)  # doctest: +SKIP
         <Figure size 640x480 with 6 Axes>
     """
@@ -504,7 +517,7 @@ def parallel_coordinates(
     ax: Axes | None = None,
     color: list[str] | tuple[str, ...] | None = None,
     use_columns: bool = False,
-    xticks: list | tuple | None = None,
+    xticks: list[float] | tuple[float, ...] | None = None,
     colormap: Colormap | str | None = None,
     axvlines: bool = True,
     axvlines_kwds: Mapping[str, Any] | None = None,
@@ -513,6 +526,11 @@ def parallel_coordinates(
 ) -> Axes:
     """
     Parallel coordinates plotting.
+
+    This visualization technique represents each observation as a polyline
+    connecting values across vertical axes, one for each feature. Lines are
+    colored by class membership, making it useful for identifying clusters
+    and separability in multivariate data.
 
     Parameters
     ----------
@@ -558,10 +576,26 @@ def parallel_coordinates(
     .. plot::
         :context: close-figs
 
-        >>> df = pd.read_csv(
-        ...     "https://raw.githubusercontent.com/pandas-dev/"
-        ...     "pandas/main/pandas/tests/io/data/csv/iris.csv"
-        ... )  # doctest: +SKIP
+        >>> df = pd.DataFrame(
+        ...     {
+        ...         "SepalLength": [6.5, 7.7, 5.1, 5.8, 7.6, 5.0, 5.4, 4.6, 6.7, 4.6],
+        ...         "SepalWidth": [3.0, 3.8, 3.8, 2.7, 3.0, 2.3, 3.0, 3.2, 3.3, 3.6],
+        ...         "PetalLength": [5.5, 6.7, 1.9, 5.1, 6.6, 3.3, 4.5, 1.4, 5.7, 1.0],
+        ...         "PetalWidth": [1.8, 2.2, 0.4, 1.9, 2.1, 1.0, 1.5, 0.2, 2.1, 0.2],
+        ...         "Name": [
+        ...             "virginica",
+        ...             "virginica",
+        ...             "setosa",
+        ...             "virginica",
+        ...             "virginica",
+        ...             "versicolor",
+        ...             "versicolor",
+        ...             "setosa",
+        ...             "virginica",
+        ...             "setosa",
+        ...         ],
+        ...     }
+        ... )
         >>> pd.plotting.parallel_coordinates(
         ...     df, "Name", color=("#556270", "#4ECDC4", "#C7F464")
         ... )  # doctest: +SKIP
@@ -623,8 +657,8 @@ def lag_plot(series: Series, lag: int = 1, ax: Axes | None = None, **kwds) -> Ax
     .. plot::
         :context: close-figs
 
-        >>> np.random.seed(5)
-        >>> x = np.cumsum(np.random.normal(loc=1, scale=5, size=50))
+        >>> rng = np.random.default_rng(42)
+        >>> x = np.cumsum(rng.normal(loc=1, scale=5, size=50))
         >>> s = pd.Series(x)
         >>> s.plot()  # doctest: +SKIP
 
@@ -641,7 +675,7 @@ def lag_plot(series: Series, lag: int = 1, ax: Axes | None = None, **kwds) -> Ax
 
 @set_module("pandas.plotting")
 def autocorrelation_plot(series: Series, ax: Axes | None = None, **kwargs) -> Axes:
-    """
+    r"""
     Autocorrelation plot for time series.
 
     This method generates an autocorrelation plot for a given time series,
@@ -672,6 +706,20 @@ def autocorrelation_plot(series: Series, ax: Axes | None = None, **kwargs) -> Ax
     Series.autocorr : Compute the lag-N autocorrelation for a Series.
     plotting.lag_plot : Lag plot for time series.
 
+    Notes
+    -----
+    The autocorrelation at lag ``h`` is computed using the mean and variance
+    of the whole series:
+
+    .. math::
+
+        r_h = \frac{\sum_{t=1}^{n-h} (x_t - \bar{x})(x_{t+h} - \bar{x})}
+                   {\sum_{t=1}^{n} (x_t - \bar{x})^2}
+
+    This differs from :meth:`~pandas.Series.autocorr`, which computes the Pearson
+    correlation between the overlapping portions of the series and its
+    lagged copy, so the two can give different values for the same lag.
+
     Examples
     --------
     The horizontal lines in the plot correspond to 95% and 99% confidence bands.
@@ -682,14 +730,15 @@ def autocorrelation_plot(series: Series, ax: Axes | None = None, **kwargs) -> Ax
         :context: close-figs
 
         >>> spacing = np.linspace(-9 * np.pi, 9 * np.pi, num=1000)
-        >>> s = pd.Series(0.7 * np.random.rand(1000) + 0.3 * np.sin(spacing))
+        >>> rng = np.random.default_rng(42)
+        >>> s = pd.Series(0.7 * rng.random(1000) + 0.3 * np.sin(spacing))
         >>> pd.plotting.autocorrelation_plot(s)  # doctest: +SKIP
     """
     plot_backend = _get_plot_backend("matplotlib")
     return plot_backend.autocorrelation_plot(series=series, ax=ax, **kwargs)
 
 
-class _Options(dict):
+class _Options(dict[str, Any]):
     """
     Stores pandas plotting options.
 
@@ -711,9 +760,9 @@ class _Options(dict):
     .. plot::
             :context: close-figs
 
-             >>> np.random.seed(42)
+             >>> rng = np.random.default_rng(42)
              >>> df = pd.DataFrame(
-             ...     {"A": np.random.randn(10), "B": np.random.randn(10)},
+             ...     {"A": rng.standard_normal(10), "B": rng.standard_normal(10)},
              ...     index=pd.date_range("1/1/2000", freq="4MS", periods=10),
              ... )
              >>> with pd.plotting.plot_params.use("x_compat", True):

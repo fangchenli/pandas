@@ -23,7 +23,7 @@ def df_main_dtypes():
             "category_string": pd.Series(list("abc")).astype("category"),
             "category_int": [7, 8, 9],
             "datetime": pd.date_range("20130101", periods=3),
-            "datetimetz": pd.date_range("20130101", periods=3, tz="US/Eastern"),
+            "datetimetz": pd.date_range("20130101", periods=3, tz="America/New_York"),
             "timedelta": pd.timedelta_range("1 s", periods=3, freq="s"),
         },
         columns=[
@@ -71,44 +71,25 @@ class TestNLargestNSmallest:
                 "c": np.random.default_rng(2).permutation(10).astype("float64"),
             }
         )
-        if "b" in order:
-            error_msg = (
-                f"Column 'b' has dtype (object|str), "
-                f"cannot use method '{nselect_method}' with this dtype"
-            )
-            with pytest.raises(TypeError, match=error_msg):
-                getattr(df, nselect_method)(n, order)
-        else:
-            ascending = nselect_method == "nsmallest"
-            result = getattr(df, nselect_method)(n, order)
-            result.index = pd.Index(list(result.index))
-            expected = df.sort_values(order, ascending=ascending).head(n)
-            tm.assert_frame_equal(result, expected)
+        ascending = nselect_method == "nsmallest"
+        result = getattr(df, nselect_method)(n, order)
+        result.index = pd.Index(list(result.index))
+        expected = df.sort_values(order, ascending=ascending).head(n)
+        tm.assert_frame_equal(result, expected)
 
-    @pytest.mark.parametrize(
-        "columns", [["group", "category_string"], ["group", "string"]]
-    )
-    def test_nlargest_error(self, df_main_dtypes, nselect_method, columns):
-        df = df_main_dtypes
-        col = columns[1]
+    def test_nlargest_error(self, df_main_dtypes, nselect_method):
+        # unordered categorical
         error_msg = (
-            f"Column '{col}' has dtype {df[col].dtype}, "
+            "Column 'category_string' has dtype category, "
             f"cannot use method '{nselect_method}' with this dtype"
         )
-        # escape some characters that may be in the repr
-        error_msg = (
-            error_msg.replace("(", "\\(")
-            .replace(")", "\\)")
-            .replace("[", "\\[")
-            .replace("]", "\\]")
-        )
         with pytest.raises(TypeError, match=error_msg):
-            getattr(df, nselect_method)(2, columns)
+            getattr(df_main_dtypes, nselect_method)(2, ["group", "category_string"])
 
     def test_nlargest_all_dtypes(self, df_main_dtypes):
         df = df_main_dtypes
-        df.nsmallest(2, list(set(df) - {"category_string", "string"}))
-        df.nlargest(2, list(set(df) - {"category_string", "string"}))
+        df.nsmallest(2, list(set(df) - {"category_string"}))
+        df.nlargest(2, list(set(df) - {"category_string"}))
 
     def test_nlargest_duplicates_on_starter_columns(self):
         # regression test for GH#22752
@@ -144,7 +125,7 @@ class TestNLargestNSmallest:
         [["a", "b", "c"], ["c", "b", "a"], ["a"], ["b"], ["a", "b"], ["c", "b"]],
     )
     @pytest.mark.parametrize("n", range(1, 6))
-    def test_nlargest_n_duplicate_index(self, n, order, request):
+    def test_nlargest_n_duplicate_index(self, n, order):
         # GH#13412
 
         df = pd.DataFrame(
@@ -157,16 +138,6 @@ class TestNLargestNSmallest:
 
         result = df.nlargest(n, order)
         expected = df.sort_values(order, ascending=False, kind="stable").head(n)
-        if (order == ["a"] and n in (1, 2, 3, 4)) or ((order == ["a", "b"]) and n == 5):
-            request.applymarker(
-                pytest.mark.xfail(
-                    reason=(
-                        "pandas default unstable sorting of duplicates"
-                        "issue with numpy>=1.25 with AVX instructions"
-                    ),
-                    strict=False,
-                )
-            )
         tm.assert_frame_equal(result, expected)
 
     def test_nlargest_duplicate_keep_all_ties(self):

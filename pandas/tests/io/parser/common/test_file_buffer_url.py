@@ -3,6 +3,7 @@ Tests that work on both the Python and C engines but do not have a
 specific classification into the other test modules.
 """
 
+import errno
 from io import (
     BytesIO,
     StringIO,
@@ -15,22 +16,14 @@ import uuid
 import numpy as np
 import pytest
 
-from pandas.compat import WASM
 from pandas.errors import (
     EmptyDataError,
     ParserError,
 )
 import pandas.util._test_decorators as td
 
-from pandas import (
-    DataFrame,
-    Index,
-)
+import pandas as pd
 import pandas._testing as tm
-
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:Passing a BlockManager to DataFrame:DeprecationWarning"
-)
 
 xfail_pyarrow = pytest.mark.usefixtures("pyarrow_xfail")
 skip_pyarrow = pytest.mark.usefixtures("pyarrow_skip")
@@ -38,11 +31,11 @@ skip_pyarrow = pytest.mark.usefixtures("pyarrow_skip")
 
 @pytest.mark.network
 @pytest.mark.single_cpu
-def test_url(all_parsers, csv_dir_path, httpserver):
+def test_url(all_parsers, datapath, httpserver):
     parser = all_parsers
     kwargs = {"sep": "\t"}
 
-    local_path = os.path.join(csv_dir_path, "salaries.csv")
+    local_path = datapath("io", "parser", "data", "salaries.csv")
     with open(local_path, encoding="utf-8") as f:
         httpserver.serve_content(content=f.read())
 
@@ -53,11 +46,11 @@ def test_url(all_parsers, csv_dir_path, httpserver):
 
 
 @pytest.mark.slow
-def test_local_file(all_parsers, csv_dir_path):
+def test_local_file(all_parsers, datapath):
     parser = all_parsers
     kwargs = {"sep": "\t"}
 
-    local_path = os.path.join(csv_dir_path, "salaries.csv")
+    local_path = datapath("io", "parser", "data", "salaries.csv")
     local_result = parser.read_csv(local_path, **kwargs)
     url = "file://localhost/" + local_path
 
@@ -69,19 +62,19 @@ def test_local_file(all_parsers, csv_dir_path):
         pytest.skip("Failing on: " + " ".join(platform.uname()))
 
 
-@xfail_pyarrow  # AssertionError: DataFrame.index are different
-def test_path_path_lib(all_parsers):
+def test_path_path_lib(all_parsers, temp_file):
     parser = all_parsers
-    df = DataFrame(
+    df = pd.DataFrame(
         1.1 * np.arange(120).reshape((30, 4)),
-        columns=Index(list("ABCD")),
-        index=Index([f"i-{i}" for i in range(30)]),
+        columns=pd.Index(list("ABCD")),
+        index=pd.Index([f"i-{i}" for i in range(30)]),
     )
-    result = tm.round_trip_pathlib(df.to_csv, lambda p: parser.read_csv(p, index_col=0))
+    result = tm.round_trip_pathlib(
+        df.to_csv, lambda p: parser.read_csv(p, index_col=0), temp_file
+    )
     tm.assert_frame_equal(df, result)
 
 
-@pytest.mark.skipif(WASM, reason="limited file system access on WASM")
 def test_nonexistent_path(all_parsers):
     # gh-2428: pls no segfault
     # gh-14086: raise more helpful FileNotFoundError
@@ -89,19 +82,18 @@ def test_nonexistent_path(all_parsers):
     parser = all_parsers
     path = f"{uuid.uuid4()}.csv"
 
-    msg = r"\[Errno 2\]"
+    msg = rf"\[Errno {errno.ENOENT}\]"
     with pytest.raises(FileNotFoundError, match=msg) as e:
         parser.read_csv(path)
     assert path == e.value.filename
 
 
-@pytest.mark.skipif(WASM, reason="limited file system access on WASM")
 @td.skip_if_windows  # os.chmod does not work in windows
 def test_no_permission(all_parsers, temp_file):
     # GH 23784
     parser = all_parsers
 
-    msg = r"\[Errno 13\]"
+    msg = rf"\[Errno {errno.EACCES}\]"
     path = temp_file
     os.chmod(path, 0)  # make file unreadable
 
@@ -125,56 +117,56 @@ def test_no_permission(all_parsers, temp_file):
         (
             "a,b,c\n4,5,6\n ",
             {},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # gh-10548: EAT_LINE_COMMENT
         (
             "a,b,c\n4,5,6\n#comment",
             {"comment": "#"},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # EAT_CRNL_NOP
         (
             "a,b,c\n4,5,6\n\r",
             {},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # EAT_COMMENT
         (
             "a,b,c\n4,5,6#comment",
             {"comment": "#"},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # SKIP_LINE
         (
             "a,b,c\n4,5,6\nskipme",
             {"skiprows": [2]},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # EAT_LINE_COMMENT
         (
             "a,b,c\n4,5,6\n#comment",
             {"comment": "#", "skip_blank_lines": False},
-            DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6]], columns=["a", "b", "c"]),
             None,
         ),
         # IN_FIELD
         (
             "a,b,c\n4,5,6\n ",
             {"skip_blank_lines": False},
-            DataFrame([["4", 5, 6], [" ", None, None]], columns=["a", "b", "c"]),
+            pd.DataFrame([["4", 5, 6], [" ", None, None]], columns=["a", "b", "c"]),
             None,
         ),
         # EAT_CRNL
         (
             "a,b,c\n4,5,6\n\r",
             {"skip_blank_lines": False},
-            DataFrame([[4, 5, 6], [None, None, None]], columns=["a", "b", "c"]),
+            pd.DataFrame([[4, 5, 6], [None, None, None]], columns=["a", "b", "c"]),
             None,
         ),
         # ESCAPED_CHAR
@@ -248,14 +240,14 @@ def test_temporary_file(all_parsers, temp_file):
         new_file.seek(0)
 
         if parser.engine == "pyarrow":
-            msg = "the 'pyarrow' engine does not support regex separators"
+            msg = "the 'pyarrow' engine does not support separators > 1 char"
             with pytest.raises(ValueError, match=msg):
                 parser.read_csv(new_file, sep=r"\s+", header=None)
             return
 
         result = parser.read_csv(new_file, sep=r"\s+", header=None)
 
-        expected = DataFrame([[0, 0]])
+        expected = pd.DataFrame([[0, 0]])
         tm.assert_frame_equal(result, expected)
 
 
@@ -264,7 +256,7 @@ def test_internal_eof_byte(all_parsers):
     parser = all_parsers
     data = "a,b\n1\x1a,2"
 
-    expected = DataFrame([["1\x1a", 2]], columns=["a", "b"])
+    expected = pd.DataFrame([["1\x1a", 2]], columns=["a", "b"])
     result = parser.read_csv(StringIO(data))
     tm.assert_frame_equal(result, expected)
 
@@ -273,7 +265,7 @@ def test_internal_eof_byte_to_file(all_parsers, temp_file):
     # see gh-16559
     parser = all_parsers
     data = b'c1,c2\r\n"test \x1a    test", test\r\n'
-    expected = DataFrame([["test \x1a    test", " test"]], columns=["c1", "c2"])
+    expected = pd.DataFrame([["test \x1a    test", " test"]], columns=["c1", "c2"])
     path = f"__{uuid.uuid4()}__.csv"
 
     path2 = temp_file.parent / path
@@ -348,7 +340,7 @@ def test_valid_file_buffer_seems_invalid(all_parsers):
 
     data = "a\n1"
     parser = all_parsers
-    expected = DataFrame({"a": [1]})
+    expected = pd.DataFrame({"a": [1]})
 
     result = parser.read_csv(NoSeekTellBuffer(data))
     tm.assert_frame_equal(result, expected)
@@ -363,7 +355,7 @@ def test_read_csv_file_handle(all_parsers, io_class, encoding):
     GH 36980
     """
     parser = all_parsers
-    expected = DataFrame({"a": [1], "b": [2]})
+    expected = pd.DataFrame({"a": [1], "b": [2]})
 
     content = "a,b\n1,2"
     handle = io_class(content.encode("utf-8") if io_class == BytesIO else content)
@@ -379,7 +371,7 @@ def test_memory_map_compression(all_parsers, compression, temp_file):
     GH 37621
     """
     parser = all_parsers
-    expected = DataFrame({"a": [1], "b": [2]})
+    expected = pd.DataFrame({"a": [1], "b": [2]})
 
     path = temp_file
     expected.to_csv(path, index=False, compression=compression)
@@ -450,11 +442,11 @@ def test_file_descriptor_leak(all_parsers, temp_file):
         parser.read_csv(path)
 
 
-def test_memory_map(all_parsers, csv_dir_path):
-    mmap_file = os.path.join(csv_dir_path, "test_mmap.csv")
+def test_memory_map(all_parsers, datapath):
+    mmap_file = datapath("io", "parser", "data", "test_mmap.csv")
     parser = all_parsers
 
-    expected = DataFrame(
+    expected = pd.DataFrame(
         {"a": [1, 2, 3], "b": ["one", "two", "three"], "c": ["I", "II", "III"]}
     )
 

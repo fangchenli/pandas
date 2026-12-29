@@ -7,9 +7,19 @@ GroupBy
 =======
 .. currentmodule:: pandas.api.typing
 
+.. note::
+   For an overview, see :ref:`groupby`.
+
 :class:`pandas.api.typing.DataFrameGroupBy` and :class:`pandas.api.typing.SeriesGroupBy`
 instances are returned by groupby calls :func:`pandas.DataFrame.groupby` and
 :func:`pandas.Series.groupby` respectively.
+
+.. autosummary::
+   :toctree: api/
+   :template: autosummary/class_without_autosummary.rst
+
+   DataFrameGroupBy
+   SeriesGroupBy
 
 Indexing, iteration
 -------------------

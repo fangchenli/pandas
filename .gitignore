@@ -24,6 +24,18 @@
 tags
 .cache/
 .vscode/
+.pixi/
+
+# Coding agent files #
+######################
+.aider*
+.claude/
+.codex/
+.continue/
+.cursor/
+.gemini/
+.opencode/
+.windsurf/
 
 # Compiled source #
 ###################
@@ -45,11 +57,11 @@ debug
 
 # Python files #
 ################
-# setup.py working directory
+# meson working directory
 build
 # sphinx build directory
 doc/_build
-# setup.py dist directory
+# dist directory
 dist
 # Egg metadata
 *.egg-info
@@ -67,6 +79,7 @@ pandas/py.typed
 .ropeproject
 # wheel files
 *.whl
+**/wheelhouse/*
 pip-wheel-metadata
 # coverage
 .coverage
@@ -75,13 +88,17 @@ coverage_html_report
 .mypy_cache
 *.pytest_cache
 .ruff_cache
-# hypothesis test database
-.hypothesis/
 __pycache__
 # pytest-monkeytype
 monkeytype.sqlite3
 # meson editable install folder
 .mesonpy
+
+### Meson files ###
+# subproject directories
+/subprojects/*
+!/subprojects/*.wrap
+!/subprojects/packagefiles
 
 
 # OS generated files #
@@ -102,22 +119,12 @@ pandas/io/*.dat
 pandas/io/*.json
 scikits
 
-# Generated Sources #
-#####################
-!skts.c
-*.c
-*.cpp
-!pandas/_libs/src/**/*.c
-!pandas/_libs/src/**/*.h
-!pandas/_libs/include/**/*.h
-
 # Unit / Performance Testing #
 ##############################
 asv_bench/env/
 asv_bench/html/
 asv_bench/results/
 asv_bench/pandas/
-test-data.xml
 
 # Documentation generated files #
 #################################

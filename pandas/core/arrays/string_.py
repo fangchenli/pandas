@@ -2,22 +2,20 @@ from __future__ import annotations
 
 from functools import partial
 import operator
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
     Self,
     cast,
+    overload,
 )
 import warnings
 
 import numpy as np
 
-from pandas._config import (
-    get_option,
-    using_string_dtype,
-)
+from pandas._config import using_string_dtype
+from pandas._config.config import _global_config as config
 
 from pandas._libs import (
     lib,
@@ -28,14 +26,20 @@ from pandas._libs.lib import ensure_string_array
 from pandas.compat import (
     HAS_PYARROW,
     PYARROW_MIN_VERSION,
+    PYPY,
 )
 from pandas.compat.numpy import function as nv
 from pandas.errors import Pandas4Warning
+from pandas.errors.messages import (
+    INVALID_SETITEM_LISTLIKE,
+    INVALID_SETITEM_VALUE,
+    REDUCTION_MESSAGE,
+)
 from pandas.util._decorators import (
-    doc,
     set_module,
 )
 from pandas.util._exceptions import find_stack_level
+from pandas.util._validators import validate_min_count
 
 from pandas.core.dtypes.base import (
     ExtensionDtype,
@@ -43,7 +47,7 @@ from pandas.core.dtypes.base import (
     register_extension_dtype,
 )
 from pandas.core.dtypes.common import (
-    is_array_like,
+    is_array_like_deprecate_non_pandas,
     is_bool_dtype,
     is_integer_dtype,
     is_object_dtype,
@@ -105,10 +109,8 @@ class StringDtype(StorageExtensionDtype):
     """
     Extension dtype for string data.
 
-    .. warning::
-
-       StringDtype is considered experimental. The implementation and
-       parts of the API may change without warning.
+    The data is stored as Python ``str`` objects or in a PyArrow array,
+    depending on ``storage``. See :ref:`text` for details.
 
     Parameters
     ----------
@@ -157,6 +159,11 @@ class StringDtype(StorageExtensionDtype):
         Returns ``np.nan`` for the default string dtype with NumPy semantics,
         and ``pd.NA`` for the opt-in string dtype with pandas NA semantics.
 
+        See Also
+        --------
+        isna : Detect missing values.
+        NA : Missing value indicator for nullable dtypes.
+
         Examples
         --------
         >>> ser = pd.Series(["a", "b"])
@@ -173,6 +180,10 @@ class StringDtype(StorageExtensionDtype):
         The storage backend for this dtype.
 
         Can be either "pyarrow" or "python".
+
+        See Also
+        --------
+        StringDtype.na_value : The missing value for this dtype.
 
         Examples
         --------
@@ -193,7 +204,7 @@ class StringDtype(StorageExtensionDtype):
     ) -> None:
         # infer defaults
         if storage is None:
-            storage = get_option("mode.string_storage")
+            storage = config["mode"]["string_storage"]
             if storage == "auto":
                 if HAS_PYARROW:
                     storage = "pyarrow"
@@ -218,7 +229,7 @@ class StringDtype(StorageExtensionDtype):
         elif na_value is not libmissing.NA:
             raise ValueError(f"'na_value' must be np.nan or pd.NA, got {na_value}")
 
-        self._storage = cast(str, storage)
+        self._storage = cast("str", storage)
         self._na_value = na_value
 
     def __repr__(self) -> str:
@@ -230,7 +241,7 @@ class StringDtype(StorageExtensionDtype):
         # cannot be checked with normal `==`
         if isinstance(other, str):
             # TODO should dtype == "string" work for the NaN variant?
-            if other == "string" or other == self.name:
+            if other == "string" or other == self.name:  # noqa: PLR1714 (repeated-equality-comparison)
                 return True
             try:
                 other = self.construct_from_string(other)
@@ -407,6 +418,9 @@ class BaseStringArray(ExtensionArray):
     # TODO(4.0): Once the deprecation here is enforced, this method can be
     #  removed and we use the parent class method instead.
     def _logical_method(self, other, op):
+        # the GH#60234 arm below silently broadcasts a 2-D ndarray
+        ops.raise_if_2d(other)
+
         if (
             op in (roperator.ror_, roperator.rand_, roperator.rxor)
             and isinstance(other, np.ndarray)
@@ -424,8 +438,24 @@ class BaseStringArray(ExtensionArray):
             return op(other, self.astype(bool))
         return NotImplemented
 
-    @doc(ExtensionArray.tolist)
-    def tolist(self) -> list:
+    def tolist(self) -> list[Any]:
+        """
+        Return a list of the value.
+
+        These are each a scalar type, which is a Python scalar
+        (for str, int, float) or pandas scalar
+        (for Timestamp/Timedelta/Interval/Period)
+
+        Returns
+        ----------
+        list
+
+        Examples
+        ----------
+        >>> arr = pd.array(["a", "b", "c"])
+        >>> arr.tolist()
+        ['a', 'b', 'c']
+        """
         if self.ndim > 1:
             return [x.tolist() for x in self]
         return list(self.to_numpy())
@@ -480,7 +510,7 @@ class BaseStringArray(ExtensionArray):
                 # error: Argument 1 to "dtype" has incompatible type
                 # "Union[ExtensionDtype, str, dtype[Any], Type[object]]"; expected
                 # "Type[object]"
-                dtype=np.dtype(cast(type, dtype)),
+                dtype=np.dtype(cast("type", dtype)),
             )
 
             if not na_value_is_na:
@@ -561,7 +591,7 @@ class BaseStringArray(ExtensionArray):
                 mask.view("uint8"),
                 convert=False,
                 na_value=na_value,
-                dtype=np.dtype(cast(type, dtype)),
+                dtype=np.dtype(cast("type", dtype)),
             )
             if na_value_is_na and is_integer_dtype(dtype) and mask.any():
                 # TODO: we could alternatively do this check before map_infer_mask
@@ -575,7 +605,13 @@ class BaseStringArray(ExtensionArray):
         else:
             return self._str_map_str_or_object(dtype, na_value, arr, f, mask)
 
-    def view(self, dtype: Dtype | None = None) -> Self:
+    @overload
+    def view(self, dtype: None = ...) -> Self: ...
+
+    @overload
+    def view(self, dtype: Dtype | None = ...) -> ArrayLike: ...
+
+    def view(self, dtype: Dtype | None = None) -> ArrayLike:
         if dtype is not None:
             raise TypeError("Cannot change data-type for string array.")
         return super().view()
@@ -588,10 +624,8 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
     """
     Extension array for string data.
 
-    .. warning::
-
-       StringArray is considered experimental. The implementation and
-       parts of the API may change without warning.
+    This is the ``storage="python"`` implementation of :class:`StringDtype`,
+    holding Python ``str`` objects in a NumPy object-dtype array.
 
     Parameters
     ----------
@@ -676,16 +710,17 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         values = extract_array(values)
 
         super().__init__(values, copy=copy)
+        ndarray = self._ndarray
         if not isinstance(values, type(self)):
-            self._validate(dtype)
+            ndarray = self._validate(dtype)
         NDArrayBacked.__init__(
             self,
-            self._ndarray,
+            ndarray,
             dtype,
         )
 
-    def _validate(self, dtype: StringDtype) -> None:
-        """Validate that we only store NA or strings."""
+    def _validate(self, dtype: StringDtype) -> np.ndarray:
+        """Validate that we only store NA or strings, returning the array to store."""
 
         if dtype._na_value is libmissing.NA:
             if len(self._ndarray) and not lib.is_string_array(
@@ -705,6 +740,7 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
                 lib.convert_nans_to_NA(self._ndarray.ravel("K"))
             else:
                 lib.convert_nans_to_NA(self._ndarray)
+            return self._ndarray
         else:
             # Validate that we only store NaN or strings.
             if len(self._ndarray) and not lib.is_string_array(
@@ -716,16 +752,18 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
                     "StringArray requires a sequence of strings "
                     "or NaN. Got '{self._ndarray.dtype}' dtype instead."
                 )
-            # TODO validate or force NA/None to NaN
+            # isna_string raises on None
+            return lib.convert_nulls_to_nan(self._ndarray)
 
     def _validate_scalar(self, value):
         # used by NDArrayBackedExtensionIndex.insert
         if isna(value):
             return self.dtype.na_value
         elif not isinstance(value, str):
+            msg = INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype)
             raise TypeError(
-                f"Invalid value '{value}' for dtype '{self.dtype}'. Value should be a "
-                f"string or missing value, got '{type(value).__name__}' instead."
+                f"{msg}. Value should be a string or missing value, "
+                f"got '{type(value).__name__}' instead."
             )
         return value
 
@@ -736,11 +774,10 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         if dtype and not (isinstance(dtype, str) and dtype == "string"):
             dtype = pandas_dtype(dtype)
             assert isinstance(dtype, StringDtype) and dtype.storage == "python"
+        elif using_string_dtype():
+            dtype = StringDtype(storage="python", na_value=np.nan)
         else:
-            if using_string_dtype():
-                dtype = StringDtype(storage="python", na_value=np.nan)
-            else:
-                dtype = StringDtype(storage="python")
+            dtype = StringDtype(storage="python")
 
         from pandas.core.arrays.masked import BaseMaskedArray
 
@@ -749,7 +786,9 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
             # avoid costly conversion to object dtype
             na_values = scalars._mask
             result = scalars._data
-            result = lib.ensure_string_array(result, copy=copy, convert_na_value=False)
+            result = lib.ensure_string_array(
+                result, copy=copy, convert_na_value=False, skipna=False
+            )
             result[na_values] = na_value
 
         else:
@@ -800,25 +839,28 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         values[self.isna()] = None
         return pa.array(values, type=type)
 
+    def isna(self) -> np.ndarray:
+        return libmissing.isna_string(self._ndarray)
+
     def _values_for_factorize(self) -> tuple[np.ndarray, libmissing.NAType | float]:  # type: ignore[override]
         arr = self._ndarray
 
         return arr, self.dtype.na_value
 
-    def _maybe_convert_setitem_value(self, value):
-        """Maybe convert value to be pyarrow compatible."""
+    def _validate_setitem_value(self, value):
+        """Validate / convert value to be StringArray compatible."""
         if lib.is_scalar(value):
             if isna(value):
                 value = self.dtype.na_value
             elif not isinstance(value, str):
+                msg = INVALID_SETITEM_VALUE.format(value=value, dtype=self.dtype)
                 raise TypeError(
-                    f"Invalid value '{value}' for dtype '{self.dtype}'. Value should "
-                    f"be a string or missing value, got '{type(value).__name__}' "
-                    "instead."
+                    f"{msg}. Value should be a string or missing value, "
+                    f"got '{type(value).__name__}' instead."
                 )
         else:
             value = extract_array(value, extract_numpy=True)
-            if not is_array_like(value):
+            if not is_array_like_deprecate_non_pandas(value):
                 value = np.asarray(value, dtype=object)
             elif isinstance(value.dtype, type(self.dtype)):
                 return value
@@ -827,9 +869,10 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
                 # compatible, compatibility with arrow backed strings
                 value = np.asarray(value)
             if len(value) and not lib.is_string_array(value, skipna=True):
+                msg = INVALID_SETITEM_LISTLIKE.format(dtype=self.dtype)
                 raise TypeError(
-                    "Invalid value for dtype 'str'. Value should be a "
-                    "string or missing value (or array of those)."
+                    f"{msg}. Value should be a string or missing value "
+                    "(or array of those)."
                 )
         return value
 
@@ -837,7 +880,7 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         if self._readonly:
             raise ValueError("Cannot modify read-only array")
 
-        value = self._maybe_convert_setitem_value(value)
+        value = self._validate_setitem_value(value)
 
         key = check_array_indexer(self, key)
         scalar_key = lib.is_scalar(key)
@@ -934,14 +977,15 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
                 return nanops.nanany(self._ndarray, skipna=skipna)
             else:
                 return nanops.nanall(self._ndarray, skipna=skipna)
-
-        if name in ["min", "max", "argmin", "argmax", "sum"]:
+        elif name == "count":
+            return super().count()
+        elif name in ["min", "max", "argmin", "argmax", "sum"]:
             result = getattr(self, name)(skipna=skipna, axis=axis, **kwargs)
             if keepdims:
                 return self._from_sequence([result], dtype=self.dtype)
             return result
 
-        raise TypeError(f"Cannot perform reduction '{name}' with string dtype")
+        raise TypeError(REDUCTION_MESSAGE.format(dtype=self.dtype, name=name))
 
     def _accumulate(self, name: str, *, skipna: bool = True, **kwargs) -> StringArray:
         """
@@ -972,7 +1016,7 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         NotImplementedError : subclass does not define accumulations
         """
         if name == "cumprod":
-            msg = f"operation '{name}' not supported for dtype '{self.dtype}'"
+            msg = REDUCTION_MESSAGE.format(dtype=self.dtype, name=name)
             raise TypeError(msg)
 
         # We may need to strip out trailing NA values
@@ -1031,14 +1075,30 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
             return np.nan
         return super()._wrap_reduction_result(axis, result)
 
-    def min(self, axis=None, skipna: bool = True, **kwargs) -> Scalar:
+    def any(
+        self, *, axis: AxisInt | None = None, skipna: bool = True, **kwargs
+    ) -> bool:
+        nv.validate_any((), kwargs)
+        return self._reduce("any", axis=axis, skipna=skipna, **kwargs)
+
+    def all(
+        self, *, axis: AxisInt | None = None, skipna: bool = True, **kwargs
+    ) -> bool:
+        nv.validate_all((), kwargs)
+        return self._reduce("all", axis=axis, skipna=skipna, **kwargs)
+
+    def min(
+        self, *, axis: AxisInt | None = None, skipna: bool = True, **kwargs
+    ) -> Scalar:
         nv.validate_min((), kwargs)
         result = masked_reductions.min(
             values=self.to_numpy(), mask=self.isna(), skipna=skipna
         )
         return self._wrap_reduction_result(axis, result)
 
-    def max(self, axis=None, skipna: bool = True, **kwargs) -> Scalar:
+    def max(
+        self, *, axis: AxisInt | None = None, skipna: bool = True, **kwargs
+    ) -> Scalar:
         nv.validate_max((), kwargs)
         result = masked_reductions.max(
             values=self.to_numpy(), mask=self.isna(), skipna=skipna
@@ -1054,10 +1114,40 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         **kwargs,
     ) -> Scalar:
         nv.validate_sum((), kwargs)
+        min_count = validate_min_count(min_count)
         result = masked_reductions.sum(
-            values=self._ndarray, mask=self.isna(), skipna=skipna
+            values=self._ndarray,
+            mask=self.isna(),
+            skipna=skipna,
+            min_count=min_count,
+            initial="",
         )
         return self._wrap_reduction_result(axis, result)
+
+    # Without these, NumpyExtensionArray's methods bypass _reduce's gate, GH#68389
+    def prod(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("prod", skipna=skipna, **kwargs)
+
+    def mean(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("mean", skipna=skipna, **kwargs)
+
+    def median(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("median", skipna=skipna, **kwargs)
+
+    def std(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("std", skipna=skipna, **kwargs)
+
+    def var(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("var", skipna=skipna, **kwargs)
+
+    def sem(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("sem", skipna=skipna, **kwargs)
+
+    def skew(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("skew", skipna=skipna, **kwargs)
+
+    def kurt(self, *, skipna: bool = True, **kwargs) -> Scalar:
+        return self._reduce("kurt", skipna=skipna, **kwargs)
 
     def value_counts(self, dropna: bool = True) -> Series:
         result = super().value_counts(dropna=dropna)
@@ -1068,18 +1158,79 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
 
     def memory_usage(self, deep: bool = False) -> int:
         result = self._ndarray.nbytes
-        if deep:
+        if deep and not PYPY:
+            # deep introspection relies on sys.getsizeof, which always
+            # raises TypeError on PyPy (GH#46176)
             return result + lib.memory_usage_of_objects(self._ndarray)
         return result
 
-    @doc(ExtensionArray.searchsorted)
     def searchsorted(
         self,
         value: NumpyValueArrayLike | ExtensionArray,
         side: Literal["left", "right"] = "left",
         sorter: NumpySorter | None = None,
     ) -> npt.NDArray[np.intp] | np.intp:
-        if self._hasna:
+        """
+        Find indices where elements should be inserted to maintain order.
+
+        Find the indices into a sorted array `self` (a) such that, if the
+        corresponding elements in `value` were inserted before the indices,
+        the order of `self` would be preserved.
+
+        Assuming that `self` is sorted:
+
+        ======  ================================
+        `side`  returned index `i` satisfies
+        ======  ================================
+        left    ``self[i-1] < value <= self[i]``
+        right   ``self[i-1] <= value < self[i]``
+        ======  ================================
+
+        Parameters
+        ----------
+        value : array-like, list or scalar
+            Value(s) to insert into `self`.
+        side : {'left', 'right'}, optional
+            If 'left', the index of the first suitable location found is given.
+            If 'right', return the last such index.  If there is no suitable
+            index, return either 0 or N (where N is the length of `self`).
+        sorter : 1-D array-like, optional
+            Optional array of integer indices that sort array a into ascending
+            order. They are typically the result of argsort.
+
+        Returns
+        -------
+        array of ints or int
+            If value is array-like, array of insertion points.
+            If value is scalar, a single integer.
+
+        See Also
+        --------
+        numpy.searchsorted : Similar method from NumPy.
+
+        Examples
+        --------
+        >>> arr = pd.array([1, 2, 3, 5])
+        >>> arr.searchsorted([4])
+        array([3])
+        """
+
+        # GH#65837: avoid O(n) scan; NA confined to array ends in sorted data.
+        # When sorter is given, the sorted order is ndarray[sorter], so check
+        # the first/last positions via sorter instead of raw ndarray positions.
+        ndarray = self._ndarray
+        if len(ndarray):
+            if sorter is None:
+                has_na = libmissing.checknull(ndarray[0]) or libmissing.checknull(
+                    ndarray[-1]
+                )
+            else:
+                has_na = libmissing.checknull(
+                    ndarray[sorter[0]]
+                ) or libmissing.checknull(ndarray[sorter[-1]])
+        else:
+            has_na = False
+        if has_na:
             raise ValueError(
                 "searchsorted requires array to be sorted, which is impossible "
                 "with NAs present."
@@ -1091,6 +1242,8 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
             ArrowExtensionArray,
             BooleanArray,
         )
+
+        ops.raise_if_2d(other)
 
         if (
             isinstance(other, BaseStringArray)
@@ -1119,14 +1272,24 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
         valid = ~mask
 
         if lib.is_list_like(other):
+            if not isinstance(
+                other, (list, ExtensionArray, np.ndarray)
+            ) and not ops.has_castable_attr(other):
+                warnings.warn(
+                    f"Operation with {type(other).__name__} is deprecated. "
+                    "In a future version these will be treated as scalar-like. "
+                    "To retain the old behavior, explicitly wrap in a Series "
+                    "instead.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
             if len(other) != len(self):
-                # prevent improper broadcasting when other is 2D
                 raise ValueError(
                     f"Lengths of operands do not match: {len(self)} != {len(other)}"
                 )
 
             # for array-likes, first filter out NAs before converting to numpy
-            if not is_array_like(other):
+            if not is_array_like_deprecate_non_pandas(other):
                 other = np.asarray(other)
             other = other[valid]
 
@@ -1144,8 +1307,9 @@ class StringArray(BaseStringArray, NumpyExtensionArray):  # type: ignore[misc]
             result = np.empty_like(self._ndarray, dtype="object")
             result[mask] = self.dtype.na_value
             result[valid] = op(self._ndarray[valid], other)
-            if isinstance(other, Path):
-                # GH#61940
+            # GH#40624 is_string_array is False for a length-zero array, but a
+            #  length-zero result should keep the string dtype
+            if len(result) and not lib.is_string_array(result, skipna=True):
                 return result
             return self._from_backing_data(result)
         else:

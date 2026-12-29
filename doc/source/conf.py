@@ -10,7 +10,7 @@
 # All configuration values have a default; values that are commented out
 # serve to show the default.
 from datetime import datetime
-import importlib
+import doctest
 import inspect
 import logging
 import os
@@ -20,9 +20,107 @@ import warnings
 
 import jinja2
 from numpydoc.docscrape import NumpyDocString
+import numpydoc.validate
 from sphinx.ext.autosummary import _import_by_name
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Monkey-patch inspect.getfile to find the source of re-exported classes.
+#
+# On Python 3.13+, inspect reads a class's source from the file of its
+# __module__ at __firstlineno__, so a class whose __module__ is set to a
+# public module (e.g. "pandas") gets lines from the wrong file. This breaks
+# numpydoc validation (https://github.com/numpy/numpydoc/issues/511), autodoc
+# signatures and linkcode_resolve. Classes record their defining module in
+# _module_source.
+# ---------------------------------------------------------------------------
+_original_inspect_getfile = inspect.getfile
+
+
+def _pandas_getfile(obj):
+    if isinstance(obj, type) and "_module_source" in vars(obj):
+        return sys.modules[obj._module_source].__file__
+    return _original_inspect_getfile(obj)
+
+
+inspect.getfile = _pandas_getfile
+
+# ---------------------------------------------------------------------------
+# Monkey-patch numpydoc validation to include pandas-specific checks.
+#
+# numpydoc has no plugin system, so we inject four custom error codes into its
+# ERROR_MSGS dict and wrap the ``validate`` function.  Because conf.py executes
+# before Sphinx loads extensions, the later
+# ``from .validate import validate`` inside numpydoc.numpydoc picks up the
+# patched version automatically.
+# ---------------------------------------------------------------------------
+_PANDAS_PRIVATE_CLASSES = ["NDFrame", "IndexOpsMixin"]
+
+numpydoc.validate.ERROR_MSGS.update(
+    {
+        "GL04": "Private classes ({mentioned_private_classes}) should not be "
+        "mentioned in public docstrings",
+        "PD01": "Use 'array-like' rather than 'array_like' in docstrings.",
+        "SA05": "{reference_name} in `See Also` section does not need `pandas` "
+        "prefix, use {right_reference} instead.",
+        "EX04": "Do not import {imported_library}, as it is imported "
+        "automatically for the examples (numpy as np, pandas as pd)",
+    }
+)
+
+_original_numpydoc_validate = numpydoc.validate.validate
+
+
+def _pandas_validate(obj_name, validator_cls=None, **validator_kwargs):
+    result = _original_numpydoc_validate(
+        obj_name, validator_cls=validator_cls, **validator_kwargs
+    )
+
+    docstring = result.get("docstring", "")
+    if not docstring:
+        return result
+
+    errors = result["errors"]
+
+    # GL04: private classes mentioned in public docstrings
+    mentioned = [klass for klass in _PANDAS_PRIVATE_CLASSES if klass in docstring]
+    if mentioned:
+        errors.append(
+            numpydoc.validate.error(
+                "GL04", mentioned_private_classes=", ".join(mentioned)
+            )
+        )
+
+    # PD01: array_like instead of array-like
+    if "array_like" in docstring:
+        errors.append(numpydoc.validate.error("PD01"))
+
+    # SA05: See Also references with unnecessary pandas. prefix
+    doc = NumpyDocString(docstring)
+    for ref_group in doc["See Also"]:
+        for ref_name, _ in ref_group[0]:
+            if ref_name.startswith("pandas."):
+                errors.append(
+                    numpydoc.validate.error(
+                        "SA05",
+                        reference_name=ref_name,
+                        right_reference=ref_name[len("pandas.") :],
+                    )
+                )
+
+    # EX04: redundant numpy/pandas imports in examples
+    examples_source = "".join(
+        line.source for line in doctest.DocTestParser().get_examples(docstring)
+    )
+    for lib in ("numpy", "pandas"):
+        if f"import {lib}" in examples_source:
+            errors.append(numpydoc.validate.error("EX04", imported_library=lib))
+
+    return result
+
+
+numpydoc.validate.validate = _pandas_validate
 
 # https://github.com/sphinx-doc/sphinx/pull/2325/files
 # Workaround for sphinx-build recursion limit overflow:
@@ -36,6 +134,7 @@ sys.setrecursionlimit(5000)
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 # sys.path.append(os.path.abspath('.'))
+sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.abspath("../sphinxext"))
 sys.path.extend(
     [
@@ -43,6 +142,7 @@ sys.path.extend(
         os.path.join(os.path.dirname(__file__), "..", "../..", "sphinxext")
     ]
 )
+from signature_overrides import apply_signature_overrides
 
 # -- General configuration -----------------------------------------------
 
@@ -52,6 +152,8 @@ sys.path.extend(
 
 extensions = [
     "contributors",  # custom pandas extension
+    "pandas_website",  # custom pandas extension
+    "rst_list_indentation",  # custom pandas extension
     "IPython.sphinxext.ipython_directive",
     "IPython.sphinxext.ipython_console_highlighting",
     "matplotlib.sphinxext.plot_directive",
@@ -60,15 +162,12 @@ extensions = [
     "sphinx_design",
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
-    "sphinx.ext.coverage",
-    "sphinx.ext.doctest",
     "sphinx.ext.extlinks",
-    "sphinx.ext.ifconfig",
     "sphinx.ext.intersphinx",
     "sphinx.ext.linkcode",
     "sphinx.ext.mathjax",
-    "sphinx.ext.todo",
     "nbsphinx",
+    "myst_parser",
 ]
 
 exclude_patterns = [
@@ -94,14 +193,25 @@ else:
 # (e.g. '10min.rst' or 'pandas.DataFrame.head')
 source_path = os.path.dirname(os.path.abspath(__file__))
 pattern = os.environ.get("SPHINX_PATTERN")
+if pattern:
+    # Sphinx uses "/"-separated docnames, see GH#26574
+    pattern = pattern.replace(os.sep, "/")
+if pattern is None:
+    extensions.append("sphinxext.rediraffe")
+    rediraffe_redirects = "../redirects.txt"
 single_doc = pattern is not None and pattern not in ("-api", "whatsnew")
 include_api = pattern is None or pattern == "whatsnew"
+# The website pages fetch data from GitHub and blog feeds, so they are only built
+# when building the whole documentation (with or without the API reference). The
+# other patterns exclude them below.
+pandas_website_context = pattern in (None, "-api")
 if pattern:
     for dirname, dirs, fnames in os.walk(source_path):
         reldir = os.path.relpath(dirname, source_path)
         for fname in fnames:
-            if os.path.splitext(fname)[-1] in (".rst", ".ipynb"):
+            if os.path.splitext(fname)[-1] in (".rst", ".ipynb", ".md"):
                 rel_fname = os.path.relpath(os.path.join(dirname, fname), source_path)
+                rel_fname = rel_fname.replace(os.sep, "/")
 
                 if rel_fname == "index.rst" and os.path.abspath(dirname) == source_path:
                     continue
@@ -114,8 +224,6 @@ if pattern:
                 ):
                     exclude_patterns.append(rel_fname)
                 elif single_doc and rel_fname != pattern:
-                    if "\\" in rel_fname:
-                        rel_fname = rel_fname.replace("\\", "/")
                     exclude_patterns.append(rel_fname)
 
 with open(os.path.join(source_path, "index.rst.template"), encoding="utf-8") as f:
@@ -124,16 +232,224 @@ with open(os.path.join(source_path, "index.rst"), "w", encoding="utf-8") as f:
     f.write(
         t.render(
             include_api=include_api,
+            include_website=pandas_website_context,
             single_doc=(pattern if single_doc else None),
         )
     )
 autosummary_generate = True if include_api else ["index"]
+
+# MyST (Markdown), used for the website pages
+# Links in the website pages are to the generated HTML files
+myst_all_links_external = True
+myst_heading_anchors = 3
 autodoc_typehints = "none"
+maximum_signature_line_length = 88
 
 # numpydoc
 numpydoc_show_class_members = False
 numpydoc_show_inherited_class_members = False
 numpydoc_attributes_as_param_list = False
+numpydoc_validation_checks = {"all"}
+numpydoc_validation_exclude = {
+    # Error/warning classes with no numpydoc-style docstrings
+    r"pandas\.errors\.InvalidComparison$",
+    r"pandas\.errors\.LossySetitemError$",
+    r"pandas\.errors\.NoBufferPresent$",
+    r"pandas\.errors\.IncompatibilityWarning$",
+    r"pandas\.errors\.PyperclipException$",
+    r"pandas\.errors\.PyperclipWindowsException$",
+    # Offset class docstrings - parameters (PR02) and order (GL07)
+    # Note: the order is ignored intentionally (to put Attributes/Methods at the end)
+    r"pandas\.tseries\.offsets\.[a-zA-Z0-9]+$",
+    # Offset .base properties
+    r"pandas\.tseries\.offsets\.BaseOffset\.base$",
+    r"pandas\.tseries\.offsets\.DateOffset\.base$",
+    r"pandas\.tseries\.offsets\.BusinessDay\.base$",
+    r"pandas\.tseries\.offsets\.BusinessHour\.base$",
+    r"pandas\.tseries\.offsets\.CustomBusinessDay\.base$",
+    r"pandas\.tseries\.offsets\.CustomBusinessHour\.base$",
+    r"pandas\.tseries\.offsets\.MonthEnd\.base$",
+    r"pandas\.tseries\.offsets\.MonthBegin\.base$",
+    r"pandas\.tseries\.offsets\.BusinessMonthEnd\.base$",
+    r"pandas\.tseries\.offsets\.BusinessMonthBegin\.base$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthEnd\.base$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthBegin\.base$",
+    r"pandas\.tseries\.offsets\.SemiMonthEnd\.base$",
+    r"pandas\.tseries\.offsets\.SemiMonthBegin\.base$",
+    r"pandas\.tseries\.offsets\.Week\.base$",
+    r"pandas\.tseries\.offsets\.WeekOfMonth\.base$",
+    r"pandas\.tseries\.offsets\.LastWeekOfMonth\.base$",
+    r"pandas\.tseries\.offsets\.BQuarterEnd\.base$",
+    r"pandas\.tseries\.offsets\.BQuarterBegin\.base$",
+    r"pandas\.tseries\.offsets\.QuarterEnd\.base$",
+    r"pandas\.tseries\.offsets\.QuarterBegin\.base$",
+    r"pandas\.tseries\.offsets\.BHalfYearEnd\.base$",
+    r"pandas\.tseries\.offsets\.BHalfYearBegin\.base$",
+    r"pandas\.tseries\.offsets\.HalfYearEnd\.base$",
+    r"pandas\.tseries\.offsets\.HalfYearBegin\.base$",
+    r"pandas\.tseries\.offsets\.BYearEnd\.base$",
+    r"pandas\.tseries\.offsets\.BYearBegin\.base$",
+    r"pandas\.tseries\.offsets\.YearEnd\.base$",
+    r"pandas\.tseries\.offsets\.YearBegin\.base$",
+    r"pandas\.tseries\.offsets\.FY5253\.base$",
+    r"pandas\.tseries\.offsets\.FY5253Quarter\.base$",
+    r"pandas\.tseries\.offsets\.Easter\.base$",
+    r"pandas\.tseries\.offsets\.Tick\.base$",
+    r"pandas\.tseries\.offsets\.Day\.base$",
+    r"pandas\.tseries\.offsets\.Hour\.base$",
+    r"pandas\.tseries\.offsets\.Minute\.base$",
+    r"pandas\.tseries\.offsets\.Second\.base$",
+    r"pandas\.tseries\.offsets\.Milli\.base$",
+    r"pandas\.tseries\.offsets\.Micro\.base$",
+    r"pandas\.tseries\.offsets\.Nano\.base$",
+    # Offset rollback methods
+    r"pandas\.tseries\.offsets\.DateOffset\.rollback$",
+    r"pandas\.tseries\.offsets\.BusinessDay\.rollback$",
+    r"pandas\.tseries\.offsets\.BusinessHour\.rollback$",
+    r"pandas\.tseries\.offsets\.CustomBusinessDay\.rollback$",
+    r"pandas\.tseries\.offsets\.CustomBusinessHour\.rollback$",
+    r"pandas\.tseries\.offsets\.MonthEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.MonthBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.BusinessMonthEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.BusinessMonthBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.SemiMonthEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.SemiMonthBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.Week\.rollback$",
+    r"pandas\.tseries\.offsets\.WeekOfMonth\.rollback$",
+    r"pandas\.tseries\.offsets\.LastWeekOfMonth\.rollback$",
+    r"pandas\.tseries\.offsets\.BQuarterEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.BQuarterBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.QuarterEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.QuarterBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.BHalfYearEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.BHalfYearBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.HalfYearEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.HalfYearBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.BYearEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.BYearBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.YearEnd\.rollback$",
+    r"pandas\.tseries\.offsets\.YearBegin\.rollback$",
+    r"pandas\.tseries\.offsets\.FY5253\.rollback$",
+    r"pandas\.tseries\.offsets\.FY5253Quarter\.rollback$",
+    r"pandas\.tseries\.offsets\.Easter\.rollback$",
+    r"pandas\.tseries\.offsets\.Tick\.rollback$",
+    r"pandas\.tseries\.offsets\.Day\.rollback$",
+    r"pandas\.tseries\.offsets\.Hour\.rollback$",
+    r"pandas\.tseries\.offsets\.Minute\.rollback$",
+    r"pandas\.tseries\.offsets\.Second\.rollback$",
+    r"pandas\.tseries\.offsets\.Milli\.rollback$",
+    r"pandas\.tseries\.offsets\.Micro\.rollback$",
+    r"pandas\.tseries\.offsets\.Nano\.rollback$",
+    # Offset rollforward methods
+    r"pandas\.tseries\.offsets\.DateOffset\.rollforward$",
+    r"pandas\.tseries\.offsets\.BusinessDay\.rollforward$",
+    r"pandas\.tseries\.offsets\.BusinessHour\.rollforward$",
+    r"pandas\.tseries\.offsets\.CustomBusinessDay\.rollforward$",
+    r"pandas\.tseries\.offsets\.CustomBusinessHour\.rollforward$",
+    r"pandas\.tseries\.offsets\.MonthEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.MonthBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.BusinessMonthEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.BusinessMonthBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.CustomBusinessMonthBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.SemiMonthEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.SemiMonthBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.Week\.rollforward$",
+    r"pandas\.tseries\.offsets\.WeekOfMonth\.rollforward$",
+    r"pandas\.tseries\.offsets\.LastWeekOfMonth\.rollforward$",
+    r"pandas\.tseries\.offsets\.BQuarterEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.BQuarterBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.QuarterEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.QuarterBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.BHalfYearEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.BHalfYearBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.HalfYearEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.HalfYearBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.BYearEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.BYearBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.YearEnd\.rollforward$",
+    r"pandas\.tseries\.offsets\.YearBegin\.rollforward$",
+    r"pandas\.tseries\.offsets\.FY5253\.rollforward$",
+    r"pandas\.tseries\.offsets\.FY5253Quarter\.rollforward$",
+    r"pandas\.tseries\.offsets\.Easter\.rollforward$",
+    r"pandas\.tseries\.offsets\.Tick\.rollforward$",
+    r"pandas\.tseries\.offsets\.Day\.rollforward$",
+    r"pandas\.tseries\.offsets\.Hour\.rollforward$",
+    r"pandas\.tseries\.offsets\.Minute\.rollforward$",
+    r"pandas\.tseries\.offsets\.Second\.rollforward$",
+    r"pandas\.tseries\.offsets\.Milli\.rollforward$",
+    r"pandas\.tseries\.offsets\.Micro\.rollforward$",
+    r"pandas\.tseries\.offsets\.Nano\.rollforward$",
+    # Easter.method
+    r"pandas\.tseries\.offsets\.Easter\.method$",
+    # ExtensionDtype base class stubs
+    r"pandas\.api\.extensions\.ExtensionDtype\.construct_array_type$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.construct_from_string$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.empty$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.index_class$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.is_dtype$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.kind$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.na_value$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.name$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.names$",
+    r"pandas\.api\.extensions\.ExtensionDtype\.type$",
+    # Window indexer get_window_bounds
+    r"pandas\.api\.indexers\.BaseIndexer\.get_window_bounds$",
+    r"pandas\.api\.indexers\.FixedForwardWindowIndexer\.get_window_bounds$",
+    r"pandas\.api\.indexers\.VariableOffsetWindowIndexer\.get_window_bounds$",
+    # ExcelWriter properties and methods
+    r"pandas\.ExcelWriter\.book$",
+    r"pandas\.ExcelWriter\.check_extension$",
+    r"pandas\.ExcelWriter\.close$",
+    r"pandas\.ExcelWriter\.date_format$",
+    r"pandas\.ExcelWriter\.datetime_format$",
+    r"pandas\.ExcelWriter\.engine$",
+    r"pandas\.ExcelWriter\.if_sheet_exists$",
+    r"pandas\.ExcelWriter\.sheets$",
+    r"pandas\.ExcelWriter\.supported_extensions$",
+    # ExcelFile
+    r"pandas\.ExcelFile\.close$",
+    # Styler class attributes, documented by one-line #: comments
+    r"pandas\.io\.formats\.style\.Styler\.(env|loader|template_\w+)$",
+    # Index attributes and methods processed by autodoc but not in api.rst
+    r"pandas\.Index\.nlevels$",
+    r"pandas\.Index\.diff$",
+    r"pandas\.Index\.groupby$",
+    r"pandas\.Index\.round$",
+    r"pandas\.Index\.sortlevel$",
+    r"pandas\.Index\.transpose$",
+    # Series attributes processed by autodoc but not in api.rst
+    r"pandas\.Series\.axes$",
+    r"pandas\.Series\.transpose$",
+    # Deprecated aliases (GH#46768): no See Also/Examples by design
+    r"pandas\.Timestamp\.dayofweek$",
+    r"pandas\.Timestamp\.dayofyear$",
+    r"pandas\.Timestamp\.daysinmonth$",
+    r"pandas\.Period\.dayofweek$",
+    r"pandas\.Period\.dayofyear$",
+    r"pandas\.DatetimeIndex\.dayofweek$",
+    r"pandas\.DatetimeIndex\.dayofyear$",
+    r"pandas\.DatetimeIndex\.daysinmonth$",
+    r"pandas\.PeriodIndex\.dayofweek$",
+    r"pandas\.PeriodIndex\.dayofyear$",
+    r"pandas\.PeriodIndex\.daysinmonth$",
+    r"pandas\.Series\.dt\.dayofweek$",
+    r"pandas\.Series\.dt\.dayofyear$",
+    r"pandas\.Series\.dt\.daysinmonth$",
+    # Deprecated weekday property (GH#12816)
+    r"pandas\.Period\.weekday$",
+    r"pandas\.DatetimeIndex\.weekday$",
+    r"pandas\.PeriodIndex\.weekday$",
+    r"pandas\.Series\.dt\.weekday$",
+    # Relaxed-rules class pages (GH#63084, GH#19302): not instantiated by
+    # users, so the constructor parameters are not documented (PR01), and
+    # See Also needs the pandas. prefix to link from pandas.api.typing (SA05)
+    r"pandas\.api\.typing\.Expression$",
+    r"pandas\.api\.typing\.DataFrameGroupBy$",
+    r"pandas\.api\.typing\.SeriesGroupBy$",
+}
 
 # matplotlib plot directive
 plot_include_source = True
@@ -141,19 +457,31 @@ plot_formats = [("png", 90)]
 plot_html_show_formats = False
 plot_html_show_source_link = False
 plot_pre_code = """import numpy as np
-import pandas as pd"""
+import pandas as pd
+
+import random
+random.seed(42)"""
 
 # nbsphinx do not use requirejs (breaks bootstrap)
 nbsphinx_requirejs_path = ""
 
-# https://sphinx-toggleprompt.readthedocs.io/en/stable/#offset
-toggleprompt_offset_right = 35
+# Strip input prompts when copying code cells so only code (not prompts or
+# outputs) is copied. Pattern covers the stock Python REPL and IPython prompts
+# (e.g. `In [1]:` with `...:` continuations; the ipython directive adds a dot
+# per digit of the cell number, pasted sessions pad with spaces). When prompt
+# lines are detected, only those lines are copied, which excludes outputs
+# automatically. A `... ` line made only of dots and spaces is treated as the
+# ellipsis row of a truncated repr, not a doctest continuation. Old whatsnew
+# pages also write prompts as `In[1]:` and `In [1]`.
+# See https://sphinx-copybutton.readthedocs.io/en/latest/use.html
+copybutton_prompt_text = r">>> |\.\.\. (?![\s.]*$)|In ?\[\d*\]:? ?| *\.{3,}: "
+copybutton_prompt_is_regexp = True
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ["../_templates"]
 
 # The suffix of source filenames.
-source_suffix = [".rst"]
+source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 
 # The encoding of source files.
 source_encoding = "utf-8"
@@ -164,7 +492,7 @@ master_doc = "index"
 # General information about the project.
 project = "pandas"
 # We have our custom "pandas_footer.html" template, using copyright for the current year
-copyright = f"{datetime.now().year},"
+copyright = f"{datetime.now().year},"  # noqa: TID251
 
 # The version info for the project you're documenting, acts as replacement for
 # |version| and |release|, also used in various other places throughout the
@@ -173,11 +501,11 @@ copyright = f"{datetime.now().year},"
 # The short X.Y version.
 import pandas  # isort:skip
 
-# version = '%s r%s' % (pandas.__version__, svn_version())
-version = str(pandas.__version__)
+full_version = os.environ.get("PANDAS_VERSION", str(pandas.__version__))
+version = ".".join(full_version.split(".")[:2])
 
 # The full version, including alpha/beta/rc tags.
-release = version
+release = full_version.split("+")[0]  # remove local version identifier for display
 
 # The language for content autogenerated by Sphinx. Refer to documentation
 # for a list of supported languages.
@@ -232,13 +560,13 @@ html_theme = "pydata_sphinx_theme"
 # further.  For a list of options available for each theme, see the
 # documentation.
 
-if ".dev" in version:
+if ".dev" in full_version or ("rc" in full_version and "+" in full_version):
     switcher_version = "dev"
-elif "rc" in version:
-    switcher_version = version.split("rc", maxsplit=1)[0] + " (rc)"
+elif "rc" in full_version:
+    switcher_version = version + " (rc)"
 else:
     # only keep major.minor version number to match versions.json
-    switcher_version = ".".join(version.split(".")[:2])
+    switcher_version = version
 
 html_theme_options = {
     "external_links": [],
@@ -250,7 +578,12 @@ html_theme_options = {
     },
     "logo": {"image_dark": "https://pandas.pydata.org/static/img/pandas_white.svg"},
     "navbar_align": "left",
+    "header_links_before_dropdown": 7,
     "navbar_end": ["version-switcher", "theme-switcher", "navbar-icon-links"],
+    "secondary_sidebar_items": {
+        "**": ["page-toc", "edit-this-page", "sourcelink"],
+        "index": ["pandas-home-sidebar"],
+    },
     "switcher": {
         "json_url": "https://pandas.pydata.org/versions.json",
         "version_match": switcher_version,
@@ -258,6 +591,7 @@ html_theme_options = {
     # This shows a warning for patch releases since the
     # patch version doesn't compare as equal (e.g. 2.2.1 != 2.2.0 but it should be)
     "show_version_warning_banner": False,
+    "announcement": "https://raw.githubusercontent.com/pandas-dev/pandas/main/doc/_templates/docs-announcement-banner.html",
     "icon_links": [
         {
             "name": "X",
@@ -284,7 +618,7 @@ html_theme_options = {
 
 # The name of an image file (relative to this directory) to place at the top
 # of the sidebar.
-html_logo = "../../web/pandas/static/img/pandas.svg"
+html_logo = "_static/img/pandas.svg"
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
@@ -299,7 +633,7 @@ html_css_files = [
 # The name of an image file (within the static path) to use as favicon of the
 # docs.  This file should be a Windows icon file (.ico) being 16x16 or 32x32
 # pixels large.
-html_favicon = "../../web/pandas/static/img/favicon.ico"
+html_favicon = "_static/img/favicon.ico"
 
 # If not '', a 'Last updated on:' timestamp is inserted at every page bottom,
 # using the given strftime format.
@@ -312,64 +646,13 @@ html_favicon = "../../web/pandas/static/img/favicon.ico"
 # Custom sidebar templates, maps document names to template names.
 # html_sidebars = {}
 
+# Our html theme does not have "show source" button in the sidebar, so also
+# don't copy source files to the html output to save space.
+html_copy_source = False
+
 # Additional templates that should be rendered to pages, maps page names to
 # template names.
-
-# Add redirect for previously existing API pages
-# each item is like `(from_old, to_new)`
-# To redirect a class and all its methods, see below
-# https://github.com/pandas-dev/pandas/issues/16186
-
-moved_api_pages = [
-    ("pandas.core.common.isnull", "pandas.isna"),
-    ("pandas.core.common.notnull", "pandas.notna"),
-    ("pandas.core.reshape.get_dummies", "pandas.get_dummies"),
-    ("pandas.tools.merge.concat", "pandas.concat"),
-    ("pandas.tools.merge.merge", "pandas.merge"),
-    ("pandas.tools.pivot.pivot_table", "pandas.pivot_table"),
-    ("pandas.tseries.tools.to_datetime", "pandas.to_datetime"),
-    ("pandas.io.clipboard.read_clipboard", "pandas.read_clipboard"),
-    ("pandas.io.excel.ExcelFile.parse", "pandas.ExcelFile.parse"),
-    ("pandas.io.excel.read_excel", "pandas.read_excel"),
-    ("pandas.io.html.read_html", "pandas.read_html"),
-    ("pandas.io.json.read_json", "pandas.read_json"),
-    ("pandas.io.parsers.read_csv", "pandas.read_csv"),
-    ("pandas.io.parsers.read_fwf", "pandas.read_fwf"),
-    ("pandas.io.parsers.read_table", "pandas.read_table"),
-    ("pandas.io.pickle.read_pickle", "pandas.read_pickle"),
-    ("pandas.io.pytables.HDFStore.append", "pandas.HDFStore.append"),
-    ("pandas.io.pytables.HDFStore.get", "pandas.HDFStore.get"),
-    ("pandas.io.pytables.HDFStore.put", "pandas.HDFStore.put"),
-    ("pandas.io.pytables.HDFStore.select", "pandas.HDFStore.select"),
-    ("pandas.io.pytables.read_hdf", "pandas.read_hdf"),
-    ("pandas.io.sql.read_sql", "pandas.read_sql"),
-    ("pandas.io.sql.read_frame", "pandas.read_frame"),
-    ("pandas.io.sql.write_frame", "pandas.write_frame"),
-    ("pandas.io.stata.read_stata", "pandas.read_stata"),
-]
-
-# Again, tuples of (from_old, to_new)
-moved_classes = [
-    ("pandas.tseries.resample.Resampler", "pandas.core.resample.Resampler"),
-    ("pandas.formats.style.Styler", "pandas.io.formats.style.Styler"),
-]
-
-for old, new in moved_classes:
-    # the class itself...
-    moved_api_pages.append((old, new))
-
-    mod, classname = new.rsplit(".", 1)
-    klass = getattr(importlib.import_module(mod), classname)
-    methods = [
-        x for x in dir(klass) if not x.startswith("_") or x in ("__iter__", "__array__")
-    ]
-    # ... and each of its public methods
-    moved_api_pages.extend((f"{old}.{method}", f"{new}.{method}") for method in methods)
-
-if include_api:
-    html_additional_pages = {
-        "generated/" + page[0]: "api_redirect.html" for page in moved_api_pages
-    }
+# html_additional_pages = {}
 
 
 header = f"""\
@@ -391,8 +674,191 @@ header = f"""\
 
 
 html_context = {
-    "redirects": dict(moved_api_pages),
     "header": header,
+    "full_version": full_version,
+}
+
+# Data for the website pages, added to their context by the pandas_website extension
+pandas_website_data = {
+    "main": {
+        "production_url": "https://pandas.pydata.org/",
+        "github_repo_url": "pandas-dev/pandas",
+    },
+    "blog": {
+        "num_posts": 50,
+        "posts_path": "community/blog",
+        "author": "pandas team",
+        "feed_name": "pandas blog",
+        "feed": [
+            "https://wesmckinney.com/feeds/pandas.atom.xml",
+            "https://tomaugspurger.net/tags/pandas/index.xml",
+            "https://jorisvandenbossche.github.io/feeds/pandas.atom.xml",
+            "https://datapythonista.me/blog/feeds/pandas.atom.xml",
+            "https://numfocus.org/tag/pandas/feed/",
+            "https://phofl.github.io/feeds/pandas.atom.xml",
+        ],
+    },
+    "maintainers": {
+        "active": [
+            "jorisvandenbossche",
+            "TomAugspurger",
+            "jreback",
+            "WillAyd",
+            "mroeschke",
+            "jbrockmendel",
+            "datapythonista",
+            "simonjayhawkins",
+            "topper-123",
+            "alimcmaster1",
+            "Dr-Irv",
+            "rhshadrach",
+            "phofl",
+            "attack68",
+            "fangchenli",
+        ],
+        "inactive": [
+            "lodagro",
+            "jseabold",
+            "jtratner",
+            "shoyer",
+            "chris-b1",
+            "sinhrks",
+            "cpcloud",
+            "toobaz",
+            "jschendel",
+            "charlesdong1991",
+            "dsaxton",
+            "wesm",
+            "gfyoung",
+            "mzeitlin11",
+            "twoertwein",
+            "MarcoGorelli",
+            "bashtage",
+            "noatamir",
+            "lithomas1",
+            "lukemanley",
+        ],
+        "pandasstubs": ["Dr-Irv", "loicdiridollou", "cmp0xff"],
+    },
+    "workgroups": {
+        "coc": {
+            "name": "Code of Conduct",
+            "contact": "coc@pandas.pydata.org",
+            "responsibilities": (
+                "Make sure pandas is the welcoming and inclusive community we want it "
+                "to be. Keeping the CoC updated, and addressing violation reports."
+            ),
+            "members": [
+                "Tom Augspurger",
+                "Bijay Regmi",
+                "Wuraola Oyewusi",
+                "Мария Чакчурина",
+            ],
+        },
+        "finance": {
+            "name": "Finance",
+            "contact": "finance@pandas.pydata.org",
+            "responsibilities": (
+                "Manage the funding. Coordinate the request of grants. Approve the "
+                "project expenses."
+            ),
+            "members": [
+                "Matthew Roeschke",
+                "Jeff Reback",
+                "Joris Van den Bossche",
+                "Patrick Hoefler",
+            ],
+        },
+        "infrastructure": {
+            "name": "Infrastructure",
+            "contact": "infrastructure@pandas.pydata.org",
+            "responsibilities": (
+                "Keep the pandas infrastructure up and working. In particular the "
+                "servers for the website, benchmarks, CI and others needed."
+            ),
+            "members": ["William Ayd", "Thomas Li"],
+        },
+        "communications": {
+            "name": "Communications",
+            "contact": "communications@pandas.pydata.org",
+            "responsibilities": (
+                "Share relevant information with the broader community, mainly via our "
+                "social networks, as well as being the main point of contact between "
+                "NumFOCUS and the core team."
+            ),
+            "members": ["datapythonista"],
+        },
+    },
+    "sponsors": {
+        "active": [
+            {
+                "name": "NumFOCUS",
+                "url": "https://numfocus.org/",
+                "logo": "static/img/partners/numfocus.svg",
+                "kind": "numfocus",
+            },
+            {
+                "name": "Nvidia",
+                "url": "https://www.nvidia.com",
+                "logo": "static/img/partners/nvidia.svg",
+                "kind": "partner",
+                "description": "Matthew Roeschke",
+            },
+            {
+                "name": "Bodo",
+                "url": "https://www.bodo.ai/",
+                "logo": "static/img/partners/bodo.svg",
+                "kind": "regular",
+                "description": (
+                    "Bodo's parallel computing platform uses pandas API, and Bodo "
+                    "financially supports pandas development to help improve pandas, "
+                    "in particular the pandas API"
+                ),
+            },
+        ],
+        # not included in active so they don't appear in the home page
+        "inkind": [
+            {
+                "name": "Indeed",
+                "url": "https://opensource.indeedeng.io/",
+                "description": "<i>pandas</i> logo design",
+            }
+        ],
+        "past": [
+            {
+                "name": "Paris-Saclay Center for Data Science",
+                "url": "https://www.datascience-paris-saclay.fr/",
+                "kind": "partner",
+            },
+            {"name": "Anaconda", "url": "https://www.anaconda.com/", "kind": "partner"},
+            {"name": "RStudio", "url": "https://www.rstudio.com/", "kind": "partner"},
+            {"name": "Ursa Labs", "url": "https://ursalabs.org/", "kind": "partner"},
+            {"name": "Gousto", "url": "https://www.gousto.co.uk/", "kind": "partner"},
+            {
+                "name": "d-fine GmbH",
+                "url": "https://www.d-fine.com/en/",
+                "kind": "partner",
+            },
+            {
+                "name": "Two Sigma",
+                "url": "https://www.twosigma.com/",
+                "kind": "partner",
+            },
+            {
+                "name": "Voltron Data",
+                "url": "https://voltrondata.com/",
+                "kind": "partner",
+            },
+            {"name": "Intel", "url": "https://www.intel.com/", "kind": "partner"},
+            {
+                "name": "Chan Zuckerberg Initiative",
+                "url": "https://chanzuckerberg.com/",
+                "kind": "regular",
+            },
+            {"name": "Coiled", "url": "https://www.coiled.io", "kind": "partner"},
+        ],
+    },
+    "roadmap": {"pdeps_path": "pdeps"},
 }
 
 # If false, no module index is generated.
@@ -405,7 +871,7 @@ html_use_modindex = True
 # html_split_index = False
 
 # If true, links to the reST sources are added to the pages.
-# html_show_sourcelink = True
+html_show_sourcelink = False
 
 # If true, an OpenSearch description file will be output, and all pages will
 # contain a <link> tag referring to it.  The value of this option must be the
@@ -422,55 +888,13 @@ htmlhelp_basename = "pandas"
 
 nbsphinx_allow_errors = True
 
-# -- Options for LaTeX output --------------------------------------------
-
-latex_elements = {}
-
-# The paper size ('letter' or 'a4').
-# latex_paper_size = 'letter'
-
-# The font size ('10pt', '11pt' or '12pt').
-# latex_font_size = '10pt'
-
-# Grouping the document tree into LaTeX files. List of tuples (source start
-# file, target name, title, author, documentclass [howto/manual]).
-latex_documents = [
-    (
-        "index",
-        "pandas.tex",
-        "pandas: powerful Python data analysis toolkit",
-        "Wes McKinney and the pandas Development Team",
-        "manual",
-    )
-]
-
-# The name of an image file (relative to this directory) to place at the top of
-# the title page.
-# latex_logo = None
-
-# For "manual" documents, if this is true, then toplevel headings are parts,
-# not chapters.
-# latex_use_parts = False
-
-# Additional stuff for the LaTeX preamble.
-# latex_preamble = ''
-
-# Documents to append as an appendix to all manuals.
-# latex_appendices = []
-
-# If false, no module index is generated.
-# latex_use_modindex = True
-
-
-if include_api:
-    intersphinx_mapping = {
-        "dateutil": ("https://dateutil.readthedocs.io/en/latest/", None),
-        "matplotlib": ("https://matplotlib.org/stable/", None),
-        "numpy": ("https://numpy.org/doc/stable/", None),
-        "python": ("https://docs.python.org/3/", None),
-        "scipy": ("https://docs.scipy.org/doc/scipy/", None),
-        "pyarrow": ("https://arrow.apache.org/docs/", None),
-    }
+intersphinx_mapping = {
+    "dateutil": ("https://dateutil.readthedocs.io/en/stable/", None),
+    "matplotlib": ("https://matplotlib.org/stable/", None),
+    "numpy": ("https://numpy.org/doc/stable/", None),
+    "python": ("https://docs.python.org/3/", None),
+    "pyarrow": ("https://arrow.apache.org/docs/", None),
+}
 
 # extlinks alias
 extlinks = {
@@ -486,6 +910,11 @@ ipython_execlines = [
     # wherever the docs are built. The docs' target is the browser, not
     # the console, so this is fine.
     'pd.options.display.encoding="utf8"',
+    # Default %timeit statements to -n 3 -r 1. Can be overridden.
+    "_timeit = get_ipython().magics_manager.registry['ExecutionMagics'].timeit",
+    "get_ipython().register_magic_function("
+    "lambda line, cell=None: _timeit('-n 3 -r 1 ' + line, cell), "
+    "'line_cell', 'timeit')",
 ]
 
 
@@ -564,7 +993,7 @@ class AccessorLevelDocumenter(Documenter):
                 else:
                     modname = self.env.temp_data.get("py:module")
             # ... else, it stays None, which means invalid
-        return modname, parents + [base]
+        return modname, [*parents, base]
 
 
 class AccessorAttributeDocumenter(AccessorLevelDocumenter, AttributeDocumenter):
@@ -693,12 +1122,12 @@ def linkcode_resolve(domain, info) -> str | None:
 
     fn = os.path.relpath(fn, start=os.path.dirname(pandas.__file__))
 
-    if "+" in pandas.__version__:
+    if "+" in full_version:
         return f"https://github.com/pandas-dev/pandas/blob/main/pandas/{fn}{linespec}"
     else:
         return (
             f"https://github.com/pandas-dev/pandas/blob/"
-            f"v{pandas.__version__}/pandas/{fn}{linespec}"
+            f"v{full_version}/pandas/{fn}{linespec}"
         )
 
 
@@ -726,20 +1155,28 @@ def process_class_docstrings(app, what, name, obj, options, lines) -> None:
         joined = "\n".join(lines)
 
         templates = [
-            """.. rubric:: Attributes
-
-.. autosummary::
-   :toctree:
-
-   None
-""",
-            """.. rubric:: Methods
-
-.. autosummary::
-   :toctree:
-
-   None
-""",
+            "\n".join(  # noqa: FLY002
+                [
+                    ".. rubric:: Attributes",
+                    "",
+                    "",
+                    "",
+                    "========  ==========",
+                    "**None**    ",
+                    "========  ==========",
+                ]
+            ),
+            "\n".join(  # noqa: FLY002
+                [
+                    ".. rubric:: Methods",
+                    "",
+                    "",
+                    "",
+                    "========  ==========",
+                    "**None**    ",
+                    "========  ==========",
+                ]
+            ),
         ]
 
         for template in templates:
@@ -760,6 +1197,8 @@ _BUSINED_ALIASES = [
     ]
 ]
 
+apply_signature_overrides()
+
 
 def process_business_alias_docstrings(app, what, name, obj, options, lines) -> None:
     """
@@ -776,7 +1215,9 @@ suppress_warnings = [
     # We "overwrite" autosummary with our PandasAutosummary, but
     # still want the regular autosummary setup to run. So we just
     # suppress this warning.
-    "app.add_directive"
+    "app.add_directive",
+    # Some website pages skip heading levels, for example to make text smaller
+    "myst.header",
 ]
 if pattern:
     # When building a single document we don't want to warn because references
@@ -793,8 +1234,34 @@ def rstjinja(app, docname, source) -> None:
     if app.builder.format != "html":
         return
     src = source[0]
-    rendered = app.builder.templates.render_string(src, app.config.html_context)
+    context = dict(app.config.html_context, base_url="../" * docname.count("/"))
+    rendered = app.builder.templates.render_string(src, context)
     source[0] = rendered
+
+
+def resolve_pandas_toplevel_xref(app, env, node, contnode):
+    """
+    Retry an unresolved ``py`` reference with a ``pandas.`` prefix.
+
+    numpydoc emits "See Also" entries like ``DataFrame.pipe`` as unqualified
+    references, which Sphinx fails to resolve on pages whose current module is
+    not ``pandas`` (e.g. ``pandas.api.typing``), see GH#31661.
+    """
+    if node.get("refdomain") != "py":
+        return None
+    target = node.get("reftarget", "")
+    if not target or target.startswith("pandas."):
+        return None
+    py_domain = env.get_domain("py")
+    return py_domain.resolve_xref(
+        env,
+        node.get("refdoc"),
+        app.builder,
+        node.get("reftype", "obj"),
+        f"pandas.{target}",
+        node,
+        contnode,
+    )
 
 
 def setup(app) -> None:
@@ -802,6 +1269,7 @@ def setup(app) -> None:
     app.connect("autodoc-process-docstring", remove_flags_docstring)
     app.connect("autodoc-process-docstring", process_class_docstrings)
     app.connect("autodoc-process-docstring", process_business_alias_docstrings)
+    app.connect("missing-reference", resolve_pandas_toplevel_xref)
     app.add_autodocumenter(AccessorDocumenter)
     app.add_autodocumenter(AccessorAttributeDocumenter)
     app.add_autodocumenter(AccessorMethodDocumenter)
@@ -833,8 +1301,6 @@ linkcheck_ignore = [
             "https://nipunbatra.github.io/blog/visualisation/2013/05/01/aggregation-timeseries.html",
             "https://nbviewer.ipython.org/gist/metakermit/5720498",
             "https://numpy.org/doc/stable/user/basics.byteswapping.html",
-            "https://pandas.pydata.org/pandas-docs/stable/io.html#io-chunking",
-            "https://pandas.pydata.org/pandas-docs/stable/ecosystem.html",
             "https://sqlalchemy.readthedocs.io/en/latest/dialects/index.html",
             "https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/viewer.htm#a000245912.htm",
             "https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/viewer.htm#a000214639.htm",

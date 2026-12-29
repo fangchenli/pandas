@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import (
+    AbstractContextManager,
+    contextmanager,
+)
 import os
-from pathlib import Path
 import sys
-import tempfile
 from typing import (
     IO,
     TYPE_CHECKING,
     Any,
 )
-import uuid
+from urllib.error import HTTPError
 
 from pandas.compat import CHAINED_WARNING_DISABLED
 from pandas.errors import ChainedAssignmentError
@@ -19,6 +20,7 @@ from pandas.io.common import get_handle
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    import warnings
 
     from pandas._typing import (
         BaseBuffer,
@@ -67,13 +69,13 @@ def set_timezone(tz: str) -> Generator[None]:
     >>> tzlocal().tzname(datetime(2021, 1, 1))  # doctest: +SKIP
     'IST'
 
-    >>> with set_timezone("US/Eastern"):
+    >>> with set_timezone("America/New_York"):
     ...     tzlocal().tzname(datetime(2021, 1, 1))
     'EST'
     """
     import time
 
-    def setTZ(tz) -> None:
+    def setTZ(tz: str | None) -> None:
         if hasattr(time, "tzset"):
             if tz is None:
                 try:
@@ -95,39 +97,7 @@ def set_timezone(tz: str) -> Generator[None]:
 
 
 @contextmanager
-def ensure_clean(filename=None) -> Generator[Any]:
-    """
-    Gets a temporary path and agrees to remove on close.
-
-    This implementation does not use tempfile.mkstemp to avoid having a file handle.
-    If the code using the returned path wants to delete the file itself, windows
-    requires that no program has a file handle to it.
-
-    Parameters
-    ----------
-    filename : str (optional)
-        suffix of the created file.
-    """
-    folder = Path(tempfile.gettempdir())
-
-    if filename is None:
-        filename = ""
-    filename = str(uuid.uuid4()) + filename
-    path = folder / filename
-
-    path.touch()
-
-    handle_or_str = str(path)
-
-    try:
-        yield handle_or_str
-    finally:
-        if path.is_file():
-            path.unlink()
-
-
-@contextmanager
-def with_csv_dialect(name: str, **kwargs) -> Generator[None]:
+def with_csv_dialect(name: str, **kwargs: Any) -> Generator[None]:
     """
     Context manager to temporarily register a CSV dialect for parsing CSV.
 
@@ -160,7 +130,10 @@ def with_csv_dialect(name: str, **kwargs) -> Generator[None]:
         csv.unregister_dialect(name)
 
 
-def raises_chained_assignment_error(extra_warnings=(), extra_match=()):
+def raises_chained_assignment_error(
+    extra_warnings: tuple[type[Warning], ...] = (),
+    extra_match: tuple[str | None, ...] = (),
+) -> AbstractContextManager[list[warnings.WarningMessage] | None]:
     from pandas._testing import assert_produces_warning
 
     if CHAINED_WARNING_DISABLED:
@@ -176,7 +149,7 @@ def raises_chained_assignment_error(extra_warnings=(), extra_match=()):
     else:
         warning = ChainedAssignmentError
         match = (
-            "A value is trying to be set on a copy of a DataFrame or Series "
+            "A value is being set on a copy of a DataFrame or Series "
             "through chained assignment"
         )
         if extra_warnings:
@@ -185,3 +158,22 @@ def raises_chained_assignment_error(extra_warnings=(), extra_match=()):
             warning,
             match=(match, *extra_match),
         )
+
+
+@contextmanager
+def raises_http_error(match: str) -> Generator[None]:
+    """
+    Like ``pytest.raises(HTTPError, match=match)``, but also close the error.
+
+    An ``HTTPError`` holds the response, and leaving it open emits a
+    ResourceWarning in whichever test is running when it is garbage collected.
+    """
+    import pytest
+
+    with pytest.raises(HTTPError, match=match):
+        try:
+            yield
+        except HTTPError as err:
+            # closed before the message is checked, so a mismatch doesn't leak it
+            err.close()
+            raise

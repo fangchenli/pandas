@@ -1,18 +1,41 @@
 import inspect
+from io import StringIO
 import operator
+import re
+import warnings
 
 import numpy as np
 import pytest
 
+from pandas._libs._ujson import ujson_dumps
 from pandas._typing import Dtype
+from pandas.errors import PerformanceWarning
 
-from pandas.core.dtypes.common import is_bool_dtype
+from pandas.core.dtypes.common import (
+    is_bool_dtype,
+    is_float_dtype,
+    is_integer_dtype,
+)
 from pandas.core.dtypes.dtypes import NumpyEADtype
 from pandas.core.dtypes.missing import na_value_for_dtype
 
 import pandas as pd
 import pandas._testing as tm
 from pandas.core.sorting import nargsort
+from pandas.tests.extension.base.base import skip_if_list_like
+
+# GH#24433 methods whose default implementation may cast to object, mapped to
+# the methods an EA must override (any one of) to avoid it; map is left out
+# since it is elementwise regardless, and isin/value_counts since they are only
+# slow without a fast __array__
+SLOW_DEFAULTS = {
+    "unique": ["unique"],
+    "factorize": ["factorize", "_values_for_factorize"],
+    "argsort": ["argsort", "_values_for_argsort"],
+    "argmin": ["argmin", "_values_for_argsort"],
+    "argmax": ["argmax", "_values_for_argsort"],
+    "searchsorted": ["searchsorted"],
+}
 
 
 class BaseMethodsTests:
@@ -28,6 +51,23 @@ class BaseMethodsTests:
         )
         assert res.dtype == np.uint64
         assert res.shape == data.shape
+
+    @pytest.mark.parametrize("method", list(SLOW_DEFAULTS))
+    def test_slow_defaults_overridden(self, data, method):
+        # GH#24433 warn EA authors about defaults that may cast to object
+        base_cls = pd.api.extensions.ExtensionArray
+        inherited = all(
+            getattr(type(data), meth) is getattr(base_cls, meth)
+            for meth in SLOW_DEFAULTS[method]
+        )
+        if inherited and pd.get_option("mode.performance_warnings"):
+            warnings.warn(
+                f"{type(data).__name__} uses the default ExtensionArray "
+                f"implementation of {method}, which may be slow. "
+                "See the ExtensionArray docstring for methods to override.",
+                PerformanceWarning,
+                stacklevel=1,
+            )
 
     def test_value_counts_default_dropna(self, data):
         # make sure we have consistent default dropna kwarg
@@ -48,6 +88,24 @@ class BaseMethodsTests:
         expected = pd.Series(other).value_counts(dropna=dropna).sort_index()
 
         tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("dropna", [True, False])
+    @pytest.mark.parametrize("sort", [True, False])
+    def test_value_counts_sort(self, data_for_grouping, sort, dropna):
+        # GH#23074 sort=False preserves order of first appearance
+        # [B, NA, A, A, NA, A]
+        data = data_for_grouping.take([0, 2, 4, 5, 3, 4])
+        result = pd.Series(data).value_counts(sort=sort, dropna=dropna)
+
+        if dropna:
+            idx, counts = [0, 4], [1, 3]
+        else:
+            idx, counts = [0, 2, 4], [1, 2, 3]
+        if sort:
+            idx.reverse()
+            counts.reverse()
+        tm.assert_index_equal(result.index, pd.Index(data_for_grouping.take(idx)))
+        assert list(result) == counts
 
     def test_value_counts_with_normalize(self, data):
         # GH 33172
@@ -98,9 +156,56 @@ class BaseMethodsTests:
 
     @pytest.mark.parametrize("na_action", [None, "ignore"])
     def test_map(self, data_missing, na_action):
+        # GH#62164 - _cast_pointwise_result retains EA dtype
         result = data_missing.map(lambda x: x, na_action=na_action)
-        expected = data_missing.to_numpy()
-        tm.assert_numpy_array_equal(result, expected)
+        tm.assert_extension_array_equal(result, data_missing)
+
+    def test_is_monotonic_increasing(self, data_for_sorting):
+        # GH#56619
+        # data_for_sorting -> [B, C, A] with A < B < C
+        is_bool = data_for_sorting.dtype._is_boolean
+
+        # [A, B, C] -> monotonically increasing
+        sorted_data = data_for_sorting.take([2, 0, 1])
+        ser = pd.Series(sorted_data)
+        assert ser.is_monotonic_increasing is True
+
+        # [B, C, A] -> not monotonically increasing
+        ser = pd.Series(data_for_sorting)
+        if is_bool:
+            # [B, C, A] is [True, True, False] -> not increasing
+            assert ser.is_monotonic_increasing is False
+        else:
+            assert ser.is_monotonic_increasing is False
+
+        # [A, A, A] -> monotonically increasing (equal values)
+        repeated = data_for_sorting.take([2, 2, 2])
+        ser = pd.Series(repeated)
+        assert ser.is_monotonic_increasing is True
+
+    def test_is_monotonic_decreasing(self, data_for_sorting):
+        # GH#56619
+        is_bool = data_for_sorting.dtype._is_boolean
+
+        # [C, B, A] -> monotonically decreasing
+        rev_data = data_for_sorting.take([1, 0, 2])
+        ser = pd.Series(rev_data)
+        assert ser.is_monotonic_decreasing is True
+
+        # [B, C, A] -> not monotonically decreasing
+        ser = pd.Series(data_for_sorting)
+        if is_bool:
+            # [True, True, False] -> monotonically decreasing
+            assert ser.is_monotonic_decreasing is True
+        else:
+            assert ser.is_monotonic_decreasing is False
+
+    def test_is_monotonic_na(self, data_missing_for_sorting):
+        # GH#56619
+        # data_missing_for_sorting -> [B, NA, A]
+        ser = pd.Series(data_missing_for_sorting)
+        assert ser.is_monotonic_increasing is False
+        assert ser.is_monotonic_decreasing is False
 
     def test_argsort(self, data_for_sorting):
         result = pd.Series(data_for_sorting).argsort()
@@ -153,8 +258,9 @@ class BaseMethodsTests:
 
     @pytest.mark.parametrize("method", ["argmax", "argmin"])
     def test_argmin_argmax_all_na(self, method, data, na_value):
-        # all missing with skipna=True is the same as empty
-        err_msg = "attempt to get"
+        # GH#68467 all-NA is distinguished from empty, as it is for
+        #  the numpy-backed dtypes
+        err_msg = "Encountered all NA values"
         data_na = type(data)._from_sequence([na_value, na_value], dtype=data.dtype)
         with pytest.raises(ValueError, match=err_msg):
             getattr(data_na, method)()
@@ -207,6 +313,7 @@ class BaseMethodsTests:
         tm.assert_numpy_array_equal(result, expected)
 
     @pytest.mark.parametrize("ascending", [True, False])
+    @pytest.mark.parametrize("sort_by_key", [None, lambda x: x])
     def test_sort_values(self, data_for_sorting, ascending, sort_by_key):
         ser = pd.Series(data_for_sorting)
         result = ser.sort_values(ascending=ascending, key=sort_by_key)
@@ -221,6 +328,7 @@ class BaseMethodsTests:
         tm.assert_series_equal(result, expected)
 
     @pytest.mark.parametrize("ascending", [True, False])
+    @pytest.mark.parametrize("sort_by_key", [None, lambda x: x])
     def test_sort_values_missing(
         self, data_missing_for_sorting, ascending, sort_by_key
     ):
@@ -240,6 +348,79 @@ class BaseMethodsTests:
             {"A": [1, 1, 2], "B": data_for_sorting.take([2, 0, 1])}, index=[2, 0, 1]
         )
         tm.assert_frame_equal(result, expected)
+
+    def test_sort_inplace(self, data_for_sorting):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        arr = data_for_sorting.copy()
+        result = arr.sort()
+        assert result is None
+        expected = data_for_sorting.take([2, 0, 1])
+        tm.assert_extension_array_equal(arr, expected)
+
+    def test_sort_inplace_descending(self, data_for_sorting):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        arr = data_for_sorting.copy()
+        arr.sort(ascending=False)
+        if pd.Series(data_for_sorting).nunique() == 2:
+            expected = data_for_sorting.take([0, 1, 2])
+        else:
+            expected = data_for_sorting.take([1, 0, 2])
+        tm.assert_extension_array_equal(arr, expected)
+
+    @pytest.mark.parametrize("na_position", ["first", "last"])
+    def test_sort_inplace_na_position(self, data_missing_for_sorting, na_position):
+        # https://github.com/pandas-dev/pandas/issues/64977
+        arr = data_missing_for_sorting.copy()
+        arr.sort(na_position=na_position)
+        if na_position == "last":
+            expected = data_missing_for_sorting.take([2, 0, 1])
+        else:
+            expected = data_missing_for_sorting.take([1, 2, 0])
+        tm.assert_extension_array_equal(arr, expected)
+
+    @pytest.mark.parametrize("ascending", [True, False])
+    def test_rank(self, data_for_sorting, ascending):
+        ser = pd.Series(data_for_sorting)
+        result = ser.rank(ascending=ascending)
+        # result should be float, but exact dtype (numpy/nullable/pyarrow) depends
+        # so here just assert it is float and normalize to float64 for comparison
+        assert is_float_dtype(result.dtype)
+        result = result.astype("float64")
+        if is_bool_dtype(ser.dtype):
+            expected = pd.Series([2.5, 2.5, 1.0] if ascending else [1.5, 1.5, 3.0])
+        else:
+            expected = pd.Series([2.0, 3.0, 1.0] if ascending else [2.0, 1.0, 3.0])
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("method", ["average", "min"])
+    def test_rank_method(self, data_for_sorting, method):
+        ser = pd.Series(data_for_sorting.take([0, 2, 0]))
+        result = ser.rank(method=method)
+        if method == "average":
+            assert is_float_dtype(result.dtype)
+            result = result.astype("float64")
+            expected = pd.Series([2.5, 1.0, 2.5])
+        else:
+            # TODO the exact dtype here is inconsistent across EAs (should all be int?)
+            assert is_integer_dtype(result.dtype) or is_float_dtype(result.dtype)
+            expected = pd.Series([2, 1, 2], dtype=result.dtype)
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("na_option", ["keep", "top", "bottom"])
+    def test_rank_missing(self, data_missing_for_sorting, na_option):
+        ser = pd.Series(data_missing_for_sorting)
+        result = ser.rank(na_option=na_option)
+        assert is_float_dtype(result.dtype)
+        result = result.astype("float64")
+        if na_option == "keep":
+            expected = pd.Series([2.0, np.nan, 1.0])
+        elif na_option == "top":
+            expected = pd.Series([3.0, 1.0, 2.0])
+        else:
+            # na_option == "bottom"
+            expected = pd.Series([2.0, 3.0, 1.0])
+
+        tm.assert_series_equal(result, expected)
 
     @pytest.mark.parametrize("keep", ["first", "last", False])
     def test_duplicated(self, data, keep):
@@ -298,6 +479,7 @@ class BaseMethodsTests:
 
     def test_fillna_limit_frame(self, data_missing):
         # GH#58001
+        skip_if_list_like(data_missing[1])
         df = pd.DataFrame({"A": data_missing.take([0, 1, 0, 1])})
         expected = pd.DataFrame({"A": data_missing.take([1, 1, 0, 1])})
         result = df.fillna(value=data_missing[1], limit=1)
@@ -305,12 +487,14 @@ class BaseMethodsTests:
 
     def test_fillna_limit_series(self, data_missing):
         # GH#58001
+        skip_if_list_like(data_missing[1])
         ser = pd.Series(data_missing.take([0, 1, 0, 1]))
         expected = pd.Series(data_missing.take([1, 1, 0, 1]))
         result = ser.fillna(value=data_missing[1], limit=1)
         tm.assert_series_equal(result, expected)
 
     def test_fillna_copy_frame(self, data_missing):
+        skip_if_list_like(data_missing[1])
         arr = data_missing.take([1, 1])
         df = pd.DataFrame({"A": arr})
         df_orig = df.copy()
@@ -323,6 +507,7 @@ class BaseMethodsTests:
         tm.assert_frame_equal(df, df_orig)
 
     def test_fillna_copy_series(self, data_missing):
+        skip_if_list_like(data_missing[1])
         arr = data_missing.take([1, 1])
         ser = pd.Series(arr, copy=False)
         ser_orig = ser.copy()
@@ -579,12 +764,12 @@ class BaseMethodsTests:
         assert data_for_sorting.searchsorted(a, sorter=sorter) == 0
 
     def test_where_series(self, data, na_value, as_frame):
+        skip_if_list_like(na_value)
         assert data[0] != data[1]
         cls = type(data)
         a, b = data[:2]
 
-        orig = pd.Series(cls._from_sequence([a, a, b, b], dtype=data.dtype))
-        ser = orig.copy()
+        ser = pd.Series(cls._from_sequence([a, a, b, b], dtype=data.dtype))
         cond = np.array([True, True, False, False])
 
         if as_frame:
@@ -603,8 +788,12 @@ class BaseMethodsTests:
         ser.mask(~cond, inplace=True)
         tm.assert_equal(ser, expected)
 
-        # array other
-        ser = orig.copy()
+    def test_where_series_array_other(self, data, as_frame):
+        assert data[0] != data[1]
+        cls = type(data)
+        a, b = data[:2]
+
+        ser = pd.Series(cls._from_sequence([a, a, b, b], dtype=data.dtype))
         if as_frame:
             ser = ser.to_frame(name="a")
         cond = np.array([True, False, True, True])
@@ -620,6 +809,57 @@ class BaseMethodsTests:
 
         ser.mask(~cond, other, inplace=True)
         tm.assert_equal(ser, expected)
+
+    def test_where_series_listlike_other(self, data):
+        # GH#63842 a list 'other' is lined up against the mask without
+        #  casting to object
+        cls = type(data)
+        first, second = data[:2]
+        ser = pd.Series(
+            cls._from_sequence([first, first, second, second], dtype=data.dtype)
+        )
+        cond = np.array([True, False, True, False])
+
+        result = ser.where(cond, [second, second, first, first])
+        expected = pd.Series(
+            cls._from_sequence([first, second, second, first], dtype=data.dtype)
+        )
+        tm.assert_series_equal(result, expected)
+
+        # a length-1 'other' is broadcast, as it is for numpy dtypes
+        result = ser.where(cond, [first])
+        expected = pd.Series(
+            cls._from_sequence([first, first, second, first], dtype=data.dtype)
+        )
+        tm.assert_series_equal(result, expected)
+
+    def test_where_series_listlike_other_wrong_length(self, data):
+        # GH#63842 a length that is neither 1 nor len(self) cannot be lined up
+        cls = type(data)
+        first, second = data[:2]
+        ser = pd.Series(
+            cls._from_sequence([first, first, second, second], dtype=data.dtype)
+        )
+        cond = np.array([True, False, True, False])
+
+        msg = r"Length of values \(3\) does not match length of index \(4\)"
+        with pytest.raises(ValueError, match=msg):
+            ser.where(cond, [first, second, first])
+
+    def test_mask_listlike_other_inplace(self, data):
+        # GH#63842
+        cls = type(data)
+        first, second = data[:2]
+        ser = pd.Series(
+            cls._from_sequence([first, first, second, second], dtype=data.dtype)
+        )
+        cond = np.array([True, False, True, False])
+
+        ser.mask(~cond, [first], inplace=True)
+        expected = pd.Series(
+            cls._from_sequence([first, first, second, first], dtype=data.dtype)
+        )
+        tm.assert_series_equal(ser, expected)
 
     @pytest.mark.parametrize("repeats", [0, 1, 2, [1, 2, 3]])
     def test_repeat(self, data, repeats, as_series, use_numpy):
@@ -653,12 +893,13 @@ class BaseMethodsTests:
             else:
                 data.repeat(repeats, **kwargs)
 
-    def test_delete(self, data):
-        result = data.delete(0)
+    def test_delete(self, data, use_numpy):
+        # GH#26380 np.delete keeps the dtype
+        result = np.delete(data, 0) if use_numpy else data.delete(0)
         expected = data[1:]
         tm.assert_extension_array_equal(result, expected)
 
-        result = data.delete([1, 3])
+        result = np.delete(data, [1, 3]) if use_numpy else data.delete([1, 3])
         expected = data._concat_same_type([data[[0]], data[[2]], data[4:]])
         tm.assert_extension_array_equal(result, expected)
 
@@ -736,3 +977,51 @@ class BaseMethodsTests:
     def test_equals_same_data_different_object(self, data):
         # https://github.com/pandas-dev/pandas/issues/34660
         assert pd.Series(data).equals(pd.Series(data))
+
+    def test_values_for_json(self, data):
+        # GH 65047
+        values: np.ndarray = data._values_for_json()
+
+        # Check that the result is a numpy array
+        assert isinstance(values, np.ndarray)
+
+        # Check that the result is JSON-serializable
+        assert isinstance(ujson_dumps(values), str)
+
+        # Check that Series.to_json uses _values_for_json
+        ser = pd.Series(data)
+        result: str = ser.to_json()
+        expected: str = pd.Series(values).to_json()
+        assert result == expected
+
+    def test_json_roundtrip(self, data):
+        # GH 65127
+        # Test roundtrip through JSON
+        ser = pd.Series(data)
+        result: str = ser.to_json()
+        ser_new = pd.read_json(StringIO(result), typ="series", dtype=data.dtype)
+        tm.assert_series_equal(ser_new, ser)
+
+    def test_round(self, data):
+        # GH#49387
+        if data.dtype._is_boolean:
+            result = data.round()
+            tm.assert_extension_array_equal(result, data)
+            return
+        if not data.dtype._is_numeric:
+            msg = re.escape(f"Cannot round dtype {data.dtype} as it is non-numeric")
+            with pytest.raises(TypeError, match=msg):
+                data.round()
+            return
+        result = pd.Series(data).round()
+        round_fn = np.round if data.dtype.kind == "c" else round
+        expected = pd.Series(
+            type(data)._from_sequence(
+                [
+                    round_fn(item) if not item_isna else item
+                    for item, item_isna in zip(data, data.isna(), strict=True)
+                ],
+                dtype=data.dtype,
+            )
+        )
+        tm.assert_series_equal(result, expected)

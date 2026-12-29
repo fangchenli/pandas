@@ -3,8 +3,6 @@ import itertools
 import numpy as np
 import pytest
 
-from pandas.core.dtypes.dtypes import NumpyEADtype
-
 import pandas as pd
 import pandas._testing as tm
 from pandas.api.extensions import ExtensionArray
@@ -32,6 +30,12 @@ class BaseReshapingTests:
         if hasattr(result._mgr, "blocks"):
             assert isinstance(result._mgr.blocks[0], EABackedBlock)
         assert isinstance(result._mgr.blocks[0].values, ExtensionArray)
+
+    def test_np_concatenate(self, data):
+        # GH#26380 np.concatenate on matching dtypes keeps the dtype
+        result = np.concatenate([data, data[:3]])
+        expected = data._concat_same_type([data, data[:3]])
+        tm.assert_extension_array_equal(result, expected)
 
     @pytest.mark.parametrize("in_frame", [True, False])
     def test_concat_all_na_block(self, data_missing, in_frame):
@@ -88,7 +92,7 @@ class BaseReshapingTests:
         df2 = pd.DataFrame({"B": [1, 2, 3]}, index=[1, 2, 3])
         expected = pd.DataFrame(
             {
-                "A": data._from_sequence(list(data[:3]) + [na_value], dtype=data.dtype),
+                "A": data._from_sequence([*list(data[:3]), na_value], dtype=data.dtype),
                 "B": [np.nan, 1, 2, 3],
             }
         )
@@ -104,7 +108,7 @@ class BaseReshapingTests:
         df2 = pd.DataFrame({"B": data[3:7]})
         expected = pd.DataFrame(
             {
-                "A": data._from_sequence(list(data[:3]) + [na_value], dtype=data.dtype),
+                "A": data._from_sequence([*list(data[:3]), na_value], dtype=data.dtype),
                 "B": data[3:7],
             }
         )
@@ -130,8 +134,8 @@ class BaseReshapingTests:
         r1, r2 = pd.Series(a).align(pd.Series(b, index=[1, 2, 3]))
 
         # Assumes that the ctor can take a list of scalars of the type
-        e1 = pd.Series(data._from_sequence(list(a) + [na_value], dtype=data.dtype))
-        e2 = pd.Series(data._from_sequence([na_value] + list(b), dtype=data.dtype))
+        e1 = pd.Series(data._from_sequence([*list(a), na_value], dtype=data.dtype))
+        e2 = pd.Series(data._from_sequence([na_value, *list(b)], dtype=data.dtype))
         tm.assert_series_equal(r1, e1)
         tm.assert_series_equal(r2, e2)
 
@@ -142,10 +146,10 @@ class BaseReshapingTests:
 
         # Assumes that the ctor can take a list of scalars of the type
         e1 = pd.DataFrame(
-            {"A": data._from_sequence(list(a) + [na_value], dtype=data.dtype)}
+            {"A": data._from_sequence([*list(a), na_value], dtype=data.dtype)}
         )
         e2 = pd.DataFrame(
-            {"A": data._from_sequence([na_value] + list(b), dtype=data.dtype)}
+            {"A": data._from_sequence([na_value, *list(b)], dtype=data.dtype)}
         )
         tm.assert_frame_equal(r1, e1)
         tm.assert_frame_equal(r2, e2)
@@ -157,7 +161,7 @@ class BaseReshapingTests:
         r1, r2 = ser.align(df)
 
         e1 = pd.Series(
-            data._from_sequence(list(data) + [na_value], dtype=data.dtype),
+            data._from_sequence([*list(data), na_value], dtype=data.dtype),
             name=ser.name,
         )
 
@@ -268,13 +272,7 @@ class BaseReshapingTests:
         expected = expected.astype(object)
 
         if isinstance(expected, pd.Series):
-            if future_stack and isinstance(data.dtype, NumpyEADtype):
-                # GH#58817 future_stack=True constructs the result specifying the dtype
-                # using the dtype of the input; we thus get the underlying
-                # NumPy dtype as the result instead of the NumpyExtensionArray
-                assert result.dtype == df.iloc[:, 0].to_numpy().dtype
-            else:
-                assert result.dtype == df.iloc[:, 0].dtype
+            assert result.dtype == df.iloc[:, 0].dtype
         else:
             assert all(result.dtypes == df.iloc[:, 0].dtype)
 
@@ -335,6 +333,9 @@ class BaseReshapingTests:
             obj_ser = ser.astype(object)
 
             expected = obj_ser.unstack(level=level, fill_value=data.dtype.na_value)
+            if data.dtype.na_value is None:
+                # unstack(fill_value=None) fills with NaN, not None
+                expected = expected.where(expected.notna(), None)
             if obj == "series":
                 assert (expected.dtypes == object).all()
 

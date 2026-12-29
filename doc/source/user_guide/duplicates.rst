@@ -4,16 +4,12 @@
 Duplicate Labels
 ****************
 
-:class:`Index` objects are not required to be unique; you can have duplicate row
-or column labels. This may be a bit confusing at first. If you're familiar with
-SQL, you know that row labels are similar to a primary key on a table, and you
-would never want duplicates in a SQL table. But one of pandas' roles is to clean
-messy, real-world data before it goes to some downstream system. And real-world
-data has duplicates, even in fields that are supposed to be unique.
+:class:`Index` objects do not have to be unique, so pandas allows duplicate row
+and column labels. This can be useful when cleaning real-world data, where even
+fields that should be unique may contain duplicates.
 
-This section describes how duplicate labels change the behavior of certain
-operations, and how prevent duplicates from arising during operations, or to
-detect them if they do.
+This section explains how duplicate labels affect some operations and how to
+detect or prevent them.
 
 .. ipython:: python
 
@@ -23,8 +19,8 @@ detect them if they do.
 Consequences of Duplicate Labels
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Some pandas methods (:meth:`Series.reindex` for example) just don't work with
-duplicates present. The output can't be determined, and so pandas raises.
+Some pandas methods, such as :meth:`Series.reindex`, cannot determine the
+correct result when labels are duplicated. These methods raise an error.
 
 .. ipython:: python
    :okexcept:
@@ -33,10 +29,11 @@ duplicates present. The output can't be determined, and so pandas raises.
    s1 = pd.Series([0, 1, 2], index=["a", "b", "b"])
    s1.reindex(["a", "b", "c"])
 
-Other methods, like indexing, can give very surprising results. Typically
-indexing with a scalar will *reduce dimensionality*. Slicing a ``DataFrame``
-with a scalar will return a ``Series``. Slicing a ``Series`` with a scalar will
-return a scalar. But with duplicates, this isn't the case.
+Other methods, such as indexing, may return a different type of result than
+expected. Selecting one label usually reduces the result's dimensionality: a
+scalar selection from a ``DataFrame`` returns a ``Series``, and a scalar
+selection from a ``Series`` returns a scalar. With duplicate labels, a
+selection may instead return multiple rows or columns.
 
 .. ipython:: python
 
@@ -95,6 +92,18 @@ Which can be used as a boolean filter to drop duplicate rows.
 
    df2.loc[~df2.index.duplicated(), :]
 
+This approach keeps the first occurrence of each label. To keep the last occurrence instead, you can pass ``keep="last"``:
+
+.. ipython:: python
+
+   df2.loc[~df2.index.duplicated(keep="last"), :]
+
+If you want to remove all occurrences of duplicated labels, you can use ``keep=False``:
+
+.. ipython:: python
+
+   df2.loc[~df2.index.duplicated(keep=False), :]
+
 If you need additional logic to handle duplicate labels, rather than just
 dropping the repeats, using :meth:`~DataFrame.groupby` on the index is a common
 trick. For example, we'll resolve duplicates by taking the average of all rows
@@ -127,7 +136,7 @@ This applies to both row and column labels for a :class:`DataFrame`
 .. ipython:: python
    :okexcept:
 
-   pd.DataFrame([[0, 1, 2], [3, 4, 5]], columns=["A", "B", "C"],).set_flags(
+   pd.DataFrame([[0, 1, 2], [3, 4, 5]], columns=["A", "A", "B"],).set_flags(
        allows_duplicate_labels=False
    )
 
@@ -198,7 +207,7 @@ operations.
 
 .. warning::
 
-   This is an experimental feature. Currently, many methods fail to
-   propagate the ``allows_duplicate_labels`` value. In future versions
-   it is expected that every method taking or returning one or more
-   DataFrame or Series objects will propagate ``allows_duplicate_labels``.
+   Many methods do not yet propagate the ``allows_duplicate_labels``
+   value through to their result. The long-term goal is for every
+   method that takes or returns a :class:`DataFrame` or :class:`Series`
+   to preserve it.

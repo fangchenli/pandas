@@ -26,13 +26,15 @@ For more information, refer to the ``pytest`` documentation on ``skipif``.
 
 from __future__ import annotations
 
-import locale
+import importlib.util
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
     from pandas._typing import F
 
 from pandas.compat import (
@@ -75,7 +77,7 @@ def skip_if_no(package: str, min_version: str | None = None) -> pytest.MarkDecor
 
     The mark can be used as either a decorator for a test class or to be
     applied to parameters in pytest.mark.parametrize calls or parametrized
-    fixtures. Use pytest.importorskip if an imported moduled is later needed
+    fixtures. Use pytest.importorskip if an imported module is later needed
     or for test functions.
 
     If the import and version check are unsuccessful, then the test function
@@ -110,17 +112,23 @@ def skip_if_no(package: str, min_version: str | None = None) -> pytest.MarkDecor
 
 skip_if_32bit = pytest.mark.skipif(not IS64, reason="skipping for 32 bit")
 skip_if_windows = pytest.mark.skipif(is_platform_windows(), reason="Running on Windows")
-skip_if_not_us_locale = pytest.mark.skipif(
-    locale.getlocale()[0] != "en_US",
-    reason=f"Set local {locale.getlocale()[0]} is not en_US",
-)
+
+
 skip_if_wasm = pytest.mark.skipif(
     WASM,
     reason="does not support wasm",
 )
+skip_if_no_zoneinfo_twin = pytest.mark.skipif(
+    importlib.util.find_spec("zoneinfo._zoneinfo") is None,
+    reason="needs the pure-python zoneinfo implementation",
+)
+skip_if_thread_unsafe_warnings = pytest.mark.skipif(
+    not getattr(sys.flags, "context_aware_warnings", 0),
+    reason="Python warnings must be thread-safe for consistent results",
+)
 
 
-def parametrize_fixture_doc(*args) -> Callable[[F], F]:
+def parametrize_fixture_doc(*args: str) -> Callable[[F], F]:
     """
     Intended for use as a decorator for parametrized fixture,
     this function will wrap the decorated function with a pytest
@@ -140,8 +148,9 @@ def parametrize_fixture_doc(*args) -> Callable[[F], F]:
         ``parametrize_fixture_doc`` mark
     """
 
-    def documented_fixture(fixture):
-        fixture.__doc__ = fixture.__doc__.format(*args)
+    def documented_fixture(fixture: F) -> F:
+        if fixture.__doc__:
+            fixture.__doc__ = fixture.__doc__.format(*args)
         return fixture
 
     return documented_fixture

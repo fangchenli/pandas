@@ -3,17 +3,19 @@ This module tests the functionality of StringArray and ArrowStringArray.
 Tests for the str accessors are in pandas/tests/strings/test_string_array.py
 """
 
+from decimal import Decimal
+
 import numpy as np
 import pytest
 
-from pandas._config import using_string_dtype
-
 from pandas.compat.pyarrow import pa_version_under19p0
+from pandas.errors.messages import REDUCTION_MESSAGE
 
 from pandas.core.dtypes.common import is_dtype_equal
 
 import pandas as pd
 import pandas._testing as tm
+import pandas.core.arrays.string_ as string_module
 from pandas.core.arrays.string_arrow import (
     ArrowStringArray,
 )
@@ -109,13 +111,18 @@ def test_none_to_nan(cls, dtype):
 def test_setitem_validates(cls, dtype):
     arr = cls._from_sequence(["a", "b"], dtype=dtype)
 
-    msg = "Invalid value '10' for dtype 'str"
+    # GH#60218 name the array's own dtype, "string" for the NA variants
+    msg = f"Invalid value '10' for dtype '{dtype}'"
     with pytest.raises(TypeError, match=msg):
         arr[0] = 10
+    with pytest.raises(TypeError, match=msg):
+        arr.insert(0, 10)
 
-    msg = "Invalid value for dtype 'str"
+    msg = f"Invalid value for dtype '{dtype}'"
     with pytest.raises(TypeError, match=msg):
         arr[:] = np.array([1, 2])
+    with pytest.raises(TypeError, match=msg):
+        arr[:] = np.array([1.5, np.nan])
 
 
 def test_setitem_with_scalar_string(dtype):
@@ -138,6 +145,39 @@ def test_setitem_with_array_with_missing(dtype):
     expected = pd.array(["A", pd.NA, "c"], dtype=dtype)
     tm.assert_extension_array_equal(arr, expected)
     tm.assert_numpy_array_equal(value, value_orig)
+
+
+@pytest.mark.parametrize(
+    "value, first",
+    [
+        (np.array([np.nan, np.nan]), None),
+        (np.array(["NaT", "NaT"], dtype="M8[ns]"), None),
+        (pd.array([None, None], dtype="Float64"), None),
+        (pd.Series([np.nan, np.nan]), None),
+        (np.array(["A", pd.NaT], dtype=object), "A"),
+        (["A", Decimal("NaN")], "A"),
+    ],
+)
+def test_setitem_listlike_with_any_missing_value(dtype, value, first):
+    # GH#72634 missing values of any type are accepted, as for a scalar
+    if dtype.storage == "python":
+        pytest.skip("python storage rejects these")
+    arr = pd.array(["a", "b", "c"], dtype=dtype)
+    value_orig = value.copy()
+    arr[[0, 1]] = value
+    expected = pd.array([first, None, "c"], dtype=dtype)
+    tm.assert_extension_array_equal(arr, expected)
+    tm.assert_equal(value, value_orig)
+
+
+def test_where_with_missing_values_keeps_dtype(dtype):
+    # GH#72634
+    if dtype.storage == "python":
+        pytest.skip("python storage rejects these")
+    ser = pd.Series(["a", "b", "c"], dtype=dtype)
+    result = ser.where([True, False, False], np.array([np.nan] * 3))
+    expected = pd.Series(["a", None, None], dtype=dtype)
+    tm.assert_series_equal(result, expected)
 
 
 def test_astype_roundtrip(dtype):
@@ -195,12 +235,27 @@ def test_constructor_raises(cls):
 
 
 @pytest.mark.parametrize("na", [np.nan, np.float64("nan"), float("nan"), None, pd.NA])
-def test_constructor_nan_like(na):
-    expected = pd.arrays.StringArray(np.array(["a", pd.NA]), dtype=pd.StringDtype())
-    result = pd.arrays.StringArray(
-        np.array(["a", na], dtype="object"), dtype=pd.StringDtype()
+@pytest.mark.parametrize("na_value", [pd.NA, np.nan])
+def test_constructor_nan_like(na, na_value):
+    # GH#72636
+    dtype = pd.StringDtype("python", na_value=na_value)
+    expected = pd.arrays.StringArray(
+        np.array(["a", na_value], dtype="object"), dtype=dtype
     )
+    result = pd.arrays.StringArray(np.array(["a", na], dtype="object"), dtype=dtype)
     tm.assert_extension_array_equal(result, expected)
+    tm.assert_numpy_array_equal(result._ndarray, expected._ndarray)
+
+
+@pytest.mark.parametrize("na", [np.nan, None, pd.NA])
+def test_constructor_nan_variant_readonly(na):
+    # GH#72636
+    values = np.array(["a", na], dtype=object)
+    values.flags.writeable = False
+    dtype = pd.StringDtype("python", na_value=np.nan)
+    result = pd.arrays.StringArray(values, dtype=dtype)
+    tm.assert_numpy_array_equal(result.isna(), np.array([False, True]))
+    assert values[1] is na
 
 
 @pytest.mark.parametrize("copy", [True, False])
@@ -278,6 +333,48 @@ def test_reduce_missing(skipna, dtype):
         assert pd.isna(result)
 
 
+@pytest.mark.parametrize("min_count", [0, 1])
+def test_reduce_empty(skipna, dtype, min_count):
+    arr = pd.Series([], dtype=dtype)
+    result = arr.sum(skipna=skipna, min_count=min_count)
+    if min_count == 0:
+        assert result == ""
+    else:
+        assert pd.isna(result)
+
+    # all-missing
+    arr = pd.Series([None, None], dtype=dtype)
+    result = arr.sum(skipna=skipna, min_count=min_count)
+    if skipna and min_count == 0:
+        assert result == ""
+    else:
+        assert pd.isna(result)
+
+
+@pytest.mark.parametrize("data", [["a", "b", None], []], ids=["nonempty", "empty"])
+@pytest.mark.parametrize(
+    "method", ["prod", "mean", "median", "std", "var", "sem", "skew", "kurt"]
+)
+def test_unsupported_reduction_methods_raise(method, data, skipna, dtype):
+    # GH#68389 pre-fix: empty returned a value from all eight, as did prod(skipna=False)
+    arr = pd.array(data, dtype=dtype)
+
+    msg = REDUCTION_MESSAGE.format(dtype=arr.dtype, name=method)
+    with pytest.raises(TypeError, match=msg):
+        getattr(arr, method)(skipna=skipna)
+
+
+@pytest.mark.parametrize("data", [["a", "b", None], []], ids=["nonempty", "empty"])
+@pytest.mark.parametrize("func", [np.prod, np.mean, np.std, np.var])
+def test_unsupported_numpy_reduction_raises(func, data, dtype):
+    # GH#68389 np.prod and friends dispatch to the array method, not to _reduce
+    arr = pd.array(data, dtype=dtype)
+
+    msg = REDUCTION_MESSAGE.format(dtype=arr.dtype, name=func.__name__)
+    with pytest.raises(TypeError, match=msg):
+        func(arr)
+
+
 @pytest.mark.parametrize("method", ["min", "max"])
 def test_min_max(method, skipna, dtype):
     arr = pd.Series(["a", "b", "c", None], dtype=dtype)
@@ -291,15 +388,7 @@ def test_min_max(method, skipna, dtype):
 
 @pytest.mark.parametrize("method", ["min", "max"])
 @pytest.mark.parametrize("box", [pd.Series, pd.array])
-def test_min_max_numpy(method, box, dtype, request):
-    if dtype.storage == "pyarrow" and box is pd.array:
-        if box is pd.array:
-            reason = "'<=' not supported between instances of 'str' and 'NoneType'"
-        else:
-            reason = "'ArrowStringArray' object has no attribute 'max'"
-        mark = pytest.mark.xfail(raises=TypeError, reason=reason)
-        request.applymarker(mark)
-
+def test_min_max_numpy(method, box, dtype):
     arr = box(["a", "b", "c", None], dtype=dtype)
     result = getattr(np, method)(arr)
     expected = "a" if method == "min" else "c"
@@ -337,7 +426,6 @@ def test_arrow_array(dtype):
     assert arr.equals(expected)
 
 
-@pytest.mark.filterwarnings("ignore:Passing a BlockManager:DeprecationWarning")
 def test_arrow_roundtrip(dtype, string_storage, using_infer_string):
     # roundtrip possible from arrow 1.0.0
     pa = pytest.importorskip("pyarrow")
@@ -351,21 +439,18 @@ def test_arrow_roundtrip(dtype, string_storage, using_infer_string):
         assert table.field("a").type == "large_string"
     with pd.option_context("string_storage", string_storage):
         result = table.to_pandas()
-    if dtype.na_value is np.nan and not using_infer_string:
-        assert result["a"].dtype == "object"
-    else:
-        assert isinstance(result["a"].dtype, pd.StringDtype)
-        expected = df.astype(pd.StringDtype(string_storage, na_value=dtype.na_value))
-        if using_infer_string:
-            expected.columns = expected.columns.astype(
-                pd.StringDtype(string_storage, na_value=np.nan)
-            )
-        tm.assert_frame_equal(result, expected)
-        # ensure the missing value is represented by NA and not np.nan or None
-        assert result.loc[2, "a"] is result["a"].dtype.na_value
+
+    assert isinstance(result["a"].dtype, pd.StringDtype)
+    expected = df.astype(pd.StringDtype(string_storage, na_value=dtype.na_value))
+    if using_infer_string:
+        expected.columns = expected.columns.astype(
+            pd.StringDtype(string_storage, na_value=np.nan)
+        )
+    tm.assert_frame_equal(result, expected)
+    # ensure the missing value is represented by NA and not np.nan or None
+    assert result.loc[2, "a"] is result["a"].dtype.na_value
 
 
-@pytest.mark.filterwarnings("ignore:Passing a BlockManager:DeprecationWarning")
 def test_arrow_from_string(using_infer_string):
     # not roundtrip,  but starting with pyarrow table without pandas metadata
     pa = pytest.importorskip("pyarrow")
@@ -373,14 +458,20 @@ def test_arrow_from_string(using_infer_string):
 
     result = table.to_pandas()
 
-    if using_infer_string and not pa_version_under19p0:
-        expected = pd.DataFrame({"a": ["a", "b", None]}, dtype="str")
-    else:
+    if not using_infer_string:
+        if pa_version_under19p0:
+            expected = pd.DataFrame({"a": ["a", "b", None]}, dtype="object")
+        else:
+            expected = pd.DataFrame(
+                {"a": ["a", "b", None]}, dtype=pd.StringDtype(na_value=np.nan)
+            )
+    elif pa_version_under19p0:
         expected = pd.DataFrame({"a": ["a", "b", None]}, dtype="object")
+    else:
+        expected = pd.DataFrame({"a": ["a", "b", None]}, dtype="str")
     tm.assert_frame_equal(result, expected)
 
 
-@pytest.mark.filterwarnings("ignore:Passing a BlockManager:DeprecationWarning")
 def test_arrow_load_from_zero_chunks(dtype, string_storage, using_infer_string):
     # GH-41040
     pa = pytest.importorskip("pyarrow")
@@ -397,16 +488,13 @@ def test_arrow_load_from_zero_chunks(dtype, string_storage, using_infer_string):
     with pd.option_context("string_storage", string_storage):
         result = table.to_pandas()
 
-    if dtype.na_value is np.nan and not using_string_dtype():
-        assert result["a"].dtype == "object"
-    else:
-        assert isinstance(result["a"].dtype, pd.StringDtype)
-        expected = df.astype(pd.StringDtype(string_storage, na_value=dtype.na_value))
-        if using_infer_string:
-            expected.columns = expected.columns.astype(
-                pd.StringDtype(string_storage, na_value=np.nan)
-            )
-        tm.assert_frame_equal(result, expected)
+    assert isinstance(result["a"].dtype, pd.StringDtype)
+    expected = df.astype(pd.StringDtype(string_storage, na_value=dtype.na_value))
+    if using_infer_string:
+        expected.columns = expected.columns.astype(
+            pd.StringDtype(string_storage, na_value=np.nan)
+        )
+    tm.assert_frame_equal(result, expected)
 
 
 def test_value_counts_na(dtype):
@@ -463,6 +551,19 @@ def test_memory_usage(dtype):
     assert 0 < series.nbytes <= series.memory_usage() < series.memory_usage(deep=True)
 
 
+def test_memory_usage_pypy_compat(dtype, monkeypatch):
+    # GH#46176 deep introspection uses sys.getsizeof, which always raises
+    # TypeError on PyPy; deep=True should fall back to the shallow result
+    if dtype.storage == "pyarrow":
+        pytest.skip(f"not applicable for {dtype.storage}")
+
+    series = pd.Series(["a", "b", "c"], dtype=dtype)
+
+    monkeypatch.setattr(string_module, "PYPY", True)
+    result = series.memory_usage(index=False, deep=True)
+    assert result == series.memory_usage(index=False)
+
+
 @pytest.mark.parametrize("float_dtype", [np.float16, np.float32, np.float64])
 def test_astype_from_float_dtype(float_dtype, dtype):
     # https://github.com/pandas-dev/pandas/issues/36451
@@ -470,6 +571,17 @@ def test_astype_from_float_dtype(float_dtype, dtype):
     result = ser.astype(dtype)
     expected = pd.Series(["0.1"], dtype=dtype)
     tm.assert_series_equal(result, expected)
+
+
+def test_astype_from_masked_float_with_nan(dtype, using_nan_is_na):
+    # GH#61617, GH#65227 - FloatingArray.astype(str) with unmasked NaN
+    arr = pd.array([np.nan, pd.NA, 3.0], dtype="Float64")
+    result = arr.astype(dtype)
+    if using_nan_is_na:
+        expected = pd.array([pd.NA, pd.NA, "3.0"], dtype=dtype)
+    else:
+        expected = pd.array(["nan", pd.NA, "3.0"], dtype=dtype)
+    tm.assert_extension_array_equal(result, expected)
 
 
 def test_to_numpy_returns_pdna_default(dtype):
@@ -610,3 +722,23 @@ def test_numpy_array_ufunc(dtype, box):
             expected = pd.Series(["aa", "bbbb", "cccccc"])
 
     tm.assert_equal(result, expected)
+
+
+@pytest.mark.parametrize("box", [pd.Series, pd.array])
+def test_numpy_random_permute(dtype, box):
+    # https://github.com/pandas-dev/pandas/issues/63935
+    arr = box(["a", "bb", "ccc"], dtype=dtype)
+
+    rng = np.random.default_rng(2)
+    result = rng.permutation(arr)
+    assert isinstance(result, np.ndarray)
+    assert sorted(result.tolist()) == ["a", "bb", "ccc"]
+
+
+def test_sort_unique_result(dtype):
+    # https://github.com/pandas-dev/pandas/issues/64977
+    arr = pd.array(["Bob", "Alice", "Bob"], dtype=dtype)
+    unique_names = arr.unique()
+    unique_names.sort()
+    expected = pd.array(["Alice", "Bob"], dtype=dtype)
+    tm.assert_extension_array_equal(unique_names, expected)

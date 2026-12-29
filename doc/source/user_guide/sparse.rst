@@ -6,10 +6,10 @@
 Sparse data structures
 **********************
 
-pandas provides data structures for efficiently storing sparse data.
-These are not necessarily sparse in the typical "mostly 0". Rather, you can view these
-objects as being "compressed" where any data matching a specific value (``NaN`` / missing value, though any value
-can be chosen, including 0) is omitted. The compressed values are not actually stored in the array.
+pandas sparse data structures save memory by omitting values that match a
+specified fill value. The fill value is usually ``NaN`` or another missing
+value, but you can also choose a value such as 0. The omitted values are not
+stored in the array.
 
 .. ipython:: python
 
@@ -192,8 +192,8 @@ Use :meth:`DataFrame.sparse.from_spmatrix` to create a :class:`DataFrame` with s
    sdf.head()
    sdf.dtypes
 
-All sparse formats are supported, but matrices that are not in :mod:`COOrdinate <scipy.sparse>` format will be converted, copying data as needed.
-To convert back to sparse SciPy matrix in COO format, you can use the :meth:`DataFrame.sparse.to_coo` method:
+All sparse formats are supported, but matrices that are not in Compressed Sparse Column (CSC) matrix format will be converted, copying data as needed.
+To convert a :class:`DataFrame` back to a sparse SciPy matrix in COO format, you can use the :meth:`DataFrame.sparse.to_coo` method:
 
 .. ipython:: python
 

@@ -1,23 +1,27 @@
 """test parquet compat"""
 
+import base64
 import datetime
 from decimal import Decimal
 from io import BytesIO
 import os
 import pathlib
+import uuid
 
 import numpy as np
 import pytest
 
 from pandas._config import using_string_dtype
 
-from pandas.compat import is_platform_windows
 from pandas.compat.pyarrow import (
-    pa_version_under15p0,
     pa_version_under17p0,
+    pa_version_under18p0,
     pa_version_under19p0,
     pa_version_under20p0,
+    pa_version_under26p0,
 )
+from pandas.errors import Pandas4Warning
+import pandas.util._test_decorators as td
 
 import pandas as pd
 import pandas._testing as tm
@@ -42,14 +46,15 @@ try:
     import fastparquet
 
     _HAVE_FASTPARQUET = True
+    _fp_version_lt_2026_5 = Version(fastparquet.__version__) < Version("2026.5.0")
 except ImportError:
     _HAVE_FASTPARQUET = False
+    _fp_version_lt_2026_5 = False
 
 
 pytestmark = [
-    pytest.mark.filterwarnings("ignore:DataFrame._data is deprecated:FutureWarning"),
     pytest.mark.filterwarnings(
-        "ignore:Passing a BlockManager to DataFrame:DeprecationWarning"
+        "ignore:The 'fastparquet' engine is deprecated:DeprecationWarning"
     ),
 ]
 
@@ -59,17 +64,10 @@ pytestmark = [
     params=[
         pytest.param(
             "fastparquet",
-            marks=[
-                pytest.mark.skipif(
-                    not _HAVE_FASTPARQUET,
-                    reason="fastparquet is not installed",
-                ),
-                pytest.mark.xfail(
-                    using_string_dtype(),
-                    reason="TODO(infer_string) fastparquet",
-                    strict=False,
-                ),
-            ],
+            marks=pytest.mark.skipif(
+                not _HAVE_FASTPARQUET,
+                reason="fastparquet is not installed",
+            ),
         ),
         pytest.param(
             "pyarrow",
@@ -91,13 +89,9 @@ def pa():
 
 
 @pytest.fixture
-def fp(request):
+def fp():
     if not _HAVE_FASTPARQUET:
         pytest.skip("fastparquet is not installed")
-    if using_string_dtype():
-        request.applymarker(
-            pytest.mark.xfail(reason="TODO(infer_string) fastparquet", strict=False)
-        )
     return "fastparquet"
 
 
@@ -117,7 +111,7 @@ def df_cross_compat():
             "e": [True, False, True],
             "f": pd.date_range("20130101", periods=3),
             # 'g': pd.date_range('20130101', periods=3,
-            #                    tz='US/Eastern'),
+            #                    tz='America/New_York'),
             # 'h': pd.date_range('20130101', periods=3, freq='ns')
         }
     )
@@ -150,9 +144,9 @@ def df_full():
 
 @pytest.fixture(
     params=[
-        datetime.datetime.now(datetime.UTC),
-        datetime.datetime.now(datetime.timezone.min),
-        datetime.datetime.now(datetime.timezone.max),
+        datetime.datetime(2019, 1, 4, 16, 41, 24, tzinfo=datetime.UTC),
+        datetime.datetime(2019, 1, 4, 16, 41, 24, tzinfo=datetime.timezone.min),
+        datetime.datetime(2019, 1, 4, 16, 41, 24, tzinfo=datetime.timezone.max),
         datetime.datetime.strptime("2019-01-04T16:41:24+0200", "%Y-%m-%dT%H:%M:%S%z"),
         datetime.datetime.strptime("2019-01-04T16:41:24+0215", "%Y-%m-%dT%H:%M:%S%z"),
         datetime.datetime.strptime("2019-01-04T16:41:24-0200", "%Y-%m-%dT%H:%M:%S%z"),
@@ -218,8 +212,8 @@ def check_round_trip(
             if "string_with_nan" in expected:
                 expected.loc[1, "string_with_nan"] = None
             tm.assert_frame_equal(
-                expected,
                 actual,
+                expected,
                 check_names=check_names,
                 check_like=check_like,
                 check_dtype=check_dtype,
@@ -254,6 +248,35 @@ def test_invalid_engine(df_compat, temp_file):
         check_round_trip(df_compat, temp_file, "foo", "bar")
 
 
+def test_engine_auto_deprecation(df_compat, pa, temp_file):
+    # GH#64597
+    msg = "engine='auto' is deprecated"
+    path = temp_file
+    with tm.assert_produces_warning(
+        Pandas4Warning,
+        match=msg,
+        raise_on_extra_warnings=False,
+        check_stacklevel=False,
+    ):
+        df_compat.to_parquet(path, engine="auto")
+    with tm.assert_produces_warning(
+        Pandas4Warning,
+        match=msg,
+        raise_on_extra_warnings=False,
+        check_stacklevel=False,
+    ):
+        read_parquet(path, engine="auto")
+
+
+def test_read_parquet_positional_args_deprecated(pa, temp_file):
+    df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    df.to_parquet(temp_file, engine=pa)
+    msg = "all arguments of read_parquet except for the argument 'source'"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = read_parquet(temp_file, pa, ["a"])
+    tm.assert_frame_equal(result, df[["a"]])
+
+
 def test_options_py(df_compat, pa, using_infer_string, temp_file):
     # use the set option
     if using_infer_string and not pa_version_under19p0:
@@ -263,11 +286,13 @@ def test_options_py(df_compat, pa, using_infer_string, temp_file):
         check_round_trip(df_compat, temp_file)
 
 
+@pytest.mark.xfail(using_string_dtype(), reason="TODO(infer_string) fastparquet")
 def test_options_fp(df_compat, fp, temp_file):
     # use the set option
-
+    msg = "The 'fastparquet' engine is deprecated"
     with pd.option_context("io.parquet.engine", "fastparquet"):
-        check_round_trip(df_compat, temp_file)
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            check_round_trip(df_compat, temp_file)
 
 
 def test_options_auto(df_compat, fp, pa, temp_file):
@@ -278,23 +303,30 @@ def test_options_auto(df_compat, fp, pa, temp_file):
 
 
 def test_options_get_engine(fp, pa):
+    msg = "The 'fastparquet' engine is deprecated"
+
     assert isinstance(get_engine("pyarrow"), PyArrowImpl)
-    assert isinstance(get_engine("fastparquet"), FastParquetImpl)
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        assert isinstance(get_engine("fastparquet"), FastParquetImpl)
 
     with pd.option_context("io.parquet.engine", "pyarrow"):
         assert isinstance(get_engine("auto"), PyArrowImpl)
         assert isinstance(get_engine("pyarrow"), PyArrowImpl)
-        assert isinstance(get_engine("fastparquet"), FastParquetImpl)
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            assert isinstance(get_engine("fastparquet"), FastParquetImpl)
 
     with pd.option_context("io.parquet.engine", "fastparquet"):
-        assert isinstance(get_engine("auto"), FastParquetImpl)
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            assert isinstance(get_engine("auto"), FastParquetImpl)
         assert isinstance(get_engine("pyarrow"), PyArrowImpl)
-        assert isinstance(get_engine("fastparquet"), FastParquetImpl)
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            assert isinstance(get_engine("fastparquet"), FastParquetImpl)
 
     with pd.option_context("io.parquet.engine", "auto"):
         assert isinstance(get_engine("auto"), PyArrowImpl)
         assert isinstance(get_engine("pyarrow"), PyArrowImpl)
-        assert isinstance(get_engine("fastparquet"), FastParquetImpl)
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            assert isinstance(get_engine("fastparquet"), FastParquetImpl)
 
 
 def test_get_engine_auto_error_message():
@@ -335,29 +367,42 @@ def test_get_engine_auto_error_message():
             with pytest.raises(ImportError, match=match):
                 get_engine("auto")
         else:
-            match = "Use pip or conda to install the fastparquet package"
+            match = (
+                "Use pip, conda, or your preferred package management tool "
+                "to install the fastparquet package"
+            )
             with pytest.raises(ImportError, match=match):
                 get_engine("auto")
 
 
+@pytest.mark.xfail(using_string_dtype(), reason="TODO(infer_string) fastparquet")
 def test_cross_engine_pa_fp(df_cross_compat, pa, fp, temp_file):
     # cross-compat with differing reading/writing engines
+    msg = "The 'fastparquet' engine is deprecated"
 
     df = df_cross_compat
     df.to_parquet(temp_file, engine=pa, compression=None)
 
-    result = read_parquet(temp_file, engine=fp)
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = read_parquet(temp_file, engine=fp)
     tm.assert_frame_equal(result, df)
 
-    result = read_parquet(temp_file, engine=fp, columns=["a", "d"])
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = read_parquet(temp_file, engine=fp, columns=["a", "d"])
     tm.assert_frame_equal(result, df[["a", "d"]])
 
 
+@pytest.mark.xfail(
+    using_string_dtype() and _HAVE_PYARROW and _fp_version_lt_2026_5,
+    reason="fastparquet < 2026.5.0 can't write ArrowStringArray",
+)
 def test_cross_engine_fp_pa(df_cross_compat, pa, fp, temp_file):
     # cross-compat with differing reading/writing engines
+    msg = "The 'fastparquet' engine is deprecated"
     df = df_cross_compat
 
-    df.to_parquet(temp_file, engine=fp, compression=None)
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        df.to_parquet(temp_file, engine=fp, compression=None)
 
     result = read_parquet(temp_file, engine=pa)
     tm.assert_frame_equal(result, df)
@@ -390,7 +435,11 @@ class TestBasic(Base):
             msg = "to_parquet only supports IO with DataFrames"
             self.check_error_on_write(obj, engine, ValueError, msg, temp_file)
 
-    def test_columns_dtypes(self, engine, temp_file):
+    def test_columns_dtypes(self, engine, request, temp_file):
+        if engine == "fastparquet" and using_string_dtype():
+            request.applymarker(
+                pytest.mark.xfail(reason="TODO(infer_string) fastparquet")
+            )
         df = pd.DataFrame({"string": list("abc"), "int": list(range(1, 4))})
 
         # unicode
@@ -404,7 +453,11 @@ class TestBasic(Base):
             df, temp_file, engine, write_kwargs={"compression": compression}
         )
 
-    def test_read_columns(self, engine, temp_file):
+    def test_read_columns(self, engine, request, temp_file):
+        if engine == "fastparquet" and using_string_dtype():
+            request.applymarker(
+                pytest.mark.xfail(reason="TODO(infer_string) fastparquet")
+            )
         # GH18154
         df = pd.DataFrame({"string": list("abc"), "int": list(range(1, 4))})
 
@@ -468,6 +521,22 @@ class TestBasic(Base):
         df.index = index
         check_round_trip(df, temp_file, engine)
 
+    @pytest.mark.xfail(
+        using_string_dtype() and pa_version_under19p0,
+        reason="With pyarrow<19 we pass a types_mapper to Table.to_pandas, which "
+        "makes pyarrow drop the extension dtype of MultiIndex levels",
+    )
+    @pytest.mark.parametrize("freq", ["D", "M"])
+    def test_write_multiindex_period_level(self, pa, temp_file, freq):
+        # GH#49641 a PeriodIndex level of a MultiIndex round-tripped as the
+        # underlying integer ordinals
+        df = pd.DataFrame({"VALUE": [11, 22, 33]})
+        periods = pd.period_range("2020-01-01", periods=3, freq=freq)
+        df.index = pd.MultiIndex.from_arrays(
+            [["A", "B", "C"], periods], names=["ID", "DATE"]
+        )
+        check_round_trip(df, temp_file, pa)
+
     def test_multiindex_with_columns(self, pa, temp_file):
         engine = pa
         dates = pd.date_range("01-Jan-2018", "01-Dec-2018", freq="MS", unit="ns")
@@ -491,7 +560,11 @@ class TestBasic(Base):
                 expected=df[["A", "B"]],
             )
 
-    def test_write_ignoring_index(self, engine, temp_file):
+    def test_write_ignoring_index(self, engine, request, temp_file):
+        if engine == "fastparquet" and using_string_dtype():
+            request.applymarker(
+                pytest.mark.xfail(reason="TODO(infer_string) fastparquet")
+            )
         # ENH 20768
         # Ensure index=False omits the index from the written Parquet file.
         df = pd.DataFrame({"a": [1, 2, 3], "b": ["q", "r", "s"]})
@@ -521,7 +594,8 @@ class TestBasic(Base):
             ["one", "two", "one", "two", "one", "two", "one", "two"],
         ]
         df = pd.DataFrame(
-            {"one": list(range(8)), "two": [-i for i in range(8)]}, index=arrays
+            {"one": list(range(8)), "two": [-i for i in range(8)]},
+            index=pd.MultiIndex.from_arrays(arrays),
         )
 
         expected = df.reset_index(drop=True)
@@ -552,7 +626,8 @@ class TestBasic(Base):
             [1, 2, 1, 2, 1, 2, 1, 2],
         ]
         df = pd.DataFrame(
-            np.random.default_rng(2).standard_normal((8, 8)), columns=arrays
+            np.random.default_rng(2).standard_normal((8, 8)),
+            columns=pd.MultiIndex.from_arrays(arrays),
         )
         df.columns.names = ["Level1", "Level2"]
         if engine == "fastparquet":
@@ -571,7 +646,8 @@ class TestBasic(Base):
             ["one", "two", "one", "two", "one", "two", "one", "two"],
         ]
         df = pd.DataFrame(
-            np.random.default_rng(2).standard_normal((8, 8)), columns=arrays
+            np.random.default_rng(2).standard_normal((8, 8)),
+            columns=pd.MultiIndex.from_arrays(arrays),
         )
         df.columns.names = ["ColLevel1", "ColLevel2"]
 
@@ -676,7 +752,6 @@ class TestBasic(Base):
                 "value": pd.array([], dtype=dtype),
             }
         )
-        pytest.importorskip("pyarrow", "11.0.0")
         # GH 45694
         expected = None
         if dtype == "float":
@@ -695,7 +770,13 @@ class TestBasic(Base):
 
     @pytest.mark.network
     @pytest.mark.single_cpu
-    def test_parquet_read_from_url(self, httpserver, datapath, df_compat, engine):
+    def test_parquet_read_from_url(
+        self, request, httpserver, datapath, df_compat, engine
+    ):
+        if engine == "fastparquet" and using_string_dtype():
+            request.applymarker(
+                pytest.mark.xfail(reason="TODO(infer_string) fastparquet")
+            )
         if engine != "auto":
             pytest.importorskip(engine)
         with open(datapath("io", "data", "parquet", "simple.parquet"), mode="rb") as f:
@@ -711,7 +792,6 @@ class TestBasic(Base):
 class TestParquetPyArrow(Base):
     def test_basic(self, pa, df_full, temp_file):
         df = df_full
-        pytest.importorskip("pyarrow", "11.0.0")
 
         # additional supported types for pyarrow
         dti = pd.date_range("20130101", periods=3, tz="Europe/Brussels")
@@ -767,38 +847,11 @@ class TestParquetPyArrow(Base):
         # older pyarrows raise ArrowInvalid
         self.check_external_error_on_write(df, pa, pyarrow.ArrowException, temp_file)
 
-    def test_unsupported_float16(self, pa, temp_file):
+    def test_float16(self, pa, temp_file):
         # #44847, #44914
-        # Not able to write float 16 column using pyarrow.
         data = np.arange(2, 10, dtype=np.float16)
         df = pd.DataFrame(data=data, columns=["fp16"])
-        if pa_version_under15p0:
-            self.check_external_error_on_write(
-                df, pa, pyarrow.ArrowException, temp_file
-            )
-        else:
-            check_round_trip(df, temp_file, pa)
-
-    @pytest.mark.xfail(
-        is_platform_windows(),
-        reason=(
-            "PyArrow does not cleanup of partial files dumps when unsupported "
-            "dtypes are passed to_parquet function in windows"
-        ),
-    )
-    @pytest.mark.skipif(not pa_version_under15p0, reason="float16 works on 15")
-    @pytest.mark.parametrize("path_type", [str, pathlib.Path])
-    def test_unsupported_float16_cleanup(self, pa, path_type, temp_file):
-        # #44847, #44914
-        # Not able to write float 16 column using pyarrow.
-        # Tests cleanup by pyarrow in case of an error
-        data = np.arange(2, 10, dtype=np.float16)
-        df = pd.DataFrame(data=data, columns=["fp16"])
-
-        path = path_type(temp_file)
-        with tm.external_error_raised(pyarrow.ArrowException):
-            df.to_parquet(path=path, engine=pa)
-        assert not os.path.isfile(path)
+        check_round_trip(df, temp_file, pa)
 
     def test_categorical(self, pa, temp_file):
         # supported in >= 0.7.0
@@ -820,6 +873,51 @@ class TestParquetPyArrow(Base):
         )
 
         check_round_trip(df, temp_file, pa)
+
+    def test_categorical_string_dtype_categories(
+        self, pa, temp_file, string_dtype_no_object
+    ):
+        # GH#46863 append makes pyarrow-backed categories multi-chunk
+        cats = pd.Index(["x", "y", "z"], dtype=string_dtype_no_object).append(
+            pd.Index(["q"], dtype=string_dtype_no_object)
+        )
+        df = pd.DataFrame({"a": pd.Categorical.from_codes([0, -1, 2], categories=cats)})
+
+        # categories are read back with the default string dtype
+        expected = df.copy()
+        expected["a"] = expected["a"].cat.set_categories(cats.astype("str"))
+        check_round_trip(df, temp_file, pa, expected=expected)
+
+    @pytest.mark.skipif(
+        pa_version_under20p0, reason="pyarrow<20 reads dictionary indices as int32"
+    )
+    @pytest.mark.parametrize("n_categories, index_type", [(3, "int8"), (300, "int16")])
+    def test_read_dtype_backend_pyarrow_category_index_type(
+        self, pa, temp_file, n_categories, index_type
+    ):
+        # GH#58062
+        df = pd.DataFrame({"a": pd.Categorical([f"c{i}" for i in range(n_categories)])})
+        df.to_parquet(temp_file, engine=pa)
+
+        result = read_parquet(temp_file, engine=pa, dtype_backend="pyarrow")
+        assert str(result["a"].dtype.pyarrow_dtype.index_type) == index_type
+
+    def test_read_dtype_backend_pyarrow_list_of_struct_null_field(self, pa, temp_file):
+        # GH#58867 "b" holds only None, so pyarrow types it null; its child array
+        #  came back too short, so reading the elements raised ArrowIndexError
+        import pyarrow
+
+        df = pd.DataFrame({"a": [[{"b": None}, {"g": "moo"}]]})
+        df.to_parquet(temp_file, engine=pa)
+
+        result = read_parquet(temp_file, engine=pa, dtype_backend="pyarrow")
+
+        pa_type = pyarrow.list_(
+            pyarrow.struct([("b", pyarrow.null()), ("g", pyarrow.string())])
+        )
+        assert result["a"].dtype == pd.ArrowDtype(pa_type)
+        expected = [[{"b": None, "g": None}, {"b": None, "g": "moo"}]]
+        assert result["a"].tolist() == expected
 
     @pytest.mark.single_cpu
     def test_s3_roundtrip_explicit_fs(
@@ -1010,41 +1108,42 @@ class TestParquetPyArrow(Base):
     def test_timezone_aware_index(self, pa, timezone_aware_date_list, temp_file):
         idx = 5 * [timezone_aware_date_list]
         df = pd.DataFrame(index=idx, data={"index_as_col": idx})
+        check_round_trip(df, temp_file, pa, check_dtype=False)
 
-        # see gh-36004
-        # compare time(zone) values only, skip their class:
-        # pyarrow always creates fixed offset timezones using pytz.FixedOffset()
-        # even if it was datetime.timezone() originally
-        #
-        # technically they are the same:
-        # they both implement datetime.tzinfo
-        # they both wrap datetime.timedelta()
-        # this use-case sets the resolution to 1 minute
+    @pytest.mark.parametrize("tz", ["UTC", "America/Denver"])
+    def test_read_dtype_backend_pyarrow_timezone_aware_index(self, pa, tz, temp_file):
+        # GH#56282
+        idx = pd.date_range("2001-05-07", periods=3, tz=tz, unit="us", name="dt")
+        df = pd.DataFrame({"a": [1, 2, 3]}, index=idx)
+        df.to_parquet(temp_file, engine=pa)
 
-        expected = df[:]
-        if timezone_aware_date_list.tzinfo != datetime.UTC:
-            # pyarrow returns pytz.FixedOffset while pandas constructs datetime.timezone
-            # https://github.com/pandas-dev/pandas/issues/37286
-            try:
-                import pytz
-            except ImportError:
-                pass
-            else:
-                offset = df.index.tz.utcoffset(timezone_aware_date_list)
-                tz = pytz.FixedOffset(offset.total_seconds() / 60)
-                expected.index = expected.index.tz_convert(tz)
-                expected["index_as_col"] = expected["index_as_col"].dt.tz_convert(tz)
-        check_round_trip(df, temp_file, pa, check_dtype=False, expected=expected)
+        result = read_parquet(temp_file, engine=pa, dtype_backend="pyarrow")
+
+        expected = df.astype("int64[pyarrow]")
+        expected.index = idx.astype(pd.ArrowDtype(pyarrow.timestamp("us", tz=tz)))
+        tm.assert_frame_equal(result, expected)
 
     def test_filter_row_groups(self, pa, temp_file):
         # https://github.com/pandas-dev/pandas/issues/26551
         pytest.importorskip("pyarrow")
         df = pd.DataFrame({"a": list(range(3))})
         df.to_parquet(temp_file, engine=pa)
-        result = read_parquet(temp_file, pa, filters=[("a", "==", 0)])
+        result = read_parquet(temp_file, engine=pa, filters=[("a", "==", 0)])
         assert len(result) == 1
 
-    @pytest.mark.filterwarnings("ignore:make_block is deprecated:DeprecationWarning")
+    def test_nested_list_compliant(self, pa, temp_file):
+        # GH#43689 nested lists use the Parquet-spec "element" field name
+        pq = pytest.importorskip("pyarrow.parquet")
+        df = pd.DataFrame({"a": [[[1, 2, 3]], [[4, 5, 6]]]})
+        df.to_parquet(temp_file, engine=pa)
+
+        result = pq.ParquetFile(temp_file).schema.column(0).path
+        assert result == "a.list.element.list.element"
+
+    # from the direct pyarrow.Table.from_pandas call, see GH#68426
+    @pytest.mark.filterwarnings(
+        "ignore:.*values returning.*:pandas.errors.Pandas4Warning"
+    )
     def test_read_dtype_backend_pyarrow_config(self, pa, df_full, temp_file):
         import pyarrow
 
@@ -1093,7 +1192,7 @@ class TestParquetPyArrow(Base):
                 [b"foo", b"bar"],
                 marks=pytest.mark.xfail(
                     pa_version_under20p0,
-                    raises=NotImplementedError,
+                    raises=TypeError,
                     reason="https://github.com/apache/arrow/pull/44171",
                 ),
             ),
@@ -1120,84 +1219,71 @@ class TestParquetPyArrow(Base):
         df = pd.DataFrame(index=pd.Index(["a", "b", "c"], name="custom name"))
         check_round_trip(df, temp_file, pa)
 
-    def test_df_attrs_persistence(self, tmp_path, pa):
-        path = tmp_path / "test_df_metadata.p"
+    def test_empty_column_multiindex(self, pa, temp_file):
+        # GH#40173 reading back an empty frame with a column MultiIndex used to
+        # raise inside pyarrow's metadata reconstruction
+        df = pd.DataFrame(columns=pd.MultiIndex(levels=[["abc"], []], codes=[[], []]))
+        # the unused "abc" level value is not preserved through the round-trip
+        expected = df.copy()
+        expected.columns = expected.columns.remove_unused_levels()
+        check_round_trip(df, temp_file, pa, expected=expected)
+
+    def test_df_attrs_persistence(self, temp_file, pa):
         df = pd.DataFrame(data={1: [1]})
         df.attrs = {"test_attribute": 1}
-        df.to_parquet(path, engine=pa)
-        new_df = read_parquet(path, engine=pa)
+        df.to_parquet(temp_file, engine=pa)
+        new_df = read_parquet(temp_file, engine=pa)
         assert new_df.attrs == df.attrs
 
-    def test_string_inference(self, tmp_path, pa, using_infer_string):
+    def test_string_inference(self, temp_file, pa, using_infer_string):
         # GH#54431
-        path = tmp_path / "test_string_inference.p"
         df = pd.DataFrame(data={"a": ["x", "y"]}, index=["a", "b"])
-        df.to_parquet(path, engine=pa)
-        with pd.option_context("future.infer_string", True):
-            result = read_parquet(path, engine=pa)
-        dtype = pd.StringDtype(na_value=np.nan)
-        expected = pd.DataFrame(
-            data={"a": ["x", "y"]},
-            dtype=dtype,
-            index=pd.Index(["a", "b"], dtype=dtype),
-            columns=pd.Index(
-                ["a"],
-                dtype=(
-                    object if pa_version_under19p0 and not using_infer_string else dtype
-                ),
-            ),
-        )
+        df.to_parquet(temp_file, engine=pa)
+        result = read_parquet(temp_file, engine=pa)
+        expected = df.copy()
+        if pa_version_under19p0 and not using_infer_string:
+            expected.columns = expected.columns.astype(object)
         tm.assert_frame_equal(result, expected)
 
-    def test_roundtrip_decimal(self, tmp_path, pa):
+    def test_roundtrip_decimal(self, temp_file, pa):
         # GH#54768
         import pyarrow as pa
 
-        path = tmp_path / "decimal.p"
         df = pd.DataFrame({"a": [Decimal("123.00")]}, dtype="string[pyarrow]")
-        df.to_parquet(path, schema=pa.schema([("a", pa.decimal128(5))]))
-        result = read_parquet(path)
+        df.to_parquet(temp_file, schema=pa.schema([("a", pa.decimal128(5))]))
+        result = read_parquet(temp_file)
         if pa_version_under19p0:
             expected = pd.DataFrame({"a": ["123"]}, dtype="string")
         else:
             expected = pd.DataFrame({"a": [Decimal("123.00")]}, dtype="object")
         tm.assert_frame_equal(result, expected)
 
-    def test_infer_string_large_string_type(self, tmp_path, pa):
+    def test_infer_string_large_string_type(self, temp_file, pa):
         # GH#54798
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        path = tmp_path / "large_string.p"
-
         table = pa.table({"a": pa.array([None, "b", "c"], pa.large_string())})
-        pq.write_table(table, path)
-
-        with pd.option_context("future.infer_string", True):
-            result = read_parquet(path)
-        expected = pd.DataFrame(
-            data={"a": [None, "b", "c"]},
-            dtype=pd.StringDtype(na_value=np.nan),
-            columns=pd.Index(["a"], dtype=pd.StringDtype(na_value=np.nan)),
-        )
+        pq.write_table(table, temp_file)
+        result = read_parquet(temp_file)
+        expected = pd.DataFrame(data={"a": [None, "b", "c"]})
         tm.assert_frame_equal(result, expected)
 
-    # NOTE: this test is not run by default, because it requires a lot of memory (>5GB)
-    # @pytest.mark.slow
-    # def test_string_column_above_2GB(self, tmp_path, pa):
-    #     # https://github.com/pandas-dev/pandas/issues/55606
-    #     # above 2GB of string data
-    #     v1 = b"x" * 100000000
-    #     v2 = b"x" * 147483646
-    #     df = pd.DataFrame({"strings": [v1] * 20 + [v2] + ["x"] * 20}, dtype="string")
-    #     df.to_parquet(tmp_path / "test.parquet")
-    #     result = read_parquet(tmp_path / "test.parquet")
-    #     assert result["strings"].dtype == "string"
-    # FIXME: don't leave commented-out
+    @pytest.mark.high_memory
+    def test_string_column_above_2GB(self, temp_file, pa):
+        # GH#55606 above 2GB of string data
+        val1 = b"x" * 100000000
+        val2 = b"x" * 147483646
+        df = pd.DataFrame(
+            {"strings": [val1] * 20 + [val2] + ["x"] * 20}, dtype="string"
+        )
+        df.to_parquet(temp_file)
+        result = read_parquet(temp_file)
+        assert result["strings"].dtype == "string"
 
     def test_non_nanosecond_timestamps(self, temp_file):
         # GH#49236
-        pa = pytest.importorskip("pyarrow", "13.0.0")
+        pa = pytest.importorskip("pyarrow")
         pq = pytest.importorskip("pyarrow.parquet")
 
         arr = pa.array([datetime.datetime(1600, 1, 1)], type=pa.timestamp("us"))
@@ -1210,8 +1296,17 @@ class TestParquetPyArrow(Base):
         )
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.skipif(
+        pa_version_under18p0, reason="pyarrow < 18 writes unit-less datetime64 metadata"
+    )
+    def test_datetime64_column_index_roundtrip(self, pa, temp_file):
+        # GH#55118
+        df = pd.DataFrame([1, 2, 3])
+        df.columns = df.columns.astype("datetime64[us]")
+        check_round_trip(df, temp_file, pa)
+
     def test_maps_as_pydicts(self, pa, temp_file):
-        pyarrow = pytest.importorskip("pyarrow", "13.0.0")
+        pyarrow = pytest.importorskip("pyarrow")
 
         schema = pyarrow.schema(
             [("foo", pyarrow.map_(pyarrow.string(), pyarrow.int64()))]
@@ -1225,12 +1320,177 @@ class TestParquetPyArrow(Base):
             read_kwargs={"to_pandas_kwargs": {"maps_as_pydicts": "strict"}},
         )
 
+    def test_to_parquet_local_path_does_not_call_get_handle(
+        self, pa, temp_file, monkeypatch
+    ):
+        # GH#65810 a local path must not go through get_handle: it opened the
+        # path only to unwrap the name back to a string, so the path was opened
+        # a second time and output was truncated to 0 bytes on filesystems that
+        # finalize contents on close
+        def fail(*args, **kwargs):
+            pytest.fail("get_handle should not be called for a local path")
 
+        monkeypatch.setattr("pandas.io.parquet.get_handle", fail)
+
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        df.to_parquet(temp_file, engine=pa)
+
+    def test_to_parquet_local_path_opens_destination_once(
+        self, pa, temp_file, monkeypatch
+    ):
+        # GH#65810 the destination is opened once and in C++ -- pandas opens it
+        # as a pa.OSFile for pyarrow to write into (GH#69022), so nothing opens
+        # the path through builtins.open
+        opens = []
+        real_open = open
+        target = os.fspath(temp_file)
+
+        def spy_open(file, *args, **kwargs):
+            if os.fspath(file) == target:
+                opens.append(file)
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", spy_open)
+
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        df.to_parquet(temp_file, engine=pa)
+        assert opens == []
+
+    def test_to_parquet_missing_parent_directory_raises(self, pa, tmp_path):
+        # GH#65810 skipping get_handle must keep its parent-directory check
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        path = tmp_path / "missing" / "out.parquet"
+        msg = "Cannot save file into a non-existent directory"
+        with pytest.raises(OSError, match=msg):
+            df.to_parquet(path, engine=pa)
+
+    def test_read_parquet_with_self_destruct(self, pa, temp_file):
+        # GH#66509
+        df = pd.DataFrame({0: [0.25]})
+        check_round_trip(
+            df,
+            temp_file,
+            engine=pa,
+            read_kwargs={"to_pandas_kwargs": {"self_destruct": True}},
+        )
+
+    def test_read_parquet_url_still_uses_get_handle(self, pa, monkeypatch):
+        # GH#65810 only local paths skip get_handle; non-fsspec URLs must still
+        # be routed through it because pyarrow cannot fetch them
+        url = "http://example.com/nonexistent.parquet"
+        calls = []
+
+        def stub(path, mode, **kwargs):
+            calls.append((path, mode))
+            raise ValueError("reached get_handle")
+
+        monkeypatch.setattr("pandas.io.parquet.get_handle", stub)
+
+        with pytest.raises(ValueError, match="reached get_handle"):
+            read_parquet(url, engine=pa)
+        assert calls == [(url, "rb")]
+
+    @td.skip_if_windows  # os.chmod does not work in windows
+    def test_to_parquet_unwritable_path_keeps_existing_file(self, pa, tmp_path):
+        # GH#69022 pyarrow.parquet.write_table deletes a path-like target when
+        # the write raises, so handing it the path let a failure to open the
+        # destination destroy the file that was already there
+        path = tmp_path / "out.parquet"
+        pd.DataFrame({"a": [1, 2, 3]}).to_parquet(path, engine=pa)
+        expected = path.read_bytes()
+        path.chmod(0o444)
+
+        try:
+            with open(path, "r+b"):
+                pytest.skip("Running as sudo.")
+        except PermissionError:
+            pass
+
+        with pytest.raises(PermissionError, match="Failed to open local file"):
+            pd.DataFrame({"a": [4, 5, 6]}).to_parquet(path, engine=pa)
+
+        assert path.exists()
+        assert path.read_bytes() == expected
+
+    def test_to_parquet_invalid_kwarg_keeps_existing_file(self, pa, tmp_path):
+        # GH#45815 pyarrow opens the destination before rejecting the kwarg
+        path = tmp_path / "out.parquet"
+        pd.DataFrame({"a": [1, 2, 3]}).to_parquet(path, engine=pa)
+        expected = path.read_bytes()
+
+        with pytest.raises(TypeError, match="partitions_cols"):
+            pd.DataFrame({"a": [4, 5, 6]}).to_parquet(
+                path, engine=pa, partitions_cols=["a"]
+            )
+        assert path.read_bytes() == expected
+
+    def test_to_parquet_invalid_kwarg_directory_path(self, pa, tmp_path):
+        # GH#45815 the misspelled kwarg is reported, not IsADirectoryError
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        with pytest.raises(TypeError, match="partitions_cols"):
+            df.to_parquet(tmp_path, engine=pa, partitions_cols=["a"])
+
+    def test_to_parquet_metadata_collector(self, pa, temp_file):
+        # GH#45815 the kwarg validation must not add to metadata_collector
+        collector = []
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        df.to_parquet(temp_file, engine=pa, metadata_collector=collector)
+        assert len(collector) == 1
+        assert collector[0].num_rows == 3
+
+    def test_to_parquet_encryption_properties(self, pa, temp_file):
+        # GH#45815 the kwarg validation must not use up encryption_properties,
+        # which pyarrow<20 rejects on a second write
+        pe = pytest.importorskip("pyarrow.parquet.encryption")
+
+        class InMemoryKmsClient(pe.KmsClient):
+            # toy client: wrapped key is base64(master key + data key)
+            def __init__(self, config):
+                pe.KmsClient.__init__(self)
+                self.master_keys = config.custom_kms_conf
+
+            def wrap_key(self, key_bytes, master_key_identifier):
+                master_key = self.master_keys[master_key_identifier].encode()
+                return base64.b64encode(master_key + key_bytes)
+
+            def unwrap_key(self, wrapped_key, master_key_identifier):
+                master_key = self.master_keys[master_key_identifier]
+                return base64.b64decode(wrapped_key)[len(master_key) :]
+
+        kms_config = pe.KmsConnectionConfig(
+            custom_kms_conf={"footer": "0123456789012345", "col": "1234567890123450"}
+        )
+        factory = pe.CryptoFactory(InMemoryKmsClient)
+        encryption_config = pe.EncryptionConfiguration(
+            footer_key="footer", column_keys={"col": ["a"]}, double_wrapping=False
+        )
+        df = pd.DataFrame({"a": [1, 2, 3]})
+        df.to_parquet(
+            temp_file,
+            engine=pa,
+            encryption_properties=factory.file_encryption_properties(
+                kms_config, encryption_config
+            ),
+        )
+
+        result = read_parquet(
+            temp_file,
+            engine=pa,
+            decryption_properties=factory.file_decryption_properties(kms_config),
+        )
+        tm.assert_frame_equal(result, df)
+
+
+@pytest.mark.filterwarnings("ignore:.*values returning.*:pandas.errors.Pandas4Warning")
 class TestParquetFastParquet(Base):
     def test_basic(self, fp, df_full, request, temp_file):
+        if using_string_dtype():
+            request.applymarker(
+                pytest.mark.xfail(reason="TODO(infer_string) fastparquet")
+            )
         pytz = pytest.importorskip("pytz")
 
-        tz = pytz.timezone("US/Eastern")
+        tz = pytz.timezone("America/New_York")
         df = df_full
 
         dti = pd.date_range("20130101", periods=3, tz=tz)
@@ -1266,7 +1526,11 @@ class TestParquetFastParquet(Base):
         msg = "Cannot create parquet dataset with duplicate column names"
         self.check_error_on_write(df, fp, ValueError, msg, temp_file)
 
-    def test_bool_with_none(self, fp, request, temp_file):
+    # astype(copy=False) usage in fastparquet/writer.py
+    @pytest.mark.filterwarnings(
+        "ignore:The copy keyword is deprecated and will:pandas.errors.Pandas4Warning"
+    )
+    def test_bool_with_none(self, fp, temp_file):
         df = pd.DataFrame({"a": [True, None, False]})
         expected = pd.DataFrame({"a": [1.0, np.nan, 0.0]}, dtype="float16")
         # Fastparquet bug in 0.7.1 makes it so that this dtype becomes
@@ -1284,6 +1548,10 @@ class TestParquetFastParquet(Base):
         msg = "Can't infer object conversion type"
         self.check_error_on_write(df, fp, ValueError, msg, temp_file)
 
+    @pytest.mark.xfail(
+        using_string_dtype() and _HAVE_PYARROW and _fp_version_lt_2026_5,
+        reason="fastparquet < 2026.5.0 can't write ArrowStringArray",
+    )
     def test_categorical(self, fp, temp_file):
         df = pd.DataFrame({"a": pd.Categorical(list("abc"))})
         check_round_trip(df, temp_file, fp)
@@ -1292,9 +1560,13 @@ class TestParquetFastParquet(Base):
         d = {"a": list(range(3))}
         df = pd.DataFrame(d)
         df.to_parquet(temp_file, engine=fp, compression=None, row_group_offsets=1)
-        result = read_parquet(temp_file, fp, filters=[("a", "==", 0)])
+        result = read_parquet(temp_file, engine=fp, filters=[("a", "==", 0)])
         assert len(result) == 1
 
+    @pytest.mark.xfail(
+        using_string_dtype() and _HAVE_PYARROW,
+        reason="fastparquet can't write ArrowStringArray",
+    )
     @pytest.mark.single_cpu
     def test_s3_roundtrip(self, df_compat, s3_bucket_public, s3so, fp, temp_file):
         # GH #19134
@@ -1307,6 +1579,10 @@ class TestParquetFastParquet(Base):
             write_kwargs={"compression": None, "storage_options": s3so},
         )
 
+    @pytest.mark.xfail(
+        using_string_dtype() and _HAVE_PYARROW and _fp_version_lt_2026_5,
+        reason="fastparquet < 2026.5.0 can't write ArrowStringArray",
+    )
     def test_partition_cols_supported(self, tmp_path, fp, df_full):
         # GH #23283
         partition_cols = ["bool", "int"]
@@ -1323,6 +1599,10 @@ class TestParquetFastParquet(Base):
         actual_partition_cols = fastparquet.ParquetFile(str(tmp_path), False).cats
         assert len(actual_partition_cols) == 2
 
+    @pytest.mark.xfail(
+        using_string_dtype() and _HAVE_PYARROW and _fp_version_lt_2026_5,
+        reason="fastparquet < 2026.5.0 can't write ArrowStringArray",
+    )
     def test_partition_cols_string(self, tmp_path, fp, df_full):
         # GH #27117
         partition_cols = "bool"
@@ -1339,6 +1619,10 @@ class TestParquetFastParquet(Base):
         actual_partition_cols = fastparquet.ParquetFile(str(tmp_path), False).cats
         assert len(actual_partition_cols) == 1
 
+    @pytest.mark.xfail(
+        using_string_dtype() and _HAVE_PYARROW and _fp_version_lt_2026_5,
+        reason="fastparquet < 2026.5.0 can't write ArrowStringArray",
+    )
     def test_partition_on_supported(self, tmp_path, fp, df_full):
         # GH #23283
         partition_cols = ["bool", "int"]
@@ -1468,3 +1752,19 @@ class TestParquetFastParquet(Base):
         df.to_parquet(temp_file)
         with pytest.raises(ValueError, match=msg):
             read_parquet(temp_file, dtype_backend="numpy")
+
+
+@pytest.mark.xfail(
+    pa_version_under26p0,
+    reason="Upstream PyArrow fails to cast FIXED_LEN_BYTE_ARRAY to UUID - GH 61602",
+)
+@td.skip_if_no("pyarrow", min_version="24.0.0")
+def test_to_parquet_uuid_supported(temp_file):
+    # GH 61602
+    expected = pd.DataFrame({"id": [uuid.uuid4(), uuid.uuid4()]})
+
+    expected.to_parquet(temp_file, engine="pyarrow")
+
+    result = read_parquet(temp_file, engine="pyarrow")
+
+    tm.assert_frame_equal(result, expected)

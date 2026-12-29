@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -76,11 +78,11 @@ class TestNumpyEADtype:
     @pytest.mark.parametrize(
         "dtype",
         [
-            "datetime64[ns, US/Eastern]",
+            "datetime64[ns, America/New_York]",
             "datetime64[ns, Asia/Tokyo]",
             "datetime64[ns, UTC]",
             # GH#33885 check that the M8 alias is understood
-            "M8[ns, US/Eastern]",
+            "M8[ns, America/New_York]",
             "M8[ns, Asia/Tokyo]",
             "M8[ns, UTC]",
         ],
@@ -110,7 +112,7 @@ class TestNumpyEADtype:
 
 
 dtypes = {
-    "datetime_tz": com.pandas_dtype("datetime64[ns, US/Eastern]"),
+    "datetime_tz": com.pandas_dtype("datetime64[ns, America/New_York]"),
     "datetime": com.pandas_dtype("datetime64[ns]"),
     "timedelta": com.pandas_dtype("timedelta64[ns]"),
     "period": PeriodDtype("D"),
@@ -146,7 +148,7 @@ def test_pyarrow_string_import_error(name, dtype):
         (np.float32, np.float64),
         (PeriodDtype("D"), PeriodDtype("2D")),  # PeriodType
         (
-            com.pandas_dtype("datetime64[ns, US/Eastern]"),
+            com.pandas_dtype("datetime64[ns, America/New_York]"),
             com.pandas_dtype("datetime64[ns, CET]"),
         ),  # Datetime
         (None, None),  # gh-15941: no exception should be raised.
@@ -167,9 +169,6 @@ def get_is_dtype_funcs():
     return [getattr(com, fname) for fname in fnames]
 
 
-@pytest.mark.filterwarnings(
-    "ignore:is_categorical_dtype is deprecated:DeprecationWarning"
-)
 @pytest.mark.parametrize("func", get_is_dtype_funcs(), ids=lambda x: x.__name__)
 def test_get_dtype_error_catch(func):
     # see gh-15941
@@ -239,7 +238,9 @@ def test_is_datetime64tz_dtype():
         assert not com.is_datetime64tz_dtype(object)
         assert not com.is_datetime64tz_dtype([1, 2, 3])
         assert not com.is_datetime64tz_dtype(pd.DatetimeIndex([1, 2, 3]))
-        assert com.is_datetime64tz_dtype(pd.DatetimeIndex(["2000"], tz="US/Eastern"))
+        assert com.is_datetime64tz_dtype(
+            pd.DatetimeIndex(["2000"], tz="America/New_York")
+        )
 
 
 def test_custom_ea_kind_M_not_datetime64tz():
@@ -338,17 +339,19 @@ def test_is_string_dtype_nullable(nullable_string_dtype):
     assert com.is_string_dtype(pd.array(["a", "b"], dtype=nullable_string_dtype))
 
 
-integer_dtypes: list = []
+integer_dtypes: list[Any] = []
 
 
 @pytest.mark.parametrize(
     "dtype",
-    integer_dtypes
-    + [pd.Series([1, 2])]
-    + tm.ALL_INT_NUMPY_DTYPES
-    + to_numpy_dtypes(tm.ALL_INT_NUMPY_DTYPES)
-    + tm.ALL_INT_EA_DTYPES
-    + to_ea_dtypes(tm.ALL_INT_EA_DTYPES),
+    [
+        *integer_dtypes,
+        pd.Series([1, 2]),
+        *tm.ALL_INT_NUMPY_DTYPES,
+        *to_numpy_dtypes(tm.ALL_INT_NUMPY_DTYPES),
+        *tm.ALL_INT_EA_DTYPES,
+        *to_ea_dtypes(tm.ALL_INT_EA_DTYPES),
+    ],
 )
 def test_is_integer_dtype(dtype):
     assert com.is_integer_dtype(dtype)
@@ -363,24 +366,26 @@ def test_is_integer_dtype(dtype):
         np.timedelta64,
         pd.Index([1, 2.0]),
         np.array(["a", "b"]),
-        np.array([], dtype=np.timedelta64),
+        np.array([], dtype="m8[ns]"),
     ],
 )
 def test_is_not_integer_dtype(dtype):
     assert not com.is_integer_dtype(dtype)
 
 
-signed_integer_dtypes: list = []
+signed_integer_dtypes: list[Any] = []
 
 
 @pytest.mark.parametrize(
     "dtype",
-    signed_integer_dtypes
-    + [pd.Series([1, 2])]
-    + tm.SIGNED_INT_NUMPY_DTYPES
-    + to_numpy_dtypes(tm.SIGNED_INT_NUMPY_DTYPES)
-    + tm.SIGNED_INT_EA_DTYPES
-    + to_ea_dtypes(tm.SIGNED_INT_EA_DTYPES),
+    [
+        *signed_integer_dtypes,
+        pd.Series([1, 2]),
+        *tm.SIGNED_INT_NUMPY_DTYPES,
+        *to_numpy_dtypes(tm.SIGNED_INT_NUMPY_DTYPES),
+        *tm.SIGNED_INT_EA_DTYPES,
+        *to_ea_dtypes(tm.SIGNED_INT_EA_DTYPES),
+    ],
 )
 def test_is_signed_integer_dtype(dtype):
     assert com.is_integer_dtype(dtype)
@@ -395,28 +400,30 @@ def test_is_signed_integer_dtype(dtype):
         np.timedelta64,
         pd.Index([1, 2.0]),
         np.array(["a", "b"]),
-        np.array([], dtype=np.timedelta64),
-    ]
-    + tm.UNSIGNED_INT_NUMPY_DTYPES
-    + to_numpy_dtypes(tm.UNSIGNED_INT_NUMPY_DTYPES)
-    + tm.UNSIGNED_INT_EA_DTYPES
-    + to_ea_dtypes(tm.UNSIGNED_INT_EA_DTYPES),
+        np.array([], dtype="m8[ns]"),
+        *tm.UNSIGNED_INT_NUMPY_DTYPES,
+        *to_numpy_dtypes(tm.UNSIGNED_INT_NUMPY_DTYPES),
+        *tm.UNSIGNED_INT_EA_DTYPES,
+        *to_ea_dtypes(tm.UNSIGNED_INT_EA_DTYPES),
+    ],
 )
 def test_is_not_signed_integer_dtype(dtype):
     assert not com.is_signed_integer_dtype(dtype)
 
 
-unsigned_integer_dtypes: list = []
+unsigned_integer_dtypes: list[Any] = []
 
 
 @pytest.mark.parametrize(
     "dtype",
-    unsigned_integer_dtypes
-    + [pd.Series([1, 2], dtype=np.uint32)]
-    + tm.UNSIGNED_INT_NUMPY_DTYPES
-    + to_numpy_dtypes(tm.UNSIGNED_INT_NUMPY_DTYPES)
-    + tm.UNSIGNED_INT_EA_DTYPES
-    + to_ea_dtypes(tm.UNSIGNED_INT_EA_DTYPES),
+    [
+        *unsigned_integer_dtypes,
+        pd.Series([1, 2], dtype=np.uint32),
+        *tm.UNSIGNED_INT_NUMPY_DTYPES,
+        *to_numpy_dtypes(tm.UNSIGNED_INT_NUMPY_DTYPES),
+        *tm.UNSIGNED_INT_EA_DTYPES,
+        *to_ea_dtypes(tm.UNSIGNED_INT_EA_DTYPES),
+    ],
 )
 def test_is_unsigned_integer_dtype(dtype):
     assert com.is_unsigned_integer_dtype(dtype)
@@ -431,12 +438,12 @@ def test_is_unsigned_integer_dtype(dtype):
         np.timedelta64,
         pd.Index([1, 2.0]),
         np.array(["a", "b"]),
-        np.array([], dtype=np.timedelta64),
-    ]
-    + tm.SIGNED_INT_NUMPY_DTYPES
-    + to_numpy_dtypes(tm.SIGNED_INT_NUMPY_DTYPES)
-    + tm.SIGNED_INT_EA_DTYPES
-    + to_ea_dtypes(tm.SIGNED_INT_EA_DTYPES),
+        np.array([], dtype="m8[ns]"),
+        *tm.SIGNED_INT_NUMPY_DTYPES,
+        *to_numpy_dtypes(tm.SIGNED_INT_NUMPY_DTYPES),
+        *tm.SIGNED_INT_EA_DTYPES,
+        *to_ea_dtypes(tm.SIGNED_INT_EA_DTYPES),
+    ],
 )
 def test_is_not_unsigned_integer_dtype(dtype):
     assert not com.is_unsigned_integer_dtype(dtype)
@@ -497,7 +504,7 @@ def test_is_datetime64_any_dtype():
 
     assert com.is_datetime64_any_dtype(np.datetime64)
     assert com.is_datetime64_any_dtype(np.array([], dtype=np.datetime64))
-    assert com.is_datetime64_any_dtype(DatetimeTZDtype("ns", "US/Eastern"))
+    assert com.is_datetime64_any_dtype(DatetimeTZDtype("ns", "America/New_York"))
     assert com.is_datetime64_any_dtype(
         pd.DatetimeIndex([1, 2, 3], dtype="datetime64[ns]")
     )
@@ -514,18 +521,21 @@ def test_is_datetime64_ns_dtype():
     # This datetime array has the wrong unit (ps instead of ns)
     assert not com.is_datetime64_ns_dtype(np.array([], dtype="datetime64[ps]"))
 
-    assert com.is_datetime64_ns_dtype(DatetimeTZDtype("ns", "US/Eastern"))
+    assert com.is_datetime64_ns_dtype(DatetimeTZDtype("ns", "America/New_York"))
     assert com.is_datetime64_ns_dtype(
         pd.DatetimeIndex([1, 2, 3], dtype=np.dtype("datetime64[ns]"))
     )
 
     # non-nano dt64tz
-    assert not com.is_datetime64_ns_dtype(DatetimeTZDtype("us", "US/Eastern"))
+    assert not com.is_datetime64_ns_dtype(DatetimeTZDtype("us", "America/New_York"))
 
 
+@pytest.mark.filterwarnings(
+    "ignore:.*'generic' unit for NumPy timedelta:DeprecationWarning"
+)
 def test_is_timedelta64_ns_dtype():
     assert not com.is_timedelta64_ns_dtype(np.dtype("m8[ps]"))
-    assert not com.is_timedelta64_ns_dtype(np.array([1, 2], dtype=np.timedelta64))
+    assert not com.is_timedelta64_ns_dtype(np.array([1, 2], dtype="m8"))
 
     assert com.is_timedelta64_ns_dtype(np.dtype("m8[ns]"))
     assert com.is_timedelta64_ns_dtype(np.array([1, 2], dtype="m8[ns]"))
@@ -551,8 +561,50 @@ def test_needs_i8_conversion():
     assert com.needs_i8_conversion(np.dtype(np.datetime64))
     assert not com.needs_i8_conversion(pd.Series([], dtype="timedelta64[ns]"))
     assert com.needs_i8_conversion(pd.Series([], dtype="timedelta64[ns]").dtype)
-    assert not com.needs_i8_conversion(pd.DatetimeIndex(["2000"], tz="US/Eastern"))
-    assert com.needs_i8_conversion(pd.DatetimeIndex(["2000"], tz="US/Eastern").dtype)
+    assert not com.needs_i8_conversion(
+        pd.DatetimeIndex(["2000"], tz="America/New_York")
+    )
+    assert com.needs_i8_conversion(
+        pd.DatetimeIndex(["2000"], tz="America/New_York").dtype
+    )
+
+
+@td.skip_if_no("pyarrow")
+@pytest.mark.parametrize(
+    "dtype_str, expected",
+    [
+        ("timestamp[s][pyarrow]", True),
+        ("timestamp[ns][pyarrow]", True),
+        ("timestamp[us, tz=America/New_York][pyarrow]", True),
+        ("duration[s][pyarrow]", True),
+        ("duration[ns][pyarrow]", True),
+        # date32/date64 report dtype.kind == "M" but are not backed by a
+        #  DatetimeArray, so a kind-based check would wrongly include them
+        ("date32[day][pyarrow]", False),
+        ("date64[ms][pyarrow]", False),
+        ("time32[s][pyarrow]", False),
+        ("time64[us][pyarrow]", False),
+        ("int64[pyarrow]", False),
+        ("null[pyarrow]", False),
+        # resolves to StringDtype, not ArrowDtype
+        ("string[pyarrow]", False),
+    ],
+)
+def test_is_arrow_temporal_dtype(dtype_str, expected):
+    # GH#66445 the check must match on the pyarrow type, not on dtype.kind
+    assert com.is_arrow_temporal_dtype(pandas_dtype(dtype_str)) is expected
+
+
+@pytest.mark.parametrize(
+    "dtype_str",
+    ["M8[ns]", "m8[ns]", "int64", "datetime64[ns, America/New_York]", "period[D]"],
+)
+def test_is_arrow_temporal_dtype_non_arrow(dtype_str):
+    # GH#66445 non-ArrowDtype input is always False, including the NumPy and
+    #  extension dtypes that needs_i8_conversion does cover. Kept separate from
+    #  test_is_arrow_temporal_dtype so these still run without pyarrow
+    #  installed; ``None`` is covered by test_get_dtype_error_catch.
+    assert not com.is_arrow_temporal_dtype(pandas_dtype(dtype_str))
 
 
 def test_is_numeric_dtype():
@@ -560,7 +612,7 @@ def test_is_numeric_dtype():
     assert not com.is_numeric_dtype(np.datetime64)
     assert not com.is_numeric_dtype(np.timedelta64)
     assert not com.is_numeric_dtype(np.array(["a", "b"]))
-    assert not com.is_numeric_dtype(np.array([], dtype=np.timedelta64))
+    assert not com.is_numeric_dtype(np.array([], dtype="m8[ns]"))
 
     assert com.is_numeric_dtype(int)
     assert com.is_numeric_dtype(float)
@@ -580,6 +632,7 @@ def test_is_numeric_dtype():
         def construct_array_type(self):
             raise NotImplementedError
 
+        @property
         def _is_numeric(self) -> bool:
             return True
 
@@ -647,9 +700,11 @@ def test_is_extension_array_dtype(check_scipy):
     assert com.is_extension_array_dtype(cat)
     assert com.is_extension_array_dtype(pd.Series(cat))
     assert com.is_extension_array_dtype(SparseArray([1, 2, 3]))
-    assert com.is_extension_array_dtype(pd.DatetimeIndex(["2000"], tz="US/Eastern"))
+    assert com.is_extension_array_dtype(
+        pd.DatetimeIndex(["2000"], tz="America/New_York")
+    )
 
-    dtype = DatetimeTZDtype("ns", tz="US/Eastern")
+    dtype = DatetimeTZDtype("ns", tz="America/New_York")
     s = pd.Series([], dtype=dtype)
     assert com.is_extension_array_dtype(s)
 
@@ -711,6 +766,10 @@ def test_get_dtype(input_param, result):
         # numpy dev changed from double-quotes to single quotes
         ("random string", "data type [\"']random string[\"'] not understood"),
         (pd.DataFrame([1, 2]), "data type not understood"),
+        (
+            np.typing.NDArray[np.float32],
+            "data type not understood|Cannot interpret.*numpy.*as a data type",
+        ),
     ],
 )
 def test_get_dtype_fails(input_param, expected_error_message):
@@ -810,6 +869,9 @@ def test_pandas_dtype_ea_not_instance():
         assert pandas_dtype(CategoricalDtype) == CategoricalDtype()
 
 
+@pytest.mark.filterwarnings(
+    "ignore:The 'future.infer_string' option:pandas.errors.Pandas4Warning"
+)
 def test_pandas_dtype_string_dtypes(string_storage):
     with pd.option_context("future.infer_string", True):
         # with the default string_storage setting

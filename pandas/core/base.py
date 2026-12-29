@@ -4,7 +4,6 @@ Base and utility classes for pandas objects.
 
 from __future__ import annotations
 
-import textwrap
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,8 +14,11 @@ from typing import (
     final,
     overload,
 )
+import warnings
 
 import numpy as np
+
+from pandas._config import using_python_scalars
 
 from pandas._libs import lib
 from pandas._typing import (
@@ -29,18 +31,30 @@ from pandas._typing import (
 )
 from pandas.compat import PYPY
 from pandas.compat.numpy import function as nv
-from pandas.errors import AbstractMethodError
+from pandas.errors import (
+    AbstractMethodError,
+    Pandas4Warning,
+)
 from pandas.util._decorators import (
     cache_readonly,
-    doc,
+    deprecate_nonkeyword_arguments,
 )
+from pandas.util._exceptions import find_stack_level
 
-from pandas.core.dtypes.cast import can_hold_element
+from pandas.core.dtypes.cast import (
+    can_hold_element,
+    maybe_unbox_numpy_scalar,
+)
 from pandas.core.dtypes.common import (
     is_object_dtype,
     is_scalar,
 )
-from pandas.core.dtypes.dtypes import ExtensionDtype
+from pandas.core.dtypes.dtypes import (
+    ArrowDtype,
+    BaseMaskedDtype,
+    ExtensionDtype,
+    SparseDtype,
+)
 from pandas.core.dtypes.generic import (
     ABCDataFrame,
     ABCIndex,
@@ -60,6 +74,7 @@ from pandas.core import (
 from pandas.core.accessor import DirNamesMixin
 from pandas.core.arraylike import OpsMixin
 from pandas.core.arrays import ExtensionArray
+from pandas.core.arrays._utils import warn_unitless_to_numpy_dtype
 from pandas.core.construction import (
     ensure_wrapped_if_datetimelike,
     extract_array,
@@ -83,9 +98,6 @@ if TYPE_CHECKING:
         Index,
         Series,
     )
-
-
-_shared_docs: dict[str, str] = {}
 
 
 class PandasObject(DirNamesMixin):
@@ -212,11 +224,7 @@ class SelectionMixin(Generic[NDFrameT]):
             return self.obj[self._selection_list]
 
         if len(self.exclusions) > 0:
-            # equivalent to `self.obj.drop(self.exclusions, axis=1)
-            #  but this avoids consolidating and making a copy
-            # TODO: following GH#45287 can we now use .drop directly without
-            #  making a copy?
-            return self.obj._drop_axis(self.exclusions, axis=1, only_slice=True)
+            return self.obj._drop_axis(self.exclusions, axis=1)
         else:
             return self.obj
 
@@ -224,7 +232,19 @@ class SelectionMixin(Generic[NDFrameT]):
         if self._selection is not None:
             raise IndexError(f"Column(s) {self._selection} already selected")
 
-        if isinstance(key, (list, tuple, ABCSeries, ABCIndex, np.ndarray)):
+        # a tuple column key (e.g. MultiIndex) selects like DataFrame.__getitem__
+        if isinstance(key, tuple) and not (
+            self.obj.ndim == 2 and len(key) > 0 and key in self.obj.columns
+        ):
+            warnings.warn(
+                "Passing a tuple to __getitem__ is deprecated and "
+                "will raise a KeyError in a future version. Use a list instead.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
+            key = list(key)
+
+        if isinstance(key, (list, ABCSeries, ABCIndex, np.ndarray)):
             if len(self.obj.columns.intersection(key)) != len(set(key)):
                 bad_keys = list(set(key).difference(self.obj.columns))
                 raise KeyError(f"Columns not found: {str(bad_keys)[1:-1]}")
@@ -310,6 +330,10 @@ class IndexOpsMixin(OpsMixin):
         doc="""
         Return the transpose, which is by definition self.
 
+        For 1D objects (Series, Index) transposition has no effect; the
+        object is returned unchanged. Provided for API compatibility with
+        DataFrame and NumPy.
+
         See Also
         --------
         Index : Immutable sequence used for indexing and alignment.
@@ -343,6 +367,10 @@ class IndexOpsMixin(OpsMixin):
         """
         Return a tuple of the shape of the underlying data.
 
+        For a Series this is ``(length,)``; for a 1D Index, likewise a
+        single-element tuple. Useful for compatibility with NumPy and
+        other array-like APIs.
+
         See Also
         --------
         Series.ndim : Number of dimensions of the underlying data.
@@ -368,6 +396,9 @@ class IndexOpsMixin(OpsMixin):
     def ndim(self) -> int:
         """
         Number of dimensions of the underlying data, by definition 1.
+
+        Series and Index are one-dimensional; this property always returns 1
+        for compatibility with array-like interfaces.
 
         See Also
         --------
@@ -401,6 +432,10 @@ class IndexOpsMixin(OpsMixin):
     def item(self):
         """
         Return the first element of the underlying data as a Python scalar.
+
+        This method extracts the single element from a length-1 Series or
+        Index and returns it as a native Python scalar type (e.g., ``int``,
+        ``float``, ``str``).
 
         Returns
         -------
@@ -438,6 +473,9 @@ class IndexOpsMixin(OpsMixin):
         """
         Return the number of bytes in the underlying data.
 
+        Includes only the memory used by the array values; overhead such as
+        the index is not included. Useful for estimating memory usage.
+
         See Also
         --------
         Series.ndim : Number of dimensions of the underlying data.
@@ -470,6 +508,9 @@ class IndexOpsMixin(OpsMixin):
     def size(self) -> int:
         """
         Return the number of elements in the underlying data.
+
+        For a Series or Index this is the length (number of rows). Equivalent
+        to ``len(obj)`` and ``np.prod(obj.shape)``.
 
         See Also
         --------
@@ -571,6 +612,7 @@ class IndexOpsMixin(OpsMixin):
         """
         raise AbstractMethodError(self)
 
+    @deprecate_nonkeyword_arguments(Pandas4Warning, allowed_args=["self", "dtype"])
     def to_numpy(
         self,
         dtype: npt.DTypeLike | None = None,
@@ -581,15 +623,19 @@ class IndexOpsMixin(OpsMixin):
         """
         A NumPy ndarray representing the values in this Series or Index.
 
+        This method converts the underlying data to a NumPy array, optionally
+        specifying the desired dtype and handling of missing values. For
+        extension types, this may require copying data and coercing to a NumPy
+        type.
+
         Parameters
         ----------
         dtype : str or numpy.dtype, optional
             The dtype to pass to :meth:`numpy.asarray`.
         copy : bool, default False
             Whether to ensure that the returned value is not a view on
-            another array. Note that ``copy=False`` does not *ensure* that
-            ``to_numpy()`` is no-copy. Rather, ``copy=True`` ensure that
-            a copy is made, even if not strictly necessary.
+            another array. ``copy=False`` avoids a copy when possible but
+            does not guarantee a view.
         na_value : Any, optional
             The value to use for missing values. The default value depends
             on `dtype` and the type of the array.
@@ -642,6 +688,17 @@ class IndexOpsMixin(OpsMixin):
         datetime64[ns, tz] ndarray[object] (Timestamps)
         ================== ================================
 
+        For timezone-aware datetime data, calling ``to_numpy()`` without
+        specifying ``dtype`` produces an object-dtype array of
+        :class:`Timestamp` objects. This is significantly slower and uses
+        more memory than a native ``datetime64`` array. To avoid this,
+        pass an explicit ``dtype``:
+
+        - ``dtype="datetime64[ns]"`` converts to UTC and drops the
+          timezone, returning a native ``datetime64[ns]`` array.
+        - ``dtype=object`` explicitly requests Timestamp objects when
+          you need to preserve per-element timezone information.
+
         Examples
         --------
         >>> ser = pd.Series(pd.Categorical(["a", "b", "a"]))
@@ -674,6 +731,7 @@ class IndexOpsMixin(OpsMixin):
             raise TypeError(
                 f"to_numpy() got an unexpected keyword argument '{bad_keys}'"
             )
+        warn_unitless_to_numpy_dtype(dtype)
 
         fillna = (
             na_value is not lib.no_default
@@ -696,8 +754,10 @@ class IndexOpsMixin(OpsMixin):
         result = np.asarray(values, dtype=dtype)
 
         if (copy and not fillna) or not copy:
-            if np.shares_memory(self._values[:2], result[:2]):
-                # Take slices to improve performance of check
+            # Check identity first (O(1)) before the more expensive
+            # shares_memory check. Use the already-fetched `values` to
+            # avoid a second _values property access.
+            if result is values or np.shares_memory(values[:2], result[:2]):
                 if not copy:
                     result = result.view()
                     result.flags.writeable = False
@@ -744,25 +804,24 @@ class IndexOpsMixin(OpsMixin):
 
         >>> idx = pd.Index([np.nan, np.nan])
         >>> idx
-        Index([nan, nan], dtype='float64')
+        Index([NaN, NaN], dtype='float64')
         >>> idx.empty
         False
         """
         return not self.size
 
-    @doc(op="max", oppose="min", value="largest")
     def argmax(
         self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs
     ) -> int:
         """
-        Return int position of the {value} value in the Series.
+        Return int position of the largest value in the Series.
 
-        If the {op}imum is achieved in multiple locations,
+        If the maximum is achieved in multiple locations,
         the first row position is returned.
 
         Parameters
         ----------
-        axis : {{None}}
+        axis : None
             Unused. Parameter needed for compatibility with DataFrame.
         skipna : bool, default True
             Exclude NA/null values. If the entire Series is NA, or if ``skipna=False``
@@ -773,13 +832,13 @@ class IndexOpsMixin(OpsMixin):
         Returns
         -------
         int
-            Row position of the {op}imum value.
+            Row position of the maximum value.
 
         See Also
         --------
-        Series.arg{op} : Return position of the {op}imum value.
-        Series.arg{oppose} : Return position of the {oppose}imum value.
-        numpy.ndarray.arg{op} : Equivalent method for numpy arrays.
+        Series.argmax : Return position of the maximum value.
+        Series.argmin : Return position of the minimum value.
+        numpy.ndarray.argmax : Equivalent method for numpy arrays.
         Series.idxmax : Return index label of the maximum values.
         Series.idxmin : Return index label of the minimum values.
 
@@ -804,9 +863,9 @@ class IndexOpsMixin(OpsMixin):
         dtype: float64
 
         >>> s.argmax()
-        np.int64(2)
+        2
         >>> s.argmin()
-        np.int64(0)
+        0
 
         The maximum cereal calories is the third element and
         the minimum cereal calories is the first element,
@@ -817,30 +876,91 @@ class IndexOpsMixin(OpsMixin):
         skipna = nv.validate_argmax_with_skipna(skipna, args, kwargs)
 
         if isinstance(delegate, ExtensionArray):
-            return delegate.argmax(skipna=skipna)
+            result = delegate.argmax(skipna=skipna)
         else:
-            result = nanops.nanargmax(delegate, skipna=skipna)
-            # error: Incompatible return value type (got "Union[int, ndarray]", expected
-            # "int")
-            return result  # type: ignore[return-value]
+            # error: Incompatible types in assignment (expression has type
+            # "int | ndarray", variable has type "int")
+            result = nanops.nanargmax(  # type: ignore[assignment]
+                delegate, skipna=skipna
+            )
+        return maybe_unbox_numpy_scalar(result)
 
-    @doc(argmax, op="min", oppose="max", value="smallest")
     def argmin(
         self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs
     ) -> int:
+        """
+        Return int position of the smallest value in the Series.
+
+        If the minimum is achieved in multiple locations,
+        the first row position is returned.
+
+        Parameters
+        ----------
+        axis : None
+            Unused. Parameter needed for compatibility with DataFrame.
+        skipna : bool, default True
+            Exclude NA/null values. If the entire Series is NA, or if ``skipna=False``
+            and there is an NA value, this method will raise a ``ValueError``.
+        *args, **kwargs
+            Additional arguments and keywords for compatibility with NumPy.
+
+        Returns
+        -------
+        int
+            Row position of the minimum value.
+
+        See Also
+        --------
+        Series.argmin : Return position of the minimum value.
+        Series.argmax : Return position of the maximum value.
+        numpy.ndarray.argmin : Equivalent method for numpy arrays.
+        Series.idxmin : Return index label of the minimum values.
+        Series.idxmax : Return index label of the maximum values.
+
+        Examples
+        --------
+        Consider dataset containing cereal calories
+
+        >>> s = pd.Series(
+        ...     [100.0, 110.0, 120.0, 110.0],
+        ...     index=[
+        ...         "Corn Flakes",
+        ...         "Almond Delight",
+        ...         "Cinnamon Toast Crunch",
+        ...         "Cocoa Puff",
+        ...     ],
+        ... )
+        >>> s
+        Corn Flakes              100.0
+        Almond Delight           110.0
+        Cinnamon Toast Crunch    120.0
+        Cocoa Puff               110.0
+        dtype: float64
+
+        >>> s.argmax()
+        2
+        >>> s.argmin()
+        0
+
+        The maximum cereal calories is the third element and
+        the minimum cereal calories is the first element,
+        since series is zero-indexed.
+        """
         delegate = self._values
         nv.validate_minmax_axis(axis)
         skipna = nv.validate_argmax_with_skipna(skipna, args, kwargs)
 
         if isinstance(delegate, ExtensionArray):
-            return delegate.argmin(skipna=skipna)
+            result = delegate.argmin(skipna=skipna)
         else:
-            result = nanops.nanargmin(delegate, skipna=skipna)
-            # error: Incompatible return value type (got "Union[int, ndarray]", expected
-            # "int")
-            return result  # type: ignore[return-value]
+            # error: Incompatible types in assignment (expression has type
+            # "int | ndarray", variable has type "int")
+            result = nanops.nanargmin(  # type: ignore[assignment]
+                delegate, skipna=skipna
+            )
+        return maybe_unbox_numpy_scalar(result)
 
-    def tolist(self) -> list:
+    def tolist(self) -> list[Any]:
         """
         Return a list of the values.
 
@@ -875,11 +995,20 @@ class IndexOpsMixin(OpsMixin):
         >>> idx.to_list()
         [1, 2, 3]
         """
-        return self._values.tolist()
+        values = self._values
+        if using_python_scalars():
+            dtype = values.dtype
+            if dtype.type is np.longdouble:
+                return values.astype(np.float64).tolist()
+            if dtype.type is np.clongdouble:
+                return values.astype(np.complex128).tolist()
+            if isinstance(dtype, SparseDtype):
+                return list(self)
+        return values.tolist()
 
     to_list = tolist
 
-    def __iter__(self) -> Iterator:
+    def __iter__(self) -> Iterator[Any]:
         """
         Return an iterator of the values.
 
@@ -906,11 +1035,26 @@ class IndexOpsMixin(OpsMixin):
         3
         """
         # We are explicitly making element iterators.
-        if not isinstance(self._values, np.ndarray):
+        values = self._values
+        if not isinstance(values, np.ndarray):
             # Check type instead of dtype to catch DTA/TDA
-            return iter(self._values)
+            if using_python_scalars() and values.dtype.kind != "O":
+                if isinstance(values.dtype, BaseMaskedDtype):
+                    return iter(values.tolist())
+                if isinstance(values.dtype, SparseDtype) or (
+                    values.dtype.kind not in "mM"
+                    and not isinstance(values.dtype, ArrowDtype)
+                ):
+                    return map(maybe_unbox_numpy_scalar, values)
+            return iter(values)
         else:
-            return map(self._values.item, range(self._values.size))
+            if using_python_scalars():
+                # ndarray.item returns NumPy scalars for these dtypes
+                if values.dtype.type is np.longdouble:
+                    values = values.astype(np.float64)
+                elif values.dtype.type is np.clongdouble:
+                    values = values.astype(np.complex128)
+            return map(values.item, range(values.size))
 
     @cache_readonly
     def hasnans(self) -> bool:
@@ -972,6 +1116,7 @@ class IndexOpsMixin(OpsMixin):
 
         return algorithms.map_array(arr, mapper, na_action=na_action)
 
+    @deprecate_nonkeyword_arguments(Pandas4Warning, allowed_args=["self"])
     def value_counts(
         self,
         normalize: bool = False,
@@ -1156,6 +1301,9 @@ class IndexOpsMixin(OpsMixin):
         """
         Return True if values in the object are unique.
 
+        This property checks whether all values in the Series or Index are
+        distinct, including missing values.
+
         Returns
         -------
         bool
@@ -1182,6 +1330,10 @@ class IndexOpsMixin(OpsMixin):
     def is_monotonic_increasing(self) -> bool:
         """
         Return True if values in the object are monotonically increasing.
+
+        This property checks whether each element is greater than or equal to
+        the previous element. Equal consecutive values are considered
+        monotonically increasing.
 
         Returns
         -------
@@ -1210,6 +1362,10 @@ class IndexOpsMixin(OpsMixin):
     def is_monotonic_decreasing(self) -> bool:
         """
         Return True if values in the object are monotonically decreasing.
+
+        This property checks whether each element is less than or equal to
+        the previous element. Equal consecutive values are considered
+        monotonically decreasing.
 
         Returns
         -------
@@ -1273,28 +1429,135 @@ class IndexOpsMixin(OpsMixin):
 
         v = self.array.nbytes
         if deep and is_object_dtype(self.dtype) and not PYPY:
-            values = cast(np.ndarray, self._values)
+            values = cast("np.ndarray", self._values)
             v += lib.memory_usage_of_objects(values)
         return v
 
-    @doc(
-        algorithms.factorize,
-        values="",
-        order="",
-        size_hint="",
-        sort=textwrap.dedent(
-            """\
-            sort : bool, default False
-                Sort `uniques` and shuffle `codes` to maintain the
-                relationship.
-            """
-        ),
-    )
     def factorize(
         self,
         sort: bool = False,
         use_na_sentinel: bool = True,
     ) -> tuple[npt.NDArray[np.intp], Index]:
+        """
+        Encode the object as an enumerated type or categorical variable.
+
+        This method is useful for obtaining a numeric representation of an
+        array when all that matters is identifying distinct values. `factorize`
+        is available as both a top-level function :func:`pandas.factorize`,
+        and as a method :meth:`Series.factorize` and :meth:`Index.factorize`.
+
+        Parameters
+        ----------
+        sort : bool, default False
+            Sort `uniques` and shuffle `codes` to maintain the
+            relationship.
+        use_na_sentinel : bool, default True
+            If True, the sentinel -1 will be used for NaN values. If False,
+            NaN values will be encoded as non-negative integers and will not drop the
+            NaN from the uniques of the values.
+
+        Returns
+        -------
+        codes : ndarray
+            An integer ndarray that's an indexer into `uniques`.
+            ``uniques.take(codes)`` will have the same values as `values`.
+        uniques : ndarray, Index, or Categorical
+            The unique valid values. When `values` is Categorical, `uniques`
+            is a Categorical. When `values` is some other pandas object, an
+            `Index` is returned. Otherwise, a 1-D ndarray is returned.
+
+            .. note::
+
+                Even if there's a missing value in `values`, `uniques` will
+                *not* contain an entry for it.
+
+        See Also
+        --------
+        cut : Discretize continuous-valued array.
+        unique : Find the unique value in an array.
+
+        Notes
+        -----
+        Reference :ref:`the user guide <reshaping.factorize>` for more examples.
+
+        Examples
+        --------
+        These examples all show factorize as a top-level method like
+        ``pd.factorize(values)``. The results are identical for methods like
+        :meth:`Series.factorize`.
+
+        >>> codes, uniques = pd.factorize(
+        ...     np.array(["b", "b", "a", "c", "b"], dtype="O")
+        ... )
+        >>> codes
+        array([0, 0, 1, 2, 0])
+        >>> uniques
+        array(['b', 'a', 'c'], dtype=object)
+
+        With ``sort=True``, the `uniques` will be sorted, and `codes` will be
+        shuffled so that the relationship is the maintained.
+
+        >>> codes, uniques = pd.factorize(
+        ...     np.array(["b", "b", "a", "c", "b"], dtype="O"), sort=True
+        ... )
+        >>> codes
+        array([1, 1, 0, 2, 1])
+        >>> uniques
+        array(['a', 'b', 'c'], dtype=object)
+
+        When ``use_na_sentinel=True`` (the default), missing values are indicated in
+        the `codes` with the sentinel value ``-1`` and missing values are not
+        included in `uniques`.
+
+        >>> codes, uniques = pd.factorize(
+        ...     np.array(["b", None, "a", "c", "b"], dtype="O")
+        ... )
+        >>> codes
+        array([ 0, -1,  1,  2,  0])
+        >>> uniques
+        array(['b', 'a', 'c'], dtype=object)
+
+        Thus far, we've only factorized lists (which are internally coerced to
+        NumPy arrays). When factorizing pandas objects, the type of `uniques`
+        will differ. For Categoricals, a `Categorical` is returned.
+
+        >>> cat = pd.Categorical(["a", "a", "c"], categories=["a", "b", "c"])
+        >>> codes, uniques = pd.factorize(cat)
+        >>> codes
+        array([0, 0, 1])
+        >>> uniques
+        ['a', 'c']
+        Categories (3, str): ['a', 'b', 'c']
+
+        Notice that ``'b'`` is in ``uniques.categories``, despite not being
+        present in ``cat.values``.
+
+        For all other pandas objects, an Index of the appropriate type is
+        returned.
+
+        >>> cat = pd.Series(["a", "a", "c"])
+        >>> codes, uniques = pd.factorize(cat)
+        >>> codes
+        array([0, 0, 1])
+        >>> uniques
+        Index(['a', 'c'], dtype='str')
+
+        If NaN is in the values, and we want to include NaN in the uniques of the
+        values, it can be achieved by setting ``use_na_sentinel=False``.
+
+        >>> values = np.array([1, 2, 1, np.nan])
+        >>> codes, uniques = pd.factorize(values)  # default: use_na_sentinel=True
+        >>> codes
+        array([ 0,  1,  0, -1])
+        >>> uniques
+        array([1., 2.])
+
+        >>> codes, uniques = pd.factorize(values, use_na_sentinel=False)
+        >>> codes
+        array([0, 1, 0, 2])
+        >>> uniques
+        array([ 1.,  2., nan])
+        """
         codes, uniques = algorithms.factorize(
             self._values, sort=sort, use_na_sentinel=use_na_sentinel
         )
@@ -1312,23 +1575,50 @@ class IndexOpsMixin(OpsMixin):
             from pandas import Index
 
             try:
-                uniques = Index(uniques, dtype=self.dtype)
+                uniques = Index(uniques, dtype=self.dtype, copy=False)
             except NotImplementedError:
                 # not all dtypes are supported in Index that are allowed for Series
                 # e.g. float16 or bytes
-                uniques = Index(uniques)
+                uniques = Index(uniques, copy=False)
         return codes, uniques
 
-    _shared_docs["searchsorted"] = """
+    # This overload is needed so that the call to searchsorted in
+    # pandas.core.resample.TimeGrouper._get_period_bins picks the correct result
+
+    # error: Overloaded function signatures 1 and 2 overlap with incompatible
+    # return types
+    @overload
+    def searchsorted(  # type: ignore[overload-overlap]
+        self,
+        value: ScalarLike_co,
+        side: Literal["left", "right"] = ...,
+        sorter: NumpySorter = ...,
+    ) -> np.intp: ...
+
+    @overload
+    def searchsorted(
+        self,
+        value: npt.ArrayLike | ExtensionArray,
+        side: Literal["left", "right"] = ...,
+        sorter: NumpySorter = ...,
+    ) -> npt.NDArray[np.intp]: ...
+
+    def searchsorted(
+        self,
+        value: NumpyValueArrayLike | ExtensionArray,
+        side: Literal["left", "right"] = "left",
+        sorter: NumpySorter | None = None,
+    ) -> npt.NDArray[np.intp] | np.intp:
+        """
         Find indices where elements should be inserted to maintain order.
 
-        Find the indices into a sorted {klass} `self` such that, if the
+        Find the indices into a sorted Index `self` such that, if the
         corresponding elements in `value` were inserted before the indices,
         the order of `self` would be preserved.
 
         .. note::
 
-            The {klass} *must* be monotonically sorted, otherwise
+            The Index *must* be monotonically sorted, otherwise
             wrong locations will likely be returned. Pandas does *not*
             check this for you.
 
@@ -1336,7 +1626,7 @@ class IndexOpsMixin(OpsMixin):
         ----------
         value : array-like or scalar
             Values to insert into `self`.
-        side : {{'left', 'right'}}, optional
+        side : {'left', 'right'}, optional
             If 'left', the index of the first suitable location found is given.
             If 'right', return the last such index.  If there is no suitable
             index, return either 0 or N (where N is the length of `self`).
@@ -1369,38 +1659,38 @@ class IndexOpsMixin(OpsMixin):
         dtype: int64
 
         >>> ser.searchsorted(4)
-        np.int64(3)
+        3
 
         >>> ser.searchsorted([0, 4])
         array([0, 3])
 
-        >>> ser.searchsorted([1, 3], side='left')
+        >>> ser.searchsorted([1, 3], side="left")
         array([0, 2])
 
-        >>> ser.searchsorted([1, 3], side='right')
+        >>> ser.searchsorted([1, 3], side="right")
         array([1, 3])
 
-        >>> ser = pd.Series(pd.to_datetime(['3/11/2000', '3/12/2000', '3/13/2000']))
+        >>> ser = pd.Series(pd.to_datetime(["3/11/2000", "3/12/2000", "3/13/2000"]))
         >>> ser
         0   2000-03-11
         1   2000-03-12
         2   2000-03-13
         dtype: datetime64[us]
 
-        >>> ser.searchsorted('3/14/2000')
-        np.int64(3)
+        >>> ser.searchsorted("3/14/2000")
+        3
 
         >>> ser = pd.Categorical(
-        ...     ['apple', 'bread', 'bread', 'cheese', 'milk'], ordered=True
+        ...     ["apple", "bread", "bread", "cheese", "milk"], ordered=True
         ... )
         >>> ser
         ['apple', 'bread', 'bread', 'cheese', 'milk']
         Categories (4, str): ['apple' < 'bread' < 'cheese' < 'milk']
 
-        >>> ser.searchsorted('bread')
+        >>> ser.searchsorted("bread")
         np.int64(1)
 
-        >>> ser.searchsorted(['bread'], side='right')
+        >>> ser.searchsorted(["bread"], side="right")
         array([3])
 
         If the values are not monotonically sorted, wrong locations
@@ -1416,35 +1706,6 @@ class IndexOpsMixin(OpsMixin):
         >>> ser.searchsorted(1)  # doctest: +SKIP
         0  # wrong result, correct would be 1
         """
-
-    # This overload is needed so that the call to searchsorted in
-    # pandas.core.resample.TimeGrouper._get_period_bins picks the correct result
-
-    # error: Overloaded function signatures 1 and 2 overlap with incompatible
-    # return types
-    @overload
-    def searchsorted(  # type: ignore[overload-overlap]
-        self,
-        value: ScalarLike_co,
-        side: Literal["left", "right"] = ...,
-        sorter: NumpySorter = ...,
-    ) -> np.intp: ...
-
-    @overload
-    def searchsorted(
-        self,
-        value: npt.ArrayLike | ExtensionArray,
-        side: Literal["left", "right"] = ...,
-        sorter: NumpySorter = ...,
-    ) -> npt.NDArray[np.intp]: ...
-
-    @doc(_shared_docs["searchsorted"], klass="Index")
-    def searchsorted(
-        self,
-        value: NumpyValueArrayLike | ExtensionArray,
-        side: Literal["left", "right"] = "left",
-        sorter: NumpySorter | None = None,
-    ) -> npt.NDArray[np.intp] | np.intp:
         if isinstance(value, ABCDataFrame):
             msg = (
                 "Value must be 1-D array-like or scalar, "
@@ -1455,14 +1716,15 @@ class IndexOpsMixin(OpsMixin):
         values = self._values
         if not isinstance(values, np.ndarray):
             # Going through EA.searchsorted directly improves performance GH#38083
-            return values.searchsorted(value, side=side, sorter=sorter)
-
-        return algorithms.searchsorted(
-            values,
-            value,
-            side=side,
-            sorter=sorter,
-        )
+            result = values.searchsorted(value, side=side, sorter=sorter)
+        else:
+            result = algorithms.searchsorted(
+                values,
+                value,
+                side=side,
+                sorter=sorter,
+            )
+        return maybe_unbox_numpy_scalar(result)
 
     def drop_duplicates(self, *, keep: DropKeep = "first") -> Self:
         duplicated = self._duplicated(keep=keep)
@@ -1480,6 +1742,11 @@ class IndexOpsMixin(OpsMixin):
         res_name = ops.get_op_result_name(self, other)
 
         lvalues = self._values
+        if not isinstance(lvalues, ExtensionArray) or isinstance(other, range):
+            # For EA-backed values the warning is emitted by the EA's own
+            # _arith_method; the exception is ``range``, which is converted to
+            # an ndarray below before it reaches the EA (GH#62423).
+            ops.maybe_warn_listlike(other)
         rvalues = extract_array(other, extract_numpy=True, extract_range=True)
         rvalues = ops.maybe_prepare_scalar_for_op(rvalues, lvalues.shape)
         rvalues = ensure_wrapped_if_datetimelike(rvalues)

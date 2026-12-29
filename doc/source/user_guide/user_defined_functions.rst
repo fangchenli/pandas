@@ -6,12 +6,10 @@
 User-Defined Functions (UDFs)
 *****************************
 
-In pandas, User-Defined Functions (UDFs) provide a way to extend the library’s
-functionality by allowing users to apply custom computations to their data. While
-pandas comes with a set of built-in functions for data manipulation, UDFs offer
-flexibility when built-in methods are not sufficient. These functions can be
-applied at different levels: element-wise, row-wise, column-wise, or group-wise,
-and behave differently, depending on the method used.
+pandas' built-in methods cover many common operations. When they are not enough,
+you can use a user-defined function (UDF) to apply a custom computation to your
+data. Depending on the method, a UDF can run on each value, row, column, or
+group, and the methods behave differently.
 
 Here’s a simple example to illustrate a UDF applied to a Series:
 
@@ -29,11 +27,9 @@ Here’s a simple example to illustrate a UDF applied to a Series:
 Why Not To Use User-Defined Functions
 -------------------------------------
 
-While UDFs provide flexibility, they come with significant drawbacks, primarily
-related to performance and behavior. When using UDFs, pandas must perform inference
-on the result, and that inference could be incorrect. Furthermore, unlike vectorized operations,
-UDFs are slower because pandas can't optimize their computations, leading to
-inefficient processing.
+UDFs are flexible, but they can be slower than built-in methods and vectorized
+operations. pandas must infer the result of a UDF, and that inference may be
+incorrect. It also cannot optimize a custom function's computation.
 
 .. note::
     In general, most tasks can and should be accomplished using pandas’ built-in methods or vectorized operations.
@@ -82,11 +78,11 @@ User-Defined Functions can be applied across various pandas methods:
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
 | :ref:`udf.apply` (axis=1)     | Row (Series)           | Row (Series)             | Apply a function to each row                                                                                                                 |
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
-| :ref:`udf.pipe`               | Series or DataFrame    | Series or DataFrame      | Chain functions together to apply to Series or Dataframe                                                                                     |
+| :ref:`udf.pipe`               | Series or DataFrame    | Series or DataFrame      | Chain functions together to apply to Series or DataFrame                                                                                     |
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
-| :ref:`udf.filter`             | Series or DataFrame    | Boolean                  | Only accepts UDFs in group by. Function is called for each group, and the group is removed from the result if the function returns ``False`` |
+| :ref:`udf.filter`             | Series or DataFrame    | Boolean mask             | Function is called with the object and returns a boolean mask; rows where the mask is ``False`` are removed from the result                  |
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
-| :ref:`udf.agg`                | Series or DataFrame    | Scalar or Series         | Aggregate and summarizes values, e.g., sum or custom reducer                                                                                 |
+| :ref:`udf.agg`                | Series or DataFrame    | Scalar or Series         | Aggregate and summarize values, e.g., sum or custom reducer                                                                                  |
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
 | :ref:`udf.transform` (axis=0) | Column (Series)        | Column (Series)          | Same as :meth:`apply` with (axis=0), but it raises an exception if the function changes the shape of the data                                |
 +-------------------------------+------------------------+--------------------------+----------------------------------------------------------------------------------------------------------------------------------------------+
@@ -99,7 +95,7 @@ cases. Understanding the purpose and behavior of each method will help you make 
 decisions, ensuring more efficient and maintainable code.
 
 .. note::
-    Some of these methods are can also be applied to groupby, resample, and various window objects.
+    Some of these methods can also be applied to groupby, resample, and various window objects.
     See :ref:`groupby`, :ref:`resample()<timeseries>`, :ref:`rolling()<window>`, :ref:`expanding()<window>`,
     and :ref:`ewm()<window>` for details.
 
@@ -178,7 +174,7 @@ In the example, the ``normalize`` function needs to compute the mean of the whol
 to divide each element by it. So, we cannot call the function for each element, but we need the
 function to receive the whole column.
 
-:meth:`apply` can also execute function by row, by specifying ``axis=1``.
+:meth:`apply` can also execute a function by row, by specifying ``axis=1``.
 
 .. ipython:: python
 
@@ -267,9 +263,19 @@ When to use: Use :meth:`pipe` when you need to create a pipeline of operations a
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The ``filter`` method is used to select a subset of rows that match certain criteria.
-:meth:`Series.filter` and :meth:`DataFrame.filter` do not support user defined functions,
-but :meth:`SeriesGroupBy.filter` and :meth:`DataFrameGroupBy.filter` do. You can read more
-about ``filter`` in groupby operations in :ref:`groupby.filter`.
+:meth:`Series.filter` and :meth:`DataFrame.filter` accept a callable that is passed the
+object and returns a boolean mask; the rows where the mask is True are kept. This is
+convenient in a method chain where the intermediate object has no name.
+
+.. ipython:: python
+
+   df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+   df.assign(c=df["a"] + df["b"]).filter(lambda df: df["c"] > 5)
+
+You can read more about filtering with a boolean mask in :ref:`indexing.boolean.filter`.
+:meth:`SeriesGroupBy.filter` and :meth:`DataFrameGroupBy.filter` instead call the function
+once per group; you can read more about ``filter`` in groupby operations in
+:ref:`groupby.filter`.
 
 .. _udf.agg:
 
@@ -302,7 +308,7 @@ a scalar value on each input.
 :meth:`Series.transform` and :meth:`DataFrame.transform`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The ``transform``` method is similar to an aggregation, with the difference that the result is broadcasted
+The ``transform`` method is similar to an aggregation, with the difference that the result is broadcasted
 to the original data.
 
 .. ipython:: python
@@ -383,8 +389,8 @@ By annotating your UDFs with ``@numba.jit``, you can achieve performance closer 
 especially for computationally heavy tasks.
 
 .. note::
-    You may also refer to the user guide on `Enhancing performance <https://pandas.pydata.org/pandas-docs/dev/user_guide/enhancingperf.html#numba-jit-compilation>`_
-    for a more detailed guide to using **Numba**.
+    For a more detailed guide to using **Numba**, see
+    :ref:`Enhancing performance <enhancingperf.numba>`.
 
 Using :meth:`DataFrame.pipe` for Composable Logic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

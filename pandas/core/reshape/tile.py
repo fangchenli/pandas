@@ -24,14 +24,18 @@ from pandas.core.dtypes.common import (
     ensure_platform_int,
     is_bool_dtype,
     is_integer,
+    is_integer_dtype,
     is_list_like,
     is_numeric_dtype,
     is_scalar,
 )
 from pandas.core.dtypes.dtypes import (
+    ArrowDtype,
+    BaseMaskedDtype,
     CategoricalDtype,
     DatetimeTZDtype,
     ExtensionDtype,
+    IntervalDtype,
 )
 from pandas.core.dtypes.generic import ABCSeries
 from pandas.core.dtypes.missing import isna
@@ -43,6 +47,7 @@ from pandas import (
 )
 import pandas.core.algorithms as algos
 from pandas.core.arrays.datetimelike import dtype_to_unit
+from pandas.core.col import Expression
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -107,8 +112,13 @@ def cut(
     precision : int, default 3
         The precision at which to store and display the bins labels.
     include_lowest : bool, default False
-        Whether the first interval should be left-inclusive or not.
-    duplicates : {default 'raise', 'drop'}, optional
+        Whether values equal to the first bin edge are placed in the first bin.
+        Because the returned intervals must all be closed on the same side,
+        the left edge of the first default label is lowered slightly, so
+        integer bins get float labels. Values between the lowered edge and the
+        first bin edge are still NA. No effect when ``right=False`` or when
+        `bins` is an IntervalIndex.
+    duplicates : {'raise', 'drop'}, default 'raise'
         If bin edges are not unique, raise ValueError or drop non-uniques.
     ordered : bool, default True
         Whether the labels are ordered or not. Applies to returned types
@@ -151,13 +161,15 @@ def cut(
 
     Notes
     -----
-    Any NA values will be NA in the result. Out of bounds values will be NA in
-    the resulting Series or Categorical object.
+    Any NA values will be NA in the result. Values that fall outside the range
+    of `bins` (or, when `bins` is a non-contiguous IntervalIndex, between two
+    bins) are not assigned to any bin and will be NA in the resulting Series or
+    Categorical object.
 
     ``numpy.histogram_bin_edges`` can be used along with cut to calculate bins according
     to some predefined methods.
 
-    Reference :ref:`the user guide <reshaping.tile.cut>` for more examples.
+    See :ref:`the user guide <reshaping.tile.cut>` for more examples.
 
     Examples
     --------
@@ -263,6 +275,7 @@ def cut(
 
     original = x
     x_idx = _preprocess_for_cut(x)
+    x_exact = x_idx
     x_idx, _ = _coerce_to_type(x_idx)
 
     if not np.iterable(bins):
@@ -286,6 +299,7 @@ def cut(
         include_lowest=include_lowest,
         duplicates=duplicates,
         ordered=ordered,
+        x_exact=x_exact,
     )
 
     return _postprocess_for_cut(fac, bins, retbins, original)
@@ -342,7 +356,8 @@ def qcut(
 
     Notes
     -----
-    Out of bounds values will be NA in the resulting Categorical object
+    Out of bounds values will be NA in the resulting Categorical object.
+    See :ref:`the user guide <reshaping.tile>` for more examples.
 
     Examples
     --------
@@ -359,11 +374,17 @@ def qcut(
     >>> pd.qcut(range(5), 4, labels=False)
     array([0, 0, 1, 2, 3])
     """
+    if isinstance(x, Expression):
+        return x._call_with_func(
+            qcut, x=x, q=q, labels=labels, retbins=retbins, precision=precision
+        )
     original = x
     x_idx = _preprocess_for_cut(x)
     x_idx, _ = _coerce_to_type(x_idx)
 
     if is_integer(q):
+        if q < 1:
+            raise ValueError("`q` should be a positive integer.")
         quantiles = np.linspace(0, 1, q + 1)
         # Round up rather than to nearest if not representable in base 2
         np.putmask(
@@ -371,10 +392,19 @@ def qcut(
             q * quantiles != np.arange(q + 1),
             np.nextafter(quantiles, 1),
         )
-    else:
+    elif is_list_like(q):
         quantiles = q
+    else:
+        raise ValueError("`q` should be a positive integer or list-like of quantiles.")
 
-    bins = x_idx.to_series().dropna().quantile(quantiles)
+    ser = x_idx.to_series().dropna()
+    with np.errstate(invalid="ignore"):
+        bins = ser.quantile(quantiles)
+    if not ser.empty and bins.isna().any():
+        low = ser.quantile(quantiles, interpolation="lower")
+        high = ser.quantile(quantiles, interpolation="higher")
+        repl = high.where(np.isposinf(high), low)
+        bins = bins.mask(bins.isna(), repl.to_numpy())
 
     fac, bins = _bins_to_cuts(
         x_idx,
@@ -402,7 +432,7 @@ def _nbins_to_bins(x_idx: Index, nbins: int, right: bool) -> Index:
     rng = (x_idx.min(), x_idx.max())
     mn, mx = rng
 
-    if is_numeric_dtype(x_idx.dtype) and (np.isinf(mn) or np.isinf(mx)):
+    if is_numeric_dtype(x_idx.dtype) and (np.isinf(mn) or np.isinf(mx)):  # type: ignore[call-overload]
         # GH#24314
         raise ValueError(
             "cannot specify integer `bins` when input data contains infinity"
@@ -419,11 +449,15 @@ def _nbins_to_bins(x_idx: Index, nbins: int, right: bool) -> Index:
             # error: Item "ExtensionArray" of "ExtensionArray | ndarray[Any, Any]"
             # has no attribute "_generate_range"
             bins = x_idx._values._generate_range(  # type: ignore[union-attr]
-                start=mn - td, end=mx + td, periods=nbins + 1, freq=None, unit=unit
+                start=mn - td,  # type: ignore[operator]
+                end=mx + td,  # type: ignore[operator]
+                periods=nbins + 1,
+                freq=None,
+                unit=unit,
             )
         else:
-            mn -= 0.001 * abs(mn) if mn != 0 else 0.001
-            mx += 0.001 * abs(mx) if mx != 0 else 0.001
+            mn -= 0.001 * abs(mn) if mn != 0 else 0.001  # type: ignore[operator, arg-type]
+            mx += 0.001 * abs(mx) if mx != 0 else 0.001  # type: ignore[operator, arg-type]
 
             bins = np.linspace(mn, mx, nbins + 1, endpoint=True)
     else:  # adjust end points after binning
@@ -439,14 +473,26 @@ def _nbins_to_bins(x_idx: Index, nbins: int, right: bool) -> Index:
                 start=mn, end=mx, periods=nbins + 1, freq=None, unit=unit
             )
         else:
-            bins = np.linspace(mn, mx, nbins + 1, endpoint=True)
-        adj = (mx - mn) * 0.001  # 0.1% of the range
+            bins = np.linspace(mn, mx, nbins + 1, endpoint=True)  # type: ignore[call-overload]
+        adj = (mx - mn) * 0.001  # type: ignore[operator]  # 0.1% of the range
+        if _is_dt_or_td(x_idx.dtype):
+            # 0.1% of a range shorter than 1000 units truncates to zero, which
+            # would leave the extreme value on the open edge of its bin
+            unit = cast("TimeUnit", unit)
+            adj = max(adj, Timedelta(1, unit=unit).as_unit(unit))
         if right:
+            edge = bins[0]
             bins[0] -= adj
+            if bins[0] == edge:
+                # adj is smaller than the float spacing at this magnitude
+                bins[0] = np.nextafter(edge, -np.inf)
         else:
+            edge = bins[-1]
             bins[-1] += adj
+            if bins[-1] == edge:
+                bins[-1] = np.nextafter(edge, np.inf)
 
-    return Index(bins)
+    return Index(bins, copy=False)
 
 
 def _bins_to_cuts(
@@ -458,6 +504,7 @@ def _bins_to_cuts(
     include_lowest: bool = False,
     duplicates: str = "raise",
     ordered: bool = True,
+    x_exact: Index | None = None,
 ):
     if not ordered and labels is None:
         raise ValueError("'labels' must be provided if 'ordered = False'")
@@ -469,9 +516,12 @@ def _bins_to_cuts(
 
     result: Categorical | np.ndarray
 
+    search_values = x_idx if x_exact is None else _search_values(x_idx, x_exact, bins)
+
     if isinstance(bins, IntervalIndex):
         # we have a fast-path here
-        ids = bins.get_indexer(x_idx)
+        ids = bins.get_indexer(search_values)
+        ids[isna(x_idx)] = -1  # NA may have been filled in search_values
         cat_dtype = CategoricalDtype(bins, ordered=True)
         result = Categorical.from_codes(ids, dtype=cat_dtype, validate=False)
         return result, bins
@@ -488,7 +538,7 @@ def _bins_to_cuts(
     side: Literal["left", "right"] = "left" if right else "right"
 
     try:
-        ids = bins.searchsorted(x_idx, side=side)
+        ids = bins.searchsorted(search_values, side=side)
     except TypeError as err:
         # e.g. test_datetime_nan_error if bins are DatetimeArray and x_idx
         #  is integers
@@ -506,7 +556,7 @@ def _bins_to_cuts(
     ids = ensure_platform_int(ids)
 
     if include_lowest:
-        ids[x_idx == bins[0]] = 1
+        ids[search_values == bins[0]] = 1
 
     na_mask = isna(x_idx) | (ids == len(bins)) | (ids == 0)
     has_nas = na_mask.any()
@@ -527,11 +577,10 @@ def _bins_to_cuts(
                 "labels must be unique if ordered=True; pass ordered=False "
                 "for duplicate labels"
             )
-        else:
-            if len(labels) != len(bins) - 1:
-                raise ValueError(
-                    "Bin labels must be one fewer than the number of bin edges"
-                )
+        elif len(labels) != len(bins) - 1:
+            raise ValueError(
+                "Bin labels must be one fewer than the number of bin edges"
+            )
 
         if not isinstance(getattr(labels, "dtype", None), CategoricalDtype):
             labels = Categorical(
@@ -552,6 +601,36 @@ def _bins_to_cuts(
     return result, bins
 
 
+def _search_values(x_idx: Index, x_exact: Index, bins: Index) -> Index | np.ndarray:
+    """
+    Values to compare with ``bins``.
+
+    ``x_idx`` holds nullable and pyarrow integers cast to float64, which loses
+    precision above 2**53 (GH#31389). If the original integers fit the dtype of
+    integer ``bins``, return them in that dtype instead, with NA filled with 0.
+    """
+    dtype = x_exact.dtype
+    if not isinstance(dtype, (BaseMaskedDtype, ArrowDtype)) or not is_integer_dtype(
+        dtype
+    ):
+        return x_idx
+
+    bins_dtype = bins.dtype
+    if isinstance(bins_dtype, IntervalDtype):
+        bins_dtype = bins_dtype.subtype
+    if isinstance(bins_dtype, (BaseMaskedDtype, ArrowDtype)):
+        bins_dtype = bins_dtype.numpy_dtype
+    if not lib.is_np_dtype(bins_dtype, "iu"):
+        return x_idx
+
+    values = x_exact.to_numpy(dtype=dtype.numpy_dtype, na_value=0)
+    info = np.iinfo(bins_dtype)
+    if len(values) and (values.min() < info.min or values.max() > info.max):
+        # casting would overflow, keep the float64 values
+        return x_idx
+    return values.astype(bins_dtype, copy=False)
+
+
 def _coerce_to_type(x: Index) -> tuple[Index, DtypeObj | None]:
     """
     if the passed data is of datetime/timedelta, bool or nullable int type,
@@ -565,19 +644,17 @@ def _coerce_to_type(x: Index) -> tuple[Index, DtypeObj | None]:
     elif is_bool_dtype(x.dtype):
         # GH 20303
         x = x.astype(np.int64)
-    # To support cut and qcut for IntegerArray we convert to float dtype.
-    # Will properly support in the future.
-    # https://github.com/pandas-dev/pandas/pull/31290
-    # https://github.com/pandas-dev/pandas/issues/31389
+    # cast to float64 to compute bins; _search_values recovers exact integers
+    #  where it can, see GH#31389
     elif isinstance(x.dtype, ExtensionDtype) and is_numeric_dtype(x.dtype):
         x_arr = x.to_numpy(dtype=np.float64, na_value=np.nan)
-        x = Index(x_arr)
+        x = Index(x_arr, copy=False)
 
     return Index(x), dtype
 
 
 def _is_dt_or_td(dtype: DtypeObj) -> bool:
-    # Note: the dtype here comes from an Index.dtype, so we know that that any
+    # Note: the dtype here comes from an Index.dtype, so we know that any
     #  dt64/td64 dtype is of a supported unit.
     return isinstance(dtype, DatetimeTZDtype) or lib.is_np_dtype(dtype, "mM")
 
@@ -631,7 +708,7 @@ def _preprocess_for_cut(x) -> Index:
     if x.ndim != 1:
         raise ValueError("Input array must be 1 dimensional")
 
-    return Index(x)
+    return Index(x, copy=False)
 
 
 def _postprocess_for_cut(fac, bins, retbins: bool, original):

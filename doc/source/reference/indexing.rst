@@ -10,6 +10,9 @@ Index
 -----
 .. currentmodule:: pandas
 
+.. note::
+   For an overview, see :ref:`indexing.class`.
+
 **Many of these methods or variants thereof are available on the objects
 that contain an index (Series/DataFrame) and those should most likely be
 used before calling these methods directly.**
@@ -64,9 +67,19 @@ Modifying and computations
    Index.is_
    Index.min
    Index.max
+   Index.sum
+   Index.prod
+   Index.mean
+   Index.median
+   Index.std
+   Index.var
+   Index.sem
+   Index.skew
+   Index.kurt
    Index.reindex
    Index.rename
    Index.repeat
+   Index.replace
    Index.where
    Index.take
    Index.putmask
@@ -81,6 +94,7 @@ Compatibility with MultiIndex
 
    Index.set_names
    Index.droplevel
+   Index.to_flat_index
 
 Missing values
 ~~~~~~~~~~~~~~
@@ -232,6 +246,10 @@ IntervalIndex components
    IntervalIndex.right
    IntervalIndex.mid
    IntervalIndex.closed
+   IntervalIndex.closed_left
+   IntervalIndex.closed_right
+   IntervalIndex.open_left
+   IntervalIndex.open_right
    IntervalIndex.length
    IntervalIndex.values
    IntervalIndex.is_empty
@@ -286,6 +304,7 @@ MultiIndex components
    MultiIndex.set_codes
    MultiIndex.to_flat_index
    MultiIndex.to_frame
+   MultiIndex.to_list
    MultiIndex.sortlevel
    MultiIndex.droplevel
    MultiIndex.swaplevel
@@ -338,6 +357,7 @@ Time/date components
    DatetimeIndex.date
    DatetimeIndex.time
    DatetimeIndex.timetz
+   DatetimeIndex.fold
    DatetimeIndex.dayofyear
    DatetimeIndex.day_of_year
    DatetimeIndex.dayofweek
@@ -355,6 +375,8 @@ Time/date components
    DatetimeIndex.is_year_end
    DatetimeIndex.is_leap_year
    DatetimeIndex.inferred_freq
+   DatetimeIndex.asi8
+   DatetimeIndex.unit
 
 Selecting
 ~~~~~~~~~
@@ -387,6 +409,7 @@ Conversion
    :toctree: api/
 
    DatetimeIndex.as_unit
+   DatetimeIndex.set_freq
    DatetimeIndex.to_period
    DatetimeIndex.to_pydatetime
    DatetimeIndex.to_series
@@ -420,6 +443,8 @@ Components
    TimedeltaIndex.nanoseconds
    TimedeltaIndex.components
    TimedeltaIndex.inferred_freq
+   TimedeltaIndex.asi8
+   TimedeltaIndex.unit
 
 Conversion
 ~~~~~~~~~~
@@ -427,6 +452,7 @@ Conversion
    :toctree: api/
 
    TimedeltaIndex.as_unit
+   TimedeltaIndex.set_freq
    TimedeltaIndex.to_pytimedelta
    TimedeltaIndex.to_series
    TimedeltaIndex.round
@@ -478,6 +504,7 @@ Properties
     PeriodIndex.weekday
     PeriodIndex.weekofyear
     PeriodIndex.year
+    PeriodIndex.asi8
 
 Methods
 ~~~~~~~

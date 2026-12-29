@@ -8,12 +8,14 @@ that can be mixed into or pinned onto other pandas classes.
 from __future__ import annotations
 
 import functools
+import inspect
 from typing import (
     TYPE_CHECKING,
     final,
 )
 import warnings
 
+from pandas.errors import Pandas4Warning
 from pandas.util._decorators import (
     set_module,
 )
@@ -113,10 +115,17 @@ class PandasDelegate:
             _getter.__name__ = name
             _setter.__name__ = name
 
+            delegate_attr = getattr(delegate, accessor_mapping(name))
+            # GH#53667 let inspect.unwrap (the docs' source link) reach the delegate;
+            # functions only, since inspect.signature raises on cython getsets
+            wrapped = getattr(delegate_attr, "fget", delegate_attr)
+            if inspect.isfunction(wrapped):
+                _getter.__wrapped__ = wrapped  # type: ignore[attr-defined]
+
             return property(
                 fget=_getter,
                 fset=_setter,
-                doc=getattr(delegate, accessor_mapping(name)).__doc__,
+                doc=delegate_attr.__doc__,
             )
 
         def _create_delegator_method(name: str):
@@ -199,24 +208,44 @@ def delegate_names(
     return add_delegate_accessors
 
 
+@set_module("pandas.api.extensions")
 class Accessor:
     """
-    Custom property-like object.
+    Descriptor that exposes an accessor class as an attribute namespace.
 
-    A descriptor for accessors.
+    The ``register_*_accessor`` decorators use this to attach accessors.
+    Use it directly to add or override an accessor on a single class, such as
+    a :class:`DataFrame` subclass or :class:`pandas.api.typing.DataFrameGroupBy`.
 
     Parameters
     ----------
     name : str
-        Namespace that will be accessed under, e.g. ``df.foo``.
-    accessor : cls
-        Class with the extension methods.
+        Name of the accessor. Should match the attribute name it is assigned to.
+    accessor : type
+        Class with the extension methods. Its ``__init__`` receives the object
+        the attribute is accessed on. A new instance is created on every
+        attribute access.
 
-    Notes
-    -----
-    For accessor, The class's __init__ method assumes that one of
-    ``Series``, ``DataFrame`` or ``Index`` as the
-    single argument ``data``.
+    See Also
+    --------
+    register_dataframe_accessor : Register a custom accessor on DataFrame objects.
+    register_series_accessor : Register a custom accessor on Series objects.
+    register_index_accessor : Register a custom accessor on Index objects.
+
+    Examples
+    --------
+    Override ``plot`` on a DataFrame subclass only:
+
+    >>> class MyPlotAccessor:
+    ...     def __init__(self, pandas_obj):
+    ...         self._obj = pandas_obj
+    ...
+    ...     def __call__(self):
+    ...         return f"plotting {len(self._obj)} rows"
+    >>> class MyFrame(pd.DataFrame):
+    ...     plot = pd.api.extensions.Accessor("plot", MyPlotAccessor)
+    >>> MyFrame({"a": [1, 2]}).plot()
+    'plotting 2 rows'
     """
 
     def __init__(self, name: str, accessor) -> None:
@@ -230,9 +259,18 @@ class Accessor:
         return self._accessor(obj)
 
 
-# Alias kept for downstream libraries
-# TODO: Deprecate as name is now misleading
-CachedAccessor = Accessor
+def __getattr__(name: str):
+    if name == "CachedAccessor":
+        # Alias kept for downstream libraries
+        warnings.warn(
+            f"{name} is deprecated and will be removed in a future version. "
+            "Use pandas.api.extensions.Accessor instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return Accessor
+
+    raise AttributeError(f"module 'pandas.core.accessor' has no attribute '{name}'")
 
 
 def _register_accessor(
@@ -278,6 +316,9 @@ def _register_accessor(
       * Accessible using the @property decorator if no additional arguments are
         needed.
 
+    A new accessor instance is created on each attribute access, so state
+    stored on the accessor is not retained.
+
     """
 
     def decorator(accessor: TypeT) -> TypeT:
@@ -296,36 +337,13 @@ def _register_accessor(
     return decorator
 
 
-_register_df_examples = """
-An accessor that only accepts integers could
-have a class defined like this:
-
->>> @pd.api.extensions.register_dataframe_accessor("int_accessor")
-... class IntAccessor:
-...     def __init__(self, pandas_obj):
-...         if not all(pandas_obj[col].dtype == 'int64' for col in pandas_obj.columns):
-...             raise AttributeError("All columns must contain integer values only")
-...         self._obj = pandas_obj
-...
-...     def sum(self):
-...         return self._obj.sum()
-...
->>> df = pd.DataFrame([[1, 2], ['x', 'y']])
->>> df.int_accessor
-Traceback (most recent call last):
-...
-AttributeError: All columns must contain integer values only.
->>> df = pd.DataFrame([[1, 2], [3, 4]])
->>> df.int_accessor.sum()
-0    4
-1    6
-dtype: int64"""
-
-
 @set_module("pandas.api.extensions")
 def register_dataframe_accessor(name: str) -> Callable[[TypeT], TypeT]:
     """
     Register a custom accessor on DataFrame objects.
+
+    Use as a decorator to add a custom namespace accessor to DataFrame,
+    allowing domain-specific methods to be called via ``df.<name>``.
 
     Parameters
     ----------
@@ -363,6 +381,10 @@ def register_dataframe_accessor(name: str) -> Callable[[TypeT], TypeT]:
       * Accessible using the @property decorator if no additional arguments are
         needed.
 
+    A new accessor instance is created on each attribute access, so state
+    stored on the accessor is not retained. Store per-object metadata in
+    :attr:`DataFrame.attrs` instead.
+
     Examples
     --------
     An accessor that only accepts integers could
@@ -395,34 +417,13 @@ def register_dataframe_accessor(name: str) -> Callable[[TypeT], TypeT]:
     return _register_accessor(name, DataFrame)
 
 
-_register_series_examples = """
-An accessor that only accepts integers could
-have a class defined like this:
-
->>> @pd.api.extensions.register_series_accessor("int_accessor")
-... class IntAccessor:
-...     def __init__(self, pandas_obj):
-...         if not pandas_obj.dtype == 'int64':
-...             raise AttributeError("The series must contain integer data only")
-...         self._obj = pandas_obj
-...
-...     def sum(self):
-...         return self._obj.sum()
-...
->>> df = pd.Series([1, 2, 'x'])
->>> df.int_accessor
-Traceback (most recent call last):
-...
-AttributeError: The series must contain integer data only.
->>> df = pd.Series([1, 2, 3])
->>> df.int_accessor.sum()
-np.int64(6)"""
-
-
 @set_module("pandas.api.extensions")
 def register_series_accessor(name: str) -> Callable[[TypeT], TypeT]:
     """
     Register a custom accessor on Series objects.
+
+    Use as a decorator to add a custom namespace accessor to Series,
+    allowing domain-specific methods to be called via ``ser.<name>``.
 
     Parameters
     ----------
@@ -460,6 +461,10 @@ def register_series_accessor(name: str) -> Callable[[TypeT], TypeT]:
       * Accessible using the @property decorator if no additional arguments are
         needed.
 
+    A new accessor instance is created on each attribute access, so state
+    stored on the accessor is not retained. Store per-object metadata in
+    :attr:`Series.attrs` instead.
+
     Examples
     --------
     An accessor that only accepts integers could
@@ -481,44 +486,20 @@ def register_series_accessor(name: str) -> Callable[[TypeT], TypeT]:
     AttributeError: The series must contain integer data only.
     >>> df = pd.Series([1, 2, 3])
     >>> df.int_accessor.sum()
-    np.int64(6)
+    6
     """
     from pandas import Series
 
     return _register_accessor(name, Series)
 
 
-_register_index_examples = """
-An accessor that only accepts integers could
-have a class defined like this:
-
->>> @pd.api.extensions.register_index_accessor("int_accessor")
-... class IntAccessor:
-...     def __init__(self, pandas_obj):
-...         if not all(isinstance(x, int) for x in pandas_obj):
-...             raise AttributeError("The index must only be an integer value")
-...         self._obj = pandas_obj
-...
-...     def even(self):
-...         return [x for x in self._obj if x % 2 == 0]
->>> df = pd.DataFrame.from_dict(
-...     {"row1": {"1": 1, "2": "a"}, "row2": {"1": 2, "2": "b"}}, orient="index"
-... )
->>> df.index.int_accessor
-Traceback (most recent call last):
-...
-AttributeError: The index must only be an integer value.
->>> df = pd.DataFrame(
-...     {"col1": [1, 2, 3, 4], "col2": ["a", "b", "c", "d"]}, index=[1, 2, 5, 8]
-... )
->>> df.index.int_accessor.even()
-[2, 8]"""
-
-
 @set_module("pandas.api.extensions")
 def register_index_accessor(name: str) -> Callable[[TypeT], TypeT]:
     """
     Register a custom accessor on Index objects.
+
+    Use as a decorator to add a custom namespace accessor to Index,
+    allowing domain-specific methods to be called via ``idx.<name>``.
 
     Parameters
     ----------
@@ -555,6 +536,9 @@ def register_index_accessor(name: str) -> Callable[[TypeT], TypeT]:
 
       * Accessible using the @property decorator if no additional arguments are
         needed.
+
+    A new accessor instance is created on each attribute access, so state
+    stored on the accessor is not retained.
 
     Examples
     --------

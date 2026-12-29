@@ -14,14 +14,12 @@ from typing import (
     TYPE_CHECKING,
     cast,
 )
+import warnings
 
 import numpy as np
 
-from pandas._typing import (
-    DtypeObj,
-    NDFrameT,
-    npt,
-)
+from pandas.errors import Pandas4Warning
+from pandas.util._exceptions import find_stack_level
 from pandas.util._validators import validate_percentile
 
 from pandas.core.dtypes.common import (
@@ -44,6 +42,12 @@ if TYPE_CHECKING:
         Callable,
         Hashable,
         Sequence,
+    )
+
+    from pandas._typing import (
+        DtypeObj,
+        NDFrameT,
+        npt,
     )
 
     from pandas import (
@@ -84,6 +88,15 @@ def describe_ndframe(
 
     describer: NDFrameDescriberAbstract
     if obj.ndim == 1:
+        if include is not None or exclude is not None:
+            # GH#54193
+            warnings.warn(
+                "The 'include' and 'exclude' arguments are deprecated for "
+                "Series.describe and will be removed in a future version. "
+                "These arguments have no effect on Series and will be removed.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
         describer = SeriesDescriber(
             obj=cast("Series", obj),
         )
@@ -95,7 +108,7 @@ def describe_ndframe(
         )
 
     result = describer.describe(percentiles=percentiles)
-    return cast(NDFrameT, result)
+    return cast("NDFrameT", result)
 
 
 class NDFrameDescriberAbstract(ABC):
@@ -172,12 +185,7 @@ class DataFrameDescriber(NDFrameDescriberAbstract):
             ldesc.append(describe_func(series, percentiles))
 
         col_names = reorder_columns(ldesc)
-        d = concat(
-            [x.reindex(col_names) for x in ldesc],
-            axis=1,
-            ignore_index=True,
-            sort=False,
-        )
+        d = concat(ldesc, axis=1, ignore_index=True, sort=False).reindex(col_names)
         d.columns = data.columns.copy()
         return d
 
@@ -189,7 +197,8 @@ class DataFrameDescriber(NDFrameDescriberAbstract):
             data = self.obj.select_dtypes(include=default_include)
             if len(data.columns) == 0:
                 data = self.obj
-        elif self.include == "all":
+        elif isinstance(self.include, str) and self.include == "all":
+            # isinstance guard so an array-like spec is not compared elementwise
             if self.exclude is not None:
                 msg = "exclude must be None when include is 'all'"
                 raise ValueError(msg)
@@ -237,12 +246,15 @@ def describe_numeric_1d(series: Series, percentiles: Sequence[float]) -> Series:
     else:
         quantiles = series.quantile(percentiles).tolist()
 
-    stat_index = ["count", "mean", "std", "min"] + formatted_percentiles + ["max"]
-    d = (
-        [series.count(), series.mean(), series.std(), series.min()]
-        + quantiles
-        + [series.max()]
-    )
+    stat_index = ["count", "mean", "std", "min", *formatted_percentiles, "max"]
+    d = [
+        series.count(),
+        series.mean(),
+        series.std(),
+        series.min(),
+        *quantiles,
+        series.max(),
+    ]
     # GH#48340 - always return float on non-complex numeric data
     dtype: DtypeObj | None
     if isinstance(series.dtype, ExtensionDtype):
@@ -256,6 +268,11 @@ def describe_numeric_1d(series: Series, percentiles: Sequence[float]) -> Series:
                 dtype = ArrowDtype(pa.float64())
         else:
             dtype = Float64Dtype()
+            try:
+                return Series(d, index=stat_index, name=series.name, dtype=dtype)
+            except (TypeError, ValueError):
+                # GH#61707 e.g. pint quantities, whose units block a float cast
+                dtype = None
     elif series.dtype.kind in "iufb":
         # i.e. numeric but exclude complex dtype
         dtype = np.dtype("float")
@@ -311,18 +328,20 @@ def describe_timestamp_1d(data: Series, percentiles: Sequence[float]) -> Series:
 
     formatted_percentiles = format_percentiles(percentiles)
 
-    stat_index = ["count", "mean", "min"] + formatted_percentiles + ["max"]
-    d = (
-        [data.count(), data.mean(), data.min()]
-        + data.quantile(percentiles).tolist()
-        + [data.max()]
-    )
+    stat_index = ["count", "mean", "min", *formatted_percentiles, "max"]
+    d = [
+        data.count(),
+        data.mean(),
+        data.min(),
+        *data.quantile(percentiles).tolist(),
+        data.max(),
+    ]
     return Series(d, index=stat_index, name=data.name)
 
 
 def select_describe_func(
     data: Series,
-) -> Callable:
+) -> Callable[..., Series]:
     """Select proper function for describing series based on data type.
 
     Parameters

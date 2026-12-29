@@ -2,6 +2,7 @@ from datetime import (
     date,
     timedelta,
 )
+import re
 
 import numpy as np
 import pytest
@@ -10,17 +11,7 @@ from pandas._libs.tslibs.timezones import maybe_get_tz
 import pandas.util._test_decorators as td
 
 import pandas as pd
-from pandas import (
-    DataFrame,
-    DatetimeIndex,
-    Series,
-    Timestamp,
-    date_range,
-)
 import pandas._testing as tm
-from pandas.tests.io.pytables.common import (
-    _maybe_remove,
-)
 
 
 def _compare_with_tz(a, b):
@@ -41,18 +32,17 @@ gettz_dateutil = lambda x: maybe_get_tz("dateutil/" + x)
 gettz_pytz = lambda x: x
 
 
-@pytest.mark.filterwarnings(
-    "ignore:`alltrue` is deprecated as of NumPy 1.25.0:DeprecationWarning"
-)
 @pytest.mark.parametrize("gettz", [gettz_dateutil, gettz_pytz])
-def test_append_with_timezones(tmp_path, gettz):
+def test_append_with_timezones(temp_hdfstore, gettz):
     # as columns
 
     # Single-tzinfo, no DST transition
-    df_est = DataFrame(
+    df_est = pd.DataFrame(
         {
             "A": [
-                Timestamp("20130102 2:00:00", tz=gettz("US/Eastern")).as_unit("ns")
+                pd.Timestamp("20130102 2:00:00", tz=gettz("America/New_York")).as_unit(
+                    "ns"
+                )
                 + timedelta(hours=1) * i
                 for i in range(5)
             ]
@@ -61,310 +51,306 @@ def test_append_with_timezones(tmp_path, gettz):
 
     # frame with all columns having same tzinfo, but different sides
     #  of DST transition
-    df_crosses_dst = DataFrame(
+    df_crosses_dst = pd.DataFrame(
         {
-            "A": Timestamp("20130102", tz=gettz("US/Eastern")).as_unit("ns"),
-            "B": Timestamp("20130603", tz=gettz("US/Eastern")).as_unit("ns"),
+            "A": pd.Timestamp("20130102", tz=gettz("America/New_York")).as_unit("ns"),
+            "B": pd.Timestamp("20130603", tz=gettz("America/New_York")).as_unit("ns"),
         },
         index=range(5),
     )
 
-    df_mixed_tz = DataFrame(
+    df_mixed_tz = pd.DataFrame(
         {
-            "A": Timestamp("20130102", tz=gettz("US/Eastern")).as_unit("ns"),
-            "B": Timestamp("20130102", tz=gettz("EET")).as_unit("ns"),
+            "A": pd.Timestamp("20130102", tz=gettz("America/New_York")).as_unit("ns"),
+            "B": pd.Timestamp("20130102", tz=gettz("EET")).as_unit("ns"),
         },
         index=range(5),
     )
 
-    df_different_tz = DataFrame(
+    df_different_tz = pd.DataFrame(
         {
-            "A": Timestamp("20130102", tz=gettz("US/Eastern")).as_unit("ns"),
-            "B": Timestamp("20130102", tz=gettz("CET")).as_unit("ns"),
+            "A": pd.Timestamp("20130102", tz=gettz("America/New_York")).as_unit("ns"),
+            "B": pd.Timestamp("20130102", tz=gettz("CET")).as_unit("ns"),
         },
         index=range(5),
     )
 
-    path = tmp_path / "test_append_with_timezones.h5"
-    with pd.HDFStore(path) as store:
-        _maybe_remove(store, "df_tz")
-        store.append("df_tz", df_est, data_columns=["A"])
-        result = store["df_tz"]
-        _compare_with_tz(result, df_est)
-        tm.assert_frame_equal(result, df_est)
+    temp_hdfstore.append("df_tz", df_est, data_columns=["A"])
+    result = temp_hdfstore["df_tz"]
+    _compare_with_tz(result, df_est)
+    tm.assert_frame_equal(result, df_est)
 
-        # select with tz aware
-        expected = df_est[df_est.A >= df_est.A[3]]
-        result = store.select("df_tz", where="A>=df_est.A[3]")
-        _compare_with_tz(result, expected)
+    # select with tz aware
+    expected = df_est[df_est.A >= df_est.A[3]]
+    result = temp_hdfstore.select("df_tz", where="A>=df_est.A[3]")
+    _compare_with_tz(result, expected)
 
-        # ensure we include dates in DST and STD time here.
-        _maybe_remove(store, "df_tz")
-        store.append("df_tz", df_crosses_dst)
-        result = store["df_tz"]
-        _compare_with_tz(result, df_crosses_dst)
-        tm.assert_frame_equal(result, df_crosses_dst)
+    # ensure we include dates in DST and STD time here.
+    temp_hdfstore.remove("df_tz")
+    temp_hdfstore.append("df_tz", df_crosses_dst)
+    result = temp_hdfstore["df_tz"]
+    _compare_with_tz(result, df_crosses_dst)
+    tm.assert_frame_equal(result, df_crosses_dst)
 
-        msg = (
-            r"invalid info for \[values_block_1\] for \[tz\], "
-            r"existing_value \[(dateutil/.*)?(US/Eastern|America/New_York)\] "
-            r"conflicts with new value \[(dateutil/.*)?EET\]"
-        )
-        with pytest.raises(ValueError, match=msg):
-            store.append("df_tz", df_mixed_tz)
+    msg = (
+        r"invalid info for \[values_block_1\] for \[tz\], "
+        r"existing_value \[(dateutil/.*)?America/New_York\] "
+        r"conflicts with new value \[(dateutil/.*)?EET\]"
+    )
+    with pytest.raises(ValueError, match=msg):
+        temp_hdfstore.append("df_tz", df_mixed_tz)
 
-        # this is ok
-        _maybe_remove(store, "df_tz")
-        store.append("df_tz", df_mixed_tz, data_columns=["A", "B"])
-        result = store["df_tz"]
-        _compare_with_tz(result, df_mixed_tz)
-        tm.assert_frame_equal(result, df_mixed_tz)
+    # this is ok
+    temp_hdfstore.remove("df_tz")
+    temp_hdfstore.append("df_tz", df_mixed_tz, data_columns=["A", "B"])
+    result = temp_hdfstore["df_tz"]
+    _compare_with_tz(result, df_mixed_tz)
+    tm.assert_frame_equal(result, df_mixed_tz)
 
-        # can't append with diff timezone
-        msg = (
-            r"invalid info for \[B\] for \[tz\], "
-            r"existing_value \[(dateutil/.*)?EET\] "
-            r"conflicts with new value \[(dateutil/.*)?CET\]"
-        )
-        with pytest.raises(ValueError, match=msg):
-            store.append("df_tz", df_different_tz)
+    # can't append with diff timezone
+    msg = (
+        r"invalid info for \[B\] for \[tz\], "
+        r"existing_value \[(dateutil/.*)?EET\] "
+        r"conflicts with new value \[(dateutil/.*)?CET\]"
+    )
+    with pytest.raises(ValueError, match=msg):
+        temp_hdfstore.append("df_tz", df_different_tz)
 
 
 @pytest.mark.parametrize("gettz", [gettz_dateutil, gettz_pytz])
-def test_append_with_timezones_as_index(tmp_path, gettz):
+def test_append_with_timezones_as_index(temp_hdfstore, gettz):
     # GH#4098 example
 
-    dti = date_range("2000-1-1", periods=3, freq="h", tz=gettz("US/Eastern"))
+    dti = pd.date_range("2000-1-1", periods=3, freq="h", tz=gettz("America/New_York"))
     dti = dti._with_freq(None)  # freq doesn't round-trip
 
-    df = DataFrame({"A": Series(range(3), index=dti)})
+    df = pd.DataFrame({"A": pd.Series(range(3), index=dti)})
 
-    path = tmp_path / "test_append_with_timezones_as_index.h5"
-    with pd.HDFStore(path) as store:
-        _maybe_remove(store, "df")
-        store.put("df", df)
-        result = store.select("df")
-        tm.assert_frame_equal(result, df)
+    temp_hdfstore.put("df", df, track_times=False)
+    result = temp_hdfstore.select("df")
+    tm.assert_frame_equal(result, df)
 
-        _maybe_remove(store, "df")
-        store.append("df", df)
-        result = store.select("df")
-        tm.assert_frame_equal(result, df)
+    temp_hdfstore.remove("df")
+    temp_hdfstore.append("df", df)
+    result = temp_hdfstore.select("df")
+    tm.assert_frame_equal(result, df)
 
 
-def test_roundtrip_tz_aware_index(tmp_path, unit):
+@pytest.mark.parametrize("as_index", [True, False])
+@pytest.mark.parametrize(
+    "stored_tz, appended_tz",
+    [("America/Los_Angeles", None), (None, "America/Los_Angeles")],
+)
+def test_append_tz_naive_aware_mismatch_raises(
+    temp_hdfstore, as_index, stored_tz, appended_tz
+):
+    # GH#68583 - the append used to be accepted, and the rows already on disk
+    # read back as different instants: one stored tz governs the whole column.
+    def frame(start, tz):
+        dti = pd.date_range(start, periods=2, tz=tz)._with_freq(None)
+        if as_index:
+            return pd.DataFrame({"v": [1.0, 2.0]}, index=dti)
+        return pd.DataFrame({"v": dti})
+
+    stored = frame("2000-01-01", stored_tz)
+    temp_hdfstore.append("df", stored)
+
+    name = "index" if as_index else "values_block_0"
+    if appended_tz is None:
+        msg = f"cannot append tz-naive data to tz-aware col [{name}]"
+    else:
+        msg = f"cannot append tz-aware data to tz-naive col [{name}]"
+    with pytest.raises(TypeError, match=re.escape(msg)):
+        temp_hdfstore.append("df", frame("2000-01-03", appended_tz))
+
+    tm.assert_frame_equal(temp_hdfstore["df"], stored)
+
+
+def test_roundtrip_tz_aware_index(temp_hdfstore, unit):
     # GH 17618
-    ts = Timestamp("2000-01-01 01:00:00", tz="US/Eastern")
-    dti = DatetimeIndex([ts]).as_unit(unit)
-    df = DataFrame(data=[0], index=dti)
+    ts = pd.Timestamp("2000-01-01 01:00:00", tz="America/New_York")
+    dti = pd.DatetimeIndex([ts]).as_unit(unit)
+    df = pd.DataFrame(data=[0], index=dti)
 
-    path = tmp_path / "test_roundtrip_tz_aware_index.h5"
-    with pd.HDFStore(path) as store:
-        store.put("frame", df, format="fixed")
-        recons = store["frame"]
-        tm.assert_frame_equal(recons, df)
+    temp_hdfstore.put("frame", df, format="fixed", track_times=False)
+    recons = temp_hdfstore["frame"]
+    tm.assert_frame_equal(recons, df)
 
     value = recons.index[0]._value
     denom = {"ns": 1, "us": 1000, "ms": 10**6, "s": 10**9}[unit]
     assert value == 946706400000000000 // denom
 
 
-def test_store_index_name_with_tz(tmp_path):
+def test_store_index_name_with_tz(temp_hdfstore):
     # GH 13884
-    df = DataFrame({"A": [1, 2]})
-    df.index = DatetimeIndex([1234567890123456787, 1234567890123456788])
+    df = pd.DataFrame({"A": [1, 2]})
+    df.index = pd.DatetimeIndex([1234567890123456787, 1234567890123456788])
     df.index = df.index.tz_localize("UTC")
     df.index.name = "foo"
 
-    path = tmp_path / "test_store_index_name_with_tz.h5"
-    with pd.HDFStore(path) as store:
-        store.put("frame", df, format="table")
-        recons = store["frame"]
-        tm.assert_frame_equal(recons, df)
+    temp_hdfstore.put("frame", df, format="table", track_times=False)
+    recons = temp_hdfstore["frame"]
+    tm.assert_frame_equal(recons, df)
 
 
-def test_tseries_select_index_column(tmp_path):
+def test_tseries_select_index_column(temp_hdfstore):
     # GH7777
     # selecting a UTC datetimeindex column did
     # not preserve UTC tzinfo set before storing
 
     # check that no tz still works
-    rng = date_range("1/1/2000", "1/30/2000")
-    frame = DataFrame(
+    rng = pd.date_range("1/1/2000", "1/30/2000")
+    frame = pd.DataFrame(
         np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
     )
 
-    path1 = tmp_path / "test_tseries_select_index_column1.h5"
-    with pd.HDFStore(path1) as store:
-        store.append("frame", frame)
-        result = store.select_column("frame", "index")
-        assert rng.tz == DatetimeIndex(result.values).tz
+    temp_hdfstore.append("frame", frame)
+    result = temp_hdfstore.select_column("frame", "index")
+    assert rng.tz == pd.DatetimeIndex(result.values).tz
 
     # check utc
-    rng = date_range("1/1/2000", "1/30/2000", tz="UTC")
-    frame = DataFrame(
+    rng = pd.date_range("1/1/2000", "1/30/2000", tz="UTC")
+    frame = pd.DataFrame(
         np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
     )
 
-    path2 = tmp_path / "test_tseries_select_index_column2.h5"
-    with pd.HDFStore(path2) as store:
-        store.append("frame", frame)
-        result = store.select_column("frame", "index")
-        assert rng.tz == result.dt.tz
+    temp_hdfstore.remove("frame")
+    temp_hdfstore.append("frame", frame)
+    result = temp_hdfstore.select_column("frame", "index")
+    assert rng.tz == result.dt.tz
 
     # double check non-utc
-    rng = date_range("1/1/2000", "1/30/2000", tz="US/Eastern")
-    frame = DataFrame(
+    rng = pd.date_range("1/1/2000", "1/30/2000", tz="America/New_York")
+    frame = pd.DataFrame(
         np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
     )
 
-    path3 = tmp_path / "test_tseries_select_index_column3.h5"
-    with pd.HDFStore(path3) as store:
-        store.append("frame", frame)
-        result = store.select_column("frame", "index")
-        assert rng.tz == result.dt.tz
+    temp_hdfstore.remove("frame")
+    temp_hdfstore.append("frame", frame)
+    result = temp_hdfstore.select_column("frame", "index")
+    assert rng.tz == result.dt.tz
 
 
-def test_timezones_fixed_format_frame_non_empty(tmp_path):
-    path1 = tmp_path / "test_timezones_fixed_format_frame_non_empty1.h5"
-    with pd.HDFStore(path1) as store:
-        # index
-        rng = date_range("1/1/2000", "1/30/2000", tz="US/Eastern")
-        rng = rng._with_freq(None)  # freq doesn't round-trip
-        df = DataFrame(
-            np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
-        )
-        store["df"] = df
-        result = store["df"]
-        tm.assert_frame_equal(result, df)
+def test_timezones_fixed_format_frame_non_empty(temp_hdfstore):
+    # index
+    rng = pd.date_range("1/1/2000", "1/30/2000", tz="America/New_York")
+    rng = rng._with_freq(None)  # freq doesn't round-trip
+    df = pd.DataFrame(
+        np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
+    )
+    temp_hdfstore["df"] = df
+    result = temp_hdfstore["df"]
+    tm.assert_frame_equal(result, df)
 
-    # as data
+
+def test_timezones_fixed_format_frame_non_empty_as_data(temp_hdfstore):
     # GH11411
-    path2 = tmp_path / "test_timezones_fixed_format_frame_non_empty2.h5"
-    with pd.HDFStore(path2) as store:
-        rng = date_range("1/1/2000", "1/30/2000", tz="US/Eastern")
-        rng = rng._with_freq(None)  # freq doesn't round-trip
-        df = DataFrame(
-            {
-                "A": rng,
-                "B": rng.tz_convert("UTC").tz_localize(None),
-                "C": rng.tz_convert("CET"),
-                "D": range(len(rng)),
-            },
-            index=rng,
-        )
-        _maybe_remove(store, "df")
-        store["df"] = df
-        result = store["df"]
-        tm.assert_frame_equal(result, df)
+    rng = pd.date_range("1/1/2000", "1/30/2000", tz="America/New_York")
+    rng = rng._with_freq(None)  # freq doesn't round-trip
+    df = pd.DataFrame(
+        {
+            "A": rng,
+            "B": rng.tz_convert("UTC").tz_localize(None),
+            "C": rng.tz_convert("CET"),
+            "D": range(len(rng)),
+        },
+        index=rng,
+    )
+    temp_hdfstore["df"] = df
+    result = temp_hdfstore["df"]
+    tm.assert_frame_equal(result, df)
 
 
-def test_timezones_fixed_format_empty(tmp_path, tz_aware_fixture, frame_or_series):
+def test_timezones_fixed_format_empty(temp_hdfstore, tz_aware_fixture, frame_or_series):
     # GH 20594
 
     dtype = pd.DatetimeTZDtype(tz=tz_aware_fixture)
 
-    obj = Series(dtype=dtype, name="A")
-    if frame_or_series is DataFrame:
+    obj = pd.Series(dtype=dtype, name="A", index=pd.Index([]))
+    if frame_or_series is pd.DataFrame:
         obj = obj.to_frame()
 
-    path = tmp_path / "test_timezones_fixed_format_empty.h5"
-    with pd.HDFStore(path) as store:
-        store["obj"] = obj
-        result = store["obj"]
-        tm.assert_equal(result, obj)
+    temp_hdfstore["obj"] = obj
+    result = temp_hdfstore["obj"]
+    tm.assert_equal(result, obj)
 
 
-def test_timezones_fixed_format_series_nonempty(tmp_path, tz_aware_fixture):
+def test_timezones_fixed_format_series_nonempty(temp_hdfstore, tz_aware_fixture):
     # GH 20594
 
     dtype = pd.DatetimeTZDtype(tz=tz_aware_fixture)
 
-    path = tmp_path / "test_timezones_fixed_format_series_nonempty.h5"
-    with pd.HDFStore(path) as store:
-        s = Series([0], dtype=dtype)
-        store["s"] = s
-        result = store["s"]
-        tm.assert_series_equal(result, s)
+    s = pd.Series([0], dtype=dtype)
+    temp_hdfstore["s"] = s
+    result = temp_hdfstore["s"]
+    tm.assert_series_equal(result, s)
 
 
-def test_fixed_offset_tz(tmp_path):
-    rng = date_range("1/1/2000 00:00:00-07:00", "1/30/2000 00:00:00-07:00")
-    frame = DataFrame(
+def test_fixed_offset_tz(temp_hdfstore):
+    rng = pd.date_range("1/1/2000 00:00:00-07:00", "1/30/2000 00:00:00-07:00")
+    frame = pd.DataFrame(
         np.random.default_rng(2).standard_normal((len(rng), 4)), index=rng
     )
 
-    path = tmp_path / "test_fixed_offset_tz.h5"
-    with pd.HDFStore(path) as store:
-        store["frame"] = frame
-        recons = store["frame"]
-        tm.assert_index_equal(recons.index, rng)
-        assert rng.tz == recons.index.tz
+    temp_hdfstore["frame"] = frame
+    recons = temp_hdfstore["frame"]
+    tm.assert_index_equal(recons.index, rng, check_freq=False)
+    assert rng.tz == recons.index.tz
 
 
 @td.skip_if_windows
-def test_store_timezone(tmp_path):
+def test_store_timezone(temp_hdfstore):
     # GH2852
     # issue storing datetime.date with a timezone as it resets when read
     # back in a new timezone
 
     # original method
-    path1 = tmp_path / "test_store_timezone1.h5"
-    with pd.HDFStore(path1) as store:
-        today = date(2013, 9, 10)
-        df = DataFrame([1, 2, 3], index=[today, today, today])
-        store["obj1"] = df
-        result = store["obj1"]
-        tm.assert_frame_equal(result, df)
+    today = date(2013, 9, 10)
+    df = pd.DataFrame([1, 2, 3], index=[today, today, today])
+    temp_hdfstore["obj1"] = df
+    result = temp_hdfstore["obj1"]
+    tm.assert_frame_equal(result, df)
 
     # with tz setting
-    path2 = tmp_path / "test_store_timezone2.h5"
-    with pd.HDFStore(path2) as store:
-        with tm.set_timezone("EST5EDT"):
-            today = date(2013, 9, 10)
-            df = DataFrame([1, 2, 3], index=[today, today, today])
-            store["obj1"] = df
+    with tm.set_timezone("EST5EDT"):
+        today = date(2013, 9, 10)
+        df = pd.DataFrame([1, 2, 3], index=[today, today, today])
+        temp_hdfstore["obj2"] = df
 
-        with tm.set_timezone("CST6CDT"):
-            result = store["obj1"]
+    with tm.set_timezone("CST6CDT"):
+        result = temp_hdfstore["obj2"]
 
-        tm.assert_frame_equal(result, df)
+    tm.assert_frame_equal(result, df)
 
 
-def test_dst_transitions(tmp_path):
+def test_dst_transitions(temp_hdfstore):
     # make sure we are not failing on transitions
-    path = tmp_path / "test_dst_transitions.h5"
-    with pd.HDFStore(path) as store:
-        times = date_range(
-            "2013-10-26 23:00",
-            "2013-10-27 01:00",
-            tz="Europe/London",
-            freq="h",
-            ambiguous="infer",
-        )
-        times = times._with_freq(None)  # freq doesn't round-trip
+    times = pd.date_range(
+        "2013-10-26 23:00",
+        "2013-10-27 01:00",
+        tz="Europe/London",
+        freq="h",
+        ambiguous="infer",
+    )
+    times = times._with_freq(None)  # freq doesn't round-trip
 
-        for i in [times, times + pd.Timedelta("10min")]:
-            _maybe_remove(store, "df")
-            df = DataFrame({"A": range(len(i)), "B": i}, index=i)
-            store.append("df", df)
-            result = store.select("df")
-            tm.assert_frame_equal(result, df)
+    for i in [times, times + pd.Timedelta("10min")]:
+        df = pd.DataFrame({"A": range(len(i)), "B": i}, index=i)
+        temp_hdfstore.append("df", df)
+        result = temp_hdfstore.select("df")
+        tm.assert_frame_equal(result, df)
+        temp_hdfstore.remove("df")
 
 
-@pytest.mark.filterwarnings(
-    "ignore:`alltrue` is deprecated as of NumPy 1.25.0:DeprecationWarning"
-)
-def test_read_with_where_tz_aware_index(tmp_path, setup_path):
+def test_read_with_where_tz_aware_index(temp_hdfstore):
     # GH 11926
     periods = 10
-    dts = date_range("20151201", periods=periods, freq="D", tz="UTC", unit="ns")
+    dts = pd.date_range("20151201", periods=periods, freq="D", tz="UTC", unit="ns")
     mi = pd.MultiIndex.from_arrays([dts, range(periods)], names=["DATE", "NO"])
-    expected = DataFrame({"MYCOL": 0}, index=mi)
+    expected = pd.DataFrame({"MYCOL": 0}, index=mi)
 
     key = "mykey"
-    path = tmp_path / setup_path
-    with pd.HDFStore(path) as store:
+    with pd.HDFStore(temp_hdfstore) as store:
         store.append(key, expected, format="table", append=True)
-    result = pd.read_hdf(path, key, where="DATE > 20151130")
-    tm.assert_frame_equal(result, expected)
+    result = pd.read_hdf(temp_hdfstore, key, where="DATE > 20151130")
+    tm.assert_frame_equal(result, expected, check_freq=False)

@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 import zoneinfo
 
 from dateutil.tz import gettz
@@ -100,11 +101,10 @@ class TestTimestampReplace:
         with pytest.raises(ValueError, match=msg):
             ts.replace(hour=0.1)
 
-    @pytest.mark.skipif(WASM, reason="tzset is not available on WASM")
     def test_replace_tzinfo_equiv_tz_localize_none(self):
         # GH#14621, GH#7825
         # assert conversion to naive is the same as replacing tzinfo with None
-        ts = Timestamp("2013-11-03 01:59:59.999999-0400", tz="US/Eastern")
+        ts = Timestamp("2013-11-03 01:59:59.999999-0400", tz="America/New_York")
         assert ts.tz_localize(None) == ts.replace(tzinfo=None)
 
     @td.skip_if_windows
@@ -137,8 +137,8 @@ class TestTimestampReplace:
     @pytest.mark.parametrize(
         "tz, normalize",
         [
-            ("pytz/US/Eastern", lambda x: x.tzinfo.normalize(x)),
-            (gettz("US/Eastern"), lambda x: x),
+            ("pytz/America/New_York", lambda x: x.tzinfo.normalize(x)),
+            (gettz("America/New_York"), lambda x: x),
         ],
     )
     def test_replace_across_dst(self, tz, normalize):
@@ -209,3 +209,16 @@ class TestTimestampReplace:
         result = ts3.replace(microsecond=ts2.microsecond)
         assert result.unit == "us"
         assert result == ts2
+
+
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_replace_hits_nat_sentinel(tz):
+    # GH#66510 the replaced value renders onto iNaT, which is not NaT but is
+    #  indistinguishable from it once stored in a datetime64 array
+    ts = Timestamp("1677-09-21 00:12:43.145224193", tz=tz)
+    msg = re.escape("Out of bounds nanosecond timestamp: 1677-09-21 00:12:43.145224192")
+    with pytest.raises(OutOfBoundsDatetime, match=msg):
+        ts.replace(nanosecond=192)
+
+    # the neighbouring value is fine
+    assert ts.replace(nanosecond=194)._value == ts._value + 1

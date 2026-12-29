@@ -111,15 +111,15 @@ class DecimalArray(OpsMixin, ExtensionScalarOpsMixin, ExtensionArray):
     def _from_factorized(cls, values, original):
         return cls(values)
 
-    def _cast_pointwise_result(self, values):
-        result = super()._cast_pointwise_result(values)
-        try:
-            # If this were ever made a non-test EA, special-casing could
-            #  be avoided by handling Decimal in maybe_convert_objects
-            res = type(self)._from_sequence(result, dtype=self.dtype)
-        except (ValueError, TypeError):
-            return result
-        return res
+    # test to ensure that the base class _cast_pointwise_result works as expected
+    # def _cast_pointwise_result(self, values):
+    #     try:
+    #         # If this were ever made a non-test EA, special-casing could
+    #         #  be avoided by handling Decimal in maybe_convert_objects
+    #         res = type(self)._from_sequence(values, dtype=self.dtype)
+    #     except (ValueError, TypeError):
+    #         return values
+    #     return res
 
     _HANDLED_TYPES = (decimal.Decimal, numbers.Number, np.ndarray)
 
@@ -135,10 +135,15 @@ class DecimalArray(OpsMixin, ExtensionScalarOpsMixin, ExtensionArray):
             result = np.asarray([round(x, decimals) for x in result])
         return result
 
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError(
+                "Unable to avoid copy while creating an array as requested."
+            )
+        return np.array(self._data, dtype=dtype)
+
     def __array_ufunc__(self, ufunc: np.ufunc, method: str, *inputs, **kwargs):
-        if not all(
-            isinstance(t, self._HANDLED_TYPES + (DecimalArray,)) for t in inputs
-        ):
+        if not all(isinstance(t, (*self._HANDLED_TYPES, DecimalArray)) for t in inputs):
             return NotImplemented
 
         result = arraylike.maybe_dispatch_ufunc_to_dunder_op(
@@ -180,7 +185,7 @@ class DecimalArray(OpsMixin, ExtensionScalarOpsMixin, ExtensionArray):
         else:
             # array, slice.
             item = pd.api.indexers.check_array_indexer(self, item)
-            result = type(self)(self._data[item])
+            result = type(self)(self._data[item], context=self.dtype.context)
             if getitem_returns_view(self, item):
                 result._readonly = self._readonly
             return result
@@ -252,6 +257,7 @@ class DecimalArray(OpsMixin, ExtensionScalarOpsMixin, ExtensionArray):
             return "Decimal: {}".format
         return repr
 
+    # no axis keyword, to test third-party EAs that lack it (GH#47514)
     @classmethod
     def _concat_same_type(cls, to_concat):
         return cls(np.concatenate([x._data for x in to_concat]))
@@ -259,7 +265,9 @@ class DecimalArray(OpsMixin, ExtensionScalarOpsMixin, ExtensionArray):
     def _reduce(
         self, name: str, *, skipna: bool = True, keepdims: bool = False, **kwargs
     ):
-        if skipna and self.isna().any():
+        if name == "count":
+            result = self.count()
+        elif skipna and self.isna().any():
             # If we don't have any NAs, we can ignore skipna
             other = self[~self.isna()]
             result = other._reduce(name, **kwargs)

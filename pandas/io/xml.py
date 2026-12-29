@@ -4,28 +4,30 @@
 
 from __future__ import annotations
 
+from functools import partial
 import io
 from os import PathLike
 from typing import (
     TYPE_CHECKING,
     Any,
 )
+import warnings
 
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
 from pandas.errors import (
     AbstractMethodError,
+    Pandas4Warning,
     ParserError,
 )
 from pandas.util._decorators import (
-    doc,
+    deprecate_first_arg_keyword,
     set_module,
 )
+from pandas.util._exceptions import find_stack_level
 from pandas.util._validators import check_dtype_backend
 
 from pandas.core.dtypes.common import is_list_like
-
-from pandas.core.shared_docs import _shared_docs
 
 from pandas.io.common import (
     get_handle,
@@ -37,10 +39,8 @@ from pandas.io.common import (
 from pandas.io.parsers import TextParser
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-        Sequence,
-    )
+    from collections.abc import Callable
+    from typing import IO
     from xml.etree.ElementTree import Element
 
     from lxml import etree
@@ -53,17 +53,14 @@ if TYPE_CHECKING:
         FilePath,
         ParseDatesArg,
         ReadBuffer,
+        SequenceNotStr,
         StorageOptions,
-        XMLParsers,
+        XMLEngine,
     )
 
     from pandas import DataFrame
 
 
-@doc(
-    storage_options=_shared_docs["storage_options"],
-    decompression_options=_shared_docs["decompression_options"] % "path_or_buffer",
-)
 class _XMLFrameParser:
     """
     Internal subclass to parse XML into DataFrames.
@@ -92,8 +89,8 @@ class _XMLFrameParser:
         Column names for :class:`~pandas.DataFrame` of parsed XML data.
 
     dtype : dict
-        Data type for data or columns. E.g. {{'a': np.float64,
-        'b': np.int32, 'c': 'Int64'}}
+        Data type for data or columns. E.g. {'a': np.float64,
+        'b': np.int32, 'c': 'Int64'}
 
     converters : dict, optional
         Dict of functions for converting values in certain columns. Keys can
@@ -114,9 +111,33 @@ class _XMLFrameParser:
         and/or attributes as value to be retrieved in iterparsing of
         XML document.
 
-    {decompression_options}
+    compression : str or dict, default 'infer'
+        For on-the-fly decompression of on-disk data. If 'infer' and
+        'path_or_buffer' is path-like, then detect compression from the
+        following extensions: '.gz', '.bz2', '.zip', '.xz', '.zst', '.tar',
+        '.tar.gz', '.tar.xz' or '.tar.bz2' (otherwise no compression).
+        If using 'zip' or 'tar', the ZIP file must contain only one data
+        file to be read in. Set to ``None`` for no decompression.
+        Can also be a dict with key ``'method'`` set to one of
+        {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to ``zipfile.ZipFile``,
+        ``gzip.GzipFile``, ``bz2.BZ2File``, ``zstandard.ZstdDecompressor``,
+        ``lzma.LZMAFile`` or ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for Zstandard
+        decompression using a custom compression dictionary:
+        ``compression={'method': 'zstd', 'dict_data': my_compression_dict}``.
 
-    {storage_options}
+    storage_options : dict, optional
+        Extra options that make sense for a particular storage connection,
+        e.g. host, port, username, password, etc. For HTTP(S) URLs the
+        key-value pairs are forwarded to ``urllib.request.Request`` as header
+        options. For other URLs (e.g. starting with "s3://", and "gcs://")
+        the key-value pairs are forwarded to ``fsspec.open``. Please see
+        ``fsspec`` and ``urllib`` for more details, and for more examples on
+        storage options refer to the
+        `remote file storage options guide <https://pandas.pydata.org/docs/
+        user_guide/io.html?highlight=storage_options#reading-writing-remote-
+        files>`_.
 
     See also
     --------
@@ -145,7 +166,7 @@ class _XMLFrameParser:
         namespaces: dict[str, str] | None,
         elems_only: bool,
         attrs_only: bool,
-        names: Sequence[str] | None,
+        names: SequenceNotStr[str] | None,
         dtype: DtypeArg | None,
         converters: ConvertersArg | None,
         parse_dates: ParseDatesArg | None,
@@ -169,6 +190,8 @@ class _XMLFrameParser:
         self.iterparse = iterparse
         self.compression: CompressionOptions = compression
         self.storage_options = storage_options
+        self.xml_doc: Element | etree._Element | etree._XSLTResultTree | None = None
+        self.xsl_doc: etree._Element | None = None
 
     def parse_data(self) -> list[dict[str, str | None]]:
         """
@@ -266,7 +289,9 @@ class _XMLFrameParser:
 
         return dicts
 
-    def _iterparse_nodes(self, iterparse: Callable) -> list[dict[str, str | None]]:
+    def _iterparse_nodes(
+        self, iterparse: Callable[..., Any]
+    ) -> list[dict[str, str | None]]:
         """
         Iterparse xml nodes.
 
@@ -291,6 +316,7 @@ class _XMLFrameParser:
 
         dicts: list[dict[str, str | None]] = []
         row: dict[str, str | None] | None = None
+        open_slots: list[str | None] = []
 
         if not isinstance(self.iterparse, dict):
             raise TypeError(
@@ -319,48 +345,63 @@ class _XMLFrameParser:
                 "local disk and not as compressed files or online sources."
             )
 
-        iterparse_repeats = len(self.iterparse[row_node]) != len(
-            set(self.iterparse[row_node])
-        )
+        cols = list(self.iterparse[row_node])
+        iterparse_repeats = len(cols) != len(set(cols))
 
-        for event, elem in iterparse(self.path_or_buffer, events=("start", "end")):
-            curr_elem = elem.tag.split("}")[1] if "}" in elem.tag else elem.tag
+        parser = iterparse(self.path_or_buffer, events=("start", "end"))
+        try:
+            for event, elem in parser:
+                curr_elem = elem.tag.split("}")[1] if "}" in elem.tag else elem.tag
 
-            if event == "start":
-                if curr_elem == row_node:
-                    row = {}
+                if event == "start":
+                    if curr_elem == row_node:
+                        row = {}
+                        open_slots = []
 
-            if row is not None:
-                if self.names and iterparse_repeats:
-                    for col, nm in zip(
-                        self.iterparse[row_node], self.names, strict=True
-                    ):
-                        if curr_elem == col:
-                            elem_val = elem.text if elem.text else None
-                            if elem_val not in row.values() and nm not in row:
-                                row[nm] = elem_val
+                if row is not None:
+                    if self.names and iterparse_repeats:
+                        # Claim the element's column on "start" to keep document
+                        # order, but read its text on "end", as it may not be
+                        # parsed yet at "start".
+                        if event == "start":
+                            slot: str | None = None
+                            used_attrs: set[str] = set()
+                            for col, nm in zip(cols, self.names, strict=True):
+                                if nm in row:
+                                    continue
+                                if curr_elem == col and slot is None:
+                                    row[nm] = None
+                                    slot = nm
+                                elif col in elem.attrib and col not in used_attrs:
+                                    row[nm] = elem.attrib[col]
+                                    used_attrs.add(col)
+                            open_slots.append(slot)
+                        else:
+                            slot = open_slots.pop()
+                            if slot is not None:
+                                row[slot] = elem.text if elem.text else None
+                    else:
+                        for col in cols:
+                            if curr_elem == col:
+                                row[col] = elem.text if elem.text else None
+                            if col in elem.attrib:
+                                row[col] = elem.attrib[col]
 
-                        if col in elem.attrib:
-                            if elem.attrib[col] not in row.values() and nm not in row:
-                                row[nm] = elem.attrib[col]
-                else:
-                    for col in self.iterparse[row_node]:
-                        if curr_elem == col:
-                            row[col] = elem.text if elem.text else None
-                        if col in elem.attrib:
-                            row[col] = elem.attrib[col]
+                if event == "end":
+                    if curr_elem == row_node and row is not None:
+                        dicts.append(row)
+                        row = None
 
-            if event == "end":
-                if curr_elem == row_node and row is not None:
-                    dicts.append(row)
-                    row = None
-
-                elem.clear()
-                if hasattr(elem, "getprevious"):
-                    while (
-                        elem.getprevious() is not None and elem.getparent() is not None
-                    ):
-                        del elem.getparent()[0]
+                    elem.clear()
+                    if hasattr(elem, "getprevious"):
+                        while (
+                            elem.getprevious() is not None
+                            and elem.getparent() is not None
+                        ):
+                            del elem.getparent()[0]
+        finally:
+            if hasattr(parser, "close"):
+                parser.close()
 
         if dicts == []:
             raise ParserError("No result from selected items in iterparse.")
@@ -400,7 +441,7 @@ class _XMLFrameParser:
         Raises
         ------
         ValueError
-            * If value is not a list and less then length of nodes.
+            * If value is not a list and less than length of nodes.
         """
         raise AbstractMethodError(self)
 
@@ -427,9 +468,10 @@ class _EtreeFrameParser(_XMLFrameParser):
 
         if self.stylesheet is not None:
             raise ValueError(
-                "To use stylesheet, you need lxml installed and selected as parser."
+                "To use stylesheet, you need lxml installed and selected as engine."
             )
 
+        elems: list[Any] = []
         if self.iterparse is None:
             self.xml_doc = self._parse_doc(self.path_or_buffer)
             elems = self._validate_path()
@@ -451,7 +493,6 @@ class _EtreeFrameParser(_XMLFrameParser):
         ``etree`` supports limited ``XPath``. If user attempts a more complex
         expression syntax error will raise.
         """
-
         msg = (
             "xpath does not return any nodes or attributes. "
             "Be sure to specify in `xpath` the parent nodes of "
@@ -461,7 +502,9 @@ class _EtreeFrameParser(_XMLFrameParser):
             "use them in xpath."
         )
         try:
-            elems = self.xml_doc.findall(self.xpath, namespaces=self.namespaces)
+            elems = self.xml_doc.findall(  # type: ignore[union-attr]
+                self.xpath, namespaces=self.namespaces
+            )
             children = [ch for el in elems for ch in el.findall("*")]
             attrs = {k: v for el in elems for k, v in el.attrib.items()}
 
@@ -483,7 +526,7 @@ class _EtreeFrameParser(_XMLFrameParser):
                 "undeclared namespace prefix."
             ) from err
 
-        return elems
+        return elems  # pyright: ignore[reportReturnType]
 
     def _validate_names(self) -> None:
         children: list[Any]
@@ -492,7 +535,9 @@ class _EtreeFrameParser(_XMLFrameParser):
             if self.iterparse:
                 children = self.iterparse[next(iter(self.iterparse))]
             else:
-                parent = self.xml_doc.find(self.xpath, namespaces=self.namespaces)
+                parent = self.xml_doc.find(  # type: ignore[union-attr]
+                    self.xpath, namespaces=self.namespaces
+                )
                 children = parent.findall("*") if parent is not None else []
 
             if is_list_like(self.names):
@@ -544,6 +589,7 @@ class _LxmlFrameParser(_XMLFrameParser):
         """
         from lxml.etree import iterparse
 
+        elems: list[Any] = []
         if self.iterparse is None:
             self.xml_doc = self._parse_doc(self.path_or_buffer)
 
@@ -558,7 +604,9 @@ class _LxmlFrameParser(_XMLFrameParser):
         xml_dicts: list[dict[str, str | None]] = (
             self._parse_nodes(elems)
             if self.iterparse is None
-            else self._iterparse_nodes(iterparse)
+            # lxml < 6.1 iterparse defaults to resolve_entities=True,
+            # which allows XXE (CVE-2026-41066)
+            else self._iterparse_nodes(partial(iterparse, resolve_entities="internal"))
         )
 
         return xml_dicts
@@ -573,7 +621,9 @@ class _LxmlFrameParser(_XMLFrameParser):
             "use them in xpath."
         )
 
-        elems = self.xml_doc.xpath(self.xpath, namespaces=self.namespaces)
+        elems = self.xml_doc.xpath(  # type: ignore[union-attr]
+            self.xpath, namespaces=self.namespaces
+        )
         children = [ch for el in elems for ch in el.xpath("*")]
         attrs = {k: v for el in elems for k, v in el.attrib.items()}
 
@@ -597,7 +647,7 @@ class _LxmlFrameParser(_XMLFrameParser):
             if self.iterparse:
                 children = self.iterparse[next(iter(self.iterparse))]
             else:
-                children = self.xml_doc.xpath(
+                children = self.xml_doc.xpath(  # type: ignore[union-attr]
                     self.xpath + "[1]/*", namespaces=self.namespaces
                 )
 
@@ -628,7 +678,7 @@ class _LxmlFrameParser(_XMLFrameParser):
         )
 
         with handle_data as xml_data:
-            curr_parser = XMLParser(encoding=self.encoding)
+            curr_parser = XMLParser(encoding=self.encoding, resolve_entities="internal")
 
             if isinstance(xml_data, io.StringIO):
                 if self.encoding is None:
@@ -665,7 +715,7 @@ def get_data_from_filepath(
     encoding: str | None,
     compression: CompressionOptions,
     storage_options: StorageOptions,
-):
+) -> io.StringIO | io.BytesIO | IO[str] | IO[bytes]:
     """
     Extract raw XML data.
 
@@ -708,7 +758,7 @@ def preprocess_data(
     return data
 
 
-def _data_to_frame(data: list[dict[str, str | None]], **kwargs) -> DataFrame:
+def _data_to_frame(data: list[dict[str, str | None]], **kwargs: Any) -> DataFrame:
     """
     Convert parsed data to Data Frame.
 
@@ -737,18 +787,18 @@ def _parse(
     namespaces: dict[str, str] | None,
     elems_only: bool,
     attrs_only: bool,
-    names: Sequence[str] | None,
+    names: SequenceNotStr[str] | None,
     dtype: DtypeArg | None,
     converters: ConvertersArg | None,
     parse_dates: ParseDatesArg | None,
     encoding: str | None,
-    parser: XMLParsers,
+    parser: XMLEngine,
     stylesheet: FilePath | ReadBuffer[bytes] | ReadBuffer[str] | None,
     iterparse: dict[str, list[str]] | None,
     compression: CompressionOptions,
     storage_options: StorageOptions,
     dtype_backend: DtypeBackend | lib.NoDefault = lib.no_default,
-    **kwargs,
+    **kwargs: Any,
 ) -> DataFrame:
     """
     Call internal parsers.
@@ -788,7 +838,7 @@ def _parse(
                 storage_options,
             )
         else:
-            raise ImportError("lxml not found, please install or use the etree parser.")
+            raise ImportError("lxml not found, please install or use the etree engine.")
 
     elif parser == "etree":
         p = _EtreeFrameParser(
@@ -808,7 +858,7 @@ def _parse(
             storage_options,
         )
     else:
-        raise ValueError("Values for parser can only be lxml or etree.")
+        raise ValueError("Values for engine can only be lxml or etree.")
 
     data_dicts = p.parse_data()
 
@@ -822,25 +872,42 @@ def _parse(
     )
 
 
+def validate_xml_engine(
+    engine: XMLEngine | lib.NoDefault,
+    parser: XMLEngine | lib.NoDefault,
+    method: str,
+) -> XMLEngine:
+    if parser is lib.no_default:
+        return "lxml" if engine is lib.no_default else engine
+    if engine is not lib.no_default:
+        raise TypeError("Cannot specify both 'engine' and 'parser'.")
+    warnings.warn(
+        f"The 'parser' keyword in {method} is deprecated and will be removed "
+        "in a future version. Use 'engine' instead.",
+        Pandas4Warning,
+        stacklevel=find_stack_level(),
+    )
+    return parser
+
+
 @set_module("pandas")
-@doc(
-    storage_options=_shared_docs["storage_options"],
-    decompression_options=_shared_docs["decompression_options"] % "path_or_buffer",
-)
+@deprecate_first_arg_keyword(Pandas4Warning, "path_or_buffer")
 def read_xml(
-    path_or_buffer: FilePath | ReadBuffer[bytes] | ReadBuffer[str],
+    source: FilePath | ReadBuffer[bytes] | ReadBuffer[str],
+    /,
     *,
     xpath: str = "./*",
     namespaces: dict[str, str] | None = None,
     elems_only: bool = False,
     attrs_only: bool = False,
-    names: Sequence[str] | None = None,
+    names: SequenceNotStr[str] | None = None,
     dtype: DtypeArg | None = None,
     converters: ConvertersArg | None = None,
     parse_dates: ParseDatesArg | None = None,
     # encoding can not be None for lxml and StringIO input
     encoding: str | None = "utf-8",
-    parser: XMLParsers = "lxml",
+    engine: XMLEngine | lib.NoDefault = lib.no_default,
+    parser: XMLEngine | lib.NoDefault = lib.no_default,
     stylesheet: FilePath | ReadBuffer[bytes] | ReadBuffer[str] | None = None,
     iterparse: dict[str, list[str]] | None = None,
     compression: CompressionOptions = "infer",
@@ -850,13 +917,31 @@ def read_xml(
     r"""
     Read XML document into a :class:`~pandas.DataFrame` object.
 
+    This function parses an XML document from a file path, URL, or string buffer,
+    and returns the content as a DataFrame. Nodes are selected using an XPath
+    expression, and their child elements and attributes are mapped to columns.
+
+    .. warning::
+
+       XSLT is a programming language, and a ``stylesheet`` is run without
+       restrictions: it can read and write local files. Only use stylesheets
+       from trusted sources.
+
     Parameters
     ----------
-    path_or_buffer : str, path object, or file-like object
+    source : str, path object, or file-like object
         String path, path object (implementing ``os.PathLike[str]``), or file-like
         object implementing a ``read()`` function. The string can be a path.
         The string can further be a URL. Valid URL schemes
         include http, ftp, s3, and file.
+
+        Certain URL schemes may require additional packages. For example, S3
+        URLs require the ``s3fs`` library. See
+        :ref:`install.optional_dependencies` for a full list.
+
+        .. versionchanged:: 3.2.0
+
+            Renamed from ``path_or_buffer``. Passing it by keyword is deprecated.
 
     xpath : str, optional, default './\*'
         The ``XPath`` to parse required set of nodes for migration to
@@ -888,10 +973,9 @@ def read_xml(
         attributes.
 
     dtype : Type name or dict of column -> type, optional
-        Data type for data or columns. E.g. {{'a': np.float64, 'b': np.int32,
-        'c': 'Int64'}}
-        Use `str` or `object` together with suitable `na_values` settings
-        to preserve and not interpret dtype.
+        Data type for data or columns. E.g. {'a': np.float64, 'b': np.int32,
+        'c': 'Int64'}
+        Use ``str`` or ``object`` to preserve and not interpret dtype.
         If converters are specified, they will be applied INSTEAD
         of dtype conversion.
 
@@ -907,41 +991,76 @@ def read_xml(
           each as a separate date column.
         * list of lists. e.g.  If [[1, 3]] -> combine columns 1 and 3 and parse as
           a single date column.
-        * dict, e.g. {{'foo' : [1, 3]}} -> parse columns 1, 3 as date and call
+        * dict, e.g. {'foo' : [1, 3]} -> parse columns 1, 3 as date and call
           result 'foo'
 
     encoding : str, optional, default 'utf-8'
         Encoding of XML document.
 
-    parser : {{'lxml','etree'}}, default 'lxml'
+    engine : {'lxml','etree'}, default 'lxml'
         Parser module to use for retrieval of data. Only 'lxml' and
         'etree' are supported. With 'lxml' more complex ``XPath`` searches
         and ability to use XSLT stylesheet are supported.
+
+        .. versionadded:: 3.2.0
+
+    parser : {'lxml','etree'}, optional
+        Alias of ``engine``.
+
+        .. deprecated:: 3.2.0
+            Use ``engine`` instead.
 
     stylesheet : str, path object or file-like object
         A URL, file-like object, or a string path containing an XSLT script.
         This stylesheet should flatten complex, deeply nested XML documents
         for easier parsing. To use this feature you must have ``lxml`` module
-        installed and specify 'lxml' as ``parser``. The ``xpath`` must
+        installed and specify 'lxml' as ``engine``. The ``xpath`` must
         reference nodes of transformed XML document generated after XSLT
         transformation and not the original XML document. Only XSLT 1.0
-        scripts and not later versions is currently supported.
+        scripts and not later versions is currently supported. This option
+        cannot be combined with ``iterparse`` and is ignored if ``iterparse``
+        is used.
 
     iterparse : dict, optional
         The nodes or attributes to retrieve in iterparsing of XML document
         as a dict with key being the name of repeating element and value being
         list of elements or attribute names that are descendants of the repeated
         element. Note: If this option is used, it will replace ``xpath`` parsing
-        and unlike ``xpath``, descendants do not need to relate to each other but can
-        exist any where in document under the repeating element. This memory-
+        and any ``stylesheet`` is ignored, since XSLT requires the whole tree in
+        memory. Unlike ``xpath``, descendants do not need to relate to each other
+        but can exist anywhere in document under the repeating element. This memory-
         efficient method should be used for very large XML files (500MB, 1GB, or 5GB+).
-        For example, ``{{"row_element": ["child_elem", "attr", "grandchild_elem"]}}``.
+        For example, ``{"row_element": ["child_elem", "attr", "grandchild_elem"]}``.
 
-    {decompression_options}
+    compression : str or dict, default 'infer'
+        For on-the-fly decompression of on-disk data. If 'infer' and
+        'source' is path-like, then detect compression from the
+        following extensions: '.gz', '.bz2', '.zip', '.xz', '.zst', '.tar',
+        '.tar.gz', '.tar.xz' or '.tar.bz2' (otherwise no compression).
+        If using 'zip' or 'tar', the ZIP file must contain only one data
+        file to be read in. Set to ``None`` for no decompression.
+        Can also be a dict with key ``'method'`` set to one of
+        {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to ``zipfile.ZipFile``,
+        ``gzip.GzipFile``, ``bz2.BZ2File``, ``zstandard.ZstdDecompressor``,
+        ``lzma.LZMAFile`` or ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for Zstandard
+        decompression using a custom compression dictionary:
+        ``compression={'method': 'zstd', 'dict_data': my_compression_dict}``.
 
-    {storage_options}
+    storage_options : dict, optional
+        Extra options that make sense for a particular storage connection,
+        e.g. host, port, username, password, etc. For HTTP(S) URLs the
+        key-value pairs are forwarded to ``urllib.request.Request`` as header
+        options. For other URLs (e.g. starting with "s3://", and "gcs://")
+        the key-value pairs are forwarded to ``fsspec.open``. Please see
+        ``fsspec`` and ``urllib`` for more details, and for more examples on
+        storage options refer to the
+        `remote file storage options guide <https://pandas.pydata.org/docs/
+        user_guide/io.html?highlight=storage_options#reading-writing-remote-
+        files>`_.
 
-    dtype_backend : {{'numpy_nullable', 'pyarrow'}}
+    dtype_backend : {'numpy_nullable', 'pyarrow'}
         Back-end data type applied to the resultant :class:`DataFrame`
         (still experimental). If not specified, the default behavior
         is to not use nullable data types. If specified, the behavior
@@ -1064,7 +1183,37 @@ def read_xml(
     >>> df = pd.read_xml(
     ...     StringIO(xml),
     ...     xpath="//doc:row",
-    ...     namespaces={{"doc": "https://example.com"}},
+    ...     namespaces={"doc": "https://example.com"},
+    ... )
+    >>> df
+          shape  degrees  sides
+    0    square      360    4.0
+    1    circle      360    NaN
+    2  triangle      180    3.0
+
+    >>> xml = '''<?xml version='1.0' encoding='utf-8'?>
+    ... <data xmlns="http://example.com">
+    ...  <row>
+    ...    <shape>square</shape>
+    ...    <degrees>360</degrees>
+    ...    <sides>4.0</sides>
+    ...  </row>
+    ...  <row>
+    ...    <shape>circle</shape>
+    ...    <degrees>360</degrees>
+    ...    <sides/>
+    ...  </row>
+    ...  <row>
+    ...    <shape>triangle</shape>
+    ...    <degrees>180</degrees>
+    ...    <sides>3.0</sides>
+    ...  </row>
+    ... </data>'''
+
+    >>> df = pd.read_xml(
+    ...     StringIO(xml),
+    ...     xpath="//doc:row",
+    ...     namespaces={"doc": "http://example.com"},
     ... )
     >>> df
           shape  degrees  sides
@@ -1101,9 +1250,10 @@ def read_xml(
     1      1  <NA>  4.5  False  b 2019-12-31
     """
     check_dtype_backend(dtype_backend)
+    engine = validate_xml_engine(engine, parser, "read_xml")
 
     return _parse(
-        path_or_buffer=path_or_buffer,
+        path_or_buffer=source,
         xpath=xpath,
         namespaces=namespaces,
         elems_only=elems_only,
@@ -1113,7 +1263,7 @@ def read_xml(
         converters=converters,
         parse_dates=parse_dates,
         encoding=encoding,
-        parser=parser,
+        parser=engine,
         stylesheet=stylesheet,
         iterparse=iterparse,
         compression=compression,

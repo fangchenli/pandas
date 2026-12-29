@@ -7,6 +7,9 @@ General functions
 =================
 .. currentmodule:: pandas
 
+.. note::
+   For an overview, see :ref:`reshaping`.
+
 Data manipulations
 ~~~~~~~~~~~~~~~~~~
 .. autosummary::
@@ -73,6 +76,12 @@ Top-level evaluation
 
    col
    eval
+
+.. autosummary::
+   :toctree: api/
+   :template: autosummary/class_without_autosummary.rst
+
+   api.typing.Expression
 
 Datetime formats
 ~~~~~~~~~~~~~~~~

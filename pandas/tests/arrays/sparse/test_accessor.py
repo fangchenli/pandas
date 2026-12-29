@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 import pandas as pd
-from pandas import SparseDtype
 import pandas._testing as tm
 from pandas.core.arrays.sparse import SparseArray
 
@@ -91,6 +90,11 @@ class TestSeriesAccessor:
         assert rows == expected_rows
         assert cols == expected_cols
 
+    def test_density_empty(self):
+        # GH#68468
+        ser = pd.Series(SparseArray(np.array([], dtype="float64")))
+        assert np.isnan(ser.sparse.density)
+
     def test_non_sparse_raises(self):
         ser = pd.Series([1, 2, 3])
         with pytest.raises(AttributeError, match=".sparse"):
@@ -109,32 +113,26 @@ class TestFrameAccessor:
     def test_from_spmatrix(self, format, labels, dtype):
         sp_sparse = pytest.importorskip("scipy.sparse")
 
-        sp_dtype = SparseDtype(dtype)
+        sp_dtype = pd.SparseDtype(dtype, np.array(0, dtype=dtype).item())
 
         sp_mat = sp_sparse.eye(10, format=format, dtype=dtype)
         result = pd.DataFrame.sparse.from_spmatrix(sp_mat, index=labels, columns=labels)
-        mat = np.eye(10, dtype=dtype)
         expected = pd.DataFrame(
-            np.ma.array(mat, mask=(mat == 0)).filled(sp_dtype.fill_value),
-            index=labels,
-            columns=labels,
+            np.eye(10, dtype=dtype), index=labels, columns=labels
         ).astype(sp_dtype)
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize("format", ["csc", "csr", "coo"])
-    @pytest.mark.parametrize("dtype", [np.int64, bool])
+    @pytest.mark.parametrize("dtype", [np.complex128, np.float64, np.int64, bool])
     def test_from_spmatrix_including_explicit_zero(self, format, dtype):
         sp_sparse = pytest.importorskip("scipy.sparse")
 
-        sp_dtype = SparseDtype(dtype)
+        sp_dtype = pd.SparseDtype(dtype, np.array(0, dtype=dtype).item())
 
         sp_mat = sp_sparse.random(10, 2, density=0.5, format=format, dtype=dtype)
         sp_mat.data[0] = 0
         result = pd.DataFrame.sparse.from_spmatrix(sp_mat)
-        mat = sp_mat.toarray()
-        expected = pd.DataFrame(
-            np.ma.array(mat, mask=(mat == 0)).filled(sp_dtype.fill_value)
-        ).astype(sp_dtype)
+        expected = pd.DataFrame(sp_mat.toarray()).astype(sp_dtype)
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize(
@@ -144,15 +142,11 @@ class TestFrameAccessor:
     def test_from_spmatrix_columns(self, columns):
         sp_sparse = pytest.importorskip("scipy.sparse")
 
-        sp_dtype = SparseDtype(np.float64)
+        sp_dtype = pd.SparseDtype(np.float64, 0.0)
 
         sp_mat = sp_sparse.random(10, 2, density=0.5)
         result = pd.DataFrame.sparse.from_spmatrix(sp_mat, columns=columns)
-        mat = sp_mat.toarray()
-        expected = pd.DataFrame(
-            np.ma.array(mat, mask=(mat == 0)).filled(sp_dtype.fill_value),
-            columns=columns,
-        ).astype(sp_dtype)
+        expected = pd.DataFrame(sp_mat.toarray(), columns=columns).astype(sp_dtype)
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize(
@@ -162,16 +156,30 @@ class TestFrameAccessor:
     def test_to_coo(self, columns, dtype):
         sp_sparse = pytest.importorskip("scipy.sparse")
 
-        sp_dtype = SparseDtype(dtype)
+        sp_dtype = pd.SparseDtype(dtype, np.array(0, dtype=dtype).item())
 
         expected = sp_sparse.random(10, 2, density=0.5, format="coo", dtype=dtype)
-        mat = expected.toarray()
         result = pd.DataFrame(
-            np.ma.array(mat, mask=(mat == 0)).filled(sp_dtype.fill_value),
-            columns=columns,
-            dtype=sp_dtype,
+            expected.toarray(), columns=columns, dtype=sp_dtype
         ).sparse.to_coo()
         assert (result != expected).nnz == 0
+
+    @pytest.mark.parametrize("fill_value", [1, np.nan, pd.NA])
+    def test_to_coo_nonzero_fill_val_raises(self, fill_value):
+        # GH#24817
+        pytest.importorskip("scipy")
+        df = pd.DataFrame(
+            {
+                "A": SparseArray(
+                    [fill_value, fill_value, fill_value, 2], fill_value=fill_value
+                ),
+                "B": SparseArray(
+                    [fill_value, 2, fill_value, fill_value], fill_value=fill_value
+                ),
+            }
+        )
+        with pytest.raises(ValueError, match="fill value must be 0"):
+            df.sparse.to_coo()
 
     def test_to_coo_midx_categorical(self):
         # GH#50996
@@ -194,9 +202,9 @@ class TestFrameAccessor:
     def test_to_dense(self):
         df = pd.DataFrame(
             {
-                "A": SparseArray([1, 0], dtype=SparseDtype("int64", 0)),
-                "B": SparseArray([1, 0], dtype=SparseDtype("int64", 1)),
-                "C": SparseArray([1.0, 0.0], dtype=SparseDtype("float64", 0.0)),
+                "A": SparseArray([1, 0], dtype=pd.SparseDtype("int64", 0)),
+                "B": SparseArray([1, 0], dtype=pd.SparseDtype("int64", 1)),
+                "C": SparseArray([1.0, 0.0], dtype=pd.SparseDtype("float64", 0.0)),
             },
             index=["b", "a"],
         )
@@ -217,6 +225,18 @@ class TestFrameAccessor:
         expected = 0.75
         assert res == expected
 
+    def test_density_empty(self):
+        # GH#68468
+        df = pd.DataFrame({"A": SparseArray(np.array([], dtype="float64"))})
+        assert np.isnan(df.sparse.density)
+
+    def test_density_no_columns(self):
+        # GH#68564 - np.mean of an empty list warns; the nan result was already correct
+        df = pd.DataFrame(index=[0, 1])
+        with tm.assert_produces_warning(None):
+            result = df.sparse.density
+        assert np.isnan(result)
+
     @pytest.mark.parametrize("dtype", ["int64", "float64"])
     @pytest.mark.parametrize("dense_index", [True, False])
     def test_series_from_coo(self, dtype, dense_index):
@@ -236,6 +256,23 @@ class TestFrameAccessor:
         if dense_index:
             expected = expected.reindex(pd.MultiIndex.from_product(index.levels))
 
+        tm.assert_series_equal(result, expected)
+
+    def test_series_from_coo_dense_index_uses_matrix_shape(self):
+        # gh-72622
+        sp_sparse = pytest.importorskip("scipy.sparse")
+
+        A = sp_sparse.coo_matrix(([5.0, 7.0], ([0, 0], [2, 1])), shape=(2, 3))
+        result = pd.Series.sparse.from_coo(A, dense_index=True)
+
+        index = pd.MultiIndex.from_product(
+            [np.arange(2, dtype=np.int32), np.arange(3, dtype=np.int32)]
+        )
+        expected = pd.Series(
+            [np.nan, 7.0, 5.0, np.nan, np.nan, np.nan],
+            index=index,
+            dtype="Sparse[float64]",
+        )
         tm.assert_series_equal(result, expected)
 
     def test_series_from_coo_incorrect_format_raises(self):

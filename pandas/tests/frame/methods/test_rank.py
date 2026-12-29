@@ -10,18 +10,16 @@ from pandas._libs.algos import (
     Infinity,
     NegInfinity,
 )
+from pandas.errors import Pandas4Warning
+from pandas.errors.messages import REDUCTION_MESSAGE
 
-from pandas import (
-    DataFrame,
-    Index,
-    Series,
-)
+import pandas as pd
 import pandas._testing as tm
 
 
 class TestRank:
-    s = Series([1, 3, 4, 2, np.nan, 2, 1, 5, np.nan, 3])
-    df = DataFrame({"A": s, "B": s})
+    s = pd.Series([1, 3, 4, 2, np.nan, 2, 1, 5, np.nan, 3])
+    df = pd.DataFrame({"A": s, "B": s})
 
     results = {
         "average": np.array([1.5, 5.5, 7.0, 3.5, np.nan, 3.5, 1.5, 8.0, np.nan, 5.5]),
@@ -40,7 +38,7 @@ class TestRank:
         float_frame.loc[::5, "D"] = np.nan
 
         ranks0 = float_frame.rank()
-        ranks1 = float_frame.rank(1)
+        ranks1 = float_frame.rank(axis=1)
         mask = np.isnan(float_frame.values)
 
         fvals = float_frame.fillna(np.inf).values
@@ -55,7 +53,7 @@ class TestRank:
         tm.assert_almost_equal(ranks1.values, exp1)
 
         # integers
-        df = DataFrame(
+        df = pd.DataFrame(
             np.random.default_rng(2).integers(0, 5, size=40).reshape((10, 4))
         )
 
@@ -63,37 +61,37 @@ class TestRank:
         exp = df.astype(float).rank()
         tm.assert_frame_equal(result, exp)
 
-        result = df.rank(1)
-        exp = df.astype(float).rank(1)
+        result = df.rank(axis=1)
+        exp = df.astype(float).rank(axis=1)
         tm.assert_frame_equal(result, exp)
 
     def test_rank2(self):
-        df = DataFrame([[1, 3, 2], [1, 2, 3]])
-        expected = DataFrame([[1.0, 3.0, 2.0], [1, 2, 3]]) / 3.0
-        result = df.rank(1, pct=True)
+        df = pd.DataFrame([[1, 3, 2], [1, 2, 3]])
+        expected = pd.DataFrame([[1.0, 3.0, 2.0], [1, 2, 3]]) / 3.0
+        result = df.rank(axis=1, pct=True)
         tm.assert_frame_equal(result, expected)
 
-        df = DataFrame([[1, 3, 2], [1, 2, 3]])
-        expected = df.rank(0) / 2.0
-        result = df.rank(0, pct=True)
+        df = pd.DataFrame([[1, 3, 2], [1, 2, 3]])
+        expected = df.rank(axis=0) / 2.0
+        result = df.rank(axis=0, pct=True)
         tm.assert_frame_equal(result, expected)
 
-        df = DataFrame([["b", "c", "a"], ["a", "c", "b"]])
-        expected = DataFrame([[2.0, 3.0, 1.0], [1, 3, 2]])
-        result = df.rank(1, numeric_only=False)
+        df = pd.DataFrame([["b", "c", "a"], ["a", "c", "b"]])
+        expected = pd.DataFrame([[2.0, 3.0, 1.0], [1, 3, 2]])
+        result = df.rank(axis=1, numeric_only=False)
         tm.assert_frame_equal(result, expected)
 
-        expected = DataFrame([[2.0, 1.5, 1.0], [1, 1.5, 2]])
-        result = df.rank(0, numeric_only=False)
+        expected = pd.DataFrame([[2.0, 1.5, 1.0], [1, 1.5, 2]])
+        result = df.rank(axis=0, numeric_only=False)
         tm.assert_frame_equal(result, expected)
 
-        df = DataFrame([["b", np.nan, "a"], ["a", "c", "b"]])
-        expected = DataFrame([[2.0, np.nan, 1.0], [1.0, 3.0, 2.0]])
-        result = df.rank(1, numeric_only=False)
+        df = pd.DataFrame([["b", np.nan, "a"], ["a", "c", "b"]])
+        expected = pd.DataFrame([[2.0, np.nan, 1.0], [1.0, 3.0, 2.0]])
+        result = df.rank(axis=1, numeric_only=False)
         tm.assert_frame_equal(result, expected)
 
-        expected = DataFrame([[2.0, np.nan, 1.0], [1.0, 1.0, 2.0]])
-        result = df.rank(0, numeric_only=False)
+        expected = pd.DataFrame([[2.0, np.nan, 1.0], [1.0, 1.0, 2.0]])
+        result = df.rank(axis=0, numeric_only=False)
         tm.assert_frame_equal(result, expected)
 
         # f7u12, this does not work without extensive workaround
@@ -101,25 +99,25 @@ class TestRank:
             [datetime(2001, 1, 5), np.nan, datetime(2001, 1, 2)],
             [datetime(2000, 1, 2), datetime(2000, 1, 3), datetime(2000, 1, 1)],
         ]
-        df = DataFrame(data)
+        df = pd.DataFrame(data)
 
         # check the rank
-        expected = DataFrame([[2.0, np.nan, 1.0], [2.0, 3.0, 1.0]])
-        result = df.rank(1, numeric_only=False, ascending=True)
+        expected = pd.DataFrame([[2.0, np.nan, 1.0], [2.0, 3.0, 1.0]])
+        result = df.rank(axis=1, numeric_only=False, ascending=True)
         tm.assert_frame_equal(result, expected)
 
-        expected = DataFrame([[1.0, np.nan, 2.0], [2.0, 1.0, 3.0]])
-        result = df.rank(1, numeric_only=False, ascending=False)
+        expected = pd.DataFrame([[1.0, np.nan, 2.0], [2.0, 1.0, 3.0]])
+        result = df.rank(axis=1, numeric_only=False, ascending=False)
         tm.assert_frame_equal(result, expected)
 
-        df = DataFrame({"a": [1e-20, -5, 1e-20 + 1e-40, 10, 1e60, 1e80, 1e-30]})
-        exp = DataFrame({"a": [3.5, 1.0, 3.5, 5.0, 6.0, 7.0, 2.0]})
+        df = pd.DataFrame({"a": [1e-20, -5, 1e-20 + 1e-40, 10, 1e60, 1e80, 1e-30]})
+        exp = pd.DataFrame({"a": [3.5, 1.0, 3.5, 5.0, 6.0, 7.0, 2.0]})
         tm.assert_frame_equal(df.rank(), exp)
 
     def test_rank_does_not_mutate(self):
         # GH#18521
         # Check rank does not mutate DataFrame
-        df = DataFrame(
+        df = pd.DataFrame(
             np.random.default_rng(2).standard_normal((10, 3)), dtype="float64"
         )
         expected = df.copy()
@@ -128,7 +126,7 @@ class TestRank:
         tm.assert_frame_equal(result, expected)
 
     def test_rank_mixed_frame(self, float_string_frame):
-        float_string_frame["datetime"] = datetime.now()
+        float_string_frame["datetime"] = datetime(2011, 1, 1)
         float_string_frame["timedelta"] = timedelta(days=1, seconds=1)
 
         float_string_frame.rank(numeric_only=False)
@@ -145,7 +143,7 @@ class TestRank:
 
         # bottom
         ranks0 = float_frame.rank(na_option="bottom")
-        ranks1 = float_frame.rank(1, na_option="bottom")
+        ranks1 = float_frame.rank(axis=1, na_option="bottom")
 
         fvals = float_frame.fillna(np.inf).values
 
@@ -157,7 +155,7 @@ class TestRank:
 
         # top
         ranks0 = float_frame.rank(na_option="top")
-        ranks1 = float_frame.rank(1, na_option="top")
+        ranks1 = float_frame.rank(axis=1, na_option="top")
 
         fval0 = float_frame.fillna((float_frame.min() - 1).to_dict()).values
         fval1 = float_frame.T
@@ -174,7 +172,7 @@ class TestRank:
 
         # bottom
         ranks0 = float_frame.rank(na_option="top", ascending=False)
-        ranks1 = float_frame.rank(1, na_option="top", ascending=False)
+        ranks1 = float_frame.rank(axis=1, na_option="top", ascending=False)
 
         fvals = float_frame.fillna(np.inf).values
 
@@ -188,7 +186,7 @@ class TestRank:
 
         # top
         ranks0 = float_frame.rank(na_option="bottom", ascending=False)
-        ranks1 = float_frame.rank(1, na_option="bottom", ascending=False)
+        ranks1 = float_frame.rank(axis=1, na_option="bottom", ascending=False)
 
         fval0 = float_frame.fillna((float_frame.min() - 1).to_dict()).values
         fval1 = float_frame.T
@@ -213,7 +211,7 @@ class TestRank:
 
     def test_rank_axis(self):
         # check if using axes' names gives the same result
-        df = DataFrame([[2, 1], [4, 3]])
+        df = pd.DataFrame([[2, 1], [4, 3]])
         tm.assert_frame_equal(df.rank(axis=0), df.rank(axis="index"))
         tm.assert_frame_equal(df.rank(axis=1), df.rank(axis="columns"))
 
@@ -226,7 +224,7 @@ class TestRank:
         cols = [chr(ord("z") - i) for i in range(xs.shape[1])]
 
         for vals in [xs, xs + 1e6, xs * 1e-6]:
-            df = DataFrame(vals, columns=cols)
+            df = pd.DataFrame(vals, columns=cols)
 
             result = df.rank(axis=ax, method=rank_method)
             sprank = np.apply_along_axis(
@@ -236,7 +234,7 @@ class TestRank:
                 rank_method if rank_method != "first" else "ordinal",
             )
             sprank = sprank.astype(np.float64)
-            expected = DataFrame(sprank, columns=cols).astype("float64")
+            expected = pd.DataFrame(sprank, columns=cols).astype("float64")
             tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize("dtype", ["O", "f8", "i8"])
@@ -265,7 +263,7 @@ class TestRank:
         df = self.df
 
         def _check2d(df, expected, method="average", axis=0):
-            exp_df = DataFrame({"A": expected, "B": expected})
+            exp_df = pd.DataFrame({"A": expected, "B": expected})
 
             if axis == 1:
                 df = df.T
@@ -310,16 +308,16 @@ class TestRank:
     def test_rank_pct_true(self, rank_method, exp):
         # see gh-15630.
 
-        df = DataFrame([[2012, 66, 3], [2012, 65, 2], [2012, 65, 1]])
+        df = pd.DataFrame([[2012, 66, 3], [2012, 65, 2], [2012, 65, 1]])
         result = df.rank(method=rank_method, pct=True)
 
-        expected = DataFrame(exp)
+        expected = pd.DataFrame(exp)
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.single_cpu
     def test_pct_max_many_rows(self):
         # GH 18271
-        df = DataFrame({"A": np.arange(2**24 + 1), "B": np.arange(2**24 + 1, 0, -1)})
+        df = pd.DataFrame({"A": np.arange(2**24 + 1), "B": np.arange(2**24 + 1, 0, -1)})
         result = df.rank(pct=True).max()
         assert (result == 1).all()
 
@@ -388,7 +386,7 @@ class TestRank:
             "float64": np.nan,
             "float32": np.nan,
             "object": None,
-            "datetime64": np.datetime64("nat"),
+            "datetime64": np.datetime64("nat", "ns"),
         }
         # Insert nans at random positions if underlying dtype has missing
         # value. Then adjust the expected order by adding nans accordingly
@@ -414,7 +412,7 @@ class TestRank:
         index = [5, 4, 3, 2, 1, 6, 7, 8, 9, 10]
         col1 = [5, 4, 3, 5, 8, 5, 2, 1, 6, 6]
         col2 = [5, 4, np.nan, 5, 8, 5, np.inf, np.nan, 6, -np.inf]
-        df = DataFrame(
+        df = pd.DataFrame(
             data={
                 "col1": col1,
                 "col2": col2,
@@ -432,8 +430,8 @@ class TestRank:
 
     def test_rank_both_inf(self):
         # GH#32593
-        df = DataFrame({"a": [-np.inf, 0, np.inf]})
-        expected = DataFrame({"a": [1.0, 2.0, 3.0]})
+        df = pd.DataFrame({"a": [-np.inf, 0, np.inf]})
+        expected = pd.DataFrame({"a": [1.0, 2.0, 3.0]})
         result = df.rank()
         tm.assert_frame_equal(result, expected)
 
@@ -464,7 +462,9 @@ class TestRank:
         ],
     )
     def test_rank_object_first(self, frame_or_series, na_option, ascending, expected):
-        obj = frame_or_series(["foo", "foo", None, "foo"])
+        # dtype=object: as a plain list these would be str-dtype columns, and the
+        #  frame case would not reach rank_2d's object path
+        obj = frame_or_series(["foo", "foo", None, "foo"], dtype=object)
         result = obj.rank(method="first", na_option=na_option, ascending=ascending)
         expected = frame_or_series(expected)
         tm.assert_equal(result, expected)
@@ -474,13 +474,15 @@ class TestRank:
         [
             (
                 {"a": [1, 2, "a"], "b": [4, 5, 6]},
-                DataFrame({"b": [1.0, 2.0, 3.0]}, columns=Index(["b"], dtype=object)),
+                pd.DataFrame(
+                    {"b": [1.0, 2.0, 3.0]}, columns=pd.Index(["b"], dtype=object)
+                ),
             ),
-            ({"a": [1, 2, "a"]}, DataFrame(index=range(3), columns=[])),
+            ({"a": [1, 2, "a"]}, pd.DataFrame(index=range(3), columns=[])),
         ],
     )
     def test_rank_mixed_axis_zero(self, data, expected):
-        df = DataFrame(data, columns=Index(list(data.keys()), dtype=object))
+        df = pd.DataFrame(data, columns=pd.Index(list(data.keys()), dtype=object))
         with pytest.raises(TypeError, match="'<' not supported between instances of"):
             df.rank()
         result = df.rank(numeric_only=True)
@@ -488,7 +490,7 @@ class TestRank:
 
     def test_rank_string_dtype(self, string_dtype_no_object):
         # GH#55362
-        obj = Series(["foo", "foo", None, "foo"], dtype=string_dtype_no_object)
+        obj = pd.Series(["foo", "foo", None, "foo"], dtype=string_dtype_no_object)
         result = obj.rank(method="first")
         exp_dtype = (
             "Float64" if string_dtype_no_object == "string[pyarrow]" else "float64"
@@ -496,5 +498,114 @@ class TestRank:
         if string_dtype_no_object.storage == "python":
             # TODO nullable string[python] should also return nullable Int64
             exp_dtype = "float64"
-        expected = Series([1, 2, None, 3], dtype=exp_dtype)
+        expected = pd.Series([1, 2, None, 3], dtype=exp_dtype)
         tm.assert_series_equal(result, expected)
+
+    def test_rank_extension_dtype_matches_series(
+        self, any_numeric_ea_dtype, rank_method
+    ):
+        # GH#52829
+        df = pd.DataFrame(
+            {
+                "a": pd.array([3, None, 2, 2], dtype=any_numeric_ea_dtype),
+                "b": pd.array([1, 4, None, 3], dtype=any_numeric_ea_dtype),
+            }
+        )
+        result = df.rank(method=rank_method)
+        expected = pd.concat([df[col].rank(method=rank_method) for col in df], axis=1)
+        tm.assert_frame_equal(result, expected)
+
+    def test_rank_retains_dtype_per_block(self):
+        # GH#52829 each column is ranked in its own dtype, not a common one
+        pa = pytest.importorskip("pyarrow")
+        df = pd.DataFrame(
+            {
+                "a": pd.array([30, 10, 20], dtype="Int64"),
+                "b": pd.array([10, 30, 20], dtype=pd.ArrowDtype(pa.int32())),
+                "c": pd.array([True, False, True], dtype="boolean"),
+                "d": pd.array(["c", "a", "b"], dtype=pd.ArrowDtype(pa.string())),
+                "e": [10.0, 30.0, 20.0],
+            }
+        )
+        result = df.rank(method="min")
+        expected = pd.DataFrame(
+            {
+                "a": pd.array([3, 1, 2], dtype="UInt64"),
+                "b": pd.array([1, 3, 2], dtype=pd.ArrowDtype(pa.uint64())),
+                "c": pd.array([2, 1, 2], dtype="UInt64"),
+                "d": pd.array([3, 1, 2], dtype=pd.ArrowDtype(pa.uint64())),
+                "e": [1.0, 3.0, 2.0],
+            }
+        )
+        tm.assert_frame_equal(result, expected)
+
+    def test_rank_arrow_type_pyarrow_cannot_rank(self, frame_or_series):
+        # GH#52829 pyarrow cannot rank lists
+        pa = pytest.importorskip("pyarrow")
+        dtype = pd.ArrowDtype(pa.list_(pa.int64()))
+        obj = frame_or_series(
+            pd.array([[3, 1], None, [1, 5], [1, 2], [1, 5]], dtype=dtype)
+        )
+        result = obj.rank()
+        expected = frame_or_series(
+            pd.array([4.0, None, 2.5, 1.0, 2.5], dtype=pd.ArrowDtype(pa.float64()))
+        )
+        tm.assert_equal(result, expected)
+
+        result = obj.rank(method="min", ascending=False, na_option="top")
+        expected = frame_or_series(
+            pd.array([2, 1, 3, 5, 3], dtype=pd.ArrowDtype(pa.uint64()))
+        )
+        tm.assert_equal(result, expected)
+
+    @pytest.mark.parametrize("dtype", ["int64", "uint64"])
+    def test_rank_int_above_2_to_the_53(self, dtype):
+        # GH#69136 a float64 column must not drag the integer column through float64
+        df = pd.DataFrame(
+            {
+                "a": np.array([2**53, 2**53 + 1, 2**53 + 2], dtype=dtype),
+                "b": [1.0, 2.0, 3.0],
+            }
+        )
+        result = df.rank()
+        expected = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [1.0, 2.0, 3.0]})
+        tm.assert_frame_equal(result, expected)
+
+    def test_rank_ordered_categorical(self):
+        # GH#15420 ranks follow the category order, not the order of the values
+        cat = pd.Categorical(
+            ["b", "a", "c", "a"], categories=["c", "b", "a"], ordered=True
+        )
+        result = pd.DataFrame({"a": cat}).rank()
+        expected = pd.DataFrame({"a": [2.0, 3.5, 1.0, 3.5]})
+        tm.assert_frame_equal(result, expected)
+
+    def test_rank_axis_one_does_not_retain_extension_dtype(self):
+        # GH#52829 ranking a row needs a common dtype, so unlike axis=0 the
+        #  extension dtype is not retained
+        df = pd.DataFrame(
+            {
+                "x": pd.array([30, 10], dtype="Int64"),
+                "y": pd.array([10, 30], dtype="Int64"),
+                "z": pd.array([20, 20], dtype="Int64"),
+            }
+        )
+        result = df.rank(axis=1)
+        expected = pd.DataFrame({"x": [3.0, 1.0], "y": [1.0, 3.0], "z": [2.0, 2.0]})
+        tm.assert_frame_equal(result, expected)
+
+
+def test_rank_complex_raises(frame_or_series):
+    # GH#43770 complex has no natural ordering
+    obj = frame_or_series([1 + 2j, 3j])
+    msg = REDUCTION_MESSAGE.format(dtype="complex128", name="rank")
+    with pytest.raises(TypeError, match=msg):
+        obj.rank()
+
+
+def test_rank_non_keyword_deprecated(frame_or_series):
+    obj = frame_or_series([1, 2, 2])
+    msg = rf"all arguments of {frame_or_series.__name__}\.rank will be keyword-only"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = obj.rank(0)
+    tm.assert_equal(result, obj.rank(axis=0))

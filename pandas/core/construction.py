@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Any,
     cast,
     overload,
 )
+import warnings
 
 import numpy as np
 from numpy import ma
@@ -23,7 +25,9 @@ from pandas._libs.tslibs import (
     get_supported_dtype,
     is_supported_dtype,
 )
+from pandas.errors import Pandas4Warning
 from pandas.util._decorators import set_module
+from pandas.util._exceptions import find_stack_level
 
 from pandas.core.dtypes.base import ExtensionDtype
 from pandas.core.dtypes.cast import (
@@ -31,7 +35,6 @@ from pandas.core.dtypes.cast import (
     construct_1d_object_array_from_listlike,
     maybe_cast_to_datetime,
     maybe_cast_to_integer_array,
-    maybe_convert_platform,
     maybe_promote,
 )
 from pandas.core.dtypes.common import (
@@ -40,14 +43,20 @@ from pandas.core.dtypes.common import (
     is_object_dtype,
     pandas_dtype,
 )
-from pandas.core.dtypes.dtypes import NumpyEADtype
+from pandas.core.dtypes.dtypes import (
+    BaseMaskedDtype,
+    NumpyEADtype,
+)
 from pandas.core.dtypes.generic import (
     ABCDataFrame,
     ABCExtensionArray,
     ABCIndex,
     ABCSeries,
 )
-from pandas.core.dtypes.missing import isna
+from pandas.core.dtypes.missing import (
+    isna,
+    na_value_for_dtype,
+)
 
 import pandas.core.common as com
 
@@ -190,10 +199,18 @@ def array(
     ['a', 'b']
     Length: 2, dtype: str32
 
+    pandas converts entries of a multidimensional sequence (excluding NumPy arrays)
+    to its string representation if the ``dtype`` is a string data type.
+
+    >>> pd.array([[1], [2], [3]], dtype="str")
+    <ArrowStringArray>
+    ['[1]', '[2]', '[3]']
+    Length: 3, dtype: str
+
     Finally, Pandas has arrays that mostly overlap with NumPy
 
-      * :class:`arrays.DatetimeArray`
-      * :class:`arrays.TimedeltaArray`
+    * :class:`arrays.DatetimeArray`
+    * :class:`arrays.TimedeltaArray`
 
     When data with a ``datetime64[ns]`` or ``timedelta64[ns]`` dtype is
     passed, pandas will always return a ``DatetimeArray`` or ``TimedeltaArray``
@@ -311,9 +328,58 @@ def array(
 
     data = extract_array(data, extract_numpy=True)
 
+    # Handle numpy masked arrays: convert masked values to NA
+    # GH#63879
+    if isinstance(data, ma.MaskedArray):
+        if data.dtype.names is not None:
+            raise ValueError(
+                "Cannot construct an array from an ndarray with compound dtype. "
+                "Use DataFrame instead."
+            )
+        mask = ma.getmask(data)
+        if mask is ma.nomask:
+            # Avoid materializing an all-False mask.
+            data = np.asarray(data)
+        else:
+            try:
+                masked_cls = BaseMaskedDtype.from_numpy_dtype(
+                    data.dtype
+                ).construct_array_type()
+            except (KeyError, NotImplementedError):
+                # No nullable masked dtype for this kind.
+                if data.dtype.char in "SU":
+                    data = lib.ensure_string_array(np.asarray(data.data))
+                    data[mask] = np.nan
+                else:
+                    # datetime64/timedelta64 use NaT; float16/complex/object NaN.
+                    # Argument to "filled" of "MaskedArray" has incompatible type...;
+                    # expected "complex | str | bytes | generic[Any] | None"
+                    data = data.filled(
+                        na_value_for_dtype(data.dtype, compat=False)  # type: ignore[arg-type]
+                    )
+            else:
+                # Argument 2 to "BaseMaskedArray" has incompatible type...;
+                # expected "ndarray[tuple[Any, ...], dtype[numpy.bool[builtins.bool]]]"
+                data = masked_cls(np.asarray(data.data), mask, copy=copy)  # type: ignore[arg-type]
+
     # this returns None for not-found dtypes.
     if dtype is not None:
         dtype = pandas_dtype(dtype)
+
+    if isinstance(data, np.ndarray) and data.dtype.names is not None:
+        warn_compound_dtype()
+    elif (
+        isinstance(dtype, np.dtype)
+        and dtype.kind == "V"
+        and getattr(data, "dtype", None) != dtype
+    ):
+        # GH#49388 the Series and DataFrame constructors already reject this dtype
+        warnings.warn(
+            "Passing a compound (structured or void) dtype to pd.array is "
+            "deprecated and will raise in a future version.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
 
     if isinstance(data, ExtensionArray) and (dtype is None or data.dtype == dtype):
         # e.g. TimedeltaArray[s], avoid casting to NumpyExtensionArray
@@ -334,7 +400,7 @@ def array(
                 ensure_object(data),
                 convert_non_numeric=True,
                 convert_to_nullable_dtype=True,
-                dtype_if_all_nat=None,
+                dtype_if_all_nat=np.dtype("M8[s]"),
             )
             result = ensure_wrapped_if_datetimelike(result)
             if isinstance(result, np.ndarray):
@@ -344,11 +410,13 @@ def array(
                 return NumpyExtensionArray._from_sequence(
                     data, dtype=result.dtype, copy=copy
                 )
+            # We know result is an ExtensionArray here, but mypy doesn't
+            assert isinstance(result, ExtensionArray)
             if result is data and copy:
                 return result.copy()
             return result
 
-        data = cast(np.ndarray, data)
+        data = cast("np.ndarray", data)
         result = ensure_wrapped_if_datetimelike(data)
         if result is not data:
             result = cast("DatetimeArray | TimedeltaArray", result)
@@ -363,6 +431,7 @@ def array(
             return cls._from_sequence(data, dtype=dtype, copy=copy)
 
         elif data.dtype.kind in "iu":
+            validate_native_byteorder(data)
             dtype = IntegerArray._dtype_cls._get_dtype_mapping()[data.dtype]
             return IntegerArray._from_sequence(data, dtype=dtype, copy=copy)
         elif data.dtype.kind == "f":
@@ -372,6 +441,7 @@ def array(
                 return NumpyExtensionArray._from_sequence(
                     data, dtype=data.dtype, copy=copy
                 )
+            validate_native_byteorder(data)
             dtype = FloatingArray._dtype_cls._get_dtype_mapping()[data.dtype]
             return FloatingArray._from_sequence(data, dtype=dtype, copy=copy)
 
@@ -379,6 +449,7 @@ def array(
             return BooleanArray._from_sequence(data, dtype="boolean", copy=copy)
         else:
             # e.g. complex
+            warn_non_native_byteorder(data)
             return NumpyExtensionArray._from_sequence(data, dtype=data.dtype, copy=copy)
 
     # Pandas overrides NumPy for
@@ -512,20 +583,68 @@ def ensure_wrapped_if_datetimelike(arr):
     return arr
 
 
+def warn_compound_dtype() -> None:
+    """
+    Deprecate holding an ndarray with a compound (structured) dtype, GH#49388.
+    """
+    warnings.warn(
+        "Constructing a pandas object from an ndarray with a compound "
+        "(structured) dtype is deprecated and will raise in a future version. "
+        "Use pd.DataFrame(arr) for one column per field, or arr.astype(object) "
+        "for tuples.",
+        Pandas4Warning,
+        stacklevel=find_stack_level(),
+    )
+
+
+def _is_non_native(arr: np.ndarray) -> bool:
+    return arr.dtype.kind in "iufcmM" and not arr.dtype.isnative
+
+
+def validate_native_byteorder(arr: np.ndarray) -> None:
+    """
+    Raise for numeric or datetimelike data with non-native byte order, which
+    the cython routines do not accept (GH#53234).
+    """
+    if _is_non_native(arr):
+        raise ValueError(
+            f"Non-native byte order is not supported (got dtype '{arr.dtype.str}'). "
+            "Convert with `arr.astype(arr.dtype.newbyteorder('='))` first."
+        )
+
+
+def warn_non_native_byteorder(arr: np.ndarray) -> None:
+    """
+    Warn that storing data with non-native byte order is deprecated (GH#53234).
+    """
+    if _is_non_native(arr):
+        warnings.warn(
+            f"Storing data with non-native byte order (got dtype '{arr.dtype.str}') "
+            "is deprecated and will raise in a future version. Convert with "
+            "`arr.astype(arr.dtype.newbyteorder('='))` first.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+
+
 def sanitize_masked_array(data: ma.MaskedArray) -> np.ndarray:
     """
-    Convert numpy MaskedArray to ensure mask is softened.
+    Convert numpy MaskedArray to a plain ndarray with the masked entries filled.
     """
+    if data.dtype.names is not None:
+        # GH#49388
+        raise ValueError(
+            "Cannot construct a pandas object from a masked array with compound dtype."
+        )
     mask = ma.getmaskarray(data)
     if mask.any():
         dtype, fill_value = maybe_promote(data.dtype, np.nan)
-        dtype = cast(np.dtype, dtype)
         data = ma.asarray(data.astype(dtype, copy=True))
         data.soften_mask()  # set hardmask False if it was True
         data[mask] = fill_value
     else:
         data = data.copy()
-    return data
+    return np.asarray(data)
 
 
 def sanitize_array(
@@ -565,6 +684,9 @@ def sanitize_array(
 
     # extract ndarray or ExtensionArray, ensure we have no NumpyExtensionArray
     data = extract_array(data, extract_numpy=True, extract_range=True)
+
+    if isinstance(data, np.ndarray) and data.dtype.names is not None:
+        warn_compound_dtype()
 
     if isinstance(data, np.ndarray) and data.ndim == 0:
         if dtype is None:
@@ -665,24 +787,18 @@ def sanitize_array(
             subarr = _try_cast(data, dtype, copy)
 
         else:
-            subarr = maybe_convert_platform(data)
-            if subarr.dtype == object:
-                subarr = cast(np.ndarray, subarr)
-                subarr = lib.maybe_convert_objects(
-                    subarr,
-                    # Here we do not convert numeric dtypes, as if we wanted that,
-                    #  numpy would have done it for us.
-                    convert_numeric=False,
-                    convert_non_numeric=True,
-                    convert_to_nullable_dtype=False,
-                    dtype_if_all_nat=np.dtype("M8[s]"),
-                )
+            subarr = construct_1d_object_array_from_listlike(data)
+            subarr = lib.maybe_convert_objects(
+                subarr,
+                convert_non_numeric=True,
+                dtype_if_all_nat=np.dtype("M8[s]"),
+            )
 
     subarr = _sanitize_ndim(subarr, data, dtype, index, allow_2d=allow_2d)
 
     if isinstance(subarr, np.ndarray):
         # at this point we should have dtype be None or subarr.dtype == dtype
-        dtype = cast(np.dtype, dtype)
+        dtype = cast("np.dtype", dtype)
         subarr = _sanitize_str_dtypes(subarr, data, dtype, copy)
 
     return subarr
@@ -740,6 +856,11 @@ def _sanitize_ndim(
             raise ValueError(
                 f"Data must be 1-dimensional, got ndarray of shape {data.shape} instead"
             )
+        elif allow_2d and (
+            isinstance(result, ABCExtensionArray) or isinstance(data, ABCExtensionArray)
+        ):
+            # e.g. test_2d_ea_with_dtype_cast, test_unnamed_datetimelike_series_dtype
+            return result
         if is_object_dtype(dtype) and isinstance(dtype, ExtensionDtype):
             # i.e. NumpyEADtype("O")
 
@@ -789,7 +910,7 @@ def _maybe_repeat(arr: ArrayLike, index: Index | None) -> ArrayLike:
 
 
 def _try_cast(
-    arr: list | np.ndarray,
+    arr: list[Any] | np.ndarray,
     dtype: np.dtype,
     copy: bool,
 ) -> ArrayLike:
@@ -819,7 +940,7 @@ def _try_cast(
     elif dtype.kind == "U":
         # TODO: test cases with arr.dtype.kind in "mM"
         if is_ndarray:
-            arr = cast(np.ndarray, arr)
+            arr = cast("np.ndarray", arr)
             shape = arr.shape
             if arr.ndim > 1:
                 arr = arr.ravel()
@@ -831,7 +952,7 @@ def _try_cast(
 
     elif dtype.kind in "mM":
         if is_ndarray:
-            arr = cast(np.ndarray, arr)
+            arr = cast("np.ndarray", arr)
             if arr.ndim == 2 and arr.shape[1] == 1:
                 # GH#60081: DataFrame Constructor converts 1D data to array of
                 # shape (N, 1), but maybe_cast_to_datetime assumes 1D input

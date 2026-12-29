@@ -3,9 +3,18 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.tests.extension.base.base import skip_if_list_like
 
 
 class BaseMissingTests:
+    def _honors_copy_keyword(self, data) -> bool:
+        """Whether the EA honors the copy keyword in methods like fillna.
+
+        EAs that always return new data regardless of copy=False should
+        override this to return False.
+        """
+        return True
+
     def test_isna(self, data_missing):
         expected = np.array([True, False])
 
@@ -65,10 +74,17 @@ class BaseMissingTests:
         tm.assert_frame_equal(result, expected)
 
     def test_fillna_scalar(self, data_missing):
+        skip_if_list_like(data_missing[1])
         valid = data_missing[1]
         result = data_missing.fillna(valid)
         expected = data_missing.fillna(valid)
         tm.assert_extension_array_equal(result, expected)
+
+    def test_fillna_raises_with_dict(self, data_missing):
+        # GH#19705 - dict value should raise a clear error at the EA level
+        msg = "ExtensionArray.fillna does not support filling with a dict"
+        with pytest.raises(TypeError, match=msg):
+            data_missing.fillna({0: data_missing[1]})
 
     def test_fillna_with_none(self, data_missing):
         # GH#57723
@@ -123,6 +139,7 @@ class BaseMissingTests:
         tm.assert_extension_array_equal(result, data)
 
     def test_fillna_readonly(self, data_missing):
+        skip_if_list_like(data_missing[1])
         data = data_missing.copy()
         data._readonly = True
 
@@ -131,12 +148,14 @@ class BaseMissingTests:
         assert result[0] == data_missing[1]
         tm.assert_extension_array_equal(data, data_missing)
 
-        # but with copy=False, this raises for EAs that respect the copy keyword
-        with pytest.raises(ValueError, match="Cannot modify read-only array"):
-            data.fillna(data_missing[1], copy=False)
-        tm.assert_extension_array_equal(data, data_missing)
+        if self._honors_copy_keyword(data_missing):
+            # with copy=False, this raises for EAs that respect the copy keyword
+            with pytest.raises(ValueError, match="Cannot modify read-only array"):
+                data.fillna(data_missing[1], copy=False)
+            tm.assert_extension_array_equal(data, data_missing)
 
     def test_fillna_series(self, data_missing):
+        skip_if_list_like(data_missing[1])
         fill_value = data_missing[1]
         ser = pd.Series(data_missing)
 
@@ -172,6 +191,7 @@ class BaseMissingTests:
         tm.assert_series_equal(result, expected)
 
     def test_fillna_frame(self, data_missing):
+        skip_if_list_like(data_missing[1])
         fill_value = data_missing[1]
 
         result = pd.DataFrame({"A": data_missing, "B": [1, 2]}).fillna(fill_value)

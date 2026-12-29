@@ -1,4 +1,5 @@
 from datetime import datetime
+import inspect
 import sys
 
 import numpy as np
@@ -7,13 +8,13 @@ import pytest
 from pandas.compat import PYPY
 
 import pandas as pd
-from pandas import (
-    DataFrame,
-    Index,
-    Series,
-)
 import pandas._testing as tm
 from pandas.core.accessor import PandasDelegate
+from pandas.core.arrays import (
+    Categorical,
+    DatetimeArray,
+    SparseArray,
+)
 from pandas.core.base import (
     NoNewAttributesMixin,
     PandasObject,
@@ -21,19 +22,19 @@ from pandas.core.base import (
 
 
 def series_via_frame_from_dict(x, **kwargs):
-    return DataFrame({"a": x}, **kwargs)["a"]
+    return pd.DataFrame({"a": x}, **kwargs)["a"]
 
 
 def series_via_frame_from_scalar(x, **kwargs):
-    return DataFrame(x, **kwargs)[0]
+    return pd.DataFrame(x, **kwargs)[0]
 
 
 @pytest.fixture(
     params=[
-        Series,
+        pd.Series,
         series_via_frame_from_dict,
         series_via_frame_from_scalar,
-        Index,
+        pd.Index,
     ],
     ids=["Series", "DataFrame-dict", "DataFrame-array", "Index"],
 )
@@ -96,6 +97,25 @@ class TestPandasDelegate:
         # GH 12924
         delegate = self.Delegate(self.Delegator())
         sys.getsizeof(delegate)
+
+    @pytest.mark.parametrize(
+        "accessor, name, delegate",
+        [
+            ("dt", "day_of_year", DatetimeArray),
+            ("dt", "unit", DatetimeArray),
+            ("sparse", "npoints", SparseArray),
+            ("cat", "categories", Categorical),
+        ],
+    )
+    def test_delegated_property_unwraps_to_delegate(self, accessor, name, delegate):
+        # GH#53667 the docs' "source" link follows inspect.unwrap
+        fget = getattr(getattr(pd.Series, accessor), name).fget
+        assert inspect.unwrap(fget) is getattr(delegate, name).fget
+
+    def test_delegated_cython_property_keeps_signature(self):
+        # GH#53667 cython-defined delegates are not wrapped, since
+        # inspect.signature (used e.g. by dask) would raise
+        inspect.signature(pd.Series.dt.start_time.fget)
 
 
 class TestNoNewAttributesMixin:
@@ -162,7 +182,7 @@ class TestConstruction:
 
         # Explicit dtype specified
         # Forced conversion fails for all -> all cases raise error
-        msg = "Out of bounds|Out of bounds .* present at position 0"
+        msg = "|".join(["Out of bounds", "Out of bounds .* present at position 0"])
         with pytest.raises(pd.errors.OutOfBoundsDatetime, match=msg):
             constructor(a, dtype="datetime64[ns]")
 

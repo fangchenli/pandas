@@ -30,7 +30,7 @@ from pandas._libs.tslibs.offsets import (
     YearEnd,
 )
 
-from pandas import DatetimeIndex
+import pandas as pd
 import pandas._testing as tm
 
 pytz = pytest.importorskip("pytz")
@@ -49,11 +49,14 @@ class TestDST:
 
     # test both basic names and dateutil timezones
     timezone_utc_offsets = {
-        pytz.timezone("US/Eastern"): {
+        pytz.timezone("America/New_York"): {
             "utc_offset_daylight": -4,
             "utc_offset_standard": -5,
         },
-        "dateutil/US/Pacific": {"utc_offset_daylight": -7, "utc_offset_standard": -8},
+        "dateutil/America/Los_Angeles": {
+            "utc_offset_daylight": -7,
+            "utc_offset_standard": -8,
+        },
     }
     valid_date_offsets_singular = [
         "weekday",
@@ -98,7 +101,7 @@ class TestDST:
             and offset_n == 1
             and tstart
             == Timestamp(
-                "2013-11-03 01:59:59.999999-0500", tz=pytz.timezone("US/Eastern")
+                "2013-11-03 01:59:59.999999-0500", tz=pytz.timezone("America/New_York")
             )
         ):
             # This addition results in an ambiguous wall time
@@ -112,7 +115,7 @@ class TestDST:
                 tstart + offset
             # While we're here, let's check that we get the same behavior in a
             #  vectorized path
-            dti = DatetimeIndex([tstart])
+            dti = pd.DatetimeIndex([tstart])
             warn_msg = "Non-vectorized DateOffset"
             with pytest.raises(ValueError, match=err_msg):
                 with tm.assert_produces_warning(performance_warning, match=warn_msg):
@@ -128,7 +131,7 @@ class TestDST:
             assert t.date() == timedelta(days=7 * offset.kwds["weeks"]) + tstart.date()
             # expect the same day of week, hour of day, minute, second, ...
             assert (
-                t.dayofweek == tstart.dayofweek
+                t.day_of_week == tstart.day_of_week
                 and t.hour == tstart.hour
                 and t.minute == tstart.minute
                 and t.second == tstart.second
@@ -145,13 +148,13 @@ class TestDST:
         elif offset_name in self.valid_date_offsets_singular:
             # expect the singular offset value to match between tstart and t
             datepart_offset = getattr(
-                t, offset_name if offset_name != "weekday" else "dayofweek"
+                t, offset_name if offset_name != "weekday" else "day_of_week"
             )
             assert datepart_offset == offset.kwds[offset_name]
         else:
             # the offset should be the same as if it was done in UTC
             assert t == (tstart.tz_convert("UTC") + offset).tz_convert(
-                pytz.timezone("US/Pacific")
+                pytz.timezone("America/Los_Angeles")
             )
 
     def _make_timestamp(self, string, hrs_offset, tz):
@@ -221,8 +224,8 @@ class TestDST:
     def test_all_offset_classes(self, tup):
         offset, test_values = tup
 
-        first = Timestamp(test_values[0], tz="US/Eastern") + offset()
-        second = Timestamp(test_values[1], tz="US/Eastern")
+        first = Timestamp(test_values[0], tz="America/New_York") + offset()
+        second = Timestamp(test_values[1], tz="America/New_York")
         assert first == second
 
 
@@ -245,7 +248,7 @@ class TestDST:
             Timestamp("2021-10-31 01:20"),
             Timestamp("2021-11-07 01:20"),
             CustomBusinessDay(2, weekmask="Sun Mon"),
-            "US/Eastern",
+            "America/New_York",
         ),
         (
             Timestamp("2020-04-03 01:30"),

@@ -1,4 +1,5 @@
 import ctypes
+import zoneinfo
 
 import pytest
 
@@ -10,7 +11,7 @@ import pandas._testing as tm
 pa = pytest.importorskip("pyarrow")
 
 
-@td.skip_if_no("pyarrow", min_version="14.0")
+@td.skip_if_no("pyarrow")
 def test_dataframe_arrow_interface(using_infer_string):
     df = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
 
@@ -33,7 +34,20 @@ def test_dataframe_arrow_interface(using_infer_string):
     assert table.equals(expected)
 
 
-@td.skip_if_no("pyarrow", min_version="15.0")
+def test_dataframe_arrow_interface_tz_aware():
+    # GH#68426 pyarrow reading .values should not surface a deprecation warning
+    dti = pd.date_range("2025-01-01", periods=3, tz="America/New_York", name="idx")
+    df = pd.DataFrame({"a": dti}, index=dti)
+
+    # pa.table(df) bypasses __arrow_c_stream__ for pandas objects
+    with tm.assert_produces_warning(None):
+        table = pa.RecordBatchReader.from_stream(df).read_all()
+    expected_type = pa.timestamp("us", tz="America/New_York")
+    assert table.schema.field("a").type == expected_type
+    assert table.schema.field("idx").type == expected_type
+
+
+@td.skip_if_no("pyarrow")
 def test_dataframe_to_arrow(using_infer_string):
     df = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
 
@@ -64,7 +78,7 @@ class ArrowStreamWrapper:
         return self.stream.__arrow_c_stream__(requested_schema)
 
 
-@td.skip_if_no("pyarrow", min_version="14.0")
+@td.skip_if_no("pyarrow")
 def test_dataframe_from_arrow():
     # objects with __arrow_c_stream__
     table = pa.table({"a": [1, 2, 3], "b": ["a", "b", "c"]})
@@ -89,3 +103,21 @@ def test_dataframe_from_arrow():
     # only accept actual Arrow objects
     with pytest.raises(TypeError, match="Expected an Arrow-compatible tabular object"):
         pd.DataFrame.from_arrow({"a": [1, 2, 3], "b": ["a", "b", "c"]})
+
+
+@td.skip_if_no("pyarrow")
+@pytest.mark.filterwarnings(
+    "ignore:The 'future.infer_string' option:pandas.errors.Pandas4Warning"
+)
+def test_dataframe_from_arrow_custom_conversion():
+    # ensuring that we use our custom conversion and not the default pyarrow to_pandas
+    table = pa.table(
+        {"a": pa.array([1, 2, 3], type=pa.timestamp("ns", tz="America/New_York"))}
+    )
+    result = pd.DataFrame.from_arrow(table)
+    assert isinstance(result["a"].dtype.tz, zoneinfo.ZoneInfo)
+
+    table = pa.table({"a": pa.array(["a", "b", "c"])})
+    with pd.option_context("future.infer_string", False):
+        result = pd.DataFrame.from_arrow(table)
+    assert result["a"].dtype == "object"

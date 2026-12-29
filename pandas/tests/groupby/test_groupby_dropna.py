@@ -168,6 +168,14 @@ def test_groupby_dropna_series_by(dropna, expected):
     tm.assert_series_equal(result, expected)
 
 
+def test_groupby_dropna_object_key_nan_sorted_last():
+    # GH#70216
+    ser = pd.Series(range(3))
+    result = ser.groupby([2, None, 1], dropna=False).sum()
+    expected = pd.Series([2, 0, 1], index=[1.0, 2.0, np.nan])
+    tm.assert_series_equal(result, expected)
+
+
 def test_grouper_dropna_propagation(dropna):
     # GH 36604
     df = pd.DataFrame({"A": [0, 0, 1, None], "B": [1, 2, 3, None]})
@@ -326,7 +334,7 @@ def test_groupby_apply_with_dropna_for_multi_index(dropna, data, selected_data, 
     gb = df.groupby("groups", dropna=dropna)
     result = gb.apply(lambda grp: pd.DataFrame({"values": range(len(grp))}))
 
-    mi_tuples = tuple(zip(data["groups"], selected_data["values"]))
+    mi_tuples = tuple(zip(data["groups"], selected_data["values"], strict=False))
     mi = pd.MultiIndex.from_tuples(mi_tuples, names=["groups", None])
     # Since right now, by default MI will drop NA from levels when we create MI
     # via `from_*`, so we need to add NA for level manually afterwards.
@@ -379,7 +387,9 @@ def test_groupby_nan_included():
         "g2": np.array([3], dtype=dtype),
         np.nan: np.array([1, 4], dtype=dtype),
     }
-    for result_values, expected_values in zip(result.values(), expected.values()):
+    for result_values, expected_values in zip(
+        result.values(), expected.values(), strict=True
+    ):
         tm.assert_numpy_array_equal(result_values, expected_values)
     assert np.isnan(list(result.keys())[2])
     assert list(result.keys())[0:2] == ["g1", "g2"]
@@ -624,7 +634,9 @@ def test_categorical_transformers(transformation_func, observed, sort, as_index)
     expected = getattr(gb_dropna, transformation_func)(*args)
 
     for iloc, value in zip(
-        df[df["x"].isnull()].index.tolist(), null_group_result.values.ravel()
+        df[df["x"].isnull()].index.tolist(),
+        null_group_result.values.ravel(),
+        strict=True,
     ):
         if expected.ndim == 1:
             expected.iloc[iloc] = value

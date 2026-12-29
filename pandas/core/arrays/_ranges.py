@@ -14,6 +14,7 @@ from pandas._libs.tslibs import (
     BaseOffset,
     Day,
     OutOfBoundsDatetime,
+    Tick,
     Timedelta,
     Timestamp,
     iNaT,
@@ -65,6 +66,7 @@ def generate_regular_range(
         td = Timedelta(days=freq.n)
     else:
         freq.nanos  # raises if non-fixed frequency
+        assert isinstance(freq, Tick)
         td = Timedelta(freq)
     b: int
     e: int
@@ -94,6 +96,120 @@ def generate_regular_range(
         )
 
     return range_to_ndarray(range(b, e, stride))
+
+
+def generate_daily_offset_range(
+    start: Timestamp | None,
+    end: Timestamp | None,
+    periods: int | None,
+    freq: BaseOffset,
+    unit: TimeUnit = "ns",
+) -> npt.NDArray[np.int64]:
+    """
+    Generate a range for offsets whose on-offset dates are a subset of a
+    daily grid, by generating a daily range and filtering.
+
+    This is a performance optimization (GH#16463) for offsets like BusinessDay
+    that implement ``_get_daily_offset_mask``. Instead of iteratively applying
+    the offset, we generate a daily range and filter it vectorized.
+
+    Parameters
+    ----------
+    start : Timestamp or None
+    end : Timestamp or None
+    periods : int or None
+    freq : BaseOffset
+        Must have ``_supports_daily_offset_mask`` and ``n >= 1``
+        (caller ensures both).
+    unit : str, default "ns"
+
+    Returns
+    -------
+    ndarray[int64]
+        The filtered i8 values.
+    """
+    abs_n = freq.n  # caller ensures n >= 1
+
+    # Resolve the endpoints with offset arithmetic so the on-offset count is
+    # exact regardless of holidays/weekmasks. The old ``needed * 7 + 6``-day
+    # buffer assumed >=1 on-offset day per 7 calendar days, which fails for e.g.
+    # a CustomBusinessDay whose holidays blank out whole weeks -- the result was
+    # then silently short (GH#64648 post-merge). Arithmetic runs on normalized
+    # dates with the time-of-day re-attached, so ``normalize=True`` offsets
+    # don't strip it from the output (GH#44025).
+    if periods is not None and end is not None:
+        # end + periods: anchor at the last on-offset date <= end so that
+        # ``periods`` on-offset dates are returned (GH#64834).
+        tod: Timedelta = end - end.normalize()
+        # pyright can't see through the NaT-returning Timestamp constructor.
+        anchor: Timestamp = Timestamp(  # pyright: ignore[reportAssignmentType]
+            freq.rollback(end.normalize())
+        )
+        start = (anchor - (periods - 1) * freq + tod).as_unit(unit)
+        end = (anchor + tod).as_unit(unit)
+    else:
+        # start is guaranteed non-None here by the caller (exactly two of
+        # start/end/periods are given, and this branch is not end+periods).
+        assert start is not None
+        # Roll an off-offset start forward to the first on-offset date (n >= 1).
+        tod = start - start.normalize()
+        anchor = Timestamp(  # pyright: ignore[reportAssignmentType]
+            freq.rollforward(start.normalize())
+        )
+        start = (anchor + tod).as_unit(unit)
+        if periods is not None:
+            # start + periods.
+            end = (anchor + (periods - 1) * freq + tod).as_unit(unit)
+
+    i8values = generate_regular_range(start, end, None, Day(), unit=unit)
+    dt64 = i8values.view(f"datetime64[{unit}]")
+    i8values = i8values[freq._get_daily_offset_mask(dt64)]  # type: ignore[attr-defined]
+
+    if abs_n > 1:
+        # start is the first on-offset date and end the last, so a forward
+        # stride anchored at the front lands on end (GH#64648, GH#65604).
+        i8values = i8values[::abs_n]
+
+    return i8values
+
+
+def trim_range_endpoints(
+    i8values: npt.NDArray[np.int64],
+    start_i8: int | None,
+    end_i8: int | None,
+    left_inclusive: bool,
+    right_inclusive: bool,
+) -> npt.NDArray[np.int64]:
+    """
+    Drop the generated values that sit on an excluded endpoint.
+
+    Parameters
+    ----------
+    i8values : np.ndarray[int64]
+        The generated range, including any values on its endpoints.
+    start_i8, end_i8 : int or None
+        The endpoints as integers in the unit of ``i8values``; None to treat
+        the first/last value as the endpoint.
+    left_inclusive, right_inclusive : bool
+
+    Returns
+    -------
+    np.ndarray[int64]
+    """
+    if left_inclusive and right_inclusive:
+        return i8values
+
+    # NaT endpoints (from nonexistent/ambiguous="NaT") are never equal
+    if start_i8 is not None and start_i8 == end_i8 and start_i8 != iNaT:
+        return i8values[1:-1]
+
+    if not left_inclusive and len(i8values):
+        if start_i8 is None or i8values[0] == start_i8:
+            i8values = i8values[1:]
+    if not right_inclusive and len(i8values):
+        if end_i8 is None or i8values[-1] == end_i8:
+            i8values = i8values[:-1]
+    return i8values
 
 
 def _generate_range_overflow_safe(

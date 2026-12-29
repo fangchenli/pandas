@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import (
     Callable,
+    Mapping,
     Sequence,
 )
 from functools import partial
@@ -11,7 +12,6 @@ import re
 from typing import (
     TYPE_CHECKING,
     Any,
-    DefaultDict,
     TypeAlias,
     TypedDict,
 )
@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from pandas._config import get_option
+from pandas._config.config import _global_config as config
 
 from pandas._libs import lib
 from pandas.compat._optional import import_optional_dependency
@@ -47,11 +47,13 @@ if TYPE_CHECKING:
         Axis,
         Level,
     )
+
+    _LevelLengths: TypeAlias = Mapping[tuple[int, int], int]
 jinja2 = import_optional_dependency("jinja2", extra="DataFrame.style requires jinja2.")
 from markupsafe import escape as escape_html  # markupsafe is jinja2 dependency
 
-BaseFormatter: TypeAlias = str | Callable
-ExtFormatter: TypeAlias = BaseFormatter | dict[Any, BaseFormatter | None]
+BaseFormatter: TypeAlias = str | Callable[..., Any]
+ExtFormatter: TypeAlias = BaseFormatter | Mapping[Any, BaseFormatter | None]
 CSSPair: TypeAlias = tuple[str, str | float]
 CSSList: TypeAlias = list[CSSPair]
 CSSProperties: TypeAlias = str | CSSList
@@ -63,7 +65,10 @@ class CSSDict(TypedDict):
 
 
 CSSStyles: TypeAlias = list[CSSDict]
-Subset = slice | Sequence | Index
+Subset = slice | Sequence[Any] | Index | Callable[[DataFrame], Any]
+
+# Chromium ignores selectors past the 8192nd in a single rule, GH#40913
+_MAX_SELECTORS_PER_RULE = 8192
 
 
 class StylerRenderer:
@@ -73,13 +78,21 @@ class StylerRenderer:
 
     this_dir = pathlib.Path(__file__).parent.resolve()
     template_dir = this_dir / "templates"
+    #: Jinja2 loader for the built-in Styler templates.
     loader = jinja2.FileSystemLoader(template_dir)
+    #: Jinja2 environment for the Styler templates.
     env = jinja2.Environment(loader=loader, trim_blocks=True)
+    #: Jinja2 template for the HTML output of :meth:`Styler.to_html`.
     template_html = env.get_template("html.tpl")
+    #: Jinja2 template for the ``<table>`` element of the HTML output.
     template_html_table = env.get_template("html_table.tpl")
+    #: Jinja2 template for the ``<style>`` element of the HTML output.
     template_html_style = env.get_template("html_style.tpl")
+    #: Jinja2 template for the LaTeX output of :meth:`Styler.to_latex`.
     template_latex = env.get_template("latex.tpl")
+    #: Jinja2 template for the Typst output of :meth:`Styler.to_typst`.
     template_typst = env.get_template("typst.tpl")
+    #: Jinja2 template for the string output of :meth:`Styler.to_string`.
     template_string = env.get_template("string.tpl")
 
     def __init__(
@@ -89,7 +102,7 @@ class StylerRenderer:
         uuid_len: int = 5,
         table_styles: CSSStyles | None = None,
         table_attributes: str | None = None,
-        caption: str | tuple | list | None = None,
+        caption: str | tuple[str, str] | list[str] | None = None,
         cell_ids: bool = True,
         precision: int | None = None,
     ) -> None:
@@ -126,32 +139,34 @@ class StylerRenderer:
         # add rendering variables
         self.hide_index_names: bool = False
         self.hide_column_names: bool = False
-        self.hide_index_: list = [False] * self.index.nlevels
-        self.hide_columns_: list = [False] * self.columns.nlevels
+        self.hide_index_: list[bool] = [False] * self.index.nlevels
+        self.hide_columns_: list[bool] = [False] * self.columns.nlevels
         self.hidden_rows: Sequence[int] = []  # sequence for specific hidden rows/cols
         self.hidden_columns: Sequence[int] = []
-        self.ctx: DefaultDict[tuple[int, int], CSSList] = defaultdict(list)
-        self.ctx_index: DefaultDict[tuple[int, int], CSSList] = defaultdict(list)
-        self.ctx_columns: DefaultDict[tuple[int, int], CSSList] = defaultdict(list)
-        self.cell_context: DefaultDict[tuple[int, int], str] = defaultdict(str)
-        self._todo: list[tuple[Callable, tuple, dict]] = []
+        self.ctx: defaultdict[tuple[int, int], CSSList] = defaultdict(list)
+        self.ctx_index: defaultdict[tuple[int, int], CSSList] = defaultdict(list)
+        self.ctx_columns: defaultdict[tuple[int, int], CSSList] = defaultdict(list)
+        self.cell_context: defaultdict[tuple[int, int], str] = defaultdict(str)
+        self._todo: list[
+            tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]
+        ] = []
         self.tooltips: Tooltips | None = None
         precision = (
-            get_option("styler.format.precision") if precision is None else precision
+            config["styler"]["format"]["precision"] if precision is None else precision
         )
-        self._display_funcs: DefaultDict[  # maps (row, col) -> format func
+        self._display_funcs: defaultdict[  # maps (row, col) -> format func
             tuple[int, int], Callable[[Any], str]
         ] = defaultdict(lambda: partial(_default_formatter, precision=precision))
-        self._display_funcs_index: DefaultDict[  # maps (row, level) -> format func
+        self._display_funcs_index: defaultdict[  # maps (row, level) -> format func
             tuple[int, int], Callable[[Any], str]
         ] = defaultdict(lambda: partial(_default_formatter, precision=precision))
-        self._display_funcs_index_names: DefaultDict[  # maps index level -> format func
+        self._display_funcs_index_names: defaultdict[  # maps index level -> format func
             int, Callable[[Any], str]
         ] = defaultdict(lambda: partial(_default_formatter, precision=precision))
-        self._display_funcs_columns: DefaultDict[  # maps (level, col) -> format func
+        self._display_funcs_columns: defaultdict[  # maps (level, col) -> format func
             tuple[int, int], Callable[[Any], str]
         ] = defaultdict(lambda: partial(_default_formatter, precision=precision))
-        self._display_funcs_column_names: DefaultDict[  # maps col level -> format func
+        self._display_funcs_column_names: defaultdict[  # maps col level -> format func
             int, Callable[[Any], str]
         ] = defaultdict(lambda: partial(_default_formatter, precision=precision))
 
@@ -162,6 +177,7 @@ class StylerRenderer:
         max_rows: int | None = None,
         max_cols: int | None = None,
         blank: str = "",
+        trim: bool = True,
     ):
         """
         Computes and applies styles and then generates the general render dicts.
@@ -184,7 +200,7 @@ class StylerRenderer:
                 "foot": f"{foot}_foot",
             }
             dx = concatenated._render(
-                sparse_index, sparse_columns, max_rows, max_cols, blank
+                sparse_index, sparse_columns, max_rows, max_cols, blank, trim
             )
             dxs.append(dx)
 
@@ -196,7 +212,7 @@ class StylerRenderer:
             ctx_len += len(concatenated.index)
 
         d = self._translate(
-            sparse_index, sparse_columns, max_rows, max_cols, blank, dxs
+            sparse_index, sparse_columns, max_rows, max_cols, blank, dxs, trim
         )
         return d
 
@@ -226,7 +242,8 @@ class StylerRenderer:
         """
         Render a Styler in latex format
         """
-        d = self._render(sparse_index, sparse_columns, None, None)
+        # LaTeX is an export format, so never trim to the display limits, GH#68310
+        d = self._render(sparse_index, sparse_columns, trim=False)
         self._translate_latex(d, clines=clines)
         self.template_latex.globals["parse_wrap"] = _parse_latex_table_wrapping
         self.template_latex.globals["parse_table"] = _parse_latex_table_styles
@@ -247,6 +264,33 @@ class StylerRenderer:
         Render a Styler in typst format
         """
         d = self._render(sparse_index, sparse_columns, max_rows, max_cols)
+        index_levels = self.index.nlevels
+        visible_index_levels = max(1, index_levels - sum(self.hide_index_))
+        column_header_rows = (
+            self.columns.nlevels - sum(self.hide_columns_) if len(self.columns) else 0
+        )
+        hidden_columns_set = set(self.hidden_columns)
+        for r, row in enumerate(d["head"]):
+            if r < column_header_rows:
+                # Keep sparse column placeholders, but remove explicitly hidden columns.
+                d["head"][r] = [
+                    cell for cell in row[:visible_index_levels] if cell["is_visible"]
+                ] + [
+                    cell
+                    for c, cell in enumerate(row[visible_index_levels:])
+                    if cell["is_visible"] or c not in hidden_columns_set
+                ]
+            else:
+                d["head"][r] = [cell for cell in row if cell["is_visible"]]
+        d["body"] = [
+            [
+                cell
+                for c, cell in enumerate(row[:index_levels])
+                if not self.hide_index_[c]
+            ]
+            + [cell for cell in row[index_levels:] if cell["is_visible"]]
+            for row in d["body"]
+        ]
         d.update(kwargs)
         return self.template_typst.render(**d)
 
@@ -289,7 +333,8 @@ class StylerRenderer:
         max_rows: int | None = None,
         max_cols: int | None = None,
         blank: str = "&nbsp;",
-        dxs: list[dict] | None = None,
+        dxs: list[dict[str, Any]] | None = None,
+        trim: bool = True,
     ):
         """
         Process Styler data and settings into a dict for template rendering.
@@ -311,6 +356,9 @@ class StylerRenderer:
             Entry to top-left blank cells.
         dxs : list[dict]
             The render dicts of the concatenated Stylers.
+        trim : bool, default True
+            Whether to trim rows and columns to ``max_rows``, ``max_cols`` and the
+            ``styler.render`` options. If False, render all rows and columns.
 
         Returns
         -------
@@ -323,24 +371,29 @@ class StylerRenderer:
         self.css["blank_value"] = blank
 
         # construct render dict
-        d = {
+        d: dict[str, Any] = {
             "uuid": self.uuid,
             "table_styles": format_table_styles(self.table_styles or []),
             "caption": self.caption,
         }
 
-        max_elements = get_option("styler.render.max_elements")
-        max_rows = max_rows if max_rows else get_option("styler.render.max_rows")
-        max_cols = max_cols if max_cols else get_option("styler.render.max_columns")
-        max_rows, max_cols = _get_trimming_maximums(
-            len(self.data.index),
-            len(self.data.columns),
-            max_elements,
-            max_rows,
-            max_cols,
-        )
+        if trim:
+            max_elements = config["styler"]["render"]["max_elements"]
+            max_rows = max_rows if max_rows else config["styler"]["render"]["max_rows"]
+            max_cols = (
+                max_cols if max_cols else config["styler"]["render"]["max_columns"]
+            )
+            max_rows, max_cols = _get_trimming_maximums(
+                len(self.data.index),
+                len(self.data.columns),
+                max_elements,
+                max_rows,
+                max_cols,
+            )
+        else:
+            max_rows, max_cols = len(self.data.index), len(self.data.columns)
 
-        self.cellstyle_map_columns: DefaultDict[tuple[CSSPair, ...], list[str]] = (
+        self.cellstyle_map_columns: defaultdict[tuple[CSSPair, ...], list[str]] = (
             defaultdict(list)
         )
         head = self._translate_header(sparse_cols, max_cols)
@@ -352,13 +405,15 @@ class StylerRenderer:
         )
         d.update({"index_lengths": idx_lengths})
 
-        self.cellstyle_map: DefaultDict[tuple[CSSPair, ...], list[str]] = defaultdict(
+        self.cellstyle_map: defaultdict[tuple[CSSPair, ...], list[str]] = defaultdict(
             list
         )
-        self.cellstyle_map_index: DefaultDict[tuple[CSSPair, ...], list[str]] = (
+        self.cellstyle_map_index: defaultdict[tuple[CSSPair, ...], list[str]] = (
             defaultdict(list)
         )
-        body: list = self._translate_body(idx_lengths, max_rows, max_cols)
+        body: list[list[dict[str, Any]]] = self._translate_body(
+            idx_lengths, max_rows, max_cols
+        )
         d.update({"body": body})
 
         ctx_maps = {
@@ -368,20 +423,22 @@ class StylerRenderer:
         }  # add the cell_ids styles map to the render dictionary in right format
         for k, attr in ctx_maps.items():
             map = [
-                {"props": list(props), "selectors": selectors}
+                {
+                    "props": list(props),
+                    "selectors": selectors[start : start + _MAX_SELECTORS_PER_RULE],
+                }
                 for props, selectors in getattr(self, attr).items()
+                for start in range(0, len(selectors), _MAX_SELECTORS_PER_RULE)
             ]
             d.update({k: map})
 
         for dx in dxs:  # self.concatenated is not empty
-            d["body"].extend(dx["body"])  # type: ignore[union-attr]
-            d["cellstyle"].extend(dx["cellstyle"])  # type: ignore[union-attr]
-            d["cellstyle_index"].extend(  # type: ignore[union-attr]
-                dx["cellstyle_index"]
-            )
+            d["body"].extend(dx["body"])
+            d["cellstyle"].extend(dx["cellstyle"])
+            d["cellstyle_index"].extend(dx["cellstyle_index"])
 
         table_attr = self.table_attributes
-        if not get_option("styler.html.mathjax"):
+        if not config["styler"]["html"]["mathjax"]:
             table_attr = table_attr or ""
             if 'class="' in table_attr:
                 table_attr = table_attr.replace(
@@ -457,7 +514,7 @@ class StylerRenderer:
         return head
 
     def _generate_col_header_row(
-        self, iter: Sequence, max_cols: int, col_lengths: dict
+        self, iter: Sequence[Any], max_cols: int, col_lengths: _LevelLengths
     ):
         """
         Generate the row containing column headers:
@@ -508,7 +565,7 @@ class StylerRenderer:
             )
         ]
 
-        column_headers: list = []
+        column_headers: list[dict[str, Any]] = []
         visible_col_count: int = 0
         for c, value in enumerate(clabels[r]):
             header_element_visible = _is_visible(c, r, col_lengths)
@@ -557,7 +614,7 @@ class StylerRenderer:
         return index_blanks + column_name + column_headers
 
     def _generate_index_names_row(
-        self, iter: Sequence, max_cols: int, col_lengths: dict
+        self, iter: Sequence[Any], max_cols: int, col_lengths: _LevelLengths
     ):
         """
         Generate the row containing index names
@@ -593,10 +650,12 @@ class StylerRenderer:
             for c, name in enumerate(self.data.index.names)
         ]
 
-        column_blanks: list = []
+        column_blanks: list[dict[str, Any]] = []
         visible_col_count: int = 0
         if clabels:
-            last_level = self.columns.nlevels - 1  # use last level since never sparsed
+            last_level = (
+                self.columns.nlevels - 1
+            )  # use last level since never sparsified
             for c, value in enumerate(clabels[last_level]):
                 header_element_visible = _is_visible(c, last_level, col_lengths)
                 if header_element_visible:
@@ -622,7 +681,7 @@ class StylerRenderer:
 
         return index_names + column_blanks
 
-    def _translate_body(self, idx_lengths: dict, max_rows: int, max_cols: int):
+    def _translate_body(self, idx_lengths: _LevelLengths, max_rows: int, max_cols: int):
         """
         Build each <tr> within table <body> as a list
 
@@ -634,11 +693,6 @@ class StylerRenderer:
         Also add elements to the cellstyle_map for more efficient grouped elements in
         <style></style> block
 
-        Parameters
-        ----------
-        sparsify_index : bool
-            Whether index_headers section will add rowspan attributes (>1) to elements.
-
         Returns
         -------
         body : list
@@ -648,7 +702,7 @@ class StylerRenderer:
         if not isinstance(self.data.index, MultiIndex):
             rlabels = [[x] for x in rlabels]
 
-        body: list = []
+        body: list[list[dict[str, Any]]] = []
         visible_row_count: int = 0
         for r, row_tup in [
             z for z in enumerate(self.data.itertuples()) if z[0] not in self.hidden_rows
@@ -672,7 +726,7 @@ class StylerRenderer:
         self,
         count: int,
         max: int,
-        obj: list,
+        obj: list[Any],
         element: str,
         css: str | None = None,
         value: str = "...",
@@ -708,7 +762,7 @@ class StylerRenderer:
             return True
         return False
 
-    def _generate_trimmed_row(self, max_cols: int) -> list:
+    def _generate_trimmed_row(self, max_cols: int) -> list[dict[str, Any]]:
         """
         When a render has too many rows we generate a trimming row containing "..."
 
@@ -735,7 +789,7 @@ class StylerRenderer:
             for c in range(self.data.index.nlevels)
         ]
 
-        data: list = []
+        data: list[dict[str, Any]] = []
         visible_col_count: int = 0
         for c, _ in enumerate(self.columns):
             data_element_visible = c not in self.hidden_columns
@@ -764,9 +818,9 @@ class StylerRenderer:
 
     def _generate_body_row(
         self,
-        iter: tuple,
+        iter: tuple[Any, ...],
         max_cols: int,
-        idx_lengths: dict,
+        idx_lengths: _LevelLengths,
     ):
         """
         Generate a regular row for the body section of appropriate format.
@@ -828,7 +882,7 @@ class StylerRenderer:
 
             index_headers.append(header_element)
 
-        data: list = []
+        data: list[dict[str, Any]] = []
         visible_col_count: int = 0
         for c, value in enumerate(row_tup[1:]):
             data_element_visible = (
@@ -872,7 +926,7 @@ class StylerRenderer:
 
         return index_headers + data
 
-    def _translate_latex(self, d: dict, clines: str | None) -> None:
+    def _translate_latex(self, d: dict[str, Any], clines: str | None) -> None:
         r"""
         Post-process the default render dict for the LaTeX template format.
 
@@ -965,15 +1019,24 @@ class StylerRenderer:
             visible_index_levels: list[int] = [
                 i for i in range(index_levels) if not self.hide_index_[i]
             ]
+            index_hidden = not visible_index_levels
+            if index_hidden and data_len:
+                # GH#59877 hidden index still groups rows; draw clines across the data
+                cline_levels = list(range(index_levels))
+            else:
+                cline_levels = visible_index_levels
+            end = len(visible_index_levels) + data_len
             for rn, r in enumerate(visible_row_indexes):
-                for lvln, lvl in enumerate(visible_index_levels):
+                for lvln, lvl in enumerate(cline_levels):
                     if lvl == index_levels - 1 and "skip-last" in clines:
                         continue
                     idx_len = d["index_lengths"].get((lvl, r), None)
                     if idx_len is not None:  # i.e. not a sparsified entry
-                        d["clines"][rn + idx_len].append(
-                            f"\\cline{{{lvln + 1}-{len(visible_index_levels) + data_len}}}"  # noqa: E501
-                        )
+                        start = 1 if index_hidden else lvln + 1
+                        cline = f"\\cline{{{start}-{end}}}"
+                        # with the index hidden, all levels give the same cline
+                        if cline not in d["clines"][rn + idx_len]:
+                            d["clines"][rn + idx_len].append(cline)
 
     def format(
         self,
@@ -989,11 +1052,17 @@ class StylerRenderer:
         r"""
         Format the text display value of cells.
 
+        This method allows control over how each data cell is displayed
+        by assigning a formatter function or format string. It is particularly
+        useful for adjusting floating point precision, handling missing values,
+        escaping special characters in HTML or LaTeX output, and adding
+        hyperlinks.
+
         Parameters
         ----------
         formatter : str, callable, dict or None
             Object to define how values are displayed. See notes.
-        subset : label, array-like, IndexSlice, optional
+        subset : label, array-like, IndexSlice, callable, optional
             A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
             or single key, to `DataFrame.loc[:, <subset>]` where the columns are
             prioritised, to limit ``data`` to *before* applying the function.
@@ -1009,10 +1078,10 @@ class StylerRenderer:
             Character used as thousands separator for floats, complex and integers.
         escape : str, optional
             Use 'html' to replace the characters ``&``, ``<``, ``>``, ``'``, and ``"``
-            in cell display string with HTML-safe sequences.
+            in the display strings of data cells with HTML-safe sequences.
             Use 'latex' to replace the characters ``&``, ``%``, ``$``, ``#``, ``_``,
-            ``{``, ``}``, ``~``, ``^``, and ``\`` in the cell display string with
-            LaTeX-safe sequences.
+            ``{``, ``}``, ``~``, ``^``, and ``\`` in the display strings of data
+            cells with LaTeX-safe sequences.
             Use 'latex-math' to replace the characters the same way as in 'latex' mode,
             except for math substrings, which either are surrounded
             by two characters ``$`` or start with the character ``\(`` and
@@ -1059,12 +1128,12 @@ class StylerRenderer:
         When instantiating a Styler, default formatting can be applied by setting the
         ``pandas.options``:
 
-          - ``styler.format.formatter``: default None.
-          - ``styler.format.na_rep``: default None.
-          - ``styler.format.precision``: default 6.
-          - ``styler.format.decimal``: default ".".
-          - ``styler.format.thousands``: default None.
-          - ``styler.format.escape``: default None.
+        - ``styler.format.formatter``: default None.
+        - ``styler.format.na_rep``: default None.
+        - ``styler.format.precision``: default 6.
+        - ``styler.format.decimal``: default ".".
+        - ``styler.format.thousands``: default None.
+        - ``styler.format.escape``: default None.
 
         .. warning::
            `Styler.format` is ignored when using the output format `Styler.to_excel`,
@@ -1209,10 +1278,10 @@ class StylerRenderer:
             return self  # clear the formatter / revert to default and avoid looping
 
         subset = slice(None) if subset is None else subset
-        subset = non_reducing_slice(subset)
+        subset = non_reducing_slice(subset, self.data)
         data = self.data.loc[subset]
 
-        if not isinstance(formatter, dict):
+        if not isinstance(formatter, Mapping):
             formatter = dict.fromkeys(data.columns, formatter)
 
         cis = self.columns.get_indexer_for(data.columns)
@@ -1247,6 +1316,12 @@ class StylerRenderer:
         r"""
         Format the text display value of index labels or column headers.
 
+        This method assigns a formatting function to the index or column header
+        labels of the DataFrame, similar to :meth:`Styler.format` but applied
+        to the axis labels rather than the data cells. It supports the same
+        formatter types: callables, format strings, and dicts keyed by
+        MultiIndex level.
+
         Parameters
         ----------
         formatter : str, callable, dict or None
@@ -1267,10 +1342,10 @@ class StylerRenderer:
             Character used as thousands separator for floats, complex and integers.
         escape : str, optional
             Use 'html' to replace the characters ``&``, ``<``, ``>``, ``'``, and ``"``
-            in cell display string with HTML-safe sequences.
+            in the display strings of index or column labels with HTML-safe sequences.
             Use 'latex' to replace the characters ``&``, ``%``, ``$``, ``#``, ``_``,
-            ``{``, ``}``, ``~``, ``^``, and ``\`` in the cell display string with
-            LaTeX-safe sequences.
+            ``{``, ``}``, ``~``, ``^``, and ``\`` in the display strings of
+            index or column labels with LaTeX-safe sequences.
             Escaping is done before ``formatter``.
         hyperlinks : {"html", "latex"}, optional
             Convert string patterns containing https://, http://, ftp:// or www. to
@@ -1342,7 +1417,7 @@ class StylerRenderer:
         >>> df.style.format_index({0: lambda v: v.upper()}, axis=1, precision=1)
         ... # doctest: +SKIP
                        A       B
-              2.0    nan     4.0
+              2.0    NaN     4.0
         0       1      2       3
 
         Using a callable ``formatter`` function.
@@ -1396,7 +1471,7 @@ class StylerRenderer:
             display_funcs_.clear()
             return self  # clear the formatter / revert to default and avoid looping
 
-        if not isinstance(formatter, dict):
+        if not isinstance(formatter, Mapping):
             formatter = dict.fromkeys(levels_, formatter)
         else:
             formatter = {
@@ -1422,12 +1497,18 @@ class StylerRenderer:
 
     def relabel_index(
         self,
-        labels: Sequence | Index,
+        labels: Sequence[Any] | Index,
         axis: Axis = 0,
         level: Level | list[Level] | None = None,
     ) -> StylerRenderer:
         r"""
         Relabel the index, or column header, keys to display a set of specified values.
+
+        This method provides a way to completely replace the displayed index or
+        column header labels with user-specified values without modifying the
+        underlying DataFrame. It is especially useful when the desired display
+        labels are not a simple function of the existing keys, or when
+        enumeration-based labeling is needed.
 
         Parameters
         ----------
@@ -1476,10 +1557,10 @@ class StylerRenderer:
         This method should be used, rather than :meth:`Styler.format_index`, in one of
         the following cases (see examples):
 
-          - A specified set of labels are required which are not a function of the
-            underlying index keys.
-          - The function of the underlying index keys requires a counter variable,
-            such as those available upon enumeration.
+        - A specified set of labels are required which are not a function of the
+          underlying index keys.
+        - The function of the underlying index keys requires a counter variable,
+          such as those available upon enumeration.
 
         Examples
         --------
@@ -1560,8 +1641,9 @@ class StylerRenderer:
             )
 
         if level is None:
-            level = [i for i in range(obj.nlevels) if not hidden_lvls[i]]
-        levels_ = refactor_levels(level, obj)
+            levels_ = [i for i in range(obj.nlevels) if not hidden_lvls[i]]
+        else:
+            levels_ = refactor_levels(level, obj)
 
         def alias_(x, value):
             if isinstance(value, str):
@@ -1616,10 +1698,10 @@ class StylerRenderer:
             Character used as thousands separator for floats, complex and integers.
         escape : str, optional
             Use 'html' to replace the characters ``&``, ``<``, ``>``, ``'``, and ``"``
-            in cell display string with HTML-safe sequences.
+            in the display strings of index or column names with HTML-safe sequences.
             Use 'latex' to replace the characters ``&``, ``%``, ``$``, ``#``, ``_``,
-            ``{``, ``}``, ``~``, ``^``, and ``\`` in the cell display string with
-            LaTeX-safe sequences.
+            ``{``, ``}``, ``~``, ``^``, and ``\`` in the display strings of
+            index or column names with LaTeX-safe sequences.
             Escaping is done before ``formatter``.
         hyperlinks : {"html", "latex"}, optional
             Convert string patterns containing https://, http://, ftp:// or www. to
@@ -1691,7 +1773,7 @@ class StylerRenderer:
             display_funcs_.clear()
             return self  # clear the formatter / revert to default and avoid looping
 
-        if not isinstance(formatter, dict):
+        if not isinstance(formatter, Mapping):
             formatter = dict.fromkeys(levels_, formatter)
         else:
             formatter = {
@@ -1720,7 +1802,7 @@ def _element(
     value: Any,
     is_visible: bool,
     **kwargs,
-) -> dict:
+) -> dict[str, Any]:
     """
     Template to return container with information for a <td></td> or <th></th> element.
     """
@@ -1900,7 +1982,10 @@ def _default_formatter(x: Any, precision: int, thousands: bool = False) -> Any:
     value : Any
         Matches input type, or string if input is float or complex or int with sep.
     """
-    if is_float(x) or is_complex(x):
+    if is_float(x) and np.isnan(x):
+        # match DataFrame repr, GH#12710
+        return "NaN"
+    elif is_float(x) or is_complex(x):
         return f"{x:,.{precision}f}" if thousands else f"{x:.{precision}f}"
     elif is_integer(x):
         return f"{x:,}" if thousands else str(x)
@@ -1908,8 +1993,8 @@ def _default_formatter(x: Any, precision: int, thousands: bool = False) -> Any:
 
 
 def _wrap_decimal_thousands(
-    formatter: Callable, decimal: str, thousands: str | None
-) -> Callable:
+    formatter: Callable[..., Any], decimal: str, thousands: str | None
+) -> Callable[..., Any]:
     """
     Takes a string formatting function and wraps logic to deal with thousands and
     decimal parameters, in the case that they are non-standard and that the input
@@ -1973,7 +2058,7 @@ def _maybe_wrap_formatter(
     thousands: str | None = None,
     escape: str | None = None,
     hyperlinks: str | None = None,
-) -> Callable:
+) -> Callable[..., Any]:
     """
     Allows formatters to be expressed as str, callable or None, where None returns
     a default formatting function. wraps with na_rep, and precision where they are
@@ -1986,7 +2071,7 @@ def _maybe_wrap_formatter(
         func_0 = formatter
     elif formatter is None:
         precision = (
-            get_option("styler.format.precision") if precision is None else precision
+            config["styler"]["format"]["precision"] if precision is None else precision
         )
         func_0 = partial(
             _default_formatter, precision=precision, thousands=(thousands is not None)
@@ -2019,13 +2104,19 @@ def _maybe_wrap_formatter(
         return lambda x: na_rep if (isna(x) is True) else func_3(x)
 
 
-def non_reducing_slice(slice_: Subset):
+def non_reducing_slice(slice_: Subset, data: DataFrame):
     """
     Ensure that a slice doesn't reduce to a Series or Scalar.
 
     Any user-passed `subset` should have this called on it
     to make sure we're always working with DataFrames.
     """
+    # evaluate callables on `data` as DataFrame.loc does, GH#46685
+    if isinstance(slice_, tuple):
+        slice_ = tuple(com.apply_if_callable(part, data) for part in slice_)
+    else:
+        slice_ = com.apply_if_callable(slice_, data)
+
     # default to column slice, like DataFrame
     # ['A', 'B'] -> IndexSlices[:, ['A', 'B']]
     kinds = (ABCSeries, np.ndarray, Index, list, str)
@@ -2074,14 +2165,52 @@ def maybe_convert_css_to_tuples(style: CSSProperties) -> CSSList:
                 "Styles supplied as string must follow CSS rule formats, "
                 f"for example 'attr: val;'. '{style}' was given."
             )
-        s = style.split(";")
-        return [
-            (x.split(":")[0].strip(), ":".join(x.split(":")[1:]).strip())
-            for x in s
-            if x.strip() != ""
-        ]
+        declarations = (
+            decl.partition(":")
+            for decl in _split_css_declarations(style)
+            if decl.strip() != ""
+        )
+        return [(prop.strip(), value.strip()) for prop, _, value in declarations]
 
     return style
+
+
+def _split_css_declarations(style: str) -> list[str]:
+    """
+    Split a CSS declaration string on ``;``, ignoring separators that appear
+    inside quoted strings or parentheses.
+
+    This keeps values such as ``url("data:image/png;base64,...")`` intact.
+
+    Examples
+    --------
+    >>> _split_css_declarations("a: b; c: url('x;y')")
+    ['a: b', " c: url('x;y')"]
+    """
+    declarations = []
+    start = 0
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for i, char in enumerate(style):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")" and depth > 0:
+            depth -= 1
+        elif char == ";" and depth == 0:
+            declarations.append(style[start:i])
+            start = i + 1
+    declarations.append(style[start:])
+    return declarations
 
 
 def refactor_levels(
@@ -2089,33 +2218,24 @@ def refactor_levels(
     obj: Index,
 ) -> list[int]:
     """
-    Returns a consistent levels arg for use in ``hide_index`` or ``hide_columns``.
+    Convert a user-supplied ``level`` arg to a list of level numbers.
 
     Parameters
     ----------
-    level : int, str, list
-        Original ``level`` arg supplied to above methods.
-    obj:
-        Either ``self.index`` or ``self.columns``
+    level : int, str, list or None
+        Level name or number, or a list of such. None means all levels.
+    obj : Index
+        Either ``self.index`` or ``self.columns``.
 
     Returns
     -------
-    list : refactored arg with a list of levels to hide
+    list[int]
     """
     if level is None:
-        levels_: list[int] = list(range(obj.nlevels))
-    elif isinstance(level, int):
-        levels_ = [level]
-    elif isinstance(level, str):
-        levels_ = [obj._get_level_number(level)]
-    elif isinstance(level, list):
-        levels_ = [
-            obj._get_level_number(lev) if not isinstance(lev, int) else lev
-            for lev in level
-        ]
-    else:
-        raise ValueError("`level` must be of type `int`, `str` or list of such")
-    return levels_
+        return list(range(obj.nlevels))
+    if not isinstance(level, list):
+        level = [level]
+    return [obj._get_level_number(lev) for lev in level]
 
 
 class Tooltips:
@@ -2236,7 +2356,7 @@ class Tooltips:
             },
         ]
 
-    def _translate(self, styler: StylerRenderer, d: dict):
+    def _translate(self, styler: StylerRenderer, d: dict[str, Any]):
         """
         Mutate the render dictionary to allow for tooltips:
 
@@ -2246,10 +2366,8 @@ class Tooltips:
 
         Parameters
         ----------
-        styler_data : DataFrame
-            Underlying ``Styler`` DataFrame used for reindexing.
-        uuid : str
-            The underlying ``Styler`` uuid for CSS id.
+        styler : StylerRenderer
+            The renderer whose ``data`` the tooltips are reindexed against.
         d : dict
             The dictionary prior to final render
 
@@ -2296,16 +2414,21 @@ class Tooltips:
         # this conditional adds tooltips as extra "title" attribute on a <td> element
         else:
             index_offset = self.tt_data.index.nlevels
-            body = d["body"]
-            for i in range(len(self.tt_data.index)):
+            row_trim = styler.css["row_trim"]
+            col_trim = styler.css["col_trim"]
+            # hidden rows are not in the rendered body and the body may be trimmed,
+            # so pair each rendered row with its position in ``tt_data``
+            visible_rows = [
+                i for i in range(len(self.tt_data.index)) if i not in styler.hidden_rows
+            ]
+            for i, row in zip(visible_rows, d["body"], strict=False):
+                if row_trim in row[0]["class"].split():
+                    break
                 for j in range(len(self.tt_data.columns)):
-                    if (
-                        not mask.iloc[i, j]
-                        or i in styler.hidden_rows
-                        or j in styler.hidden_columns
-                    ):
-                        row = body[i]
-                        item = row[j + index_offset]
+                    item = row[j + index_offset]
+                    if col_trim in item["class"].split():
+                        break
+                    if not (mask.iloc[i, j] or j in styler.hidden_columns):
                         value = self.tt_data.iloc[i, j]
                         item["attributes"] += f' title="{value}"'
         return d
@@ -2517,7 +2640,7 @@ def _parse_latex_css_conversion(styles: CSSList) -> CSSList:
         else:
             return command, f"{{{value}}}{arg}"  # color is likely string-named
 
-    CONVERTED_ATTRIBUTES: dict[str, Callable] = {
+    CONVERTED_ATTRIBUTES: dict[str, Callable[..., tuple[str, str] | None]] = {
         "font-weight": font_weight,
         "background-color": partial(color, command="cellcolor", comm_arg="--lwrap"),
         "color": partial(color, command="color", comm_arg=""),

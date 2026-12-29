@@ -10,11 +10,9 @@ Frequently Asked Questions (FAQ)
 
 DataFrame memory usage
 ----------------------
-The memory usage of a :class:`DataFrame` (including the index) is shown when calling
-the :meth:`~DataFrame.info`. A configuration option, ``display.memory_usage``
-(see :ref:`the list of options <options.available>`), specifies if the
-:class:`DataFrame` memory usage will be displayed when invoking the :meth:`~DataFrame.info`
-method.
+The :meth:`~DataFrame.info` method displays a :class:`DataFrame`'s memory
+usage, including its index. The ``display.memory_usage`` option controls
+whether it appears; see :ref:`the list of options <options.available>`.
 
 For example, the memory usage of the :class:`DataFrame` below is shown
 when calling :meth:`~DataFrame.info`:
@@ -73,7 +71,7 @@ the ``index=False`` argument:
 
     df.memory_usage(index=False)
 
-The memory usage displayed by the :meth:`~DataFrame.info` method utilizes the
+The memory usage displayed by the :meth:`~DataFrame.info` method uses the
 :meth:`~DataFrame.memory_usage` method to determine the memory usage of a
 :class:`DataFrame` while also formatting the output in human-readable units (base-2
 representation; i.e. 1KB = 1024 bytes).
@@ -252,7 +250,7 @@ shown in :ref:`gotchas.intna`.
 
 When introducing NAs into an existing :class:`Series` or :class:`DataFrame` via
 :meth:`~Series.reindex` or some other means, boolean and integer types will be
-promoted to a different dtype in order to store the NAs. The promotions are
+promoted to a different dtype to store the NAs. The promotions are
 summarized in this table:
 
 .. csv-table::
@@ -329,6 +327,58 @@ However, R ``NA`` semantics are now available by using masked NumPy types such a
 or PyArrow types (:class:`ArrowDtype`).
 
 
+Integer overflow
+----------------
+
+pandas uses NumPy's fixed-width integer types (``int64`` by default) rather than
+Python's arbitrary-precision integers. This means integer arithmetic can silently
+overflow without raising an error:
+
+.. ipython:: python
+
+   series = pd.Series([406, 372, 496, 41, 63, 118, 311, 271, 431, 95, 57, 52])
+   series.dtype
+
+The product of these integers exceeds the range of ``int64``, so the result wraps
+around silently:
+
+.. ipython:: python
+
+   series.prod()
+
+Compare this to pure Python, which uses arbitrary-precision integers and gives the
+correct result:
+
+.. ipython:: python
+
+   python_product = 1
+   for val in [406, 372, 496, 41, 63, 118, 311, 271, 431, 95, 57, 52]:
+       python_product *= val
+   python_product
+
+This behavior comes from NumPy and affects all integer arithmetic operations
+(addition, subtraction, multiplication, etc.), not just :meth:`~Series.prod`. See the
+`NumPy documentation on overflow errors <https://numpy.org/doc/stable/user/basics.types.html#overflow-errors>`__
+for more details.
+
+If your computation may exceed ``int64`` range, you can convert to ``float64`` first
+(at the cost of precision for very large values) or use Python's built-in integers
+via ``object`` dtype:
+
+.. ipython:: python
+
+   series.astype("float64").prod()
+   series.astype("object").prod()
+
+.. _gotchas.numpy_kwargs:
+
+NumPy compatibility kwargs
+--------------------------
+
+Many pandas methods accept additional keyword arguments (often passed as ``**kwargs``) to ensure compatibility with NumPy's API. When a pandas object is passed to a NumPy function (for example, ``np.sum(df)``), NumPy will often pass its own arguments (such as ``out`` or ``keepdims``) to the pandas method. To prevent errors, pandas accepts these keywords, if passed with their default value.
+
+While pandas historically ignored many of these additional arguments, the library now strictly validates them (i.e. ensuring they are only passed with their default values) or deprecates them where they are not necessary for NumPy compatibility. If you pass an argument that pandas does not implement, it will raise an error or emit a deprecation warning. You should only rely on the arguments explicitly documented in the pandas method signature.
+
 Differences with NumPy
 ----------------------
 For :class:`Series` and :class:`DataFrame` objects, :meth:`~DataFrame.var` normalizes by
@@ -341,36 +391,91 @@ For :class:`Series` and :class:`DataFrame` objects, :meth:`~DataFrame.var` norma
 Thread-safety
 -------------
 
-pandas is not 100% thread safe. The known issues relate to
-the :meth:`~DataFrame.copy` method. If you are doing a lot of copying of
-:class:`DataFrame` objects shared among threads, we recommend holding locks inside
-the threads where the data copying occurs.
+pandas objects are not safe to mutate while another thread is reading or
+writing them. This applies to all operations, not just :meth:`~DataFrame.copy`.
+If threads share a :class:`DataFrame` and any of them modifies it, guard every
+access with a lock, or give each thread its own copy made under that lock.
 
-See `this link <https://stackoverflow.com/questions/13592618/python-pandas-dataframe-thread-safe>`__
-for more information.
+Options are global: :func:`set_option` and :func:`option_context` in one thread
+affect every other thread, including where pandas sets an option internally, as
+:meth:`DataFrame.to_string` does for ``max_colwidth``.
 
 
 Byte-ordering issues
 --------------------
 Occasionally you may have to deal with data that were created on a machine with
-a different byte order than the one on which you are running Python. A common
-symptom of this issue is an error like::
+a different byte order than the one on which you are running Python. pandas
+does not support numeric data with non-native byte order: many operations raise
+an error like::
 
     Traceback
         ...
     ValueError: Big-endian buffer not supported on little-endian compiler
 
-To deal
-with this issue you should convert the underlying NumPy array to the native
-system byte order *before* passing it to :class:`Series` or :class:`DataFrame`
-constructors using something similar to the following:
+and constructing a :class:`Series`, :class:`DataFrame` or :class:`Index` from it
+is deprecated. Convert the underlying NumPy array to the native byte order
+first:
 
 .. ipython:: python
 
    x = np.array(list(range(10)), ">i4")  # big endian
-   newx = x.byteswap().view(x.dtype.newbyteorder())  # force native byteorder
+   newx = x.astype(x.dtype.newbyteorder("="))  # force native byteorder
    s = pd.Series(newx)
 
 See `the NumPy documentation on byte order
 <https://numpy.org/doc/stable/user/byteswapping.html>`__ for more
 details.
+
+.. _gotchas.nested-lists:
+
+Storing lists inside a ``DataFrame`` or ``Series``
+--------------------------------------------------
+
+It is possible to store Python lists (or other collections) in the cells of
+a ``DataFrame`` or ``Series``, but it is best avoided. A column containing
+lists has ``object`` dtype: each cell holds a reference to a separate Python
+object, so the column uses far more memory than a native-dtype column and no
+operation on it can use pandas' vectorized code paths. Because lists are not
+hashable, such a column also cannot be used as a group or merge key, and
+methods that need to hash the values, like :meth:`~DataFrame.drop_duplicates`,
+raise a ``TypeError``.
+
+.. ipython:: python
+
+   df = pd.DataFrame(
+       {
+           "name": ["A.J. Price"] * 3,
+           "opponent": ["76ers", "blazers", "bobcats"],
+       }
+   )
+   df["nearest_neighbors"] = [["Zach LaVine", "Jeremy Lin", "Nate Robinson"]] * 3
+   df
+   df.dtypes
+
+Instead, prefer a "long" format, with one row per list element. Existing
+list-valued cells can be converted with :meth:`~DataFrame.explode`:
+
+.. ipython:: python
+
+   exploded = df.explode("nearest_neighbors")
+   exploded
+   exploded.dtypes
+
+Each element now occupies its own row in a natively-typed column, and the
+usual vectorized operations, grouping, and joining all apply. If a nested
+presentation is needed at the end of a computation, the lists can be
+rebuilt with ``agg(list)``:
+
+.. ipython:: python
+
+   exploded.groupby(["name", "opponent"], sort=False)["nearest_neighbors"].agg(list)
+
+For columns of delimited strings, split directly into columns or indicator
+variables with ``.str`` methods rather than creating lists as an
+intermediate step:
+
+.. ipython:: python
+
+   ser = pd.Series(["a|b", "b", "a|c"])
+   ser.str.split("|", expand=True)
+   ser.str.get_dummies(sep="|")

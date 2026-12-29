@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 from collections import abc
-from datetime import datetime
+from copy import deepcopy
+from datetime import (
+    datetime,
+    tzinfo,
+)
 import functools
 from itertools import zip_longest
 import operator
+import os
+import reprlib
+import sys
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,6 +19,7 @@ from typing import (
     Literal,
     NoReturn,
     Self,
+    SupportsIndex,
     cast,
     final,
     overload,
@@ -21,10 +29,10 @@ import warnings
 import numpy as np
 
 from pandas._config import (
-    get_option,
     is_nan_na,
     using_string_dtype,
 )
+from pandas._config.config import _global_config as config
 
 from pandas._libs import (
     NaT,
@@ -39,32 +47,17 @@ from pandas._libs.lib import (
     is_datetime_array,
     no_default,
 )
+from pandas._libs.missing import (
+    NA,
+    checknull,
+    is_matching_na,
+)
 from pandas._libs.tslibs import (
-    OutOfBoundsDatetime,
+    Period,
     Timestamp,
     tz_compare,
 )
-from pandas._typing import (
-    AnyAll,
-    ArrayLike,
-    Axes,
-    Axis,
-    AxisInt,
-    DropKeep,
-    Dtype,
-    DtypeObj,
-    F,
-    IgnoreRaise,
-    IndexLabel,
-    IndexT,
-    JoinHow,
-    Level,
-    NaPosition,
-    ReindexMethod,
-    Shape,
-    SliceType,
-    npt,
-)
+from pandas._libs.tslibs.parsing import parse_datetime_string_with_reso
 from pandas.compat.numpy import function as nv
 from pandas.errors import (
     DuplicateLabelError,
@@ -72,14 +65,17 @@ from pandas.errors import (
     Pandas4Warning,
 )
 from pandas.util._decorators import (
-    Appender,
     cache_readonly,
-    doc,
+    deprecate_nonkeyword_arguments,
     set_module,
 )
 from pandas.util._exceptions import (
     find_stack_level,
     rewrite_exception,
+)
+from pandas.util._validators import (
+    validate_min_count,
+    validate_scalar_ascending,
 )
 
 from pandas.core.dtypes.astype import (
@@ -90,8 +86,10 @@ from pandas.core.dtypes.cast import (
     LossySetitemError,
     can_hold_element,
     common_dtype_categorical_compat,
+    construct_1d_object_array_from_listlike,
     find_result_type,
     infer_dtype_from,
+    maybe_unbox_numpy_scalar,
     np_can_hold_element,
 )
 from pandas.core.dtypes.common import (
@@ -150,16 +148,14 @@ from pandas.core import (
 )
 from pandas.core.accessor import Accessor
 import pandas.core.algorithms as algos
-from pandas.core.array_algos.putmask import (
-    setitem_datetimelike_compat,
-    validate_putmask,
-)
+from pandas.core.array_algos.putmask import validate_putmask
 from pandas.core.arrays import (
     ArrowExtensionArray,
     BaseMaskedArray,
     Categorical,
     DatetimeArray,
     ExtensionArray,
+    PeriodArray,
     TimedeltaArray,
 )
 from pandas.core.arrays.floating import FloatingDtype
@@ -176,6 +172,8 @@ from pandas.core.construction import (
     ensure_wrapped_if_datetimelike,
     extract_array,
     sanitize_array,
+    warn_compound_dtype,
+    warn_non_native_byteorder,
 )
 from pandas.core.indexers import (
     disallow_ndim_indexing,
@@ -195,7 +193,7 @@ from pandas.io.formats.printing import (
     PrettyDict,
     default_pprint,
     format_object_summary,
-    pprint_thing,
+    get_adjustment,
 )
 
 if TYPE_CHECKING:
@@ -203,7 +201,31 @@ if TYPE_CHECKING:
         Callable,
         Hashable,
         Iterable,
+        Mapping,
         Sequence,
+    )
+
+    from pandas._typing import (
+        AnyAll,
+        ArrayLike,
+        Axes,
+        Axis,
+        AxisInt,
+        DropKeep,
+        Dtype,
+        DtypeObj,
+        F,
+        Frequency,
+        IgnoreRaise,
+        IndexLabel,
+        IndexT,
+        JoinHow,
+        Level,
+        NaPosition,
+        ReindexMethod,
+        Shape,
+        SliceType,
+        npt,
     )
 
     from pandas import (
@@ -212,27 +234,21 @@ if TYPE_CHECKING:
         MultiIndex,
         Series,
     )
-    from pandas.core.arrays import (
-        IntervalArray,
-        PeriodArray,
-    )
+    from pandas.core.arrays import IntervalArray
 
 __all__ = ["Index"]
 
-_unsortable_types = frozenset(("mixed", "mixed-integer"))
-
-_index_doc_kwargs: dict[str, str] = {
-    "klass": "Index",
-    "inplace": "",
-    "target_klass": "Index",
-    "raises_section": "",
-    "unique": "Index",
-    "duplicated": "np.ndarray",
-}
-_index_shared_docs: dict[str, str] = {}
 str_t = str
 
 _dtype_obj = np.dtype("object")
+
+
+def validate_keep(keep: DropKeep) -> None:
+    if not (lib.is_bool(keep) and not keep) and (
+        not isinstance(keep, str) or keep not in ("first", "last")
+    ):
+        raise ValueError('keep must be either "first", "last" or False')
+
 
 _masked_engines = {
     "Complex128": libindex.MaskedComplex128Engine,
@@ -271,14 +287,14 @@ def _maybe_return_indexers(meth: F) -> F:
 
     @functools.wraps(meth)
     def join(
-        self,
+        self: Index,
         other: Index,
         *,
         how: JoinHow = "left",
-        level=None,
+        level: Level | None = None,
         return_indexers: bool = False,
         sort: bool = False,
-    ):
+    ) -> Index | tuple[Index, npt.NDArray[np.intp] | None, npt.NDArray[np.intp] | None]:
         join_index, lidx, ridx = meth(self, other, how=how, level=level, sort=sort)
         if not return_indexers:
             return join_index
@@ -289,20 +305,21 @@ def _maybe_return_indexers(meth: F) -> F:
             ridx = ensure_platform_int(ridx)
         return join_index, lidx, ridx
 
-    return cast(F, join)
+    return cast("F", join)
 
 
-def _new_Index(cls, d):
+def _new_Index(cls: type[Index], d: dict[str, Any]) -> Index:
     """
     This is called upon unpickling, rather than the default which doesn't
     have arguments and breaks __new__.
     """
     # required for backward compat, because PI can't be instantiated with
     # ordinals through __new__ GH #13277
+    d["copy"] = False
     if issubclass(cls, ABCPeriodIndex):
         from pandas.core.indexes.period import _new_PeriodIndex
 
-        return _new_PeriodIndex(cls, **d)
+        return _new_PeriodIndex(cls, **d)  # type: ignore[no-untyped-call]
 
     if issubclass(cls, ABCMultiIndex):
         if "labels" in d and "codes" not in d:
@@ -317,7 +334,7 @@ def _new_Index(cls, d):
         # Prevent Index.__new__ from conducting inference;
         #  "data" key not in RangeIndex
         d["dtype"] = d["data"].dtype
-    return cls.__new__(cls, **d)
+    return cls.__new__(cls, **d)  # pyright: ignore[reportArgumentType]
 
 
 @set_module("pandas")
@@ -341,12 +358,20 @@ class Index(IndexOpsMixin, PandasObject):
         Data type for the output Index. If not specified, this will be
         inferred from `data`.
         See the :ref:`user guide <basics.dtypes>` for more usages.
-    copy : bool, default False
-        Copy input data.
+    copy : bool, default None
+        Whether to copy input data, only relevant for array, Series, and Index
+        inputs (for other input, e.g. a list, a new array is created anyway).
+        Defaults to True for array input and False for Index/Series.
+        Set to False to avoid copying array input at your own risk (if you
+        know the input data won't be modified elsewhere).
+        Set to True to force copying Series/Index input up front.
     name : object
-        Name to be stored in the index.
-    tupleize_cols : bool (default: True)
-        When True, attempt to create a MultiIndex if possible.
+        Name to be stored in the index. If a MultiIndex is created, a tuple
+        with one name per level.
+    tupleize_cols : bool, default True
+        When True, a non-empty list (or other non-array iterable) of tuples
+        becomes a MultiIndex, unless ``dtype`` is an extension or datetime-like
+        dtype.
 
     See Also
     --------
@@ -363,6 +388,12 @@ class Index(IndexOpsMixin, PandasObject):
     An Index instance can **only** contain hashable objects.
     An Index instance *can not* hold numpy float16 dtype.
 
+    NumPy arrays with ``dtype=object`` are handled like other list-like inputs:
+    pandas may infer a more specific dtype (for example ``str`` for an array of
+    Python strings) instead of preserving NumPy object dtype. Values that
+    NumPy already stores in a dedicated dtype (such as ``int64`` integers) are
+    not altered in the same way. To force object dtype, pass ``dtype=object``.
+
     Examples
     --------
     >>> pd.Index([1, 2, 3])
@@ -373,6 +404,11 @@ class Index(IndexOpsMixin, PandasObject):
 
     >>> pd.Index([1, 2, 3], dtype="uint8")
     Index([1, 2, 3], dtype='uint8')
+
+    >>> pd.Index([("a", 1), ("b", 2)], name=("letter", "number"))
+    MultiIndex([('a', 1),
+                ('b', 2)],
+               names=['letter', 'number'])
     """
 
     # similar to __array_priority__, positions Index after Series and DataFrame
@@ -480,10 +516,10 @@ class Index(IndexOpsMixin, PandasObject):
 
     def __new__(
         cls,
-        data=None,
-        dtype=None,
-        copy: bool = False,
-        name=None,
+        data: Any,
+        dtype: Dtype | None = None,
+        copy: bool | None = None,
+        name: Hashable = None,
         tupleize_cols: bool = True,
     ) -> Self:
         from pandas.core.indexes.range import RangeIndex
@@ -492,6 +528,11 @@ class Index(IndexOpsMixin, PandasObject):
 
         if dtype is not None:
             dtype = pandas_dtype(dtype)
+            if dtype.kind == "V" and not isinstance(dtype, ExtensionDtype):
+                # match the Series and DataFrame constructors
+                raise NotImplementedError(
+                    "compound dtypes are not implemented in the Index constructor"
+                )
 
         data_dtype = getattr(data, "dtype", None)
 
@@ -499,11 +540,14 @@ class Index(IndexOpsMixin, PandasObject):
         if not copy and isinstance(data, (ABCSeries, Index)):
             refs = data._references
 
+        # GH 63306, GH 63388
+        data, copy = cls._maybe_copy_array_input(data, copy, dtype)
+
         # range
         if isinstance(data, (range, RangeIndex)):
-            result = RangeIndex(start=data, copy=copy, name=name)
+            result = RangeIndex(start=data, copy=bool(copy), name=name)
             if dtype is not None:
-                return result.astype(dtype, copy=False)
+                return result.astype(dtype, copy=False)  # type: ignore[return-value]  # pyright: ignore[reportReturnType]
             # error: Incompatible return value type (got "MultiIndex",
             # expected "Self")
             return result  # type: ignore[return-value]
@@ -520,6 +564,8 @@ class Index(IndexOpsMixin, PandasObject):
             if isinstance(data, ABCMultiIndex):
                 data = data._values
 
+            if data.dtype.names is not None:
+                warn_compound_dtype()
             if data.dtype.kind not in "iufcbmM":
                 # GH#11836 we need to avoid having numpy coerce
                 # things that look like ints/floats to ints unless
@@ -552,7 +598,11 @@ class Index(IndexOpsMixin, PandasObject):
                     # error: Incompatible return value type (got "MultiIndex",
                     # expected "Self")
                     return MultiIndex.from_tuples(  # type: ignore[return-value]
-                        data, names=name
+                        data,
+                        # error: Argument "names" to "from_tuples" of "MultiIndex"
+                        # has incompatible type "Hashable"; expected
+                        # "Sequence[Hashable] | None"
+                        names=name,  # type: ignore[arg-type]
                     )
             # other iterable of some kind
 
@@ -569,22 +619,29 @@ class Index(IndexOpsMixin, PandasObject):
                 data = com.asarray_tuplesafe(data, dtype=_dtype_obj)
 
         try:
-            arr = sanitize_array(data, None, dtype=dtype, copy=copy)
+            arr = sanitize_array(data, None, dtype=dtype, copy=bool(copy))
         except ValueError as err:
             if "index must be specified when data is not list-like" in str(err):
                 raise cls._raise_scalar_data_error(data) from err
             if "Data must be 1-dimensional" in str(err):
                 raise ValueError("Index data must be 1-dimensional") from err
             raise
-        arr = ensure_wrapped_if_datetimelike(arr)
+        arr = ensure_wrapped_if_datetimelike(arr)  # type: ignore[no-untyped-call]
 
         klass = cls._dtype_to_subclass(arr.dtype)
 
         arr = klass._ensure_array(arr, arr.dtype, copy=False)
-        return klass._simple_new(arr, name, refs=refs)
+        out = klass._simple_new(arr, name, refs=refs)
+        # Preserve freq when wrapping a DatetimeIndex/TimedeltaIndex input,
+        # since _simple_new doesn't copy Index-level attributes like _freq.
+        if isinstance(data, (ABCDatetimeIndex, ABCTimedeltaIndex)) and isinstance(
+            out, (ABCDatetimeIndex, ABCTimedeltaIndex)
+        ):
+            out._freq = data._freq
+        return out  # type: ignore[return-value]  # pyright: ignore[reportReturnType]
 
     @classmethod
-    def _ensure_array(cls, data, dtype, copy: bool):
+    def _ensure_array(cls, data: ArrayLike, dtype: DtypeObj, copy: bool) -> ArrayLike:
         """
         Ensure we have a valid array to pass to _simple_new.
         """
@@ -594,6 +651,8 @@ class Index(IndexOpsMixin, PandasObject):
         elif dtype == np.float16:
             # float16 not supported (no indexing engine)
             raise NotImplementedError("float16 indexes are not supported")
+        if isinstance(data, np.ndarray):
+            warn_non_native_byteorder(data)
 
         if copy:
             # asarray_tuplesafe does not always copy underlying data,
@@ -603,7 +662,7 @@ class Index(IndexOpsMixin, PandasObject):
 
     @final
     @classmethod
-    def _dtype_to_subclass(cls, dtype: DtypeObj):
+    def _dtype_to_subclass(cls, dtype: DtypeObj) -> type[Index]:
         # Delay import for perf. https://github.com/pandas-dev/pandas/pull/31423
 
         if isinstance(dtype, ExtensionDtype):
@@ -625,6 +684,9 @@ class Index(IndexOpsMixin, PandasObject):
 
         elif issubclass(dtype.type, str) or is_numeric_dtype(dtype):
             return Index
+
+        if dtype.kind == "S":
+            raise TypeError("Index does not support numpy fixed-width string dtypes")
 
         raise NotImplementedError(dtype)
 
@@ -670,7 +732,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @classmethod
-    def _with_infer(cls, *args, **kwargs):
+    def _with_infer(cls, *args: Any, **kwargs: Any) -> Self:
         """
         Constructor that uses the 1.0.x behavior inferring numeric dtypes
         for ndarray[object] inputs.
@@ -683,7 +745,7 @@ class Index(IndexOpsMixin, PandasObject):
             # "ndarray[Any, Any]"
             values = lib.maybe_convert_objects(result._values)  # type: ignore[arg-type]
             if values.dtype.kind in "iufb":
-                return Index(values, name=result.name)
+                return Index(values, name=result.name, copy=False)  # type: ignore[return-value]
 
         return result
 
@@ -751,7 +813,7 @@ class Index(IndexOpsMixin, PandasObject):
     # --------------------------------------------------------------------
     # Index Internals Methods
 
-    def _shallow_copy(self, values, name: Hashable = no_default) -> Self:
+    def _shallow_copy(self, values: ArrayLike, name: Hashable = no_default) -> Self:
         """
         Create a new Index with the same class as the caller, don't copy the
         data, use the same object attributes with passed in attributes taking
@@ -787,7 +849,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def is_(self, other) -> bool:
+    def is_(self, other: Index) -> bool:
         """
         More flexible, faster check like ``is`` but that works through views.
 
@@ -796,8 +858,8 @@ class Index(IndexOpsMixin, PandasObject):
 
         Parameters
         ----------
-        other : object
-            Other object to compare against.
+        other : Index
+            Other Index to compare against.
 
         Returns
         -------
@@ -821,10 +883,10 @@ class Index(IndexOpsMixin, PandasObject):
             return True
         elif not hasattr(other, "_id"):
             return False
-        elif self._id is None or other._id is None:
+        elif self._id is None or other._id is None:  # pyright: ignore[reportAttributeAccessIssue]
             return False
         else:
-            return self._id is other._id
+            return self._id is other._id  # pyright: ignore[reportAttributeAccessIssue]
 
     @final
     def _reset_identity(self) -> None:
@@ -836,24 +898,26 @@ class Index(IndexOpsMixin, PandasObject):
     @final
     def _cleanup(self) -> None:
         if "_engine" in self._cache:
-            self._engine.clear_mapping()
+            self._engine.clear_mapping()  # type: ignore[no-untyped-call]
 
     @cache_readonly
     def _engine(
         self,
     ) -> libindex.IndexEngine | libindex.ExtensionEngine | libindex.MaskedIndexEngine:
         # For base class (object dtype) we get ObjectEngine
+        dtype = self.dtype
         target_values = self._get_engine_target()
 
-        if isinstance(self._values, ArrowExtensionArray) and self.dtype.kind in "Mm":
+        if isinstance(dtype, ArrowDtype) and dtype.kind in "Mm":
             import pyarrow as pa
 
-            pa_type = self._values._pa_array.type
+            values = self._values
+            pa_type = values._pa_array.type  # type: ignore[union-attr]
             if pa.types.is_timestamp(pa_type):
-                target_values = self._values._to_datetimearray()
+                target_values = values._to_datetimearray()  # type: ignore[union-attr]
                 return libindex.DatetimeEngine(target_values._ndarray)
             elif pa.types.is_duration(pa_type):
-                target_values = self._values._to_timedeltaarray()
+                target_values = values._to_timedeltaarray()  # type: ignore[union-attr]
                 return libindex.TimedeltaEngine(target_values._ndarray)
 
         if isinstance(target_values, ExtensionArray):
@@ -866,24 +930,23 @@ class Index(IndexOpsMixin, PandasObject):
             elif self._engine_type is libindex.ObjectEngine:
                 return libindex.ExtensionEngine(target_values)
 
-        target_values = cast(np.ndarray, target_values)
         # to avoid a reference cycle, bind `target_values` to a local variable, so
         # `self` is not passed into the lambda.
         if target_values.dtype == bool:
-            return libindex.BoolEngine(target_values)
+            return libindex.BoolEngine(target_values)  # type: ignore[arg-type]
         elif target_values.dtype == np.complex64:
-            return libindex.Complex64Engine(target_values)
+            return libindex.Complex64Engine(target_values)  # type: ignore[arg-type]
         elif target_values.dtype == np.complex128:
-            return libindex.Complex128Engine(target_values)
-        elif needs_i8_conversion(self.dtype):
+            return libindex.Complex128Engine(target_values)  # type: ignore[arg-type]
+        elif needs_i8_conversion(dtype):
             # We need to keep M8/m8 dtype when initializing the Engine,
             #  but don't want to change _get_engine_target bc it is used
             #  elsewhere
             # error: Item "ExtensionArray" of "Union[ExtensionArray,
             # ndarray[Any, Any]]" has no attribute "_ndarray"  [union-attr]
             target_values = self._data._ndarray  # type: ignore[union-attr]
-        elif is_string_dtype(self.dtype) and not is_object_dtype(self.dtype):
-            return libindex.StringObjectEngine(target_values, self.dtype.na_value)  # type: ignore[union-attr]
+        elif isinstance(dtype, StringDtype):
+            return libindex.StringObjectEngine(target_values, dtype.na_value)
 
         # error: Argument 1 to "ExtensionEngine" has incompatible type
         # "ndarray[Any, Any]"; expected "ExtensionArray"
@@ -897,9 +960,22 @@ class Index(IndexOpsMixin, PandasObject):
 
         If this is a MultiIndex, it's first level values are used.
         """
+        max_items = config["display"]["max_dir_items"]
+        # GH#18587 avoid hashing the entire Index in the common case where
+        # only the first ``max_items`` unique values are needed. Examining a
+        # bounded prefix suffices when it already contains enough uniques;
+        # otherwise fall back to the full unique() call.
+        if max_items is not None and len(self) > max_items * 10:
+            prefix_uniq = self[: max_items * 10].unique(level=0)
+            if len(prefix_uniq) >= max_items:
+                return {
+                    c
+                    for c in prefix_uniq[:max_items]
+                    if isinstance(c, str) and c.isidentifier()
+                }
         return {
             c
-            for c in self.unique(level=0)[: get_option("display.max_dir_items")]
+            for c in self.unique(level=0)[:max_items]
             if isinstance(c, str) and c.isidentifier()
         }
 
@@ -913,7 +989,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         return len(self._data)
 
-    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+    def __array__(
+        self, dtype: npt.DTypeLike | None = None, copy: bool | None = None
+    ) -> np.ndarray:
         """
         The array interface, return my values.
         """
@@ -923,9 +1001,21 @@ class Index(IndexOpsMixin, PandasObject):
 
         return np.array(self._data, dtype=dtype, copy=copy)
 
-    def __array_ufunc__(self, ufunc: np.ufunc, method: str_t, *inputs, **kwargs):
+    def __array_ufunc__(
+        self, ufunc: np.ufunc, method: str_t, *inputs: Any, **kwargs: Any
+    ) -> Any:
+        result = arraylike.dispatch_where_only_ufunc(
+            self, ufunc, method, *inputs, **kwargs
+        )
+        if result is not NotImplemented:
+            return result
+
         if any(isinstance(other, (ABCSeries, ABCDataFrame)) for other in inputs):
             return NotImplemented
+
+        # self._values only reaches the ExtensionArray guard when it is an EA, so a
+        #  bool Index against datetimelike data needs this here
+        ops.disallow_datetimelike_logical_ufunc(ufunc, inputs)
 
         result = arraylike.maybe_dispatch_ufunc_to_dunder_op(
             self, ufunc, method, *inputs, **kwargs
@@ -939,7 +1029,11 @@ class Index(IndexOpsMixin, PandasObject):
                 self, ufunc, method, *inputs, **kwargs
             )
 
-        if method == "reduce":
+        if method == "reduce" and not (
+            # Index.sum/prod reject numpy-only keywords such as dtype, GH#50021
+            ufunc in (np.add, np.multiply)
+            and any(val is not None for key, val in kwargs.items() if key != "axis")
+        ):
             result = arraylike.dispatch_reduction_ufunc(
                 self, ufunc, method, *inputs, **kwargs
             )
@@ -953,10 +1047,10 @@ class Index(IndexOpsMixin, PandasObject):
             return tuple(self.__array_wrap__(x) for x in result)
         elif method == "reduce":
             result = lib.item_from_zerodim(result)
-            return result
+            return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
         elif is_scalar(result):
             # e.g. matmul
-            return result
+            return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
 
         if result.dtype == np.float16:
             result = result.astype(np.float32)
@@ -964,11 +1058,16 @@ class Index(IndexOpsMixin, PandasObject):
         return self.__array_wrap__(result)
 
     @final
-    def __array_wrap__(self, result, context=None, return_scalar=False):
+    def __array_wrap__(
+        self,
+        result: np.ndarray,
+        context: tuple[Any, ...] | None = None,
+        return_scalar: bool = False,
+    ) -> Any:
         """
         Gets called after a ufunc and other functions e.g. np.split.
         """
-        result = lib.item_from_zerodim(result)
+        result = lib.item_from_zerodim(result)  # type: ignore[assignment]
         if np.ndim(result) > 1:
             # Reached in plotting tests with e.g. np.nonzero(index)
             return result
@@ -979,6 +1078,9 @@ class Index(IndexOpsMixin, PandasObject):
     def dtype(self) -> DtypeObj:
         """
         Return the dtype object of the underlying data.
+
+        The dtype describes the type of elements stored in the Index, such as
+        ``int64``, ``float64``, ``object``, or an extension dtype.
 
         See Also
         --------
@@ -999,6 +1101,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Return a view on self.
 
+        Since Index objects are one-dimensional, this simply returns a view
+        of the original Index unchanged.
+
         Parameters
         ----------
         order : {'K', 'A', 'C', 'F'}, default 'C'
@@ -1018,11 +1123,11 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> s = pd.Series([1, 2, 3], index=["a", "b", "c"])
         >>> s.index.ravel()
-        Index(['a', 'b', 'c'], dtype='object')
+        Index(['a', 'b', 'c'], dtype='str')
         """
-        return self[:]
+        return self[:]  # type: ignore[return-value]
 
-    def view(self, cls=None):
+    def view(self, cls: npt.DTypeLike | None = None) -> Index:
         """
         Return a view of the Index with the specified dtype or a new Index instance.
 
@@ -1081,26 +1186,26 @@ class Index(IndexOpsMixin, PandasObject):
         if cls is not None:
             dtype = cls
             if isinstance(cls, str):
-                dtype = pandas_dtype(cls)
+                dtype = pandas_dtype(cls)  # type: ignore[assignment]
 
-            if needs_i8_conversion(dtype):
-                idx_cls = self._dtype_to_subclass(dtype)
-                arr = self.array.view(dtype)
+            if needs_i8_conversion(dtype):  # type: ignore[arg-type]
+                idx_cls = self._dtype_to_subclass(dtype)  # type: ignore[arg-type]
+                arr = self.array.view(dtype)  # type: ignore[arg-type]
                 if isinstance(arr, ExtensionArray):
                     # here we exclude non-supported dt64/td64 dtypes
                     return idx_cls._simple_new(
                         arr, name=self.name, refs=self._references
                     )
-                return arr
+                return arr  # type: ignore[return-value]
 
-            result = self._data.view(cls)
+            result = self._data.view(cls)  # type: ignore[arg-type]
         else:
-            result = self._view()
+            result = self._view()  # type: ignore[assignment]
         if isinstance(result, Index):
             result._id = self._id
-        return result
+        return result  # type: ignore[return-value]
 
-    def astype(self, dtype: Dtype, copy: bool = True):
+    def astype(self, dtype: Dtype, copy: bool = True) -> Index:
         """
         Create an Index with values cast to dtypes.
 
@@ -1110,9 +1215,7 @@ class Index(IndexOpsMixin, PandasObject):
         Parameters
         ----------
         dtype : numpy dtype or pandas type
-            Note that any signed integer `dtype` is treated as ``'int64'``,
-            and any unsigned integer `dtype` is treated as ``'uint64'``,
-            regardless of the size.
+            Dtype for the result Index.
         copy : bool, default True
             By default, astype always returns a newly allocated object.
             If copy is set to False and internal requirements on dtype are
@@ -1171,59 +1274,13 @@ class Index(IndexOpsMixin, PandasObject):
             result._references.add_index_reference(result)
         return result
 
-    _index_shared_docs["take"] = """
-        Return a new %(klass)s of the values selected by the indices.
-
-        For internal compatibility with numpy arrays.
-
-        Parameters
-        ----------
-        indices : array-like
-            Indices to be taken.
-        axis : {0 or 'index'}, optional
-            The axis over which to select values, always 0 or 'index'.
-        allow_fill : bool, default True
-            How to handle negative values in `indices`.
-
-            * False: negative values in `indices` indicate positional indices
-                from the right (the default). This is similar to
-                :func:`numpy.take`.
-
-            * True: negative values in `indices` indicate
-                missing values. These values are set to `fill_value`. Any other
-                other negative values raise a ``ValueError``.
-
-        fill_value : scalar, default None
-            If allow_fill=True and fill_value is not None, indices specified by
-            -1 are regarded as NA. If Index doesn't hold NA, raise ValueError.
-        **kwargs
-            Required for compatibility with numpy.
-
-        Returns
-        -------
-        Index
-            An index formed of elements at the given indices. Will be the same
-            type as self, except for RangeIndex.
-
-        See Also
-        --------
-        numpy.ndarray.take: Return an array formed from the
-            elements of a at the given indices.
-
-        Examples
-        --------
-        >>> idx = pd.Index(['a', 'b', 'c'])
-        >>> idx.take([2, 2, 1, 2])
-        Index(['c', 'c', 'b', 'c'], dtype='str')
-        """
-
     def take(
         self,
-        indices,
+        indices: Sequence[int] | np.ndarray,
         axis: Axis = 0,
-        allow_fill: bool = True,
-        fill_value=None,
-        **kwargs,
+        allow_fill: bool | lib.NoDefault = no_default,
+        fill_value: object = no_default,
+        **kwargs: Any,
     ) -> Self:
         """
         Return a new Index of the values selected by the indices.
@@ -1236,20 +1293,27 @@ class Index(IndexOpsMixin, PandasObject):
             Indices to be taken.
         axis : {0 or 'index'}, optional
             The axis over which to select values, always 0 or 'index'.
-        allow_fill : bool, default True
+        allow_fill : bool, optional
             How to handle negative values in `indices`.
 
             * False: negative values in `indices` indicate positional indices
-              from the right (the default). This is similar to
-              :func:`numpy.take`.
+              from the right, matching :func:`numpy.take`.
+            * True: negative values in `indices` indicate missing values. ``-1``
+              entries are set to ``fill_value`` (using the default NA value of
+              the caller's dtype if not supplied). Any other negative values
+              raise a ``ValueError``.
+            * Not supplied: defaults to ``allow_fill=False`` unless ``fill_value``
+              is explicitly provided, in which case fill semantics apply
+              (``allow_fill=True``).
 
-            * True: negative values in `indices` indicate
-              missing values. These values are set to `fill_value`. Any
-              other negative values raise a ``ValueError``.
-
-        fill_value : scalar, default None
-            If allow_fill=True and fill_value is not None, indices specified by
-            -1 are regarded as NA. If Index doesn't hold NA, raise ValueError.
+        fill_value : scalar, optional
+            If fill semantics apply (see ``allow_fill``), indices specified by
+            ``-1`` are filled with ``fill_value``. Not specifying ``fill_value``
+            or passing ``fill_value=None`` will fill using the default NA value
+            of the caller's dtype. If the Index's dtype cannot hold
+            ``fill_value``, the result is promoted to a common dtype (e.g. an
+            integer Index + ``np.nan`` fill is cast to float, while an integer
+            Index + a string fill is cast to object).
         **kwargs
             Required for compatibility with numpy.
 
@@ -1275,49 +1339,60 @@ class Index(IndexOpsMixin, PandasObject):
         if is_scalar(indices):
             raise TypeError("Expected indices to be array-like")
         indices = ensure_platform_int(indices)
-        allow_fill = self._maybe_disallow_fill(allow_fill, fill_value, indices)
+
+        if allow_fill is no_default:
+            if fill_value is None:
+                # GH#65210: preserve pre-3.1 wrap behavior for this one case,
+                # but warn since the sentinel-based default would otherwise
+                # flip it into fill-with-NA semantics.
+                warnings.warn(
+                    "Passing fill_value=None without allow_fill previously "
+                    "used numpy-style wrapping of negative indices. In a "
+                    "future version this will trigger fill semantics "
+                    "(filling -1 entries with the dtype's NA value). Pass "
+                    "allow_fill=False to keep wrapping behavior, or "
+                    "allow_fill=True to opt into fill semantics.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
+                allow_fill = False
+            else:
+                # Default: opt into fill semantics only if fill_value is
+                # explicit.
+                allow_fill = fill_value is not no_default
+
+        if allow_fill:
+            # Per the ExtensionArray convention, fill_value=None (or unsupplied)
+            # falls back to self._na_value.
+            if fill_value is no_default or fill_value is None:
+                fill_value = self._na_value
+            if (indices < -1).any():
+                raise ValueError("When allow_fill=True, all indices must be >= -1")
+        elif fill_value is no_default:
+            # algos.take does not understand the no_default sentinel; it will
+            # ignore fill_value anyway since allow_fill is False.
+            fill_value = None
 
         if indices.ndim == 1 and lib.is_range_indexer(indices, len(self)):
             return self.copy()
 
-        # Note: we discard fill_value and use self._na_value, only relevant
-        #  in the case where allow_fill is True and fill_value is not None
         values = self._values
-        if isinstance(values, np.ndarray):
-            taken = algos.take(
-                values, indices, allow_fill=allow_fill, fill_value=self._na_value
-            )
-        else:
-            # algos.take passes 'axis' keyword which not all EAs accept
-            taken = values.take(
-                indices, allow_fill=allow_fill, fill_value=self._na_value
-            )
-        return self._constructor._simple_new(taken, name=self.name)
-
-    @final
-    def _maybe_disallow_fill(self, allow_fill: bool, fill_value, indices) -> bool:
-        """
-        We only use pandas-style take when allow_fill is True _and_
-        fill_value is not None.
-        """
-        if allow_fill and fill_value is not None:
-            # only fill if we are passing a non-None fill_value
-            if self._can_hold_na:
-                if (indices < -1).any():
-                    raise ValueError(
-                        "When allow_fill=True and fill_value is not None, "
-                        "all indices must be >= -1"
-                    )
-            else:
-                cls_name = type(self).__name__
-                raise ValueError(
-                    f"Unable to fill values because {cls_name} cannot contain NA"
+        try:
+            if isinstance(values, np.ndarray):
+                taken = algos.take(
+                    values, indices, allow_fill=allow_fill, fill_value=fill_value
                 )
-        else:
-            allow_fill = False
-        return allow_fill
+            else:
+                # algos.take passes 'axis' keyword which not all EAs accept
+                taken = values.take(
+                    indices, allow_fill=allow_fill, fill_value=fill_value
+                )
+        except IndexError as err:
+            # same wording as Series.take
+            raise IndexError("indices are out-of-bounds") from err
+        return self._constructor._simple_new(taken, name=self.name)  # pyright: ignore[reportArgumentType]
 
-    def repeat(self, repeats, axis: None = None) -> Self:
+    def repeat(self, repeats: int | Sequence[int], axis: None = None) -> Self:
         """
         Repeat elements of an Index.
 
@@ -1348,15 +1423,15 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["a", "b", "c"])
         >>> idx
-        Index(['a', 'b', 'c'], dtype='object')
+        Index(['a', 'b', 'c'], dtype='str')
         >>> idx.repeat(2)
-        Index(['a', 'a', 'b', 'b', 'c', 'c'], dtype='object')
+        Index(['a', 'a', 'b', 'b', 'c', 'c'], dtype='str')
         >>> idx.repeat([1, 2, 3])
-        Index(['a', 'b', 'b', 'c', 'c', 'c'], dtype='object')
+        Index(['a', 'b', 'b', 'c', 'c', 'c'], dtype='str')
         """
-        repeats = ensure_platform_int(repeats)
+        repeats = ensure_platform_int(repeats)  # type: ignore[assignment]
         nv.validate_repeat((), {"axis": axis})
-        res_values = self._values.repeat(repeats)
+        res_values = self._values.repeat(repeats)  # pyright: ignore[reportArgumentType]
 
         # _constructor so RangeIndex-> Index with an int64 dtype
         return self._constructor._simple_new(res_values, name=self.name)
@@ -1405,7 +1480,7 @@ class Index(IndexOpsMixin, PandasObject):
         False
         """
 
-        name = self._validate_names(name=name, deep=deep)[0]
+        name = self._validate_copy_name(name, deep)
         if deep:
             new_data = self._data.copy()
             new_index = type(self)._simple_new(new_data, name=name)
@@ -1414,11 +1489,33 @@ class Index(IndexOpsMixin, PandasObject):
         return new_index
 
     @final
+    def _validate_copy_name(self, name: Hashable, deep: bool) -> Hashable:
+        """
+        Validate the ``name`` passed to ``copy``, defaulting to ``self.name``.
+        """
+        if name is None:
+            return deepcopy(self.name) if deep else self.name
+        if is_list_like(name) and not is_hashable(name):
+            labels = list(cast("Iterable[Hashable]", name))
+            if len(labels) == 1:
+                # GH#19171
+                warnings.warn(
+                    f"Passing a list-like 'name' to {type(self).__name__}.copy is "
+                    "deprecated and will raise in a future version. Pass the label "
+                    "itself instead.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
+                name = labels[0]
+        validate_all_hashable(name, error_name=f"{type(self).__name__}.name")
+        return name
+
+    @final
     def __copy__(self) -> Self:
         return self.copy(deep=False)
 
     @final
-    def __deepcopy__(self, memo=None) -> Self:
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
         """
         Parameters
         ----------
@@ -1431,6 +1528,7 @@ class Index(IndexOpsMixin, PandasObject):
     # Rendering Methods
 
     @final
+    @reprlib.recursive_repr("...")  # GH#25833
     def __repr__(self) -> str_t:
         """
         Return a string representation for this object.
@@ -1438,20 +1536,66 @@ class Index(IndexOpsMixin, PandasObject):
         klass_name = type(self).__name__
         data = self._format_data()
         attrs = self._format_attrs()
-        attrs_str = [f"{k}={v}" for k, v in attrs]
-        prepr = ", ".join(attrs_str)
 
+        display_width = config["display"]["width"] or 80
+        indent = len(klass_name) + 1  # length of "ClassName("
+        indent_str = " " * indent
+
+        # Determine the length of the line where attrs start
+        if "\n" in data:
+            last_line = data.rsplit("\n", 1)[-1]
+            line_len = len(last_line)
+        else:
+            line_len = indent + len(data)
+
+        adj = get_adjustment()
+
+        # Build the attrs portion with width-aware wrapping.
+        # Reserve 1 char for trailing comma when not the last attr.
+        parts: list[str_t] = []
+        num_attrs = len(attrs)
+        for attr_idx, (key, val) in enumerate(attrs):
+            attr = f"{key}={val}"
+            attr_len = adj.len(attr)
+            comma = 1 if attr_idx < num_attrs - 1 else 0
+            if not parts:
+                # First attr: wrap onto new line if it won't fit on the
+                # current line (which already contains data)
+                if line_len + attr_len + comma > display_width:
+                    parts.append("\n" + indent_str + attr)
+                    line_len = indent + attr_len
+                else:
+                    parts.append(attr)
+                    line_len += attr_len
+            else:
+                sep = ", "
+                if line_len + len(sep) + attr_len + comma > display_width:
+                    parts.append(",\n" + indent_str + attr)
+                    line_len = indent + attr_len
+                else:
+                    parts.append(sep + attr)
+                    line_len += len(sep) + attr_len
+
+        prepr = "".join(parts)
+        if prepr.startswith("\n"):
+            # First attr wrapped to a new line; strip trailing whitespace
+            # from the data portion (e.g. trailing ", " separator)
+            data = data.rstrip()
         return f"{klass_name}({data}{prepr})"
 
-    @property
-    def _formatter_func(self):
+    def _formatter_func(self, val: object) -> str_t:
         """
-        Return the formatter function.
+        Return the formatted value.
         """
-        return default_pprint
+        if isinstance(val, (float, np.floating)) and np.isnan(val):
+            # match the Series/DataFrame repr, GH#64733
+            return "NaN"
+        elif isinstance(val, (complex, np.complexfloating)):
+            return default_pprint(val).replace("nan", "NaN")
+        return default_pprint(val)
 
     @final
-    def _format_data(self, name=None) -> str_t:
+    def _format_data(self, name: str_t | None = None) -> str_t:
         """
         Return the formatted data as a unicode string.
         """
@@ -1490,7 +1634,7 @@ class Index(IndexOpsMixin, PandasObject):
         elif self._is_multi and any(x is not None for x in self.names):
             attrs.append(("names", default_pprint(self.names)))
 
-        max_seq_items = get_option("display.max_seq_items") or len(self)
+        max_seq_items = config["display"]["max_seq_items"] or len(self)
         if len(self) > max_seq_items:
             attrs.append(("length", len(self)))
         return attrs
@@ -1501,7 +1645,7 @@ class Index(IndexOpsMixin, PandasObject):
         Return a name or list of names with None replaced by the level number.
         """
         if self._is_multi:
-            return maybe_sequence_to_range(
+            return maybe_sequence_to_range(  # type: ignore[return-value]
                 [
                     level if name is None else name
                     for level, name in enumerate(self.names)
@@ -1510,12 +1654,23 @@ class Index(IndexOpsMixin, PandasObject):
         else:
             return range(1) if self.name is None else [self.name]
 
-    @final
     def _mpl_repr(self) -> np.ndarray:
         # how to represent ourselves to matplotlib
-        if isinstance(self.dtype, np.dtype) and self.dtype.kind != "M":
-            return cast(np.ndarray, self.values)
-        return self.astype(object, copy=False)._values
+        if isinstance(self.dtype, np.dtype) and self.dtype.kind == "M":
+            return self.astype(object, copy=False)._values  # type: ignore[return-value]  # pyright: ignore[reportReturnType]
+        elif isinstance(self.dtype, ExtensionDtype):
+            values = cast("ExtensionArray", self._values)
+            if self.dtype.kind in "mM":
+                # e.g. ArrowDtype - relying on default of NaT for those dtypes
+                # (explicitly specifying NaT raises an error)
+                return values.to_numpy()
+            if self.dtype.kind == "O":
+                return values.to_numpy(na_value=None)
+            if self.hasnans:
+                return values.to_numpy(na_value=np.nan)
+            else:
+                return values.to_numpy()
+        return self._values  # type: ignore[return-value]  # pyright: ignore[reportReturnType]
 
     _default_na_rep = "NaN"
 
@@ -1524,18 +1679,16 @@ class Index(IndexOpsMixin, PandasObject):
         self,
         *,
         include_name: bool,
-        formatter: Callable | None = None,
+        formatter: Callable[..., Any] | None = None,
     ) -> list[str_t]:
         """
         Render a string representation of the Index.
         """
+        from pandas.io.formats.format import format_name
+
         header = []
         if include_name:
-            header.append(
-                pprint_thing(self.name, escape_chars=("\t", "\r", "\n"))
-                if self.name is not None
-                else ""
-            )
+            header.append(format_name(self.name))
 
         if formatter is not None:
             return header + list(self.map(formatter))
@@ -1568,9 +1721,9 @@ class Index(IndexOpsMixin, PandasObject):
         *,
         na_rep: str_t = "",
         decimal: str_t = ".",
-        float_format=None,
-        date_format=None,
-        quoting=None,
+        float_format: str_t | None = None,
+        date_format: str_t | None = None,
+        quoting: int | None = None,
     ) -> npt.NDArray[np.object_]:
         return get_values_for_csv(
             self._values,
@@ -1581,7 +1734,7 @@ class Index(IndexOpsMixin, PandasObject):
             quoting=quoting,
         )
 
-    def _summary(self, name=None) -> str_t:
+    def _summary(self, name: str_t | None = None) -> str_t:
         """
         Return a summarized representation.
 
@@ -1597,15 +1750,15 @@ class Index(IndexOpsMixin, PandasObject):
         if len(self) > 0:
             head = self[0]
             if hasattr(head, "format") and not isinstance(head, str):
-                head = head.format()
-            elif needs_i8_conversion(self.dtype):
-                # e.g. Timedelta, display as values, not quoted
+                head = head.format()  # pyright: ignore[reportAttributeAccessIssue]
+            elif needs_i8_conversion(self.dtype) or is_float(head):
+                # e.g. Timedelta or NaN, display as values, not quoted
                 head = self._formatter_func(head).replace("'", "")
             tail = self[-1]
             if hasattr(tail, "format") and not isinstance(tail, str):
-                tail = tail.format()
-            elif needs_i8_conversion(self.dtype):
-                # e.g. Timedelta, display as values, not quoted
+                tail = tail.format()  # pyright: ignore[reportAttributeAccessIssue]
+            elif needs_i8_conversion(self.dtype) or is_float(tail):
+                # e.g. Timedelta or NaN, display as values, not quoted
                 tail = self._formatter_func(tail).replace("'", "")
 
             index_summary = f", {head} to {tail}"
@@ -1621,24 +1774,41 @@ class Index(IndexOpsMixin, PandasObject):
 
     def to_flat_index(self) -> Self:
         """
-        Identity method.
+        Return the Index unchanged, since it is already flat.
 
-        This is implemented for compatibility with subclass implementations
-        when chaining.
+        An ``Index`` has a single level, so there is nothing to flatten. This
+        method exists so that code can call ``to_flat_index`` on any index,
+        for example on ``df.columns``, without checking whether it is a
+        ``MultiIndex`` first.
 
         Returns
         -------
-        pd.Index
-            Caller.
+        Index
+            The caller itself, not a copy.
 
         See Also
         --------
-        MultiIndex.to_flat_index : Subclass implementation.
+        MultiIndex.to_flat_index : Convert a MultiIndex to an Index of tuples.
+
+        Examples
+        --------
+        >>> idx = pd.Index(["a", "b", "c"])
+        >>> idx.to_flat_index()
+        Index(['a', 'b', 'c'], dtype='str')
+
+        The same call works on a ``MultiIndex``, where it flattens the levels
+        into tuples:
+
+        >>> mi = pd.MultiIndex.from_arrays([["a", "b"], [1, 2]])
+        >>> mi.to_flat_index()
+        Index([('a', 1), ('b', 2)], dtype='object')
         """
         return self
 
     @final
-    def to_series(self, index=None, name: Hashable | None = None) -> Series:
+    def to_series(
+        self, index: Axes | None = None, name: Hashable | None = None
+    ) -> Series:
         """
         Create a Series with both index and values equal to the index keys.
 
@@ -1646,7 +1816,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         Parameters
         ----------
-        index : Index, optional
+        index : Index or array-like, optional
             Index of resulting Series. If None, defaults to original index.
         name : str, optional
             Name of resulting Series. If None, defaults to name of original
@@ -1673,7 +1843,7 @@ class Index(IndexOpsMixin, PandasObject):
         Ant      Ant
         Bear    Bear
         Cow      Cow
-        Name: animal, dtype: object
+        Name: animal, dtype: str
 
         To enforce a new index, specify new labels to ``index``:
 
@@ -1681,7 +1851,7 @@ class Index(IndexOpsMixin, PandasObject):
         0     Ant
         1    Bear
         2     Cow
-        Name: animal, dtype: object
+        Name: animal, dtype: str
 
         To override the name of the resulting column, specify ``name``:
 
@@ -1690,7 +1860,7 @@ class Index(IndexOpsMixin, PandasObject):
         Ant      Ant
         Bear    Bear
         Cow      Cow
-        Name: zoo, dtype: object
+        Name: zoo, dtype: str
         """
         from pandas import Series
 
@@ -1707,12 +1877,15 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Create a DataFrame with a column containing the Index.
 
+        This method wraps the Index values into a single-column DataFrame,
+        optionally preserving the original Index as the new DataFrame's index.
+
         Parameters
         ----------
         index : bool, default True
             Set the index of the returned DataFrame as the original Index.
 
-        name : object, defaults to index.name
+        name : Hashable, defaults to index.name
             The passed name should substitute for the index name (if it has
             one).
 
@@ -1755,9 +1928,10 @@ class Index(IndexOpsMixin, PandasObject):
         from pandas import DataFrame
 
         if name is lib.no_default:
-            result_name = self._get_level_names()
+            # GH#18484 tuple names are labels, not a passed axis
+            result_name = Index(self._get_level_names(), tupleize_cols=False)
         else:
-            result_name = Index([name])  # type: ignore[assignment]
+            result_name = Index([name])
         result = DataFrame(self, copy=False)
         result.columns = result_name
 
@@ -1772,6 +1946,9 @@ class Index(IndexOpsMixin, PandasObject):
     def name(self) -> Hashable:
         """
         Return Index or MultiIndex name.
+
+        The name (or label) of an Index provides metadata that can be used
+        to identify the axis in DataFrames and Series.
 
         Returns
         -------
@@ -1805,41 +1982,10 @@ class Index(IndexOpsMixin, PandasObject):
         maybe_extract_name(value, None, type(self))
         self._name = value
 
-    @final
-    def _validate_names(
-        self, name=None, names=None, deep: bool = False
-    ) -> list[Hashable]:
-        """
-        Handles the quirks of having a singular 'name' parameter for general
-        Index and plural 'names' parameter for MultiIndex.
-        """
-        from copy import deepcopy
-
-        if names is not None and name is not None:
-            raise TypeError("Can only provide one of `names` and `name`")
-        if names is None and name is None:
-            new_names = deepcopy(self.names) if deep else self.names
-        elif names is not None:
-            if not is_list_like(names):
-                raise TypeError("Must pass list-like as `names`.")
-            new_names = names
-        elif not is_list_like(name):
-            new_names = [name]
-        else:
-            new_names = name
-
-        if len(new_names) != len(self.names):
-            raise ValueError(
-                f"Length of new names must be {len(self.names)}, got {len(new_names)}"
-            )
-
-        # All items in 'new_names' need to be hashable
-        validate_all_hashable(*new_names, error_name=f"{type(self).__name__}.name")
-
-        return new_names
-
     def _get_default_index_names(
-        self, names: Hashable | Sequence[Hashable] | None = None, default=None
+        self,
+        names: Sequence[Hashable] | int | str_t | None = None,
+        default: Hashable = None,
     ) -> list[Hashable]:
         """
         Get names of index.
@@ -1871,7 +2017,7 @@ class Index(IndexOpsMixin, PandasObject):
             else:
                 names = [default] if self.name is None else [self.name]
 
-        return names
+        return names  # pyright: ignore[reportReturnType]
 
     def _get_names(self) -> FrozenList:
         """
@@ -1908,7 +2054,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         return FrozenList((self.name,))
 
-    def _set_names(self, values, *, level=None) -> None:
+    def _set_names(
+        self, values: Sequence[Hashable], *, level: int | Sequence[int] | None = None
+    ) -> None:
         """
         Set new names on index. Each name has to be a hashable type.
 
@@ -1938,15 +2086,39 @@ class Index(IndexOpsMixin, PandasObject):
     names = property(fset=_set_names, fget=_get_names)
 
     @overload
-    def set_names(self, names, *, level=..., inplace: Literal[False] = ...) -> Self: ...
+    def set_names(
+        self,
+        names: Hashable | Sequence[Hashable] | dict[Hashable, Hashable],
+        *,
+        level: Hashable | Sequence[Hashable] | None = ...,
+        inplace: Literal[False] = ...,
+    ) -> Self: ...
 
     @overload
-    def set_names(self, names, *, level=..., inplace: Literal[True]) -> None: ...
+    def set_names(
+        self,
+        names: Hashable | Sequence[Hashable] | dict[Hashable, Hashable],
+        *,
+        level: Hashable | Sequence[Hashable] | None = ...,
+        inplace: Literal[True],
+    ) -> None: ...
 
     @overload
-    def set_names(self, names, *, level=..., inplace: bool = ...) -> Self | None: ...
+    def set_names(
+        self,
+        names: Hashable | Sequence[Hashable] | dict[Hashable, Hashable],
+        *,
+        level: Hashable | Sequence[Hashable] | None = ...,
+        inplace: bool = ...,
+    ) -> Self | None: ...
 
-    def set_names(self, names, *, level=None, inplace: bool = False) -> Self | None:
+    def set_names(
+        self,
+        names: Hashable | Sequence[Hashable] | dict[Hashable, Hashable],
+        *,
+        level: Hashable | Sequence[Hashable] | None = None,
+        inplace: bool = False,
+    ) -> Self | None:
         """
         Set Index or MultiIndex name.
 
@@ -2023,15 +2195,17 @@ class Index(IndexOpsMixin, PandasObject):
 
         if isinstance(self, ABCMultiIndex) and is_dict_like(names) and level is None:
             # Transform dict to list of new names and corresponding levels
-            level, names_adjusted = [], []
+            level_list: list[int] = []
+            names_adjusted: list[Hashable] = []
             for i, name in enumerate(self.names):
-                if name in names.keys():
-                    level.append(i)
-                    names_adjusted.append(names[name])
+                if name in names.keys():  # type: ignore[union-attr]
+                    level_list.append(i)
+                    names_adjusted.append(names[name])  # type: ignore[index]
+            level = level_list
             names = names_adjusted
 
         if not is_list_like(names):
-            names = [names]
+            names = [names]  # type: ignore[assignment]
         if level is not None and not is_list_like(level):
             level = [level]
 
@@ -2040,18 +2214,24 @@ class Index(IndexOpsMixin, PandasObject):
         else:
             idx = self._view()
 
-        idx._set_names(names, level=level)
+        idx._set_names(names, level=level)  # type: ignore[arg-type]
         if not inplace:
-            return idx
+            return idx  # pyright: ignore[reportReturnType]
         return None
 
     @overload
-    def rename(self, name, *, inplace: Literal[False] = ...) -> Self: ...
+    def rename(
+        self, name: Hashable | Sequence[Hashable], *, inplace: Literal[False] = ...
+    ) -> Self: ...
 
     @overload
-    def rename(self, name, *, inplace: Literal[True]) -> None: ...
+    def rename(
+        self, name: Hashable | Sequence[Hashable], *, inplace: Literal[True]
+    ) -> None: ...
 
-    def rename(self, name, *, inplace: bool = False) -> Self | None:
+    def rename(
+        self, name: Hashable | Sequence[Hashable], *, inplace: bool = False
+    ) -> Self | None:
         """
         Alter Index or MultiIndex name.
 
@@ -2079,7 +2259,7 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["A", "C", "A", "B"], name="score")
         >>> idx.rename("grade")
-        Index(['A', 'C', 'A', 'B'], dtype='object', name='grade')
+        Index(['A', 'C', 'A', 'B'], dtype='str', name='grade')
 
         >>> idx = pd.MultiIndex.from_product(
         ...     [["python", "cobra"], [2018, 2019]], names=["kind", "year"]
@@ -2119,7 +2299,7 @@ class Index(IndexOpsMixin, PandasObject):
         return self
 
     @final
-    def _validate_index_level(self, level) -> None:
+    def _validate_index_level(self, level: Level) -> None:
         """
         Validate index level.
 
@@ -2127,7 +2307,22 @@ class Index(IndexOpsMixin, PandasObject):
         verification must be done like in MultiIndex.
 
         """
-        if isinstance(level, int):
+        is_level_na = cast("bool", isna(level))
+        is_name_na = cast("bool", isna(self.name))
+        if is_level_na and is_name_na:
+            if is_matching_na(level, self.name):
+                return
+            raise KeyError(
+                f"Requested level ({level}) does not match index name ({self.name})"
+            )
+        elif is_level_na:
+            raise KeyError(
+                f"Requested level ({level}) does not match index name ({self.name})"
+            )
+
+        if is_integer(level):
+            if is_integer(self.name) and level == self.name:
+                return
             if level < 0 and level != -1:
                 raise IndexError(
                     "Too many levels: Index has only 1 level, "
@@ -2137,20 +2332,21 @@ class Index(IndexOpsMixin, PandasObject):
                 raise IndexError(
                     f"Too many levels: Index has only 1 level, not {level + 1}"
                 )
+            return
         elif level != self.name:
             raise KeyError(
                 f"Requested level ({level}) does not match index name ({self.name})"
             )
 
-    def _get_level_number(self, level) -> int:
+    def _get_level_number(self, level: Level) -> int:
         self._validate_index_level(level)
         return 0
 
     def sortlevel(
         self,
-        level=None,
+        level: Level | None = None,
         ascending: bool | list[bool] = True,
-        sort_remaining=None,
+        sort_remaining: bool | None = None,
         na_position: NaPosition = "first",
     ) -> tuple[Self, np.ndarray]:
         """
@@ -2192,7 +2388,7 @@ class Index(IndexOpsMixin, PandasObject):
             return_indexer=True, ascending=ascending, na_position=na_position
         )
 
-    def _get_level_values(self, level) -> Index:
+    def _get_level_values(self, level: Level) -> Index:
         """
         Return an Index of values for requested level.
 
@@ -2221,12 +2417,12 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(list("abc"))
         >>> idx
-        Index(['a', 'b', 'c'], dtype='object')
+        Index(['a', 'b', 'c'], dtype='str')
 
         Get level values by supplying `level` as integer:
 
         >>> idx.get_level_values(0)
-        Index(['a', 'b', 'c'], dtype='object')
+        Index(['a', 'b', 'c'], dtype='str')
         """
         self._validate_index_level(level)
         return self
@@ -2234,7 +2430,7 @@ class Index(IndexOpsMixin, PandasObject):
     get_level_values = _get_level_values
 
     @final
-    def droplevel(self, level: IndexLabel = 0):
+    def droplevel(self, level: IndexLabel = 0) -> Index:
         """
         Return index with requested level(s) removed.
 
@@ -2293,7 +2489,7 @@ class Index(IndexOpsMixin, PandasObject):
         return self._drop_level_numbers(levnums)
 
     @final
-    def _drop_level_numbers(self, levnums: list[int]):
+    def _drop_level_numbers(self, levnums: list[int]) -> Index:
         """
         Drop MultiIndex levels by level _number_, not name.
         """
@@ -2317,38 +2513,7 @@ class Index(IndexOpsMixin, PandasObject):
             new_codes.pop(i)
             new_names.pop(i)
 
-        if len(new_levels) == 1:
-            lev = new_levels[0]
-
-            if len(lev) == 0:
-                # If lev is empty, lev.take will fail GH#42055
-                if len(new_codes[0]) == 0:
-                    # GH#45230 preserve RangeIndex here
-                    #  see test_reset_index_empty_rangeindex
-                    result = lev[:0]
-                else:
-                    res_values = algos.take(lev._values, new_codes[0], allow_fill=True)
-                    # _constructor instead of type(lev) for RangeIndex compat GH#35230
-                    result = lev._constructor._simple_new(res_values, name=new_names[0])
-            else:
-                # set nan if needed
-                mask = new_codes[0] == -1
-                result = new_levels[0].take(new_codes[0])
-                if mask.any():
-                    result = result.putmask(mask, np.nan)
-
-                result._name = new_names[0]
-
-            return result
-        else:
-            from pandas.core.indexes.multi import MultiIndex
-
-            return MultiIndex(
-                levels=new_levels,
-                codes=new_codes,
-                names=new_names,
-                verify_integrity=False,
-            )
+        return droplevel_result(new_levels, new_codes, new_names)
 
     # --------------------------------------------------------------------
     # Introspection Methods
@@ -2367,6 +2532,10 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Return a boolean if the values are equal or increasing.
 
+        A monotonically increasing index has values that are equal to or
+        greater than the preceding value. This is useful for checking if
+        an index is sorted in non-decreasing order.
+
         Returns
         -------
         bool
@@ -2384,12 +2553,25 @@ class Index(IndexOpsMixin, PandasObject):
         >>> pd.Index([1, 3, 2]).is_monotonic_increasing
         False
         """
+        if (
+            isinstance(self._values, ExtensionArray)
+            and self._engine_target_is_object_cast
+            and not isinstance(self.dtype, StringDtype)
+        ):
+            # For custom EAs we use ObjectEngine by default, which gets the EA as
+            # object ndarray -> use the EA's implementation directly instead of engine.
+            # Strings are excluded, they use StringObjectEngine.
+            return self._values._is_monotonic_increasing
         return self._engine.is_monotonic_increasing
 
     @property
     def is_monotonic_decreasing(self) -> bool:
         """
         Return a boolean if the values are equal or decreasing.
+
+        A monotonically decreasing index has values that are equal to or
+        less than the preceding value. This is useful for checking if
+        an index is sorted in non-increasing order.
 
         Returns
         -------
@@ -2408,6 +2590,15 @@ class Index(IndexOpsMixin, PandasObject):
         >>> pd.Index([3, 1, 2]).is_monotonic_decreasing
         False
         """
+        if (
+            isinstance(self._values, ExtensionArray)
+            and self._engine_target_is_object_cast
+            and not isinstance(self.dtype, StringDtype)
+        ):
+            # For custom EAs we use ObjectEngine by default, which gets the EA as
+            # object ndarray -> use the EA's implementation directly instead of engine.
+            # Strings are excluded, they use StringObjectEngine.
+            return self._values._is_monotonic_decreasing
         return self._engine.is_monotonic_decreasing
 
     @final
@@ -2451,6 +2642,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Return if the index has unique values.
 
+        The uniqueness check is based on exact equality of values. An index
+        with no repeated values returns ``True``, otherwise ``False``.
+
         Returns
         -------
         bool
@@ -2487,6 +2681,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Check if the Index has duplicate values.
 
+        This is the inverse of :attr:`~Index.is_unique`. It returns ``True``
+        if any value appears more than once in the index, ``False`` otherwise.
+
         Returns
         -------
         bool
@@ -2522,6 +2719,10 @@ class Index(IndexOpsMixin, PandasObject):
     def inferred_type(self) -> str_t:
         """
         Return a string of the type inferred from the values.
+
+        This inspects the actual values in the Index to determine their type,
+        which may differ from the stored :attr:`~Index.dtype`. For example,
+        an object-dtype Index containing only integers returns ``'integer'``.
 
         See Also
         --------
@@ -2565,7 +2766,7 @@ class Index(IndexOpsMixin, PandasObject):
     # --------------------------------------------------------------------
     # Pickle Methods
 
-    def __reduce__(self):
+    def __reduce__(self) -> tuple[Any, ...]:
         d = {"data": self._data, "name": self.name}
         return _new_Index, (type(self), d), None
 
@@ -2573,7 +2774,7 @@ class Index(IndexOpsMixin, PandasObject):
     # Null Handling Methods
 
     @cache_readonly
-    def _na_value(self):
+    def _na_value(self) -> Hashable:
         """The expected NA value to use with this index."""
         dtype = self.dtype
         if isinstance(dtype, np.dtype):
@@ -2658,7 +2859,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         >>> idx = pd.Index([5.2, 6.0, np.nan])
         >>> idx
-        Index([5.2, 6.0, nan], dtype='float64')
+        Index([5.2, 6.0, NaN], dtype='float64')
         >>> idx.isna()
         array([False, False,  True])
 
@@ -2667,7 +2868,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         >>> idx = pd.Index(["black", "", "red", None])
         >>> idx
-        Index(['black', '', 'red', None], dtype='object')
+        Index(['black', '', 'red', NaN], dtype='str')
         >>> idx.isna()
         array([False, False, False,  True])
 
@@ -2678,7 +2879,7 @@ class Index(IndexOpsMixin, PandasObject):
         ... )
         >>> idx
         DatetimeIndex(['1940-04-25', 'NaT', 'NaT', 'NaT'],
-                      dtype='datetime64[s]', freq=None)
+                      dtype='datetime64[us]', freq=None)
         >>> idx.isna()
         array([False,  True,  True,  True])
         """
@@ -2715,7 +2916,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         >>> idx = pd.Index([5.2, 6.0, np.nan])
         >>> idx
-        Index([5.2, 6.0, nan], dtype='float64')
+        Index([5.2, 6.0, NaN], dtype='float64')
         >>> idx.notna()
         array([ True,  True, False])
 
@@ -2724,7 +2925,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         >>> idx = pd.Index(["black", "", "red", None])
         >>> idx
-        Index(['black', '', 'red', None], dtype='object')
+        Index(['black', '', 'red', NaN], dtype='str')
         >>> idx.notna()
         array([ True,  True,  True, False])
         """
@@ -2732,9 +2933,12 @@ class Index(IndexOpsMixin, PandasObject):
 
     notnull = notna
 
-    def fillna(self, value):
+    def fillna(self, value: object) -> Index:
         """
         Fill NA/NaN values with the specified value.
+
+        Returns a new Index with all NA/NaN entries replaced by the given
+        scalar value.
 
         Parameters
         ----------
@@ -2758,20 +2962,47 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.fillna(0)
         Index([0.0, 0.0, 3.0], dtype='float64')
         """
-        if not is_scalar(value):
+        if is_list_like(value, allow_sets=False) and not isinstance(value, tuple):
             raise TypeError(f"'value' must be a scalar, passed: {type(value).__name__}")
 
         if self.hasnans:
+            values = self._values
+            validate = getattr(values, "_validate_setitem_value", None)
+            if validate is not None and not isinstance(self.dtype, np.dtype):
+                # GH#25288 can_hold_element is permissive for most ExtensionArrays;
+                #  the array's own setitem validation is authoritative.
+                try:
+                    validate(value)
+                    can_hold = True
+                except (ValueError, TypeError):
+                    can_hold = False
+            else:
+                can_hold = can_hold_element(values, value)
+
+            if not can_hold and not is_valid_na_for_dtype(value, self.dtype):
+                # GH#45153 fillna with incompatible value requiring any
+                #  dtype casting is deprecated.
+                warnings.warn(
+                    f"'{type(value).__name__}' is not supported as a fill "
+                    f"value for {self.dtype} dtype. In a future version, "
+                    f"calling fillna with an incompatible value will raise. "
+                    f"Explicitly cast to a common dtype before filling.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
             result = self.putmask(self._isnan, value)
             # no need to care metadata other than name
             # because it can't have freq if it has NaTs
             # _with_infer needed for test_fillna_categorical
-            return Index._with_infer(result, name=self.name)
+            return Index._with_infer(result, name=self.name, copy=False)
         return self._view()
 
     def dropna(self, how: AnyAll = "any") -> Self:
         """
         Return Index without NA/NaN values.
+
+        Removes missing values from the Index, returning a shorter Index
+        containing only non-NA entries.
 
         Parameters
         ----------
@@ -2840,12 +3071,15 @@ class Index(IndexOpsMixin, PandasObject):
         if self.is_unique:
             return self._view()
 
-        result = super().unique()
+        result = super().unique()  # type: ignore[no-untyped-call]
         return self._shallow_copy(result)
 
     def drop_duplicates(self, *, keep: DropKeep = "first") -> Self:
         """
         Return Index with duplicate values removed.
+
+        The ``keep`` parameter controls which duplicate values are removed.
+        The original Index is not modified.
 
         Parameters
         ----------
@@ -2877,24 +3111,26 @@ class Index(IndexOpsMixin, PandasObject):
         set of duplicated entries. The default value of keep is 'first'.
 
         >>> idx.drop_duplicates(keep="first")
-        Index(['llama', 'cow', 'beetle', 'hippo'], dtype='object')
+        Index(['llama', 'cow', 'beetle', 'hippo'], dtype='str')
 
         The value 'last' keeps the last occurrence for each set of duplicated
         entries.
 
         >>> idx.drop_duplicates(keep="last")
-        Index(['cow', 'beetle', 'llama', 'hippo'], dtype='object')
+        Index(['cow', 'beetle', 'llama', 'hippo'], dtype='str')
 
         The value ``False`` discards all sets of duplicated entries.
 
         >>> idx.drop_duplicates(keep=False)
-        Index(['cow', 'beetle', 'hippo'], dtype='object')
+        Index(['cow', 'beetle', 'hippo'], dtype='str')
         """
+        validate_keep(keep)
         if self.is_unique:
             return self._view()
 
         return super().drop_duplicates(keep=keep)
 
+    @deprecate_nonkeyword_arguments(Pandas4Warning, allowed_args=["self"])
     def duplicated(self, keep: DropKeep = "first") -> npt.NDArray[np.bool_]:
         """
         Indicate duplicate index values.
@@ -2950,6 +3186,7 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.duplicated(keep=False)
         array([ True, False,  True, False,  True])
         """
+        validate_keep(keep)
         if self.is_unique:
             # fastpath available bc we are immutable
             return np.zeros(len(self), dtype=bool)
@@ -2958,7 +3195,7 @@ class Index(IndexOpsMixin, PandasObject):
     # --------------------------------------------------------------------
     # Arithmetic & Logical Methods
 
-    def __iadd__(self, other):
+    def __iadd__(self, other: object) -> Self:  # type: ignore[misc]
         # alias for __add__
         return self + other
 
@@ -2966,25 +3203,26 @@ class Index(IndexOpsMixin, PandasObject):
     def __bool__(self) -> NoReturn:
         raise ValueError(
             f"The truth value of a {type(self).__name__} is ambiguous. "
-            "Use a.empty, a.bool(), a.item(), a.any() or a.all()."
+            "Use a.empty, a.item(), a.any() or a.all(). "
+            "If you are combining conditions, use '&', '|' and '~' instead of "
+            "'and', 'or' and 'not'."
         )
 
     # --------------------------------------------------------------------
     # Set Operation Methods
 
-    def _get_reconciled_name_object(self, other):
+    def _get_reconciled_name_object(self, other: Index) -> Self:
         """
         If the result of a set operation will be self,
-        return self, unless the name changes, in which
-        case make a shallow copy of self.
+        return a shallow copy of self.
         """
-        name = get_op_result_name(self, other)
+        name = get_op_result_name(self, other)  # type: ignore[no-untyped-call]
         if self.name is not name:
             return self.rename(name)
-        return self
+        return self.copy(deep=False)
 
     @final
-    def _validate_sort_keyword(self, sort) -> None:
+    def _validate_sort_keyword(self, sort: bool | None) -> None:
         if sort not in [None, False, True]:
             raise ValueError(
                 "The 'sort' keyword only takes the values of "
@@ -3015,7 +3253,7 @@ class Index(IndexOpsMixin, PandasObject):
         return self, other
 
     @final
-    def union(self, other, sort: bool | None = None):
+    def union(self, other: Axes, sort: bool | None = None) -> Index:
         """
         Form the union of two Index objects.
 
@@ -3043,8 +3281,11 @@ class Index(IndexOpsMixin, PandasObject):
         Returns
         -------
         Index
-            Returns a new Index object with all unique elements from both the original
-            Index and the `other` Index.
+            Returns a new Index object with elements from both the original
+            Index and the ``other`` Index.
+
+            If either index contains duplicate entries, the result preserves
+            duplicates up to the maximum number of occurrences in either index.
 
         See Also
         --------
@@ -3067,6 +3308,13 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx2 = pd.Index([1, 2, 3, 4])
         >>> idx1.union(idx2)
         Index(['a', 'b', 'c', 'd', 1, 2, 3, 4], dtype='object')
+
+        Union with duplicate values
+
+        >>> idx1 = pd.Index([1, 2, 2, 3])
+        >>> idx2 = pd.Index([3, 3, 4])
+        >>> idx1.union(idx2)
+        Index([1, 2, 2, 3, 3, 4], dtype='int64')
 
         MultiIndex case
 
@@ -3142,11 +3390,11 @@ class Index(IndexOpsMixin, PandasObject):
                 return result.sort_values()
             return result
 
-        result = self._union(other, sort=sort)
+        union_result = self._union(other, sort=sort)
 
-        return self._wrap_setop_result(other, result)
+        return self._wrap_setop_result(other, union_result)
 
-    def _union(self, other: Index, sort: bool | None):
+    def _union(self, other: Index, sort: bool | None) -> Index | ArrayLike | MultiIndex:
         """
         Specific union logic should go here. In subclasses, union behavior
         should be overwritten here rather than in `self.union`.
@@ -3164,7 +3412,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         Returns
         -------
-        Index
+        Index, MultiIndex, or ArrayLike
         """
         lvals = self._values
         rvals = other._values
@@ -3179,7 +3427,7 @@ class Index(IndexOpsMixin, PandasObject):
             #  (actually don't need either unique, but without this restriction
             #  test_union_same_value_duplicated_in_both fails)
             try:
-                return self._outer_indexer(other)[0]
+                return self._outer_indexer(other)[0]  # pyright: ignore[reportArgumentType]
             except TypeError:
                 # incomparable objects; should only be for object dtype
                 value_list = list(lvals)
@@ -3210,22 +3458,21 @@ class Index(IndexOpsMixin, PandasObject):
             # Preserve MultiIndex to avoid losing dtypes
             result = self.append(other.take(missing))
 
+        elif len(missing) > 0:
+            other_diff = rvals.take(missing)
+            result = concat_compat((lvals, other_diff))
         else:
-            if len(missing) > 0:
-                other_diff = rvals.take(missing)
-                result = concat_compat((lvals, other_diff))
-            else:
-                result = lvals
+            result = lvals
 
-        if not self.is_monotonic_increasing or not other.is_monotonic_increasing:
-            # if both are monotonic then result should already be sorted
-            result = _maybe_try_sort(result, sort)
+        result = _maybe_try_sort(result, sort)
 
         return result
 
     @final
-    def _wrap_setop_result(self, other: Index, result) -> Index:
-        name = get_op_result_name(self, other)
+    def _wrap_setop_result(
+        self, other: Index, result: Index | ArrayLike | MultiIndex
+    ) -> Index:
+        name = get_op_result_name(self, other)  # type: ignore[no-untyped-call]
         if isinstance(result, Index):
             if result.name != name:
                 result = result.rename(name)
@@ -3234,7 +3481,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def intersection(self, other, sort: bool = False):
+    def intersection(self, other: Axes, sort: bool | None = False) -> Index:
         # default sort keyword is different here from other setops intentionally
         #  done in GH#25063
         """
@@ -3326,41 +3573,58 @@ class Index(IndexOpsMixin, PandasObject):
             other = other.astype(dtype, copy=False)
             return this.intersection(other, sort=sort)
 
-        result = self._intersection(other, sort=sort)
+        result = self._intersection(other, sort=sort)  # type: ignore[assignment]
         return self._wrap_intersection_result(other, result)
 
-    def _intersection(self, other: Index, sort: bool = False):
+    def _intersection(
+        self, other: Index, sort: bool | None = False
+    ) -> Index | ArrayLike | MultiIndex:
         """
         intersection specialized to the case with matching dtypes.
         """
         if self._can_use_libjoin and other._can_use_libjoin:
             try:
-                res_indexer, indexer, _ = self._inner_indexer(other)
+                res_indexer, indexer, _ = self._inner_indexer(other)  # pyright: ignore[reportArgumentType]
             except TypeError:
                 # non-comparable; should only be for object dtype
                 pass
             else:
+                res: ArrayLike
+                values = self._values
+                if isinstance(values, ArrowExtensionArray) and isinstance(
+                    res_indexer, ArrowExtensionArray
+                ):
+                    # merge output is sorted, so duplicates are adjacent
+                    if is_numeric_dtype(self.dtype):
+                        taken = res_indexer
+                    else:
+                        # the join target is lossy for time64[ns]
+                        taken = values.take(indexer)
+                    fast = taken._unique_by_run_ends()
+                    res = taken.unique() if fast is None else fast
                 # TODO: algos.unique1d should preserve DTA/TDA
-                if is_numeric_dtype(self.dtype):
+                elif is_numeric_dtype(self.dtype):
                     # This is faster, because Index.unique() checks for uniqueness
                     # before calculating the unique values.
                     res = algos.unique1d(res_indexer)
                 else:
                     result = self.take(indexer)
                     res = result.drop_duplicates()  # type: ignore[assignment]
-                return ensure_wrapped_if_datetimelike(res)
+                return ensure_wrapped_if_datetimelike(res)  # type: ignore[no-untyped-call]
 
         res_values = self._intersection_via_get_indexer(other, sort=sort)
-        res_values = _maybe_try_sort(res_values, sort)
+        res_values = _maybe_try_sort(res_values, sort)  # type: ignore[assignment]
         return res_values
 
-    def _wrap_intersection_result(self, other, result):
+    def _wrap_intersection_result(
+        self, other: Index, result: Index | ArrayLike | MultiIndex
+    ) -> Index:
         # We will override for MultiIndex to handle empty results
         return self._wrap_setop_result(other, result)
 
     @final
     def _intersection_via_get_indexer(
-        self, other: Index | MultiIndex, sort
+        self, other: Index | MultiIndex, sort: bool | None
     ) -> ArrayLike | MultiIndex:
         """
         Find the intersection of two Indexes using get_indexer.
@@ -3392,7 +3656,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def difference(self, other, sort: bool | None = None):
+    def difference(self, other: Axes, sort: bool | None = None) -> Index:
         """
         Return a new Index with elements of index not in `other`.
 
@@ -3463,29 +3727,52 @@ class Index(IndexOpsMixin, PandasObject):
         result = self._difference(other, sort=sort)
         return self._wrap_difference_result(other, result)
 
-    def _difference(self, other, sort):
+    def _difference(self, other: Index, sort: bool | None) -> Index:
         # overridden by RangeIndex
         this = self
         if isinstance(self, ABCCategoricalIndex) and self.hasnans and other.hasnans:
             this = this.dropna()
         other = other.unique()
-        the_diff = this[other.get_indexer_for(this) == -1]
+        lookup = this
+        if (
+            this.dtype != other.dtype
+            and isinstance(
+                other,
+                (ABCDatetimeIndex, ABCTimedeltaIndex, ABCPeriodIndex, ABCIntervalIndex),
+            )
+            # keep the deprecated date-object matching until GH#62158 is enforced
+            and not (
+                this.inferred_type == "date" and isinstance(other, ABCDatetimeIndex)
+            )
+        ):
+            # Align dtypes first; otherwise get_indexer matches labels the way
+            #  .loc does, so e.g. "2022-01" would match Period("2022-01") GH#58971
+            dtype = this._find_common_type_compat(other)
+            lookup = this.astype(dtype, copy=False)
+            other = other.astype(dtype, copy=False)
+        the_diff = this[other.get_indexer_for(lookup) == -1]
         the_diff = the_diff if this.is_unique else the_diff.unique()
-        the_diff = _maybe_try_sort(the_diff, sort)
+        the_diff = cast("Index", _maybe_try_sort(the_diff, sort))
         return the_diff
 
-    def _wrap_difference_result(self, other, result):
+    def _wrap_difference_result(
+        self, other: Index, result: Index | ArrayLike | MultiIndex
+    ) -> Index:
         # We will override for MultiIndex to handle empty results
         return self._wrap_setop_result(other, result)
 
     def symmetric_difference(
         self,
-        other,
+        other: Axes,
         result_name: abc.Hashable | None = None,
         sort: bool | None = None,
-    ):
+    ) -> Index:
         """
         Compute the symmetric difference of two Index objects.
+
+        The result contains elements that are in either of the two Index
+        objects but not in their intersection. This is the set-theoretic
+        symmetric difference, analogous to the ``^`` operator on Python sets.
 
         Parameters
         ----------
@@ -3546,7 +3833,7 @@ class Index(IndexOpsMixin, PandasObject):
             dtype = self._find_common_type_compat(other)
             this = self.astype(dtype, copy=False)
             that = other.astype(dtype, copy=False)
-            return this.symmetric_difference(that, sort=sort).rename(result_name)
+            return this.symmetric_difference(that, result_name, sort=sort)
 
         this = self.unique()
         other = other.unique()
@@ -3557,7 +3844,7 @@ class Index(IndexOpsMixin, PandasObject):
         left_indexer = np.setdiff1d(
             np.arange(this.size), common_indexer, assume_unique=True
         )
-        left_diff = this.take(left_indexer)
+        left_diff = this.take(left_indexer)  # pyright: ignore[reportArgumentType]
 
         # {other} minus {this}
         right_indexer = (indexer == -1).nonzero()[0]
@@ -3573,28 +3860,38 @@ class Index(IndexOpsMixin, PandasObject):
             if len(result) == 0:
                 # result might be an Index, if other was an Index
                 return left_diff.remove_unused_levels().set_names(result_name)
+            if not isinstance(result, ABCMultiIndex):
+                # other held non-tuple labels, so the result is flat, as in union;
+                #  per-level names do not apply to it
+                name = None if is_list_like(result_name) else result_name
+                return Index(result, name=name)
             return result.set_names(result_name)
 
     @final
-    def _assert_can_do_setop(self, other) -> bool:
+    def _assert_can_do_setop(self, other: Axes) -> bool:
         if not is_list_like(other):
             raise TypeError("Input must be Index or array-like")
         return True
 
-    def _convert_can_do_setop(self, other) -> tuple[Index, Hashable]:
+    def _convert_can_do_setop(self, other: Axes) -> tuple[Index, Hashable]:
         if not isinstance(other, Index):
             other = Index(other, name=self.name)
             result_name = self.name
         else:
-            result_name = get_op_result_name(self, other)
+            result_name = get_op_result_name(self, other)  # type: ignore[no-untyped-call]
         return other, result_name
 
     # --------------------------------------------------------------------
     # Indexing Methods
 
-    def get_loc(self, key):
+    def get_loc(self, key: Hashable) -> int | slice | npt.NDArray[np.bool_]:
         """
         Get integer location, slice or boolean mask for requested label.
+
+        The return type depends on the characteristics of the index: an
+        integer for a unique index, a slice for a monotonic index with
+        duplicate entries, or a boolean mask for a non-monotonic index
+        with duplicates.
 
         Parameters
         ----------
@@ -3636,6 +3933,8 @@ class Index(IndexOpsMixin, PandasObject):
         except KeyError as err:
             if isinstance(casted_key, slice) or (
                 isinstance(casted_key, abc.Iterable)
+                # GH#71835 exclude 0-dim scalars that define __iter__, e.g. pint
+                and is_list_like(casted_key)
                 and any(isinstance(x, slice) for x in casted_key)
             ):
                 raise InvalidIndexError(key) from err
@@ -3650,10 +3949,10 @@ class Index(IndexOpsMixin, PandasObject):
     @final
     def get_indexer(
         self,
-        target,
+        target: Axes,
         method: ReindexMethod | None = None,
         limit: int | None = None,
-        tolerance=None,
+        tolerance: Any = None,
     ) -> npt.NDArray[np.intp]:
         """
         Compute indexer and mask for new index given the current index.
@@ -3733,6 +4032,7 @@ class Index(IndexOpsMixin, PandasObject):
             # _maybe_cast_listlike_indexer ensures target has our dtype
             #  (could improve perf by doing _should_compare check earlier?)
             assert self.dtype == target.dtype
+            target = cast("CategoricalIndex", target)
 
             indexer = self._engine.get_indexer(target.codes)
             if self.hasnans and target.hasnans:
@@ -3743,7 +4043,7 @@ class Index(IndexOpsMixin, PandasObject):
                 target_nans = isna(orig_target)
                 loc = self.get_loc(np.nan)
                 mask = target.isna()
-                indexer[target_nans] = loc
+                indexer[target_nans] = loc  # type: ignore[assignment]
                 indexer[mask & ~target_nans] = -1
             return indexer
 
@@ -3752,6 +4052,7 @@ class Index(IndexOpsMixin, PandasObject):
             # get an indexer for unique categories then propagate to codes via take_nd
             # get_indexer instead of _get_indexer needed for MultiIndex cases
             #  e.g. test_append_different_columns_types
+            target = cast("CategoricalIndex", target)
             categories_indexer = self.get_indexer(target.categories)
 
             indexer = algos.take_nd(categories_indexer, target.codes, fill_value=-1)
@@ -3762,7 +4063,7 @@ class Index(IndexOpsMixin, PandasObject):
                 # GH#41934
                 loc = self.get_loc(np.nan)
                 mask = target.isna()
-                indexer[mask] = loc
+                indexer[mask] = loc  # type: ignore[assignment]
 
             return ensure_platform_int(indexer)
 
@@ -3794,7 +4095,7 @@ class Index(IndexOpsMixin, PandasObject):
         target: Index,
         method: str_t | None = None,
         limit: int | None = None,
-        tolerance=None,
+        tolerance: Any = None,
     ) -> npt.NDArray[np.intp]:
         if tolerance is not None:
             tolerance = self._convert_tolerance(tolerance, target)
@@ -3814,7 +4115,14 @@ class Index(IndexOpsMixin, PandasObject):
             else:
                 tgt_values = target._get_engine_target()
 
-            indexer = self._engine.get_indexer(tgt_values)
+            indexer = self._engine.get_indexer(tgt_values)  # pyright: ignore[reportArgumentType]
+
+        if method is not None and target._can_hold_na and not target._is_multi:
+            # GH#32572 NaT/NaN in the target should not be matched
+            #  by pad/backfill/nearest
+            na_mask = target._isnan
+            if na_mask.any():
+                indexer[na_mask] = -1
 
         return ensure_platform_int(indexer)
 
@@ -3835,7 +4143,7 @@ class Index(IndexOpsMixin, PandasObject):
         self,
         method: str_t | None,
         limit: int | None = None,
-        tolerance=None,
+        tolerance: Any = None,
     ) -> None:
         """
         Raise if we have a get_indexer `method` that is not supported or valid.
@@ -3876,7 +4184,9 @@ class Index(IndexOpsMixin, PandasObject):
                     "backfill or nearest reindexing"
                 )
 
-    def _convert_tolerance(self, tolerance, target: np.ndarray | Index) -> np.ndarray:
+    def _convert_tolerance(
+        self, tolerance: Any, target: np.ndarray | Index
+    ) -> np.ndarray:
         # override this method on subclasses
         tolerance = np.asarray(tolerance)
         if target.size != tolerance.size and tolerance.size > 1:
@@ -3896,14 +4206,18 @@ class Index(IndexOpsMixin, PandasObject):
 
     @final
     def _get_fill_indexer(
-        self, target: Index, method: str_t, limit: int | None = None, tolerance=None
+        self,
+        target: Index,
+        method: str_t,
+        limit: int | None = None,
+        tolerance: Any = None,
     ) -> npt.NDArray[np.intp]:
         if self._is_multi:
             if not (self.is_monotonic_increasing or self.is_monotonic_decreasing):
                 raise ValueError("index must be monotonic increasing or decreasing")
             encoded = self.append(target)._engine.values  # type: ignore[union-attr]
-            self_encoded = Index(encoded[: len(self)])
-            target_encoded = Index(encoded[len(self) :])
+            self_encoded = Index(encoded[: len(self)], copy=False)
+            target_encoded = Index(encoded[len(self) :], copy=False)
             return self_encoded._get_fill_indexer(
                 target_encoded, method, limit, tolerance
             )
@@ -3963,7 +4277,7 @@ class Index(IndexOpsMixin, PandasObject):
 
     @final
     def _get_nearest_indexer(
-        self, target: Index, limit: int | None, tolerance
+        self, target: Index, limit: int | None, tolerance: Any
     ) -> npt.NDArray[np.intp]:
         """
         Get the indexer for the nearest index labels; requires an index with
@@ -3998,7 +4312,7 @@ class Index(IndexOpsMixin, PandasObject):
         self,
         target: Index,
         indexer: npt.NDArray[np.intp],
-        tolerance,
+        tolerance: Any,
     ) -> npt.NDArray[np.intp]:
         distance = self._difference_compat(target, indexer)
 
@@ -4035,7 +4349,9 @@ class Index(IndexOpsMixin, PandasObject):
         self._validate_indexer("positional", key.stop, "iloc")
         self._validate_indexer("positional", key.step, "iloc")
 
-    def _convert_slice_indexer(self, key: slice, kind: Literal["loc", "getitem"]):
+    def _convert_slice_indexer(
+        self, key: slice, kind: Literal["loc", "getitem"]
+    ) -> slice:
         """
         Convert a slice indexer.
 
@@ -4048,17 +4364,11 @@ class Index(IndexOpsMixin, PandasObject):
         kind : {'loc', 'getitem'}
         """
 
-        # potentially cast the bounds to integers
-        start, stop, step = key.start, key.stop, key.step
-
-        # figure out if this is a positional indexer
-        is_index_slice = is_valid_positional_slice(key)
-
         # TODO(GH#50617): once Series.__[gs]etitem__ is removed we should be able
         #  to simplify this.
         if kind == "getitem":
             # called from the getitem slicers, validate that we are in fact integers
-            if is_index_slice:
+            if is_valid_positional_slice(key):
                 # In this case the _validate_indexer checks below are redundant
                 return key
             elif self.dtype.kind in "iu":
@@ -4068,44 +4378,16 @@ class Index(IndexOpsMixin, PandasObject):
                 self._validate_indexer("slice", key.step, "getitem")
                 return key
 
-        # convert the slice to an indexer here; checking that the user didn't
-        #  pass a positional slice to loc
-        is_positional = is_index_slice and self._should_fallback_to_positional
-
-        # if we are mixed and have integers
-        if is_positional:
-            try:
-                # Validate start & stop
-                if start is not None:
-                    self.get_loc(start)
-                if stop is not None:
-                    self.get_loc(stop)
-                is_positional = False
-            except KeyError:
-                pass
-
         if com.is_null_slice(key):
-            # It doesn't matter if we are positional or label based
-            indexer = key
-        elif is_positional:
-            if kind == "loc":
-                # GH#16121, GH#24612, GH#31810
-                raise TypeError(
-                    "Slicing a positional slice with .loc is not allowed, "
-                    "Use .loc with labels or .iloc with positions instead.",
-                )
-            indexer = key
-        else:
-            indexer = self.slice_indexer(start, stop, step)
-
-        return indexer
+            return key
+        return self.slice_indexer(key.start, key.stop, key.step)
 
     @final
     def _raise_invalid_indexer(
         self,
         form: Literal["slice", "positional"],
-        key,
-        reraise: lib.NoDefault | None | Exception = lib.no_default,
+        key: object,
+        reraise: lib.NoDefault | Exception | None = lib.no_default,
     ) -> None:
         """
         Raise consistent invalid indexer message.
@@ -4140,14 +4422,17 @@ class Index(IndexOpsMixin, PandasObject):
 
     def reindex(
         self,
-        target,
+        target: Axes,
         method: ReindexMethod | None = None,
-        level=None,
+        level: Level | None = None,
         limit: int | None = None,
         tolerance: float | None = None,
     ) -> tuple[Index, npt.NDArray[np.intp] | None]:
         """
         Create index with target's values.
+
+        Optionally provides an indexer that maps the new labels back to the
+        original positions, and supports filling methods for non-exact matches.
 
         Parameters
         ----------
@@ -4200,9 +4485,9 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["car", "bike", "train", "tractor"])
         >>> idx
-        Index(['car', 'bike', 'train', 'tractor'], dtype='object')
+        Index(['car', 'bike', 'train', 'tractor'], dtype='str')
         >>> idx.reindex(["car", "bike"])
-        (Index(['car', 'bike'], dtype='object'), array([0, 1]))
+        (Index(['car', 'bike'], dtype='str'), array([0, 1]))
         """
         # GH6552: preserve names when reindexing to non-named target
         # (i.e. neither Index nor Series).
@@ -4214,13 +4499,15 @@ class Index(IndexOpsMixin, PandasObject):
 
         if not isinstance(target, Index) and len(target) == 0:
             if level is not None and self._is_multi:
-                # "Index" has no attribute "levels"; maybe "nlevels"?
                 idx = self.levels[level]  # type: ignore[attr-defined]
             else:
                 idx = self
             target = idx[:0]
         else:
-            target = ensure_index(target)
+            # MultiIndex.reindex already tupleizes equal-length tuples
+            target = ensure_index(
+                target, tupleize_list=False if self._is_multi else None
+            )
 
         if level is not None and (
             isinstance(self, ABCMultiIndex) or isinstance(target, ABCMultiIndex)
@@ -4231,29 +4518,32 @@ class Index(IndexOpsMixin, PandasObject):
             # TODO: tests where passing `keep_order=not self._is_multi`
             #  makes a difference for non-MultiIndex case
             target, indexer, _ = self._join_level(
-                target, level, how="right", keep_order=not self._is_multi
+                target,  # type: ignore[arg-type]
+                level,
+                how="right",
+                keep_order=not self._is_multi,
             )
 
+        elif self.equals(target):
+            indexer = None
+        elif self._index_as_unique:
+            indexer = self.get_indexer(
+                target, method=method, limit=limit, tolerance=tolerance
+            )
+        elif self._is_multi:
+            raise ValueError("cannot handle a non-unique multi-index!")
+        elif not self.is_unique:
+            # GH#42568
+            raise ValueError("cannot reindex on an axis with duplicate labels")
         else:
-            if self.equals(target):
-                indexer = None
-            else:
-                if self._index_as_unique:
-                    indexer = self.get_indexer(
-                        target, method=method, limit=limit, tolerance=tolerance
-                    )
-                elif self._is_multi:
-                    raise ValueError("cannot handle a non-unique multi-index!")
-                elif not self.is_unique:
-                    # GH#42568
-                    raise ValueError("cannot reindex on an axis with duplicate labels")
-                else:
-                    indexer, _ = self.get_indexer_non_unique(target)
+            indexer, _ = self.get_indexer_non_unique(target)
 
-        target = self._wrap_reindex_result(target, indexer, preserve_names)
+        target = self._wrap_reindex_result(target, indexer, preserve_names)  # type: ignore[arg-type]
         return target, indexer
 
-    def _wrap_reindex_result(self, target, indexer, preserve_names: bool):
+    def _wrap_reindex_result(
+        self, target: Index, indexer: npt.NDArray[np.intp] | None, preserve_names: bool
+    ) -> Index:
         target = self._maybe_preserve_names(target, preserve_names)
         return target
 
@@ -4330,9 +4620,13 @@ class Index(IndexOpsMixin, PandasObject):
                 new_indexer[~check] = -1
 
         if not isinstance(self, ABCMultiIndex):
-            new_index = Index(new_labels, name=self.name)
+            new_index = Index(new_labels, name=self.name, copy=False)
         else:
-            new_index = type(self).from_tuples(new_labels, names=self.names)
+            try:
+                new_index = type(self).from_tuples(new_labels, names=self.names)
+            except ValueError:
+                # missing labels are tuples of a different length, GH#50293
+                new_index = Index(new_labels, copy=False)
         return new_index, indexer, new_indexer
 
     # --------------------------------------------------------------------
@@ -4387,6 +4681,10 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Compute join_index and indexers to conform data structures to the new index.
 
+        This method computes the result of a join between two Index objects
+        using the specified join type, and optionally returns integer indexers
+        that map each original index to the new joined index.
+
         Parameters
         ----------
         other : Index
@@ -4402,8 +4700,16 @@ class Index(IndexOpsMixin, PandasObject):
 
         Returns
         -------
-        join_index, (left_indexer, right_indexer)
+        join_index : Index
             The new index.
+        left_indexer : np.ndarray[np.intp] or None
+            Only returned if ``return_indexers=True``. Positions in the calling
+            index of each element of ``join_index``, with -1 where there is no
+            match. May be None, meaning no reindexing is needed: ``join_index``
+            matches the calling index position by position.
+        right_indexer : np.ndarray[np.intp] or None
+            Only returned if ``return_indexers=True``. Same as ``left_indexer``,
+            for ``other``.
 
         See Also
         --------
@@ -4421,6 +4727,11 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx1.join(other=idx2, how="outer", return_indexers=True)
         (Index([1, 2, 3, 4, 5, 6], dtype='int64'),
         array([ 0,  1,  2, -1, -1, -1]), array([-1, -1, -1,  0,  1,  2]))
+
+        An indexer is None when that side needs no reindexing:
+
+        >>> idx1.join(idx2, how="left", return_indexers=True)
+        (Index([1, 2, 3], dtype='int64'), None, array([-1, -1, -1]))
         """
         if not isinstance(other, Index):
             warnings.warn(
@@ -4431,7 +4742,7 @@ class Index(IndexOpsMixin, PandasObject):
                 stacklevel=find_stack_level(),
             )
 
-        other = ensure_index(other)
+        other = ensure_index(other, tupleize_list=False)
         sort = sort or how == "outer"
 
         if isinstance(self, ABCDatetimeIndex) and isinstance(other, ABCDatetimeIndex):
@@ -4470,8 +4781,14 @@ class Index(IndexOpsMixin, PandasObject):
         if self.dtype != other.dtype:
             dtype = self._find_common_type_compat(other)
             this = self.astype(dtype, copy=False)
-            other = other.astype(dtype, copy=False)
-            return this.join(other, how=how, return_indexers=True)
+            that = other.astype(dtype, copy=False)
+            join_index, lidx, ridx = this.join(that, how=how, return_indexers=True)
+            # left/right joins keep the dtype of the side the values come from
+            if how == "left":
+                join_index = self if lidx is None else self.take(lidx)
+            elif how == "right":
+                join_index = other if ridx is None else other.take(ridx)
+            return join_index, lidx, ridx
         elif (
             isinstance(self, ABCCategoricalIndex)
             and isinstance(other, ABCCategoricalIndex)
@@ -4479,23 +4796,41 @@ class Index(IndexOpsMixin, PandasObject):
             and not self.categories.equals(other.categories)
         ):
             # dtypes are "equal" but categories are in different order
-            other = Index(other._values.reorder_categories(self.categories))
+            other = Index(other._values.reorder_categories(self.categories), copy=False)
 
         _validate_join_method(how)
 
         if (
             self.is_monotonic_increasing
             and other.is_monotonic_increasing
-            and self._can_use_libjoin
-            and other._can_use_libjoin
             and (self.is_unique or other.is_unique)
         ):
-            try:
-                return self._join_monotonic(other, how=how)
-            except TypeError:
-                # object dtype; non-comparable objects
-                pass
-        elif not self.is_unique or not other.is_unique:
+            if self._can_use_libjoin and other._can_use_libjoin:
+                if self.equals(other):
+                    ret_index = other if how == "right" else self
+                    return ret_index, None, None
+                try:
+                    return self._join_monotonic(other, how=how)
+                except TypeError:
+                    # object dtype; non-comparable objects
+                    pass
+            elif isinstance(self, ABCRangeIndex):
+                # RangeIndex._join_monotonic doesn't use libjoin;
+                #  it uses pure-Python range operations.
+                try:
+                    return self._join_monotonic(other, how=how)
+                except (TypeError, NotImplementedError):
+                    pass
+
+        if (
+            self.equals(other)
+            and (self.is_unique or other.is_unique)
+            and (not sort or self.is_monotonic_increasing)
+        ):
+            ret_index = other if how == "right" else self
+            return ret_index, None, None
+
+        if not self.is_unique or not other.is_unique:
             return self._join_non_unique(other, how=how, sort=sort)
 
         return self._join_via_get_indexer(other, how, sort)
@@ -4510,7 +4845,7 @@ class Index(IndexOpsMixin, PandasObject):
         ridx: np.ndarray | None
 
         if len(other):
-            how = cast(JoinHow, {"left": "right", "right": "left"}.get(how, how))
+            how = cast("JoinHow", {"left": "right", "right": "left"}.get(how, how))
             join_index, ridx, lidx = other._join_empty(self, how, sort)
         elif how in ["left", "outer"]:
             if sort and not self.is_monotonic_increasing:
@@ -4559,26 +4894,28 @@ class Index(IndexOpsMixin, PandasObject):
             except TypeError:
                 join_index = self.union(other)
                 try:
-                    join_index = _maybe_try_sort(join_index, sort)
+                    join_index = _maybe_try_sort(join_index, sort)  # type: ignore[assignment]
                 except TypeError:
                     pass
 
         names = other.names if how == "right" else self.names
-        if join_index.names != names:
-            join_index = join_index.set_names(names)
+        if join_index.names != names:  # pyright: ignore[reportAttributeAccessIssue]
+            join_index = join_index.set_names(names)  # pyright: ignore[reportAttributeAccessIssue]
 
         if join_index is self:
             lindexer = None
         else:
-            lindexer = self.get_indexer_for(join_index)
+            lindexer = self.get_indexer_for(join_index)  # pyright: ignore[reportArgumentType]
         if join_index is other:
             rindexer = None
         else:
-            rindexer = other.get_indexer_for(join_index)
-        return join_index, lindexer, rindexer
+            rindexer = other.get_indexer_for(join_index)  # pyright: ignore[reportArgumentType]
+        return join_index, lindexer, rindexer  # pyright: ignore[reportReturnType]
 
     @final
-    def _join_multi(self, other: Index, how: JoinHow):
+    def _join_multi(
+        self, other: Index, how: JoinHow
+    ) -> tuple[Index, npt.NDArray[np.intp] | None, npt.NDArray[np.intp] | None]:
         from pandas.core.indexes.multi import MultiIndex
         from pandas.core.reshape.merge import restore_dropped_levels_multijoin
 
@@ -4605,8 +4942,8 @@ class Index(IndexOpsMixin, PandasObject):
                 self_jnlevels = self
                 other_jnlevels = other.reorder_levels(self.names)
             else:
-                self_jnlevels = self.droplevel(ldrop_names)
-                other_jnlevels = other.droplevel(rdrop_names)
+                self_jnlevels = self.droplevel(ldrop_names)  # type: ignore[assignment]
+                other_jnlevels = other.droplevel(rdrop_names)  # type: ignore[assignment]
 
             # Join left and right
             # Join on same leveled multi-index frames is supported
@@ -4697,7 +5034,7 @@ class Index(IndexOpsMixin, PandasObject):
 
     @final
     def _join_level(
-        self, other: Index, level, how: JoinHow = "left", keep_order: bool = True
+        self, other: Index, level: Level, how: JoinHow = "left", keep_order: bool = True
     ) -> tuple[MultiIndex, npt.NDArray[np.intp] | None, npt.NDArray[np.intp] | None]:
         """
         The join method *only* affects the level of the resulting
@@ -4789,37 +5126,36 @@ class Index(IndexOpsMixin, PandasObject):
 
             if keep_order:  # just drop missing values. o.w. keep order
                 left_indexer = np.arange(len(left), dtype=np.intp)
-                left_indexer = cast(np.ndarray, left_indexer)
+                left_indexer = cast("np.ndarray", left_indexer)
                 mask = new_lev_codes != -1
                 if not mask.all():
                     new_codes = [lab[mask] for lab in new_codes]
                     left_indexer = left_indexer[mask]
 
-            else:  # tie out the order with other
-                if level == 0:  # outer most level, take the fast route
-                    max_new_lev = 0 if len(new_lev_codes) == 0 else new_lev_codes.max()
-                    ngroups = 1 + max_new_lev
-                    left_indexer, counts = libalgos.groupsort_indexer(
-                        new_lev_codes, ngroups
-                    )
+            elif level == 0:  # outer most level, take the fast route
+                max_new_lev = 0 if len(new_lev_codes) == 0 else new_lev_codes.max()
+                ngroups = 1 + max_new_lev
+                left_indexer, counts = libalgos.groupsort_indexer(
+                    new_lev_codes, ngroups
+                )
 
-                    # missing values are placed first; drop them!
-                    left_indexer = left_indexer[counts[0] :]
-                    new_codes = [lab[left_indexer] for lab in new_codes]
+                # missing values are placed first; drop them!
+                left_indexer = left_indexer[counts[0] :]
+                new_codes = [lab[left_indexer] for lab in new_codes]
 
-                else:  # sort the leaves
-                    mask = new_lev_codes != -1
-                    mask_all = mask.all()
-                    if not mask_all:
-                        new_codes = [lab[mask] for lab in new_codes]
+            else:  # sort the leaves
+                mask = new_lev_codes != -1
+                mask_all = mask.all()
+                if not mask_all:
+                    new_codes = [lab[mask] for lab in new_codes]
 
-                    left_indexer = _get_leaf_sorter(new_codes[: level + 1])
-                    new_codes = [lab[left_indexer] for lab in new_codes]
+                left_indexer = _get_leaf_sorter(new_codes[: level + 1])
+                new_codes = [lab[left_indexer] for lab in new_codes]
 
-                    # left_indexers are w.r.t masked frame.
-                    # reverse to original frame!
-                    if not mask_all:
-                        left_indexer = mask.nonzero()[0][left_indexer]
+                # left_indexers are w.r.t masked frame.
+                # reverse to original frame!
+                if not mask_all:
+                    left_indexer = mask.nonzero()[0][left_indexer]
 
             join_index = MultiIndex(
                 levels=new_levels,
@@ -4854,13 +5190,6 @@ class Index(IndexOpsMixin, PandasObject):
         assert other.dtype == self.dtype
         assert self._can_use_libjoin and other._can_use_libjoin
 
-        if self.equals(other):
-            # This is a convenient place for this check, but its correctness
-            #  does not depend on monotonicity, so it could go earlier
-            #  in the calling method.
-            ret_index = other if how == "right" else self
-            return ret_index, None, None
-
         ridx: npt.NDArray[np.intp] | None
         lidx: npt.NDArray[np.intp] | None
 
@@ -4869,11 +5198,15 @@ class Index(IndexOpsMixin, PandasObject):
                 # We can perform much better than the general case
                 join_index = self
                 lidx = None
-                ridx = self._left_indexer_unique(other)
+                ridx = self._left_indexer_unique(other)  # pyright: ignore[reportArgumentType]
             else:
-                join_array, lidx, ridx = self._left_indexer(other)
+                join_array, lidx, ridx = self._left_indexer(other)  # pyright: ignore[reportArgumentType]
                 join_index, lidx, ridx = self._wrap_join_result(
-                    join_array, other, lidx, ridx, how
+                    join_array,
+                    other,  # pyright: ignore[reportArgumentType]
+                    lidx,
+                    ridx,
+                    how,  # pyright: ignore[reportArgumentType]
                 )
         elif how == "right":
             if self.is_unique:
@@ -4884,17 +5217,29 @@ class Index(IndexOpsMixin, PandasObject):
             else:
                 join_array, ridx, lidx = other._left_indexer(self)
                 join_index, lidx, ridx = self._wrap_join_result(
-                    join_array, other, lidx, ridx, how
+                    join_array,
+                    other,  # pyright: ignore[reportArgumentType]
+                    lidx,
+                    ridx,
+                    how,  # pyright: ignore[reportArgumentType]
                 )
         elif how == "inner":
-            join_array, lidx, ridx = self._inner_indexer(other)
+            join_array, lidx, ridx = self._inner_indexer(other)  # pyright: ignore[reportArgumentType]
             join_index, lidx, ridx = self._wrap_join_result(
-                join_array, other, lidx, ridx, how
+                join_array,
+                other,  # pyright: ignore[reportArgumentType]
+                lidx,
+                ridx,
+                how,  # pyright: ignore[reportArgumentType]
             )
         elif how == "outer":
-            join_array, lidx, ridx = self._outer_indexer(other)
+            join_array, lidx, ridx = self._outer_indexer(other)  # pyright: ignore[reportArgumentType]
             join_index, lidx, ridx = self._wrap_join_result(
-                join_array, other, lidx, ridx, how
+                join_array,
+                other,  # pyright: ignore[reportArgumentType]
+                lidx,
+                ridx,
+                how,  # pyright: ignore[reportArgumentType]
             )
 
         lidx = None if lidx is None else ensure_platform_int(lidx)
@@ -4922,7 +5267,9 @@ class Index(IndexOpsMixin, PandasObject):
         elif ridx is None:
             join_index = other
         else:
-            join_index = self._constructor._with_infer(joined, dtype=self.dtype)
+            join_index = self._constructor._with_infer(
+                joined, dtype=self.dtype, copy=False
+            )
 
         names = other.names if how == "right" else self.names
         if join_index.names != names:
@@ -4957,12 +5304,10 @@ class Index(IndexOpsMixin, PandasObject):
                 )
             )
         # Exclude index types where the conversion to numpy converts to object dtype,
-        #  which negates the performance benefit of libjoin
-        # Subclasses should override to return False if _get_join_target is
-        #  not zero-copy.
-        # TODO: exclude RangeIndex (which allocates memory)?
-        #  Doing so seems to break test_concat_datetime_timezone
-        return not isinstance(self, (ABCIntervalIndex, ABCMultiIndex))
+        #  which negates the performance benefit of libjoin.
+        # Also exclude RangeIndex which allocates memory in _get_join_target,
+        #  negating the performance benefit of the fastpath.
+        return not isinstance(self, (ABCIntervalIndex, ABCMultiIndex, ABCRangeIndex))
 
     # --------------------------------------------------------------------
     # Uncategorized Methods
@@ -4977,6 +5322,17 @@ class Index(IndexOpsMixin, PandasObject):
            We recommend using :attr:`Index.array` or
            :meth:`Index.to_numpy`, depending on whether you need
            a reference to the underlying data or a NumPy array.
+           The return type of ``.values`` depends on the dtype: it is a
+           :class:`numpy.ndarray` for some dtypes (for example ``int64``
+           or ``float64``) and an
+           :class:`~pandas.api.extensions.ExtensionArray` for others (for
+           example ``interval``, ``category``, or nullable ``Int64``),
+           which makes it harder to write code that works across dtypes.
+           :attr:`Index.array` always returns the underlying array as an
+           :class:`~pandas.api.extensions.ExtensionArray`, and
+           :meth:`Index.to_numpy` always returns a :class:`numpy.ndarray`
+           and accepts ``dtype``, ``copy``, and ``na_value`` arguments to
+           control the conversion.
 
         .. versionchanged:: 3.0.0
 
@@ -4993,7 +5349,8 @@ class Index(IndexOpsMixin, PandasObject):
 
         Examples
         --------
-        For :class:`pandas.Index`:
+        For an :class:`Index` backed by a NumPy dtype such as ``int64``,
+        ``.values`` returns a :class:`numpy.ndarray`:
 
         >>> idx = pd.Index([1, 2, 3])
         >>> idx
@@ -5001,31 +5358,115 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.values
         array([1, 2, 3])
 
-        For :class:`pandas.IntervalIndex`:
+        For an :class:`Index` backed by an extension dtype such as
+        ``interval``, ``.values`` returns an
+        :class:`~pandas.api.extensions.ExtensionArray` instead, while
+        :meth:`Index.to_numpy` always returns a :class:`numpy.ndarray`:
 
         >>> idx = pd.interval_range(start=0, end=5)
         >>> idx.values
         <IntervalArray>
         [(0, 1], (1, 2], (2, 3], (3, 4], (4, 5]]
         Length: 5, dtype: interval[int64, right]
+        >>> idx.to_numpy()
+        array([Interval(0, 1, closed='right'), Interval(1, 2, closed='right'),
+               Interval(2, 3, closed='right'), Interval(3, 4, closed='right'),
+               Interval(4, 5, closed='right')], dtype=object)
         """
         data = self._data
         if isinstance(data, np.ndarray):
             data = data.view()
             data.flags.writeable = False
+        else:
+            # GH#38547 don't allow mutating the Index through its .values;
+            #  an Index is immutable, and in-place mutation here would
+            #  silently corrupt it (e.g. leave a stale lookup engine).
+            data = data.view()
+            data._readonly = True
         return data
 
     @cache_readonly
-    @doc(IndexOpsMixin.array)
     def array(self) -> ExtensionArray:
+        """
+        The ExtensionArray of the data backing this Index.
+
+        This property provides direct access to the underlying array data of
+        an Index without requiring conversion to a NumPy array. It
+        returns an ExtensionArray, which is the native storage format for
+        pandas extension dtypes.
+
+        .. versionchanged:: 3.1.0
+
+           The returned array is read-only, since an Index is immutable.
+
+        Returns
+        -------
+        ExtensionArray
+            An ExtensionArray of the values stored within. For extension
+            types, this is the actual array. For NumPy native types, this
+            is a thin (no copy) wrapper around :class:`numpy.ndarray`.
+
+            ``.array`` differs from ``.values``, which may require converting
+            the data to a different form.
+
+        See Also
+        --------
+        Index.to_numpy : Similar method that always returns a NumPy array.
+        Series.to_numpy : Similar method that always returns a NumPy array.
+
+        Notes
+        -----
+        This table lays out the different array types for each extension
+        dtype within pandas.
+
+        ================== =============================
+        dtype              array type
+        ================== =============================
+        category           Categorical
+        period             PeriodArray
+        interval           IntervalArray
+        IntegerNA          IntegerArray
+        string             StringArray
+        boolean            BooleanArray
+        datetime64[ns, tz] DatetimeArray
+        ================== =============================
+
+        For any 3rd-party extension types, the array type will be an
+        ExtensionArray.
+
+        For all remaining dtypes ``.array`` will be a
+        :class:`arrays.NumpyExtensionArray` wrapping the actual ndarray
+        stored within. If you absolutely need a NumPy array (possibly with
+        copying / coercing data), then use :meth:`Series.to_numpy` instead.
+
+        Examples
+        --------
+        For regular NumPy types like int, and float, a NumpyExtensionArray
+        is returned.
+
+        >>> pd.Index([1, 2, 3]).array
+        <NumpyExtensionArray>
+        [1, 2, 3]
+        Length: 3, dtype: int64
+
+        For extension types, like Categorical, the actual ExtensionArray
+        is returned
+
+        >>> idx = pd.Index(pd.Categorical(["a", "b", "a"]))
+        >>> idx.array
+        ['a', 'b', 'a']
+        Categories (2, str): ['a', 'b']
+        """
         array = self._data
         if isinstance(array, np.ndarray):
             from pandas.core.arrays.numpy_ import NumpyExtensionArray
 
             array = NumpyExtensionArray(array)
-        # TODO decide on read-only https://github.com/pandas-dev/pandas/issues/63099
-        # array = array.view()
-        # array._readonly = True
+        # GH#38547 an Index is immutable; return a read-only view so the
+        #  Index cannot be silently corrupted by mutating the returned array
+        #  (which would also leave a stale lookup engine behind).
+        array = array.view()
+        array._readonly = True
         return array
 
     @property
@@ -5037,16 +5478,19 @@ class Index(IndexOpsMixin, PandasObject):
 
         ``_values`` are consistent between ``Series`` and ``Index``.
 
-        It may differ from the public '.values' method.
+        It may differ from the public '.values' method, though this
+        difference is deprecated and will be removed in a future version.
 
         index             | values          | _values       |
         ----------------- | --------------- | ------------- |
         Index             | ndarray         | ndarray       |
         CategoricalIndex  | Categorical     | Categorical   |
         DatetimeIndex     | ndarray[M8ns]   | DatetimeArray |
-        DatetimeIndex[tz] | ndarray[M8ns]   | DatetimeArray |
-        PeriodIndex       | ndarray[object] | PeriodArray   |
+        DatetimeIndex[tz] | ndarray[M8ns]*  | DatetimeArray |
+        PeriodIndex       | ndarray[object]*| PeriodArray   |
         IntervalIndex     | IntervalArray   | IntervalArray |
+
+        * Will return the ExtensionArray in a future version (deprecated).
 
         See Also
         --------
@@ -5073,20 +5517,38 @@ class Index(IndexOpsMixin, PandasObject):
             elif pa.types.is_duration(pa_type):
                 vals = vals._to_timedeltaarray()
                 return vals._ndarray.view("i8")
-        if (
-            type(self) is Index
-            and isinstance(self._values, ExtensionArray)
-            and not isinstance(self._values, BaseMaskedArray)
-            and not (
-                isinstance(self._values, ArrowExtensionArray)
-                and is_numeric_dtype(self.dtype)
-                # Exclude decimal
-                and self.dtype.kind != "O"
-            )
-        ):
-            # TODO(ExtensionIndex): remove special-case, just use self._values
-            return self._values.astype(object)
+        if self._engine_target_is_object_cast:
+            return vals.astype(object)
         return vals
+
+    @final
+    @cache_readonly
+    def _engine_target_is_object_cast(self) -> bool:
+        """
+        Whether _get_engine_target casts our ExtensionArray to an object ndarray.
+
+        Lets callers tell whether the engine would be an object engine without
+        building it.
+        """
+        vals = self._values
+        if (
+            type(self) is not Index
+            or not isinstance(vals, ExtensionArray)
+            or isinstance(vals, (BaseMaskedArray, StringArray))
+        ):
+            return False
+        if isinstance(vals, ArrowExtensionArray):
+            dtype = self.dtype
+            if dtype.kind in "Mm":
+                import pyarrow as pa
+
+                pa_type = vals._pa_array.type
+                if pa.types.is_timestamp(pa_type) or pa.types.is_duration(pa_type):
+                    return False
+            # Numeric types other than decimal go to the engine as-is
+            return not is_numeric_dtype(dtype) or dtype.kind == "O"
+        # TODO(ExtensionIndex): remove special-case, just use self._values
+        return True
 
     @final
     def _get_join_target(self) -> np.ndarray:
@@ -5106,7 +5568,6 @@ class Index(IndexOpsMixin, PandasObject):
             # "mM" cases will go through _get_engine_target and cast to i8
             return self._values.to_numpy()
 
-        # TODO: exclude ABCRangeIndex case here as it copies
         target = self._get_engine_target()
         if not isinstance(target, np.ndarray):
             raise ValueError("_can_use_libjoin should return False.")
@@ -5117,14 +5578,58 @@ class Index(IndexOpsMixin, PandasObject):
         Cast the ndarray returned from one of the libjoin.foo_indexer functions
         back to type(self._data).
         """
-        if isinstance(self.values, BaseMaskedArray):
-            return type(self.values)(result, np.zeros(result.shape, dtype=np.bool_))
-        elif isinstance(self.values, (ArrowExtensionArray, StringArray)):
-            return type(self.values)._from_sequence(result, dtype=self.dtype)
+        vals = self._values
+        if isinstance(vals, BaseMaskedArray):
+            return type(vals)(result, np.zeros(result.shape, dtype=np.bool_))
+        elif (
+            isinstance(vals, ArrowExtensionArray)
+            and isinstance(self.dtype, ArrowDtype)
+            and result.dtype != object
+        ):
+            # e.g. numeric, bool, timestamp or duration. This is only used if our
+            # array is monotonic, so there are no missing values to mask.
+            import pyarrow as pa
+
+            return type(vals)(pa.array(result, type=vals._pa_array.type))
+        elif isinstance(vals, (ArrowExtensionArray, StringArray)):
+            return type(vals)._from_sequence(result, dtype=self.dtype)
         return result
 
-    @doc(IndexOpsMixin._memory_usage)
     def memory_usage(self, deep: bool = False) -> int:
+        """
+        Memory usage of the values.
+
+        Returns the number of bytes consumed by the Index. When ``deep=True``,
+        the memory consumption of underlying objects referencing this Index
+        (e.g., the characters of object-dtype values) is included.
+
+        Parameters
+        ----------
+        deep : bool, default False
+            Introspect the data deeply, interrogate
+            `object` dtypes for system-level memory consumption.
+
+        Returns
+        -------
+        bytes used
+            Returns memory usage of the values in the Index in bytes.
+
+        See Also
+        --------
+        numpy.ndarray.nbytes : Total bytes consumed by the elements of the
+            array.
+
+        Notes
+        -----
+        Memory usage does not include memory consumed by elements that
+        are not components of the array if deep=False or if used on PyPy
+
+        Examples
+        --------
+        >>> idx = pd.Index([1, 2, 3])
+        >>> idx.memory_usage()
+        24
+        """
         result = self._memory_usage(deep=deep)
 
         # include our engine hashtable, only if it's already cached
@@ -5133,7 +5638,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def where(self, cond, other=None) -> Index:
+    def where(self, cond: np.ndarray, other: object = None) -> Index:
         """
         Replace values where the condition is False.
 
@@ -5161,21 +5666,36 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["car", "bike", "train", "tractor"])
         >>> idx
-        Index(['car', 'bike', 'train', 'tractor'], dtype='object')
+        Index(['car', 'bike', 'train', 'tractor'], dtype='str')
         >>> idx.where(idx.isin(["car", "train"]), "other")
-        Index(['car', 'other', 'train', 'other'], dtype='object')
+        Index(['car', 'other', 'train', 'other'], dtype='str')
         """
         if isinstance(self, ABCMultiIndex):
             raise NotImplementedError(
                 ".where is not supported for MultiIndex operations"
             )
         cond = np.asarray(cond, dtype=bool)
-        return self.putmask(~cond, other)
+
+        from pandas import Series
+
+        # Pass pandas objects (not their underlying arrays) so that CoW
+        #  references are tracked in the no-copy cases (GH#65265).
+        ser = Series(self, copy=False)
+        try:
+            result_ser = ser.where(cond, other)
+        except (TypeError, ValueError):
+            # e.g. Categorical with a value not in categories;
+            # find a common dtype and retry
+            dtype = self._find_common_type_compat(other)
+            if dtype == self.dtype:
+                raise
+            return self.astype(dtype).where(cond, other)
+        return Index(result_ser, dtype=result_ser.dtype, name=self.name, copy=False)
 
     # construction helpers
     @final
     @classmethod
-    def _raise_scalar_data_error(cls, data):
+    def _raise_scalar_data_error(cls, data: object) -> NoReturn:
         # We return the TypeError so that we can raise it from the constructor
         #  in order to keep mypy happy
         raise TypeError(
@@ -5184,7 +5704,22 @@ class Index(IndexOpsMixin, PandasObject):
             "was passed"
         )
 
-    def _validate_fill_value(self, value):
+    @classmethod
+    def _maybe_copy_array_input(
+        cls, data: object, copy: bool | None, dtype: Dtype | None
+    ) -> tuple[Any, bool]:
+        """
+        Ensure that the input data is copied if necessary.
+        GH#63388
+        """
+        if isinstance(data, (ExtensionArray, np.ndarray)):
+            if copy is not False:
+                if dtype is None or astype_is_view(data.dtype, pandas_dtype(dtype)):
+                    data = data.copy()
+                    copy = False
+        return data, bool(copy)
+
+    def _validate_fill_value(self, value: object) -> object:
         """
         Check if the value can be inserted into our array without casting,
         and convert it to an appropriate native type if necessary.
@@ -5264,10 +5799,18 @@ class Index(IndexOpsMixin, PandasObject):
     __hash__: ClassVar[None]  # type: ignore[assignment]
 
     @final
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: object, value: object) -> None:
         raise TypeError("Index does not support mutable operations")
 
-    def __getitem__(self, key):
+    @overload
+    def __getitem__(self, key: SupportsIndex) -> Any: ...
+
+    @overload
+    def __getitem__(
+        self, key: slice | np.ndarray | list[int] | list[bool] | Series
+    ) -> Index: ...
+
+    def __getitem__(self, key: Any) -> Any:
         """
         Override numpy.ndarray's __getitem__ method to work as desired.
 
@@ -5284,7 +5827,7 @@ class Index(IndexOpsMixin, PandasObject):
         if is_integer(key) or is_float(key):
             # GH#44051 exclude bool, which would return a 2d ndarray
             key = com.cast_scalar_indexer(key)
-            return getitem(key)
+            return maybe_unbox_numpy_scalar(getitem(key), object_with_dtype=self)
 
         if isinstance(key, slice):
             # This case is separated from the conditional above to avoid
@@ -5330,7 +5873,7 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def _can_hold_identifiers_and_holds_name(self, name) -> bool:
+    def _can_hold_identifiers_and_holds_name(self, name: Hashable) -> bool:
         """
         Faster check for ``name in self`` when we know `name` is a Python
         identifier (e.g. in NDFrame.__getattr__, which hits this to support
@@ -5340,7 +5883,7 @@ class Index(IndexOpsMixin, PandasObject):
         https://github.com/pandas-dev/pandas/issues/19764
         """
         if (
-            is_object_dtype(self.dtype)
+            self.dtype == object
             or is_string_dtype(self.dtype)
             or isinstance(self.dtype, CategoricalDtype)
         ):
@@ -5350,6 +5893,9 @@ class Index(IndexOpsMixin, PandasObject):
     def append(self, other: Index | Sequence[Index]) -> Index:
         """
         Append a collection of Index options together.
+
+        This method concatenates one or more Index objects to the current
+        index, returning a new Index containing all elements in order.
 
         Parameters
         ----------
@@ -5389,7 +5935,7 @@ class Index(IndexOpsMixin, PandasObject):
         names = {obj.name for obj in to_concat}
         name = None if len(names) > 1 else self.name
 
-        return self._concat(to_concat, name)
+        return self._concat(to_concat, name)  # pyright: ignore[reportArgumentType]
 
     def _concat(self, to_concat: list[Index], name: Hashable) -> Index:
         """
@@ -5399,19 +5945,21 @@ class Index(IndexOpsMixin, PandasObject):
 
         result = concat_compat(to_concat_vals)
 
-        return Index._with_infer(result, name=name)
+        return Index._with_infer(result, name=name, copy=False)
 
-    def putmask(self, mask, value) -> Index:
+    def putmask(self, mask: npt.NDArray[np.bool_], value: object) -> Index:
         """
         Return a new Index of the values set with the mask.
+
+        Replaces elements of the Index where the corresponding mask entry is
+        ``True``, returning a new Index rather than modifying in place.
 
         Parameters
         ----------
         mask : array-like of bool
             Array of booleans denoting where values should be replaced.
-        value : scalar
-            Scalar value to use to fill holes (e.g. 0).
-            This value cannot be a list-likes.
+        value : scalar or array-like
+            Value to use to fill holes (e.g. 0).
 
         Returns
         -------
@@ -5433,39 +5981,7 @@ class Index(IndexOpsMixin, PandasObject):
         mask, noop = validate_putmask(self._values, mask)
         if noop:
             return self.copy()
-
-        if self.dtype != object and is_valid_na_for_dtype(value, self.dtype):
-            # e.g. None -> np.nan, see also Block._standardize_fill_value
-            value = self._na_value
-
-        try:
-            converted = self._validate_fill_value(value)
-        except (LossySetitemError, ValueError, TypeError) as err:
-            if is_object_dtype(self.dtype):  # pragma: no cover
-                raise err
-
-            # See also: Block.coerce_to_target_dtype
-            dtype = self._find_common_type_compat(value)
-            if dtype == self.dtype:
-                # GH#56376 avoid RecursionError
-                raise AssertionError(
-                    "Something has gone wrong. Please report a bug at "
-                    "github.com/pandas-dev/pandas"
-                ) from err
-            return self.astype(dtype).putmask(mask, value)
-
-        values = self._values.copy()
-
-        if isinstance(values, np.ndarray):
-            converted = setitem_datetimelike_compat(values, mask.sum(), converted)
-            np.putmask(values, mask, converted)
-
-        else:
-            # Note: we use the original value here, not converted, as
-            #  _validate_fill_value is not idempotent
-            values._putmask(mask, value)
-
-        return self._shallow_copy(values)
+        return self.where(~mask, value)
 
     def equals(self, other: Any) -> bool:
         """
@@ -5505,7 +6021,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         >>> idx2 = pd.Index(["1", "2", "3"])
         >>> idx2
-        Index(['1', '2', '3'], dtype='object')
+        Index(['1', '2', '3'], dtype='str')
 
         >>> idx1.equals(idx2)
         False
@@ -5560,7 +6076,7 @@ class Index(IndexOpsMixin, PandasObject):
             if not isinstance(other, type(self)):
                 return False
 
-            earr = cast(ExtensionArray, self._data)
+            earr = cast("ExtensionArray", self._data)
             return earr.equals(other._data)
 
         if isinstance(other.dtype, ExtensionDtype):
@@ -5570,9 +6086,13 @@ class Index(IndexOpsMixin, PandasObject):
         return array_equivalent(self._values, other._values)
 
     @final
-    def identical(self, other) -> bool:
+    def identical(self, other: Index) -> bool:
         """
         Similar to equals, but checks that object attributes and types are also equal.
+
+        While :meth:`Index.equals` only checks that the elements are the same,
+        this method additionally verifies that the Index objects have matching
+        types and attributes (e.g., ``name``).
 
         Parameters
         ----------
@@ -5614,7 +6134,7 @@ class Index(IndexOpsMixin, PandasObject):
         )
 
     @final
-    def asof(self, label):
+    def asof(self, label: Hashable) -> Hashable:
         """
         Return the label from the index, or, if not present, the previous one.
 
@@ -5686,7 +6206,7 @@ class Index(IndexOpsMixin, PandasObject):
             if isinstance(loc, slice):
                 return self[loc][-1]
 
-        return self[loc]
+        return self[loc]  # pyright: ignore[reportReturnType]
 
     def asof_locs(
         self, where: Index, mask: npt.NDArray[np.bool_]
@@ -5739,12 +6259,10 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.asof_locs(where, mask)
         array([-1,  0,  0])
         """
-        # error: No overload variant of "searchsorted" of "ndarray" matches argument
-        # types "Union[ExtensionArray, ndarray[Any, Any]]", "str"
         # TODO: will be fixed when ExtensionArray.searchsorted() is fixed
         locs = self._values[mask].searchsorted(
-            where._values,
-            side="right",  # type: ignore[call-overload]
+            where._values,  # pyright: ignore[reportArgumentType]
+            side="right",
         )
         locs = np.where(locs > 0, locs - 1, 0)
 
@@ -5762,7 +6280,7 @@ class Index(IndexOpsMixin, PandasObject):
         return_indexer: Literal[False] = ...,
         ascending: bool = ...,
         na_position: NaPosition = ...,
-        key: Callable | None = ...,
+        key: Callable[..., Any] | None = ...,
     ) -> Self: ...
 
     @overload
@@ -5772,7 +6290,7 @@ class Index(IndexOpsMixin, PandasObject):
         return_indexer: Literal[True],
         ascending: bool = ...,
         na_position: NaPosition = ...,
-        key: Callable | None = ...,
+        key: Callable[..., Any] | None = ...,
     ) -> tuple[Self, np.ndarray]: ...
 
     @overload
@@ -5782,7 +6300,7 @@ class Index(IndexOpsMixin, PandasObject):
         return_indexer: bool = ...,
         ascending: bool = ...,
         na_position: NaPosition = ...,
-        key: Callable | None = ...,
+        key: Callable[..., Any] | None = ...,
     ) -> Self | tuple[Self, np.ndarray]: ...
 
     def sort_values(
@@ -5791,7 +6309,7 @@ class Index(IndexOpsMixin, PandasObject):
         return_indexer: bool = False,
         ascending: bool = True,
         na_position: NaPosition = "last",
-        key: Callable | None = None,
+        key: Callable[..., Any] | None = None,
     ) -> Self | tuple[Self, np.ndarray]:
         """
         Return a sorted copy of the index.
@@ -5844,6 +6362,8 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.sort_values(ascending=False, return_indexer=True)
         (Index([1000, 100, 10, 1], dtype='int64'), array([3, 1, 0, 2]))
         """
+        ascending = validate_scalar_ascending(ascending, "Index")
+
         if key is None and (
             (ascending and self.is_monotonic_increasing)
             or (not ascending and self.is_monotonic_decreasing)
@@ -5861,7 +6381,7 @@ class Index(IndexOpsMixin, PandasObject):
                 items=self, ascending=ascending, na_position=na_position, key=key
             )
         else:
-            idx = cast(Index, ensure_key_mapped(self, key))
+            idx = cast("Index", ensure_key_mapped(self, key))
             _as = idx.argsort(na_position=na_position)
             if not ascending:
                 _as = _as[::-1]
@@ -5869,11 +6389,11 @@ class Index(IndexOpsMixin, PandasObject):
         sorted_index = self.take(_as)
 
         if return_indexer:
-            return sorted_index, _as
+            return sorted_index, _as  # pyright: ignore[reportReturnType]
         else:
-            return sorted_index
+            return sorted_index  # pyright: ignore[reportReturnType]
 
-    def shift(self, periods: int = 1, freq=None) -> Self:
+    def shift(self, periods: int = 1, freq: Frequency | None = None) -> Self:
         """
         Shift index by desired number of time frequency increments.
 
@@ -5912,14 +6432,14 @@ class Index(IndexOpsMixin, PandasObject):
         >>> month_starts
         DatetimeIndex(['2011-01-01', '2011-02-01', '2011-03-01', '2011-04-01',
                        '2011-05-01'],
-                      dtype='datetime64[ns]', freq='MS')
+                      dtype='datetime64[us]', freq='MS')
 
         Shift the index by 10 days.
 
         >>> month_starts.shift(10, freq="D")
         DatetimeIndex(['2011-01-11', '2011-02-11', '2011-03-11', '2011-04-11',
                        '2011-05-11'],
-                      dtype='datetime64[ns]', freq=None)
+                      dtype='datetime64[us]', freq=None)
 
         The default value of `freq` is the `freq` attribute of the index,
         which is 'MS' (month start) in this example.
@@ -5927,16 +6447,20 @@ class Index(IndexOpsMixin, PandasObject):
         >>> month_starts.shift(10)
         DatetimeIndex(['2011-11-01', '2011-12-01', '2012-01-01', '2012-02-01',
                        '2012-03-01'],
-                      dtype='datetime64[ns]', freq='MS')
+                      dtype='datetime64[us]', freq='MS')
         """
         raise NotImplementedError(
             f"This method is only implemented for DatetimeIndex, PeriodIndex and "
             f"TimedeltaIndex; Got type {type(self).__name__}"
         )
 
-    def argsort(self, *args, **kwargs) -> npt.NDArray[np.intp]:
+    def argsort(self, *args: Any, **kwargs: Any) -> npt.NDArray[np.intp]:
         """
         Return the integer indices that would sort the index.
+
+        This method returns an array of indices that indicate the order in
+        which elements of the index should be arranged to produce a sorted
+        index. It delegates to the underlying array's ``argsort`` method.
 
         Parameters
         ----------
@@ -5960,92 +6484,27 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["b", "a", "d", "c"])
         >>> idx
-        Index(['b', 'a', 'd', 'c'], dtype='object')
+        Index(['b', 'a', 'd', 'c'], dtype='str')
 
         >>> order = idx.argsort()
         >>> order
         array([1, 0, 3, 2])
 
         >>> idx[order]
-        Index(['a', 'b', 'c', 'd'], dtype='object')
+        Index(['a', 'b', 'c', 'd'], dtype='str')
         """
         # This works for either ndarray or EA, is overridden
         #  by RangeIndex, MultIIndex
         return self._data.argsort(*args, **kwargs)
 
-    def _check_indexing_error(self, key) -> None:
+    def _check_indexing_error(self, key: object) -> None:
         if not is_scalar(key):
             # if key is not a scalar, directly raise an error (the code below
             # would convert to numpy arrays and raise later any way) - GH29926
             raise InvalidIndexError(key)
 
-    @cache_readonly
-    def _should_fallback_to_positional(self) -> bool:
-        """
-        Should an integer key be treated as positional?
-        """
-        return self.inferred_type not in {
-            "integer",
-            "mixed-integer",
-            "floating",
-            "complex",
-        }
-
-    _index_shared_docs["get_indexer_non_unique"] = """
-        Compute indexer and mask for new index given the current index.
-
-        The indexer should be then used as an input to ndarray.take to align the
-        current data to the new index.
-
-        Parameters
-        ----------
-        target : %(target_klass)s
-            An iterable containing the values to be used for computing indexer.
-
-        Returns
-        -------
-        indexer : np.ndarray[np.intp]
-            Integers from 0 to n - 1 indicating that the index at these
-            positions matches the corresponding target values. Missing values
-            in the target are marked by -1.
-        missing : np.ndarray[np.intp]
-            An indexer into the target of the values not found.
-            These correspond to the -1 in the indexer array.
-
-        See Also
-        --------
-        Index.get_indexer : Computes indexer and mask for new index given
-            the current index.
-        Index.get_indexer_for : Returns an indexer even when non-unique.
-
-        Examples
-        --------
-        >>> index = pd.Index(['c', 'b', 'a', 'b', 'b'])
-        >>> index.get_indexer_non_unique(['b', 'b'])
-        (array([1, 3, 4, 1, 3, 4]), array([], dtype=int64))
-
-        In the example below there are no matched values.
-
-        >>> index = pd.Index(['c', 'b', 'a', 'b', 'b'])
-        >>> index.get_indexer_non_unique(['q', 'r', 't'])
-        (array([-1, -1, -1]), array([0, 1, 2]))
-
-        For this reason, the returned ``indexer`` contains only integers equal to -1.
-        It demonstrates that there's no match between the index and the ``target``
-        values at these positions. The mask [0, 1, 2] in the return value shows that
-        the first, second, and third elements are missing.
-
-        Notice that the return value is a tuple contains two items. In the example
-        below the first item is an array of locations in ``index``. The second
-        item is a mask shows that the first and third elements are missing.
-
-        >>> index = pd.Index(['c', 'b', 'a', 'b', 'b'])
-        >>> index.get_indexer_non_unique(['f', 'b', 's'])
-        (array([-1,  1,  3,  4, -1]), array([0, 2]))
-        """
-
     def get_indexer_non_unique(
-        self, target
+        self, target: Axes
     ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
         """
         Compute indexer and mask for new index given the current index.
@@ -6132,11 +6591,11 @@ class Index(IndexOpsMixin, PandasObject):
         else:
             tgt_values = target._get_engine_target()
 
-        indexer, missing = self._engine.get_indexer_non_unique(tgt_values)
+        indexer, missing = self._engine.get_indexer_non_unique(tgt_values)  # pyright: ignore[reportArgumentType]
         return ensure_platform_int(indexer), ensure_platform_int(missing)
 
     @final
-    def get_indexer_for(self, target) -> npt.NDArray[np.intp]:
+    def get_indexer_for(self, target: Axes) -> npt.NDArray[np.intp]:
         """
         Guaranteed return of an indexer even when non-unique.
 
@@ -6171,7 +6630,35 @@ class Index(IndexOpsMixin, PandasObject):
         indexer, _ = self.get_indexer_non_unique(target)
         return indexer
 
-    def _get_indexer_strict(self, key, axis_name: str_t) -> tuple[Index, np.ndarray]:
+    def _pairwise_indexer(self, target: Index) -> npt.NDArray[np.intp]:
+        """
+        Positions in self for each element of target, pairing the k-th
+        occurrence of a label in target with its k-th occurrence in self.
+
+        Unlike get_indexer, self may contain duplicates. target must contain
+        every label of self. Returns -1 where self has no k-th occurrence.
+
+        Parameters
+        ----------
+        target : Index
+
+        Returns
+        -------
+        np.ndarray[np.intp]
+        """
+        labels = target.unique()
+        self_codes = labels.get_indexer_for(self)
+        target_codes = labels.get_indexer_for(target)
+        self_rank = algos.occurrence_rank(self_codes)
+        target_rank = algos.occurrence_rank(target_codes)
+        stride = max(self_rank.max(initial=0), target_rank.max(initial=0)) + 1
+        self_keys = Index(self_codes * stride + self_rank)
+        target_keys = target_codes * stride + target_rank
+        return self_keys.get_indexer(target_keys)
+
+    def _get_indexer_strict(
+        self, key: Axes, axis_name: str_t
+    ) -> tuple[Index, np.ndarray]:
         """
         Analogue to get_indexer that raises if any elements are missing.
         """
@@ -6180,17 +6667,16 @@ class Index(IndexOpsMixin, PandasObject):
             keyarr = com.asarray_tuplesafe(keyarr)
 
         if self._index_as_unique:
-            indexer = self.get_indexer_for(keyarr)
-            keyarr = self.reindex(keyarr)[0]
+            indexer = self.get_indexer_for(keyarr)  # pyright: ignore[reportArgumentType]
+            if not isinstance(keyarr, Index):
+                keyarr = ensure_index(keyarr)
+                keyarr.name = self.name
         else:
-            keyarr, indexer, new_indexer = self._reindex_non_unique(keyarr)
+            keyarr, indexer, new_indexer = self._reindex_non_unique(keyarr)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
 
         self._raise_if_missing(keyarr, indexer, axis_name)
 
         keyarr = self.take(indexer)
-        if isinstance(key, Index):
-            # GH 42790 - Preserve name from an Index
-            keyarr.name = key.name
         if lib.is_np_dtype(keyarr.dtype, "mM") or isinstance(
             keyarr.dtype, DatetimeTZDtype
         ):
@@ -6205,7 +6691,9 @@ class Index(IndexOpsMixin, PandasObject):
 
         return keyarr, indexer
 
-    def _raise_if_missing(self, key, indexer, axis_name: str_t) -> None:
+    def _raise_if_missing(
+        self, key: Index, indexer: npt.NDArray[np.intp], axis_name: str_t
+    ) -> None:
         """
         Check that indexer can be used to return a result.
 
@@ -6214,9 +6702,9 @@ class Index(IndexOpsMixin, PandasObject):
 
         Parameters
         ----------
-        key : list-like
+        key : Index
             Targeted labels (only used to show correct error message).
-        indexer: array-like of booleans
+        indexer: np.ndarray[np.intp]
             Indices corresponding to the key,
             (with -1 indicating not found).
         axis_name : str
@@ -6242,22 +6730,22 @@ class Index(IndexOpsMixin, PandasObject):
 
     @overload
     def _get_indexer_non_comparable(
-        self, target: Index, method, unique: Literal[True] = ...
+        self, target: Index, method: str_t | None, unique: Literal[True] = ...
     ) -> npt.NDArray[np.intp]: ...
 
     @overload
     def _get_indexer_non_comparable(
-        self, target: Index, method, unique: Literal[False]
+        self, target: Index, method: str_t | None, unique: Literal[False]
     ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]: ...
 
     @overload
     def _get_indexer_non_comparable(
-        self, target: Index, method, unique: bool = True
+        self, target: Index, method: str_t | None, unique: bool = True
     ) -> npt.NDArray[np.intp] | tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]: ...
 
     @final
     def _get_indexer_non_comparable(
-        self, target: Index, method, unique: bool = True
+        self, target: Index, method: str_t | None, unique: bool = True
     ) -> npt.NDArray[np.intp] | tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
         """
         Called from get_indexer or get_indexer_non_unique when the target
@@ -6325,27 +6813,56 @@ class Index(IndexOpsMixin, PandasObject):
 
         elif self.inferred_type == "date" and isinstance(other, ABCDatetimeIndex):
             try:
-                return type(other)(self), other
-            except OutOfBoundsDatetime:
+                result = type(other)(self)
+            except ValueError:
+                # e.g. out of bounds, or dates mixed with tz-aware Timestamps
                 return self, other
+            else:
+                if self.is_unique and not result.is_unique:
+                    return self, other
+                warnings.warn(
+                    # GH#62158 deprecate special-case treatment of date objects
+                    "Indexing a DatetimeIndex with a sequence of datetime.date "
+                    "objects is deprecated. Use Timestamp objects instead.",
+                    Pandas4Warning,
+                    stacklevel=find_stack_level(),
+                )
+                return result, other
         elif self.inferred_type == "timedelta" and isinstance(other, ABCTimedeltaIndex):
             # TODO: we dont have tests that get here
             return type(other)(self), other
 
         elif self.dtype.kind == "u" and other.dtype.kind == "i":
             # GH#41873
-            if other.min() >= 0:
-                # lookup min as it may be cached
-                # TODO: may need itemsize check if we have non-64-bit Indexes
-                return self, other.astype(self.dtype)
+            # numpy uint can't hold the NAs of a masked/arrow target
+            if self._can_hold_na or not other.hasnans:
+                # lookup min/max as they may be cached
+                other_min = other.min()
+                if checknull(other_min):
+                    # empty or all-NA: nothing to lose; leave an empty numpy other
+                    #  uncast so join result dtypes are unchanged
+                    can_cast = other._can_hold_na
+                else:
+                    # the max check keeps the cast from wrapping out-of-range keys
+                    can_cast = other_min >= 0 and (  # type: ignore[operator]  # pyright: ignore[reportOperatorIssue]
+                        other.dtype.itemsize <= self.dtype.itemsize  # type: ignore[union-attr]
+                        or other.max() < 2 ** (8 * self.dtype.itemsize)  # type: ignore[union-attr]
+                    )
+                if can_cast:
+                    return self, other.astype(self.dtype)
 
         elif self._is_multi and not other._is_multi:
             try:
                 # "Type[Index]" has no attribute "from_tuples"
-                other = type(self).from_tuples(other)  # type: ignore[attr-defined]
+                other_mi = type(self).from_tuples(other)  # type: ignore[attr-defined]
             except (TypeError, ValueError):
-                # let's instead try with a straight Index
-                self = Index(self._values)
+                other_mi = None
+            if other_mi is not None and other_mi.nlevels == self.nlevels:
+                other = other_mi
+            else:
+                # let's instead try with a straight Index, so tuples of a
+                #  different length can't match on a prefix, GH#50293
+                self = Index(self._values, copy=False)
 
         if not is_object_dtype(self.dtype) and is_object_dtype(other.dtype):
             # Reverse op so we dont need to re-implement on the subclasses
@@ -6354,7 +6871,7 @@ class Index(IndexOpsMixin, PandasObject):
         return self, other
 
     @final
-    def _find_common_type_compat(self, target) -> DtypeObj:
+    def _find_common_type_compat(self, target: Any) -> DtypeObj:
         """
         Implementation of find_common_type that adjusts for Index-specific
         special cases.
@@ -6437,7 +6954,7 @@ class Index(IndexOpsMixin, PandasObject):
         return True
 
     @final
-    def groupby(self, values) -> PrettyDict[Hashable, Index]:
+    def groupby(self, values: Axes) -> PrettyDict[Hashable, Index]:
         """
         Group the index labels by a given array of values.
 
@@ -6459,13 +6976,20 @@ class Index(IndexOpsMixin, PandasObject):
         result = values._reverse_indexer()
 
         # map to the label
-        result = {k: self.take(v) for k, v in result.items()}
+        result = {k: self.take(v) for k, v in result.items()}  # type: ignore[misc]
 
-        return PrettyDict(result)
+        return PrettyDict(result)  # type: ignore[arg-type]
 
-    def map(self, mapper, na_action: Literal["ignore"] | None = None):
+    def map(
+        self,
+        mapper: Callable[..., Any] | Mapping[Any, Any] | Series,
+        na_action: Literal["ignore"] | None = None,
+    ) -> Index:
         """
         Map values using an input mapping or function.
+
+        Applies a function, dict, or Series to each element of the Index,
+        returning a new Index (or MultiIndex if tuples are returned).
 
         Parameters
         ----------
@@ -6490,31 +7014,39 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index([1, 2, 3])
         >>> idx.map({1: "a", 2: "b", 3: "c"})
-        Index(['a', 'b', 'c'], dtype='object')
+        Index(['a', 'b', 'c'], dtype='str')
 
         Using `map` with a function:
 
         >>> idx = pd.Index([1, 2, 3])
         >>> idx.map("I am a {}".format)
-        Index(['I am a 1', 'I am a 2', 'I am a 3'], dtype='object')
+        Index(['I am a 1', 'I am a 2', 'I am a 3'], dtype='str')
 
         >>> idx = pd.Index(["a", "b", "c"])
         >>> idx.map(lambda x: x.upper())
-        Index(['A', 'B', 'C'], dtype='object')
+        Index(['A', 'B', 'C'], dtype='str')
         """
         from pandas.core.indexes.multi import MultiIndex
 
-        new_values = self._map_values(mapper, na_action=na_action)
+        new_values = self._map_values(mapper, na_action=na_action)  # type: ignore[no-untyped-call]
 
         # we can return a MultiIndex
         if new_values.size and isinstance(new_values[0], tuple):
-            if isinstance(self, MultiIndex):
-                names = self.names
-            elif self.name:
-                names = [self.name] * len(new_values[0])
-            else:
-                names = None
-            return MultiIndex.from_tuples(new_values, names=names)
+            width = len(new_values[0])
+            # non-tuples or tuples of different lengths give a flat Index, GH#50293
+            if all(
+                isinstance(val, tuple) and len(val) == width
+                for val in new_values[~isna(new_values)]
+            ):
+                # unlike an ndarray, list input accepts NA entries
+                result = MultiIndex.from_tuples(new_values.tolist())
+                if isinstance(self, MultiIndex):
+                    # only keep names if the number of levels is unchanged, GH#24800
+                    if self.nlevels == result.nlevels:
+                        result.names = self.names
+                elif self.name is not None:
+                    result.names = [self.name] * result.nlevels
+                return result
 
         dtype = None
         if not new_values.size:
@@ -6535,9 +7067,59 @@ class Index(IndexOpsMixin, PandasObject):
             dtype = new_values.dtype
         return Index(new_values, dtype=dtype, copy=False, name=self.name)
 
+    def replace(
+        self, to_replace: Any = None, value: Any = lib.no_default, regex: Any = False
+    ) -> Index:
+        """
+        Replace values in the Index.
+
+        Replace values given in `to_replace` with `value`. Values of the Index
+        that are not in `to_replace` are left unchanged.
+
+        Parameters
+        ----------
+        to_replace : str, regex, list, dict, Series, scalar, or None, default None
+            The value(s) to be replaced. If a dict is provided, `value` must be omitted.
+        value : scalar, list, str, regex, or None, optional
+            The value to replace occurrences of `to_replace` with. If not given,
+            `to_replace` or `regex` must be dict-like; ``None`` is not the same
+            as omitting it.
+        regex : bool or same types as `to_replace`, default False
+            Whether to interpret `to_replace` and/or `value` as regular expressions.
+
+        Returns
+        -------
+        Index
+            Index with replaced values.
+
+        See Also
+        --------
+        Series.replace : Replace values in a Series.
+        DataFrame.replace : Replace values in a DataFrame.
+
+        Examples
+        --------
+        >>> idx = pd.Index([1, 2, 3, 4, 5])
+        >>> idx.replace(3, 30)
+        Index([1, 2, 30, 4, 5], dtype='int64')
+        """
+        if self._is_multi:
+            raise NotImplementedError("replace is not implemented for MultiIndex")
+
+        from pandas import Series
+
+        # Pass pandas objects (not their underlying arrays) so that CoW
+        #  references are tracked in the no-copy cases (GH#65265).
+        ser = Series(self, copy=False)
+        replaced = ser.replace(to_replace, value, regex=regex)
+
+        return Index(replaced, dtype=replaced.dtype, name=self.name, copy=False)
+
     # TODO: De-duplicate with map, xref GH#32349
     @final
-    def _transform_index(self, func, *, level=None) -> Index:
+    def _transform_index(
+        self, func: Callable[..., Any], *, level: int | None = None
+    ) -> Index:
         """
         Apply function to all values found in index.
 
@@ -6556,9 +7138,22 @@ class Index(IndexOpsMixin, PandasObject):
             return type(self).from_arrays(values)
         else:
             items = [func(x) for x in self]
-            return Index(items, name=self.name, tupleize_cols=False)
+            if not items:
+                return Index(
+                    items, dtype=self.dtype, name=self.name, tupleize_cols=False
+                )
+            new_values = self.array._cast_pointwise_result(items)
+            return Index(
+                new_values,
+                dtype=new_values.dtype,
+                copy=False,
+                name=self.name,
+                tupleize_cols=False,
+            )
 
-    def isin(self, values, level: str_t | int | None = None) -> npt.NDArray[np.bool_]:
+    def isin(
+        self, values: Axes | set[Any], level: str_t | int | None = None
+    ) -> npt.NDArray[np.bool_]:
         """
         Return a boolean array where the index values are in `values`.
 
@@ -6629,9 +7224,9 @@ class Index(IndexOpsMixin, PandasObject):
         """
         if level is not None:
             self._validate_index_level(level)
-        return algos.isin(self._values, values)
+        return algos.isin(self._values, values)  # type: ignore[arg-type]
 
-    def _get_string_slice(self, key: str_t):
+    def _get_string_slice(self, key: str_t) -> slice:
         # this is for partial string indexing,
         # overridden in DatetimeIndex, TimedeltaIndex and PeriodIndex
         raise NotImplementedError
@@ -6697,7 +7292,7 @@ class Index(IndexOpsMixin, PandasObject):
 
         return slice(start_slice, end_slice, step)
 
-    def _maybe_cast_indexer(self, key):
+    def _maybe_cast_indexer(self, key: Hashable) -> Hashable:
         """
         If we have a float key and are not a floating index, then try to cast
         to an int if equivalent.
@@ -6712,11 +7307,11 @@ class Index(IndexOpsMixin, PandasObject):
             key = self.dtype.na_value
         return key
 
-    def _maybe_cast_listlike_indexer(self, target) -> Index:
+    def _maybe_cast_listlike_indexer(self, target: Axes) -> Index:
         """
         Analogue to maybe_cast_indexer for get_indexer instead of get_loc.
         """
-        target_index = ensure_index(target)
+        target_index = ensure_index(target, tupleize_list=False)
         if (
             not hasattr(target, "dtype")
             and self.dtype == object
@@ -6739,7 +7334,7 @@ class Index(IndexOpsMixin, PandasObject):
     def _validate_indexer(
         self,
         form: Literal["positional", "slice"],
-        key,
+        key: object,
         kind: Literal["getitem", "iloc"],
     ) -> None:
         """
@@ -6749,7 +7344,7 @@ class Index(IndexOpsMixin, PandasObject):
         if not lib.is_int_or_none(key):
             self._raise_invalid_indexer(form, key)
 
-    def _maybe_cast_slice_bound(self, label, side: str_t):
+    def _maybe_cast_slice_bound(self, label: Hashable, side: str_t) -> Hashable:
         """
         This function should be overloaded in subclasses that allow non-trivial
         casting on label-slice bounds, e.g. datetime-like indices allowing
@@ -6775,27 +7370,26 @@ class Index(IndexOpsMixin, PandasObject):
         if is_numeric_dtype(self.dtype):
             return self._maybe_cast_indexer(label)
 
-        # reject them, if index does not contain label
-        if (is_float(label) or is_integer(label)) and label not in self:
-            self._raise_invalid_indexer("slice", label)
-
         return label
 
-    def _searchsorted_monotonic(self, label, side: Literal["left", "right"] = "left"):
+    def _searchsorted_monotonic(
+        self, label: Hashable, side: Literal["left", "right"] = "left"
+    ) -> int:
         if self.is_monotonic_increasing:
-            return self.searchsorted(label, side=side)
+            return self.searchsorted(label, side=side)  # type: ignore[call-overload]
         elif self.is_monotonic_decreasing:
             # np.searchsorted expects ascending sort order, have to reverse
             # everything for it to work (element ordering, search side and
             # resulting value).
-            pos = self[::-1].searchsorted(
-                label, side="right" if side == "left" else "left"
+            pos = self[::-1].searchsorted(  # type: ignore[call-overload]
+                label,  # pyright: ignore[reportArgumentType]
+                side="right" if side == "left" else "left",
             )
-            return len(self) - pos
+            return maybe_unbox_numpy_scalar(len(self) - pos)
 
         raise ValueError("index must be monotonic increasing or decreasing")
 
-    def get_slice_bound(self, label, side: Literal["left", "right"]) -> int:
+    def get_slice_bound(self, label: Hashable, side: Literal["left", "right"]) -> int:
         """
         Calculate slice bound that corresponds to given label.
 
@@ -6852,18 +7446,39 @@ class Index(IndexOpsMixin, PandasObject):
         # we need to look up the label
         try:
             slc = self.get_loc(label)
-        except KeyError as err:
+        except KeyError:
             try:
                 return self._searchsorted_monotonic(label, side)
             except ValueError:
-                # raise the original KeyError
-                raise err from None
+                if is_integer(original_label) or is_float(original_label):
+                    if isinstance(self.dtype, CategoricalDtype):
+                        values = self.dtype.categories
+                    else:
+                        values = self
+                    try:
+                        values < original_label
+                    except TypeError as err:
+                        # sorting would not make the bound comparable
+                        self._raise_invalid_indexer("slice", original_label, err)
+                raise KeyError(
+                    f"Cannot get {side} slice bound for non-monotonic index "
+                    f"with a missing label {original_label!r}. "
+                    "Either sort the index or specify an existing label."
+                ) from None
+            except TypeError as err:
+                if isinstance(self.dtype, CategoricalDtype):
+                    raise TypeError(
+                        f"Cannot slice {type(self).__name__} with bound "
+                        f"{original_label!r}: it is not one of the categories."
+                    ) from err
+                # label is not comparable with the index values
+                self._raise_invalid_indexer("slice", original_label, err)
 
         if isinstance(slc, np.ndarray):
             # get_loc may return a boolean array, which
             # is OK as long as they are representable by a slice.
             assert is_bool_dtype(slc.dtype)
-            slc = lib.maybe_booleans_to_slice(slc.view("u1"))
+            slc = lib.maybe_booleans_to_slice(slc.view("u1"))  # type: ignore[assignment]
             if isinstance(slc, np.ndarray):
                 raise KeyError(
                     f"Cannot get {side} slice bound for non-unique "
@@ -6875,11 +7490,10 @@ class Index(IndexOpsMixin, PandasObject):
                 return slc.start
             else:
                 return slc.stop
+        elif side == "right":
+            return slc + 1
         else:
-            if side == "right":
-                return slc + 1
-            else:
-                return slc
+            return slc
 
     def slice_locs(
         self,
@@ -6890,6 +7504,10 @@ class Index(IndexOpsMixin, PandasObject):
         """
         Compute slice locations for input labels.
 
+        This method determines the integer start and end positions for a
+        label-based slice, which is useful for translating label-based
+        slicing into positional slicing on the underlying data.
+
         Parameters
         ----------
         start : label, default None
@@ -6897,21 +7515,33 @@ class Index(IndexOpsMixin, PandasObject):
         end : label, default None
             If None, defaults to the end.
         step : int, defaults None
-            If None, defaults to 1.
+            If None, defaults to 1. Only the sign is used: a negative ``step``
+            gives bounds for a reversed slice.
 
         Returns
         -------
         tuple[int, int]
             Returns a tuple of two integers representing the slice locations for the
-            input labels within the index.
+            input labels within the index. Use them together with ``step``, as
+            ``slice(start, end, step)``.
 
         See Also
         --------
         Index.get_loc : Get location for a single label.
+        Index.get_slice_bound : Calculate the slice bound for a single label;
+            used internally by ``slice_locs`` for each of ``start`` and ``end``.
+        Index.slice_indexer : Compute the slice for input labels, including
+            ``step``.
 
         Notes
         -----
         This method only works if the index is monotonic or unique.
+
+        If ``start`` or ``end`` is not present in a monotonic index, the
+        returned position is the insertion point that preserves ordering
+        (analogous to :func:`numpy.searchsorted`); no error is raised. If the
+        index is not monotonic and the label is missing, a ``KeyError`` is
+        raised.
 
         Examples
         --------
@@ -6919,9 +7549,25 @@ class Index(IndexOpsMixin, PandasObject):
         >>> idx.slice_locs(start="b", end="c")
         (1, 3)
 
+        ``start`` and ``end`` need not be present in the index; for a
+        monotonic index they are mapped to the appropriate insertion
+        positions:
+
         >>> idx = pd.Index(list("bcde"))
         >>> idx.slice_locs(start="a", end="c")
         (0, 2)
+
+        ``step`` only sets the direction; apply it to the returned bounds:
+
+        >>> idx = pd.Index(list("abcde"))
+        >>> idx.slice_locs(start="b", end="d", step=2)
+        (1, 4)
+        >>> idx[1:4:2]
+        Index(['b', 'd'], dtype='str')
+        >>> idx.slice_locs(start="d", end="b", step=-1)
+        (3, 0)
+        >>> idx[3:0:-1]
+        Index(['d', 'c', 'b'], dtype='str')
         """
         inc = step is None or step >= 0
 
@@ -6929,17 +7575,19 @@ class Index(IndexOpsMixin, PandasObject):
             # If it's a reverse slice, temporarily swap bounds.
             start, end = end, start
 
-        # GH 16785: If start and end happen to be date strings with UTC offsets
-        # attempt to parse and check that the offsets are the same
+        # GH 16785: raise on a naive bound mixed with an aware one; two aware
+        # bounds may differ in tz (GH#29856)
         if isinstance(start, (str, datetime)) and isinstance(end, (str, datetime)):
             try:
-                ts_start = Timestamp(start)
-                ts_end = Timestamp(end)
+                tz_start = _slice_bound_tzinfo(start)
+                tz_end = _slice_bound_tzinfo(end)
             except (ValueError, TypeError):
                 pass
             else:
-                if not tz_compare(ts_start.tzinfo, ts_end.tzinfo):
-                    raise ValueError("Both dates must have the same UTC offset")
+                if (tz_start is None) != (tz_end is None):
+                    raise ValueError(
+                        "Both dates must be either timezone-aware or timezone-naive"
+                    )
 
         start_slice = None
         if start is not None:
@@ -6978,6 +7626,8 @@ class Index(IndexOpsMixin, PandasObject):
             if start_slice == -1:
                 start_slice -= len(self)
 
+        start_slice = maybe_unbox_numpy_scalar(start_slice)
+        end_slice = maybe_unbox_numpy_scalar(end_slice)
         return start_slice, end_slice
 
     def delete(
@@ -6985,6 +7635,9 @@ class Index(IndexOpsMixin, PandasObject):
     ) -> Self:
         """
         Make new Index with passed location(-s) deleted.
+
+        Returns a new Index with the entries at the given positional
+        location(s) removed. The original Index is not modified.
 
         Parameters
         ----------
@@ -7022,7 +7675,7 @@ class Index(IndexOpsMixin, PandasObject):
         # _constructor so RangeIndex-> Index with an int64 dtype
         return self._constructor._simple_new(res_values, name=self.name)
 
-    def insert(self, loc: int, item) -> Index:
+    def insert(self, loc: int, item: Hashable) -> Index:
         """
         Make new Index inserting new item at location.
 
@@ -7098,7 +7751,7 @@ class Index(IndexOpsMixin, PandasObject):
             new_values[loc] = item
 
         # GH#51363 stopped doing dtype inference here
-        out = Index(new_values, dtype=new_values.dtype, name=self.name)
+        out = Index(new_values, dtype=new_values.dtype, name=self.name, copy=False)
         return out
 
     def drop(
@@ -7108,6 +7761,10 @@ class Index(IndexOpsMixin, PandasObject):
     ) -> Index:
         """
         Make new Index with passed list of labels deleted.
+
+        Unlike :meth:`Index.delete`, which accepts positional indices, this
+        method removes entries by their label values. The original Index is
+        not modified.
 
         Parameters
         ----------
@@ -7136,8 +7793,11 @@ class Index(IndexOpsMixin, PandasObject):
         --------
         >>> idx = pd.Index(["a", "b", "c"])
         >>> idx.drop(["a"])
-        Index(['b', 'c'], dtype='object')
+        Index(['b', 'c'], dtype='str')
         """
+        if errors not in ("ignore", "raise"):
+            raise ValueError("The parameter errors must be either 'ignore' or 'raise'")
+
         if not isinstance(labels, Index):
             # avoid materializing e.g. RangeIndex
             arr_dtype = "object" if self.dtype == "object" else None
@@ -7155,6 +7815,9 @@ class Index(IndexOpsMixin, PandasObject):
     def infer_objects(self, copy: bool = True) -> Index:
         """
         If we have an object dtype, try to infer a non-object dtype.
+
+        For an Index with ``object`` dtype, this attempts to determine a
+        more specific dtype (e.g., ``int64`` or ``float64``) from the values.
 
         Parameters
         ----------
@@ -7174,7 +7837,7 @@ class Index(IndexOpsMixin, PandasObject):
         Examples
         --------
         >>> pd.Index(["a", 1]).infer_objects()
-        Index(['a', '1'], dtype='object')
+        Index(['a', 1], dtype='object')
         >>> pd.Index([1, 2], dtype="object").infer_objects()
         Index([1, 2], dtype='int64')
         """
@@ -7194,7 +7857,7 @@ class Index(IndexOpsMixin, PandasObject):
         )
         if copy and res_values is values:
             return self.copy()
-        result = Index(res_values, name=self.name)
+        result = Index(res_values, name=self.name, copy=False)
         if not copy and res_values is values and self._references is not None:
             result._references = self._references
             result._references.add_index_reference(result)
@@ -7219,12 +7882,17 @@ class Index(IndexOpsMixin, PandasObject):
         Index
             A new Index object with the computed differences.
 
+        See Also
+        --------
+        Series.diff : First discrete difference of Series elements.
+        DataFrame.diff : First discrete difference of element.
+
         Examples
         --------
         >>> import pandas as pd
         >>> idx = pd.Index([10, 20, 30, 40, 50])
         >>> idx.diff()
-        Index([nan, 10.0, 10.0, 10.0, 10.0], dtype='float64')
+        Index([NaN, 10.0, 10.0, 10.0, 10.0], dtype='float64')
 
         """
         return Index(self.to_series().diff(periods))
@@ -7257,13 +7925,21 @@ class Index(IndexOpsMixin, PandasObject):
     # --------------------------------------------------------------------
     # Generated Arithmetic, Comparison, and Unary Methods
 
-    def _cmp_method(self, other, op):
+    def _cmp_method(self, other: object, op: Callable[..., Any]) -> Any:
         """
         Wrapper used to dispatch comparison operations.
         """
-        if self.is_(other):
-            # fastpath
+        if (
+            isinstance(other, Index)
+            and self.is_(other)
+            and (isinstance(self.dtype, np.dtype) or self.dtype.na_value is not NA)
+        ):
+            # fastpath; dtypes whose comparisons propagate pd.NA (masked, ArrowDtype,
+            # string with pd.NA) take the full comparison below instead (GH#71022)
             if op in {operator.eq, operator.le, operator.ge}:
+                if op is not operator.eq and self.dtype.kind == "c":
+                    # GH#43770 this fastpath skips the comparison_op warning
+                    nanops.warn_complex_unordered()
                 arr = np.ones(len(self), dtype=bool)
                 if self._can_hold_na and not isinstance(self, ABCMultiIndex):
                     # TODO: should set MultiIndex._can_hold_na = False?
@@ -7280,6 +7956,16 @@ class Index(IndexOpsMixin, PandasObject):
         ) != len(other):
             raise ValueError("Lengths must match to compare")
 
+        if (
+            not isinstance(self, ABCMultiIndex)
+            and not isinstance(self._values, ExtensionArray)
+            and self._values.dtype != object
+        ):
+            # MultiIndex and object dtype already treat a non-standard listlike
+            # as scalar-like; for EA-backed values the warning is emitted
+            # downstream by the EA (GH#62423).
+            ops.maybe_warn_listlike(other)
+
         if not isinstance(other, ABCMultiIndex):
             other = extract_array(other, extract_numpy=True)
         else:
@@ -7290,25 +7976,27 @@ class Index(IndexOpsMixin, PandasObject):
         return result
 
     @final
-    def _logical_method(self, other, op):
-        res_name = ops.get_op_result_name(self, other)
+    def _logical_method(self, other: object, op: Callable[..., Any]) -> Index:
+        res_name = ops.get_op_result_name(self, other)  # type: ignore[no-untyped-call]
 
         lvalues = self._values
         rvalues = extract_array(other, extract_numpy=True, extract_range=True)
 
         res_values = ops.logical_op(lvalues, rvalues, op)
-        return self._construct_result(res_values, name=res_name, other=other)
+        return self._construct_result(res_values, name=res_name, other=other)  # type: ignore[return-value]
 
     @final
-    def _construct_result(self, result, name, other):
+    def _construct_result(
+        self, result: ArrayLike, name: Hashable, other: object
+    ) -> Index | tuple[Index, Index]:
         if isinstance(result, tuple):
             return (
-                Index(result[0], name=name, dtype=result[0].dtype),
-                Index(result[1], name=name, dtype=result[1].dtype),
+                Index(result[0], name=name, dtype=result[0].dtype, copy=False),
+                Index(result[1], name=name, dtype=result[1].dtype, copy=False),
             )
-        return Index(result, name=name, dtype=result.dtype)
+        return Index(result, name=name, dtype=result.dtype, copy=False)
 
-    def _arith_method(self, other, op):
+    def _arith_method(self, other: object, op: Callable[..., Any]) -> Index:
         if (
             isinstance(other, Index)
             and is_object_dtype(other.dtype)
@@ -7319,12 +8007,12 @@ class Index(IndexOpsMixin, PandasObject):
             # See https://github.com/pandas-dev/pandas/issues/31109
             return NotImplemented
 
-        return super()._arith_method(other, op)
+        return super()._arith_method(other, op)  # type: ignore[no-untyped-call]
 
     @final
-    def _unary_method(self, op):
-        result = op(self._values)
-        return Index(result, name=self.name)
+    def _unary_method(self, op: Callable[..., Any]) -> Index:
+        result = ops.unary_op(self._values, op)
+        return Index(result, name=self.name, copy=False)
 
     def __abs__(self) -> Index:
         return self._unary_method(operator.abs)
@@ -7337,14 +8025,19 @@ class Index(IndexOpsMixin, PandasObject):
 
     def __invert__(self) -> Index:
         # GH#8875
-        return self._unary_method(operator.inv)
+        # bypass _unary_method so ~ still raises on object values with None
+        # error: Unsupported operand type for ~ ("ExtensionArray | ndarray[...]")
+        result = ~self._values  # type: ignore[operator]
+        return Index(result, name=self.name, copy=False)
 
     # --------------------------------------------------------------------
     # Reductions
 
-    def any(self, *args, **kwargs):
+    def any(self, *args: Any, **kwargs: Any) -> Any:
         """
         Return whether any element is Truthy.
+
+        An empty Index will return False.
 
         Parameters
         ----------
@@ -7384,12 +8077,14 @@ class Index(IndexOpsMixin, PandasObject):
         if not isinstance(vals, np.ndarray):
             # i.e. EA, call _reduce instead of "any" to get TypeError instead
             #  of AttributeError
-            return vals._reduce("any")
-        return np.any(vals)
+            return maybe_unbox_numpy_scalar(vals._reduce("any"))
+        return maybe_unbox_numpy_scalar(np.any(vals))
 
-    def all(self, *args, **kwargs):
+    def all(self, *args: Any, **kwargs: Any) -> Any:
         """
         Return whether all elements are Truthy.
+
+        An empty Index will return True.
 
         Parameters
         ----------
@@ -7432,8 +8127,8 @@ class Index(IndexOpsMixin, PandasObject):
         if not isinstance(vals, np.ndarray):
             # i.e. EA, call _reduce instead of "all" to get TypeError instead
             #  of AttributeError
-            return vals._reduce("all")
-        return np.all(vals)
+            return maybe_unbox_numpy_scalar(vals._reduce("all"))
+        return maybe_unbox_numpy_scalar(np.all(vals))
 
     @final
     def _maybe_disable_logical_methods(self, opname: str_t) -> None:
@@ -7443,10 +8138,59 @@ class Index(IndexOpsMixin, PandasObject):
         if isinstance(self, ABCMultiIndex):
             raise TypeError(f"cannot perform {opname} with {type(self).__name__}")
 
-    @Appender(IndexOpsMixin.argmin.__doc__)
     def argmin(
-        self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs
+        self,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        *args: Any,
+        **kwargs: Any,
     ) -> int:
+        """
+        Return int position of the smallest value in the Index.
+
+        If the minimum is achieved in multiple locations,
+        the first row position is returned.
+
+        Parameters
+        ----------
+        axis : None
+            Unused. Parameter needed for compatibility with DataFrame.
+        skipna : bool, default True
+            Exclude NA/null values. If the entire Series is NA, or if ``skipna=False``
+            and there is an NA value, this method will raise a ``ValueError``.
+        *args, **kwargs
+            Additional arguments and keywords for compatibility with NumPy.
+
+        Returns
+        -------
+        int
+            Row position of the minimum value.
+
+        See Also
+        --------
+        Series.argmin : Return position of the minimum value.
+        Series.argmax : Return position of the maximum value.
+        numpy.ndarray.argmin : Equivalent method for numpy arrays.
+        Series.idxmin : Return index label of the minimum values.
+        Series.idxmax : Return index label of the maximum values.
+
+        Examples
+        --------
+        Consider dataset containing cereal calories
+
+        >>> idx = pd.Index([100.0, 110.0, 120.0, 110.0])
+        >>> idx
+        Index([100.0, 110.0, 120.0, 110.0], dtype='float64')
+
+        >>> idx.argmax()
+        2
+        >>> idx.argmin()
+        0
+
+        The maximum cereal calories is the third element and
+        the minimum cereal calories is the first element,
+        since index is zero-indexed.
+        """
         nv.validate_argmin(args, kwargs)
         nv.validate_minmax_axis(axis)
 
@@ -7458,10 +8202,59 @@ class Index(IndexOpsMixin, PandasObject):
 
         return super().argmin(skipna=skipna)
 
-    @Appender(IndexOpsMixin.argmax.__doc__)
     def argmax(
-        self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs
+        self,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        *args: Any,
+        **kwargs: Any,
     ) -> int:
+        """
+        Return int position of the largest value in the Index.
+
+        If the maximum is achieved in multiple locations,
+        the first row position is returned.
+
+        Parameters
+        ----------
+        axis : None
+            Unused. Parameter needed for compatibility with DataFrame.
+        skipna : bool, default True
+            Exclude NA/null values. If the entire Series is NA, or if ``skipna=False``
+            and there is an NA value, this method will raise a ``ValueError``.
+        *args, **kwargs
+            Additional arguments and keywords for compatibility with NumPy.
+
+        Returns
+        -------
+        int
+            Row position of the maximum value.
+
+        See Also
+        --------
+        Series.argmax : Return position of the maximum value.
+        Series.argmin : Return position of the minimum value.
+        numpy.ndarray.argmax : Equivalent method for numpy arrays.
+        Series.idxmax : Return index label of the maximum values.
+        Series.idxmin : Return index label of the minimum values.
+
+        Examples
+        --------
+        Consider dataset containing cereal calories
+
+        >>> idx = pd.Index([100.0, 110.0, 120.0, 110.0])
+        >>> idx
+        Index([100.0, 110.0, 120.0, 110.0], dtype='float64')
+
+        >>> idx.argmax()
+        2
+        >>> idx.argmin()
+        0
+
+        The maximum cereal calories is the third element and
+        the minimum cereal calories is the first element,
+        since index is zero-indexed.
+        """
         nv.validate_argmax(args, kwargs)
         nv.validate_minmax_axis(axis)
 
@@ -7472,9 +8265,18 @@ class Index(IndexOpsMixin, PandasObject):
                 raise ValueError("Encountered all NA values")
         return super().argmax(skipna=skipna)
 
-    def min(self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs):
+    def min(
+        self,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        *args: Any,
+        **kwargs: Any,
+    ) -> object:
         """
         Return the minimum value of the Index.
+
+        The minimum is computed by comparing all values in the Index.
+        NA/null values are excluded by default.
 
         Parameters
         ----------
@@ -7516,28 +8318,46 @@ class Index(IndexOpsMixin, PandasObject):
         nv.validate_minmax_axis(axis)
 
         if not len(self):
+            if self.dtype.kind == "c":
+                # GH#43770 the early returns skip the nanops warning
+                nanops.warn_complex_unordered()
             return self._na_value
 
         if len(self) and self.is_monotonic_increasing:
             # quick check
             first = self[0]
             if not isna(first):
-                return first
+                return maybe_unbox_numpy_scalar(first, object_with_dtype=self)
 
         if not self._is_multi and self.hasnans:
             # Take advantage of cache
             mask = self._isnan
             if not skipna or mask.all():
+                if self.dtype.kind == "c":
+                    nanops.warn_complex_unordered()
                 return self._na_value
 
         if not self._is_multi and not isinstance(self._values, np.ndarray):
-            return self._values._reduce(name="min", skipna=skipna)
+            return maybe_unbox_numpy_scalar(
+                self._values._reduce(name="min", skipna=skipna), object_with_dtype=self
+            )
 
-        return nanops.nanmin(self._values, skipna=skipna)
+        return maybe_unbox_numpy_scalar(
+            nanops.nanmin(self._values, skipna=skipna), object_with_dtype=self
+        )
 
-    def max(self, axis: AxisInt | None = None, skipna: bool = True, *args, **kwargs):
+    def max(
+        self,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        *args: Any,
+        **kwargs: Any,
+    ) -> object:
         """
         Return the maximum value of the Index.
+
+        The maximum is computed by comparing all values in the Index.
+        NA/null values are excluded by default.
 
         Parameters
         ----------
@@ -7580,24 +8400,547 @@ class Index(IndexOpsMixin, PandasObject):
         nv.validate_minmax_axis(axis)
 
         if not len(self):
+            if self.dtype.kind == "c":
+                # GH#43770 the early returns skip the nanops warning
+                nanops.warn_complex_unordered()
             return self._na_value
 
         if len(self) and self.is_monotonic_increasing:
             # quick check
             last = self[-1]
             if not isna(last):
-                return last
+                return maybe_unbox_numpy_scalar(last, object_with_dtype=self)
 
         if not self._is_multi and self.hasnans:
             # Take advantage of cache
             mask = self._isnan
             if not skipna or mask.all():
-                return self._na_value
+                if self.dtype.kind == "c":
+                    nanops.warn_complex_unordered()
+                return maybe_unbox_numpy_scalar(self._na_value)
 
         if not self._is_multi and not isinstance(self._values, np.ndarray):
-            return self._values._reduce(name="max", skipna=skipna)
+            return maybe_unbox_numpy_scalar(
+                self._values._reduce(name="max", skipna=skipna), object_with_dtype=self
+            )
 
-        return nanops.nanmax(self._values, skipna=skipna)
+        return maybe_unbox_numpy_scalar(
+            nanops.nanmax(self._values, skipna=skipna), object_with_dtype=self
+        )
+
+    @final
+    def _validate_numpy_reduction(
+        self,
+        name: str_t,
+        validate: Callable[..., None],
+        axis: AxisInt | None,
+        numpy_kwargs: dict[str_t, Any],
+        **op_kwargs: Any,
+    ) -> Any:
+        """
+        Validate numpy-compat arguments, or return the deprecated numpy result.
+
+        Returns ``lib.no_default`` when the caller should compute its own result.
+        """
+        if "out" in numpy_kwargs:
+            # numpy always passes ``out``, so this may be np.<name>(index)
+            result = self._deprecated_numpy_reduction(
+                name, axis, numpy_kwargs, **op_kwargs
+            )
+            if result is not lib.no_default:
+                return result
+        validate((), numpy_kwargs, fname=name)
+        nv.validate_minmax_axis(axis)
+        return lib.no_default
+
+    @final
+    def _deprecated_numpy_reduction(
+        self,
+        name: str_t,
+        axis: AxisInt | None,
+        numpy_kwargs: dict[str_t, Any],
+        **op_kwargs: Any,
+    ) -> Any:
+        """
+        Return numpy's old result for ``np.<name>(index)``, or ``lib.no_default``.
+
+        Before GH#50021 numpy did not call the Index method, so did not skip
+        missing values and accepted numpy-only keywords.
+        """
+        if self._is_multi:
+            return lib.no_default
+        changed = {
+            key: val
+            for key, val in numpy_kwargs.items()
+            if val is not None and val is not False
+        }
+        if (
+            not changed
+            and not self.hasnans
+            and not isinstance(self.dtype, CategoricalDtype)
+        ):
+            # numpy computes mean/std/var on numeric categoricals; Categorical raises
+            return lib.no_default
+        try:
+            if name in ("sum", "prod"):
+                # the call numpy made when Index had no sum/prod
+                ufunc = np.add if name == "sum" else np.multiply
+                reduce_kwargs: dict[str_t, Any] = {
+                    "axis": axis,
+                    "dtype": None,
+                    **changed,
+                }
+                result = ufunc.reduce(self._values, **reduce_kwargs)
+                result = maybe_unbox_numpy_scalar(
+                    lib.item_from_zerodim(result), object_with_dtype=self
+                )
+            else:
+                result = getattr(np, name)(
+                    np.asarray(self), axis=axis, **changed, **op_kwargs
+                )
+        except TypeError:
+            # numpy raised here too, so there is no behavior to keep
+            return lib.no_default
+
+        # find_stack_level stops at the numpy function that called the method
+        stacklevel = find_stack_level()
+        frame = sys._getframe(stacklevel - 1)
+        numpy_dir = os.path.dirname(np.__file__) + os.sep
+        while frame.f_back is not None and frame.f_code.co_filename.startswith(
+            numpy_dir
+        ):
+            frame = frame.f_back
+            stacklevel += 1
+        if isinstance(self.dtype, CategoricalDtype):
+            reason = "raises for categorical dtype"
+        else:
+            reason = (
+                "skips missing values and does not accept numpy-only keywords "
+                "such as 'dtype'"
+            )
+        warnings.warn(
+            f"In a future version, np.{name}(index) will call Index.{name}, which "
+            f"{reason}, matching Series. Use np.{name}(np.asarray(index)) to keep "
+            "the current behavior.",
+            Pandas4Warning,
+            stacklevel=stacklevel,
+        )
+        return result
+
+    def sum(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        min_count: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the sum of the values in the Index.
+
+        NA/null values are excluded by default.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        min_count : int, default 0
+            The required number of valid values to perform the operation. If fewer
+            than ``min_count`` non-NA values are present the result will be NA.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The sum of the values.
+
+        See Also
+        --------
+        Index.prod : Return the product of the values.
+        Series.sum : Return the sum of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3]).sum()
+        6
+
+        >>> pd.Index([1.0, np.nan]).sum(min_count=2)
+        nan
+        """
+        result = self._validate_numpy_reduction(
+            "sum",
+            nv.validate_sum,
+            axis,
+            kwargs,
+        )
+        if result is not lib.no_default:
+            return result
+        min_count = validate_min_count(min_count)
+        result = self.array._reduce("sum", skipna=skipna, min_count=min_count)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def prod(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        min_count: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the product of the values in the Index.
+
+        NA/null values are excluded by default.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        min_count : int, default 0
+            The required number of valid values to perform the operation. If fewer
+            than ``min_count`` non-NA values are present the result will be NA.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The product of the values.
+
+        See Also
+        --------
+        Index.sum : Return the sum of the values.
+        Series.prod : Return the product of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3, 4]).prod()
+        24
+        """
+        result = self._validate_numpy_reduction(
+            "prod",
+            nv.validate_prod,
+            axis,
+            kwargs,
+        )
+        if result is not lib.no_default:
+            return result
+        min_count = validate_min_count(min_count)
+        result = self.array._reduce("prod", skipna=skipna, min_count=min_count)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def mean(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the mean of the values in the Index.
+
+        NA/null values are excluded by default.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The mean of the values.
+
+        See Also
+        --------
+        Index.median : Return the median of the values.
+        Series.mean : Return the mean of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3, 4]).mean()
+        2.5
+        """
+        result = self._validate_numpy_reduction(
+            "mean",
+            nv.validate_mean,
+            axis,
+            kwargs,
+        )
+        if result is not lib.no_default:
+            return result
+        result = self.array._reduce("mean", skipna=skipna)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def median(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the median of the values in the Index.
+
+        NA/null values are excluded by default.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The median of the values.
+
+        See Also
+        --------
+        Index.mean : Return the mean of the values.
+        Series.median : Return the median of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 10]).median()
+        2.0
+        """
+        nv.validate_median((), kwargs)
+        nv.validate_minmax_axis(axis)
+        result = self.array._reduce("median", skipna=skipna)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def std(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        ddof: int = 1,
+        skipna: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the sample standard deviation of the values in the Index.
+
+        Normalized by N-1 by default. This can be changed using ``ddof``.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        ddof : int, default 1
+            Delta Degrees of Freedom. The divisor used in calculations is
+            ``N - ddof``, where ``N`` represents the number of elements.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The standard deviation of the values.
+
+        See Also
+        --------
+        Index.var : Return the variance of the values.
+        Series.std : Return the standard deviation of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3]).std()
+        1.0
+        """
+        result = self._validate_numpy_reduction(
+            "std",
+            nv.validate_stat_ddof_func,
+            axis,
+            kwargs,
+            ddof=ddof,
+        )
+        if result is not lib.no_default:
+            return result
+        result = self.array._reduce("std", skipna=skipna, ddof=ddof)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def var(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        ddof: int = 1,
+        skipna: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Return the unbiased variance of the values in the Index.
+
+        Normalized by N-1 by default. This can be changed using ``ddof``.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        ddof : int, default 1
+            Delta Degrees of Freedom. The divisor used in calculations is
+            ``N - ddof``, where ``N`` represents the number of elements.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+        **kwargs
+            Additional keywords for compatibility with numpy.
+
+        Returns
+        -------
+        scalar
+            The variance of the values.
+
+        See Also
+        --------
+        Index.std : Return the standard deviation of the values.
+        Series.var : Return the variance of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3]).var()
+        1.0
+        """
+        result = self._validate_numpy_reduction(
+            "var",
+            nv.validate_stat_ddof_func,
+            axis,
+            kwargs,
+            ddof=ddof,
+        )
+        if result is not lib.no_default:
+            return result
+        result = self.array._reduce("var", skipna=skipna, ddof=ddof)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def sem(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        ddof: int = 1,
+        skipna: bool = True,
+    ) -> Any:
+        """
+        Return the unbiased standard error of the mean of the values in the Index.
+
+        Normalized by N-1 by default. This can be changed using ``ddof``.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        ddof : int, default 1
+            Delta Degrees of Freedom. The divisor used in calculations is
+            ``N - ddof``, where ``N`` represents the number of elements.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+
+        Returns
+        -------
+        scalar
+            The standard error of the mean.
+
+        See Also
+        --------
+        Index.std : Return the standard deviation of the values.
+        Series.sem : Return the standard error of the mean of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3]).sem()
+        0.5773502691896258
+        """
+        nv.validate_minmax_axis(axis)
+        result = self.array._reduce("sem", skipna=skipna, ddof=ddof)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def skew(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+    ) -> Any:
+        """
+        Return the unbiased skew of the values in the Index.
+
+        Normalized by N-1.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+
+        Returns
+        -------
+        scalar
+            The skew of the values.
+
+        See Also
+        --------
+        Index.kurt : Return the kurtosis of the values.
+        Series.skew : Return the skew of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 3]).skew()
+        0.0
+        """
+        nv.validate_minmax_axis(axis)
+        result = self.array._reduce("skew", skipna=skipna)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
+
+    def kurt(
+        self,
+        *,
+        axis: AxisInt | None = None,
+        skipna: bool = True,
+    ) -> Any:
+        """
+        Return the unbiased kurtosis of the values in the Index.
+
+        Kurtosis obtained using Fisher's definition of kurtosis (kurtosis of
+        normal == 0.0). Normalized by N-1.
+
+        Parameters
+        ----------
+        axis : {None, 0}
+            Unused. Parameter needed for compatibility with numpy.
+        skipna : bool, default True
+            Exclude NA/null values when computing the result.
+
+        Returns
+        -------
+        scalar
+            The kurtosis of the values.
+
+        See Also
+        --------
+        Index.skew : Return the skew of the values.
+        Series.kurt : Return the kurtosis of the values of a Series.
+
+        Examples
+        --------
+        >>> pd.Index([1, 2, 2, 3]).kurt()
+        1.5
+        """
+        nv.validate_minmax_axis(axis)
+        result = self.array._reduce("kurt", skipna=skipna)
+        return maybe_unbox_numpy_scalar(result, object_with_dtype=self)
 
     # --------------------------------------------------------------------
 
@@ -7606,6 +8949,9 @@ class Index(IndexOpsMixin, PandasObject):
     def shape(self) -> Shape:
         """
         Return a tuple of the shape of the underlying data.
+
+        Since an Index is always one-dimensional, this returns a tuple
+        with a single element equal to the number of elements in the Index.
 
         See Also
         --------
@@ -7626,7 +8972,7 @@ class Index(IndexOpsMixin, PandasObject):
         return (len(self),)
 
 
-def maybe_sequence_to_range(sequence) -> Any | range:
+def maybe_sequence_to_range(sequence: Axes) -> Axes:
     """
     Convert a 1D, non-pandas sequence to a range if possible.
 
@@ -7635,18 +8981,23 @@ def maybe_sequence_to_range(sequence) -> Any | range:
     Parameters
     ----------
     sequence : 1D sequence
-    names : sequence of str
 
     Returns
     -------
     Any : input or range
     """
-    if isinstance(sequence, (range, ExtensionArray)):
+    if isinstance(sequence, (range, ExtensionArray)) or len(sequence) == 1:
         return sequence
-    elif len(sequence) == 1 or lib.infer_dtype(sequence, skipna=False) != "integer":
-        return sequence
-    elif isinstance(sequence, (ABCSeries, Index)) and not (
-        isinstance(sequence.dtype, np.dtype) and sequence.dtype.kind == "i"
+    elif isinstance(sequence, (ABCSeries, Index)):
+        if not lib.is_np_dtype(sequence.dtype, "i"):
+            return sequence
+    elif isinstance(sequence, np.ndarray):
+        if not (
+            sequence.dtype.kind in "iu" or lib.is_integer_array(sequence, skipna=False)
+        ):
+            return sequence
+    elif not lib.is_integer_array(
+        construct_1d_object_array_from_listlike(sequence), skipna=False
     ):
         return sequence
     if len(sequence) == 0:
@@ -7655,16 +9006,35 @@ def maybe_sequence_to_range(sequence) -> Any | range:
         np_sequence = np.asarray(sequence, dtype=np.int64)
     except OverflowError:
         return sequence
-    diff = np_sequence[1] - np_sequence[0]
-    if diff == 0:
+    if (
+        isinstance(sequence, np.ndarray)
+        and sequence.dtype.kind == "u"
+        and (np_sequence < 0).any()
+    ):
+        # GH#64148: uint64 values above INT64_MAX wrapped negative in the cast
         return sequence
-    elif len(sequence) == 2 or lib.is_sequence_range(np_sequence, diff):
-        return range(np_sequence[0], np_sequence[-1] + diff, diff)
-    else:
+    # GH#64148: use python ints so widely-separated values (e.g. INT64_MIN and
+    # INT64_MAX) don't overflow the int64 domain RangeIndex relies on.
+    first = int(np_sequence[0])
+    diff = int(np_sequence[1]) - first
+    if diff == 0 or not -(2**63) <= diff < 2**63:
         return sequence
+    if len(sequence) != 2 and not lib.is_sequence_range(np_sequence, diff):
+        return sequence
+    stop = int(np_sequence[-1]) + diff
+    if not -(2**63) <= stop < 2**63:
+        return sequence
+    # is_sequence_range matches modularly, so a sequence that wraps past
+    # INT64_MAX can slip through; such a match has the wrong length.
+    candidate = range(first, stop, diff)
+    if len(candidate) == len(sequence):
+        return candidate
+    return sequence
 
 
-def ensure_index_from_sequences(sequences, names=None) -> Index:
+def ensure_index_from_sequences(
+    sequences: Sequence[Axes], names: Sequence[Hashable] | None = None
+) -> Index:
     """
     Construct an index from sequences of data.
 
@@ -7701,14 +9071,16 @@ def ensure_index_from_sequences(sequences, names=None) -> Index:
         return default_index(0)
     elif len(sequences) == 1:
         if names is not None:
-            names = names[0]
+            names = names[0]  # type: ignore[assignment]
         return Index(maybe_sequence_to_range(sequences[0]), name=names)
     else:
         # TODO: Apply maybe_sequence_to_range to sequences?
         return MultiIndex.from_arrays(sequences, names=names)
 
 
-def ensure_index(index_like: Axes, copy: bool = False) -> Index:
+def ensure_index(
+    index_like: Axes, copy: bool = False, *, tupleize_list: bool | None = None
+) -> Index:
     """
     Ensure that we have an index from some index-like object.
 
@@ -7717,6 +9089,11 @@ def ensure_index(index_like: Axes, copy: bool = False) -> Index:
     index_like : sequence
         An Index or other sequence
     copy : bool, default False
+    tupleize_list : bool or None, default None
+        Whether a list or iterator of tuples becomes a MultiIndex, as it does in
+        ``Index``. None gives an Index of tuples and warns that this will
+        change (GH#18484); pass False for inputs that are not an axis, such as
+        lookup keys.
 
     Returns
     -------
@@ -7730,14 +9107,6 @@ def ensure_index(index_like: Axes, copy: bool = False) -> Index:
     --------
     >>> ensure_index(["a", "b"])
     Index(['a', 'b'], dtype='str')
-
-    >>> ensure_index([("a", "a"), ("b", "c")])
-    Index([('a', 'a'), ('b', 'c')], dtype='object')
-
-    >>> ensure_index([["a", "a"], ["b", "c"]])
-    MultiIndex([('a', 'b'),
-            ('a', 'c')],
-           )
     """
     if isinstance(index_like, Index):
         if copy:
@@ -7760,9 +9129,33 @@ def ensure_index(index_like: Axes, copy: bool = False) -> Index:
         if index_like and lib.is_all_arraylike(index_like):
             from pandas.core.indexes.multi import MultiIndex
 
+            # GH#37670
+            warnings.warn(
+                "Passing a list of arrays as an index or columns currently "
+                "creates a MultiIndex with one level per array. In a future "
+                "version this will create an Index with one label per array, "
+                "matching pd.Index. To keep the current behavior, pass "
+                "pd.MultiIndex.from_arrays(values) instead.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
             return MultiIndex.from_arrays(index_like)
-        else:
-            return Index(index_like, copy=copy, tupleize_cols=False)
+        if tupleize_list:
+            return Index(index_like, copy=copy)
+        if (
+            tupleize_list is None
+            and index_like
+            and all(isinstance(x, tuple) for x in index_like)
+        ):
+            warnings.warn(
+                "Passing a list of tuples as an index or columns currently "
+                "creates an Index of tuples. In a future version this will "
+                "create a MultiIndex, matching pd.Index. To keep the current "
+                "behavior, pass pd.Index(values, tupleize_cols=False) instead.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
+        return Index(index_like, copy=copy, tupleize_cols=False)
     else:
         return Index(index_like, copy=copy)
 
@@ -7787,12 +9180,31 @@ def trim_front(strings: list[str]) -> list[str]:
     return strings
 
 
+def _slice_bound_tzinfo(bound: str | datetime) -> tzinfo | None:
+    """
+    tzinfo of a ``slice_locs`` bound, for the GH#16785 naive-vs-aware check.
+
+    GH#50907: this parse is internal, so a quarterly string bound must not emit
+    the deprecation -- on a :class:`DatetimeIndex` that would duplicate the one
+    ``get_slice_bound`` gives, and on a :class:`PeriodIndex` or an object Index
+    it would be spurious. A quarterly string is always naive, so the opted-out
+    parse is needed only to recognize one; anything else falls through to
+    ``Timestamp``, which does not warn.
+    """
+    if isinstance(bound, str) and ("Q" in bound or "q" in bound):
+        # GH#45580 parse_datetime_string_with_reso rejects a non-exact str
+        parsed, reso = parse_datetime_string_with_reso(str(bound), warn_quarter=False)
+        if reso == "quarter":
+            return parsed.tzinfo
+    return Timestamp(bound).tzinfo
+
+
 def _validate_join_method(method: str) -> None:
     if method not in ["left", "right", "inner", "outer"]:
         raise ValueError(f"do not recognize join method {method}")
 
 
-def maybe_extract_name(name, obj, cls) -> Hashable:
+def maybe_extract_name(name: Hashable, obj: object, cls: type) -> Hashable:
     """
     If no name is passed, then extract it from data, validating hashability.
     """
@@ -7827,6 +9239,37 @@ def get_unanimous_names(*indexes: Index) -> tuple[Hashable, ...]:
     return names
 
 
+def droplevel_result(
+    new_levels: list[Index],
+    new_codes: list[npt.NDArray[np.intp]],
+    new_names: list[Hashable],
+) -> Index:
+    """
+    Construct the result of dropping MultiIndex levels from the
+    retained levels, codes, and names.
+    """
+    if len(new_levels) == 1:
+        lev = new_levels[0]
+
+        if len(lev) == 0 and len(new_codes[0]) == 0:
+            # GH#42055, GH#45230 preserve RangeIndex here
+            result = lev[:0]
+        else:
+            result = lev.take(new_codes[0], allow_fill=True)
+            result._name = new_names[0]
+
+        return result
+    else:
+        from pandas.core.indexes.multi import MultiIndex
+
+        return MultiIndex(
+            levels=new_levels,
+            codes=new_codes,
+            names=new_names,
+            verify_integrity=False,
+        )
+
+
 def _unpack_nested_dtype(other: Index) -> DtypeObj:
     """
     When checking if our dtype is comparable with another, we need
@@ -7854,7 +9297,7 @@ def _unpack_nested_dtype(other: Index) -> DtypeObj:
     return other.dtype
 
 
-def _maybe_try_sort(result: Index | ArrayLike, sort: bool | None):
+def _maybe_try_sort(result: Index | ArrayLike, sort: bool | None) -> Index | ArrayLike:
     if sort is not False:
         try:
             # error: Incompatible types in assignment (expression has type
@@ -7877,10 +9320,10 @@ def _maybe_try_sort(result: Index | ArrayLike, sort: bool | None):
 def get_values_for_csv(
     values: ArrayLike,
     *,
-    date_format,
+    date_format: str_t | None,
     na_rep: str = "nan",
-    quoting=None,
-    float_format=None,
+    quoting: int | None = None,
+    float_format: str_t | None = None,
     decimal: str = ".",
 ) -> npt.NDArray[np.object_]:
     """
@@ -7888,16 +9331,17 @@ def get_values_for_csv(
     csv.writer.writerows.
     """
     if isinstance(values, Categorical) and values.categories.dtype.kind in "Mm":
-        # GH#40754 Convert categorical datetimes to datetime array
+        # GH#40754 Convert categorical datetimes to datetime array.
+        # Fill missing with NaT (not na_rep) to avoid dtype promotion (GH#53910);
+        # downstream _format_native_types handles NaT -> na_rep.
         values = algos.take_nd(
             values.categories._values,
             ensure_platform_int(values._codes),
-            fill_value=na_rep,
         )
 
-    values = ensure_wrapped_if_datetimelike(values)
+    values = ensure_wrapped_if_datetimelike(values)  # type: ignore[no-untyped-call]
 
-    if isinstance(values, (DatetimeArray, TimedeltaArray)):
+    if isinstance(values, (DatetimeArray, TimedeltaArray, PeriodArray)):
         if values.ndim == 1:
             result = values._format_native_types(na_rep=na_rep, date_format=date_format)
             result = result.astype(object, copy=False)
@@ -7912,14 +9356,7 @@ def get_values_for_csv(
             results_converted.append(result.astype(object, copy=False))
         return np.vstack(results_converted)
 
-    elif isinstance(values.dtype, PeriodDtype):
-        # TODO: tests that get here in column path
-        values = cast("PeriodArray", values)
-        res = values._format_native_types(na_rep=na_rep, date_format=date_format)
-        return res
-
     elif isinstance(values.dtype, IntervalDtype):
-        # TODO: tests that get here in column path
         values = cast("IntervalArray", values)
         mask = values.isna()
         if not quoting:
@@ -7938,9 +9375,22 @@ def get_values_for_csv(
             mask = isna(values)
 
             if not quoting:
-                values = values.astype(str)
+                if isinstance(values, ExtensionArray) and values.ndim == 2:
+                    # e.g. test_to_csv_2d_float_ea
+                    values = np.asarray(values.to_numpy(), dtype=str)
+                else:
+                    values = values.astype(str)
             else:
-                values = np.array(values, dtype="object")
+                if isinstance(values, ExtensionArray):
+                    values = values.to_numpy(na_value=np.nan)
+                if values.dtype.itemsize < 8:
+                    # GH#60699 keep numpy scalars; Python floats would be
+                    # written with the float64 repr, e.g. 8.569999694824219
+                    result = np.empty(values.size, dtype=object)
+                    result[:] = list(values.ravel())
+                    values = result.reshape(values.shape)
+                else:
+                    values = np.array(values, dtype="object")
 
             values[mask] = na_rep
             values = values.astype(object, copy=False)
@@ -7976,6 +9426,15 @@ def get_values_for_csv(
             if values.dtype.itemsize / np.dtype("U1").itemsize < itemsize:
                 # enlarge for the na_rep
                 values = values.astype(f"<U{itemsize}")
+        elif date_format is not None and values.dtype == _dtype_obj:
+            # GH#27306 match the formatting of datetime64 and Period arrays
+            def _format(val: object) -> object:
+                if val is not NaT and isinstance(val, (datetime, Period)):
+                    return val.strftime(date_format)
+                return val
+
+            values = lib.map_infer(values.ravel(), _format, convert=False)
+            values = values.reshape(mask.shape)
         else:
             values = np.array(values, dtype="object")
 

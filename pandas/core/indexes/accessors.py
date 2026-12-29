@@ -44,9 +44,14 @@ from pandas.core.base import (
     PandasObject,
 )
 from pandas.core.indexes.datetimes import DatetimeIndex
+from pandas.core.indexes.period import PeriodIndex
 from pandas.core.indexes.timedeltas import TimedeltaIndex
 
+from pandas.tseries import frequencies
+
 if TYPE_CHECKING:
+    from pandas._typing import Frequency
+
     from pandas import (
         DataFrame,
         Series,
@@ -98,7 +103,7 @@ class Properties(PandasDelegate, PandasObject, NoNewAttributesMixin):
         # maybe need to upcast (ints)
         if isinstance(result, np.ndarray):
             if is_integer_dtype(result):
-                result = result.astype("int64")
+                result = result.astype("int64", copy=False)
         elif not is_list_like(result):
             return result
 
@@ -108,8 +113,10 @@ class Properties(PandasDelegate, PandasObject, NoNewAttributesMixin):
             index = self.orig.index
         else:
             index = self._parent.index
-        # return the result as a Series
-        return Series(result, index=index, name=self.name).__finalize__(self._parent)
+        # result is newly allocated, see test_dt_accessor_result_independent
+        return Series(result, index=index, name=self.name, copy=False).__finalize__(
+            self._parent
+        )
 
     def _delegate_property_set(self, name: str, value, *args, **kwargs) -> NoReturn:
         raise ValueError(
@@ -128,39 +135,81 @@ class Properties(PandasDelegate, PandasObject, NoNewAttributesMixin):
         if not is_list_like(result):
             return result
 
-        return Series(result, index=self._parent.index, name=self.name).__finalize__(
-            self._parent
-        )
+        # result is newly allocated or an Index that tracks its references,
+        #  see test_dt_accessor_result_independent
+        return Series(
+            result, index=self._parent.index, name=self.name, copy=False
+        ).__finalize__(self._parent)
+
+    def shift(self, periods: int = 1, freq: Frequency | None = None) -> Series:
+        """
+        Shift the values by desired number of time frequency increments.
+
+        Unlike :meth:`Series.shift`, which moves values to different positions,
+        this adds ``periods * freq`` to each value, like :meth:`DatetimeIndex.shift`.
+
+        Parameters
+        ----------
+        periods : int, default 1
+            Number of periods (or increments) to shift by,
+            can be positive or negative.
+        freq : pandas.DateOffset, pandas.Timedelta or str, optional
+            Frequency increment to shift by. If None, the frequency inferred
+            from the values (see :attr:`Series.dt.freq`) is used, so values in
+            descending order move backward for positive ``periods``. Must be
+            None for period values, which are shifted by their own frequency.
+
+        Returns
+        -------
+        Series
+            Series with the shifted values, indexed like the original Series.
+
+        Raises
+        ------
+        NullFrequencyError
+            If ``freq`` is None, ``periods`` is nonzero, and no frequency can
+            be inferred from the values.
+        TypeError
+            If ``freq`` is passed for period values.
+
+        See Also
+        --------
+        DatetimeIndex.shift : Shift values of DatetimeIndex.
+        Series.shift : Shift values by desired number of positions.
+
+        Examples
+        --------
+        >>> ser = pd.Series(pd.date_range("2020-01-01", periods=3, freq="D"))
+        >>> ser.dt.shift(1)
+        0   2020-01-02
+        1   2020-01-03
+        2   2020-01-04
+        dtype: datetime64[us]
+
+        >>> ser.dt.shift(2, freq="h")
+        0   2020-01-01 02:00:00
+        1   2020-01-02 02:00:00
+        2   2020-01-03 02:00:00
+        dtype: datetime64[us]
+        """
+        from pandas import Series
+
+        values = self._get_values()
+        if isinstance(values, PeriodArray):
+            if freq is not None:
+                raise TypeError(
+                    "`freq` argument is not supported for Series.dt.shift "
+                    "with period values"
+                )
+            values = PeriodIndex(values, copy=False)
+        elif freq is None:
+            freq = values._inferred_freq_str
+        result = values.shift(periods, freq)
+        return Series(
+            result._values, index=self._parent.index, name=self.name
+        ).__finalize__(self._parent)
 
 
-@delegate_names(
-    delegate=ArrowExtensionArray,
-    accessors=TimedeltaArray._datetimelike_ops,
-    typ="property",
-    accessor_mapping=lambda x: f"_dt_{x}",
-    raise_on_missing=False,
-)
-@delegate_names(
-    delegate=ArrowExtensionArray,
-    accessors=TimedeltaArray._datetimelike_methods,
-    typ="method",
-    accessor_mapping=lambda x: f"_dt_{x}",
-    raise_on_missing=False,
-)
-@delegate_names(
-    delegate=ArrowExtensionArray,
-    accessors=DatetimeArray._datetimelike_ops,
-    typ="property",
-    accessor_mapping=lambda x: f"_dt_{x}",
-    raise_on_missing=False,
-)
-@delegate_names(
-    delegate=ArrowExtensionArray,
-    accessors=DatetimeArray._datetimelike_methods,
-    typ="method",
-    accessor_mapping=lambda x: f"_dt_{x}",
-    raise_on_missing=False,
-)
 class ArrowTemporalProperties(PandasDelegate, PandasObject, NoNewAttributesMixin):
     def __init__(self, data: Series, orig) -> None:
         if not isinstance(data, ABCSeries):
@@ -173,11 +222,12 @@ class ArrowTemporalProperties(PandasDelegate, PandasObject, NoNewAttributesMixin
         self._freeze()
 
     def _delegate_property_get(self, name: str):
-        if not hasattr(self._parent.array, f"_dt_{name}"):
+        try:
+            result = getattr(self._parent.array, f"_dt_{name}")
+        except AttributeError as err:
             raise NotImplementedError(
                 f"dt.{name} is not supported for {self._parent.dtype}"
-            )
-        result = getattr(self._parent.array, f"_dt_{name}")
+            ) from err
 
         if not is_list_like(result):
             return result
@@ -212,6 +262,75 @@ class ArrowTemporalProperties(PandasDelegate, PandasObject, NoNewAttributesMixin
 
         return result
 
+
+@delegate_names(
+    delegate=ArrowExtensionArray,
+    accessors=[
+        *DatetimeArray._datetimelike_ops,
+        # deprecated, but should still work
+        "dayofweek",
+        "dayofyear",
+        "daysinmonth",
+        "weekday",
+    ],
+    typ="property",
+    accessor_mapping=lambda x: f"_dt_{x}",
+    raise_on_missing=False,
+)
+@delegate_names(
+    delegate=ArrowExtensionArray,
+    accessors=DatetimeArray._datetimelike_methods,
+    typ="method",
+    accessor_mapping=lambda x: f"_dt_{x}",
+    raise_on_missing=False,
+)
+class ArrowDatetimeProperties(ArrowTemporalProperties):
+    def to_pydatetime(self) -> Series:
+        # GH#20306
+        result = cast("ArrowExtensionArray", self._parent.array)._dt_to_pydatetime()
+        result.index = self._parent.index
+        result.name = self._parent.name
+        return result
+
+    def isocalendar(self) -> DataFrame:
+        from pandas import DataFrame
+
+        result = (
+            cast("ArrowExtensionArray", self._parent.array)
+            ._dt_isocalendar()
+            ._pa_array.combine_chunks()
+        )
+        # GH#72217 field() drops the struct null bitmap; flatten() applies it
+        fields = result.flatten()
+        iso_calendar_df = DataFrame(
+            {
+                col: type(self._parent.array)(fields[i])  # type: ignore[call-arg]
+                for i, col in enumerate(["year", "week", "day"])
+            },
+            index=self._parent.index,
+        )
+        return iso_calendar_df
+
+
+@delegate_names(
+    delegate=ArrowExtensionArray,
+    accessors=TimedeltaArray._datetimelike_ops,
+    typ="property",
+    accessor_mapping=lambda x: f"_dt_{x}",
+    raise_on_missing=False,
+)
+@delegate_names(
+    delegate=ArrowExtensionArray,
+    accessors=[
+        *TimedeltaArray._datetimelike_methods,
+        # not on TimedeltaArray, but kept since removing it needs a deprecation
+        "normalize",
+    ],
+    typ="method",
+    accessor_mapping=lambda x: f"_dt_{x}",
+    raise_on_missing=False,
+)
+class ArrowTimedeltaProperties(ArrowTemporalProperties):
     def to_pytimedelta(self):
         # GH 57463
         warnings.warn(
@@ -222,57 +341,27 @@ class ArrowTemporalProperties(PandasDelegate, PandasObject, NoNewAttributesMixin
             Pandas4Warning,
             stacklevel=find_stack_level(),
         )
-        return cast(ArrowExtensionArray, self._parent.array)._dt_to_pytimedelta()
-
-    def to_pydatetime(self) -> Series:
-        # GH#20306
-        return cast(ArrowExtensionArray, self._parent.array)._dt_to_pydatetime()
-
-    def isocalendar(self) -> DataFrame:
-        from pandas import DataFrame
-
-        result = (
-            cast(ArrowExtensionArray, self._parent.array)
-            ._dt_isocalendar()
-            ._pa_array.combine_chunks()
-        )
-        iso_calendar_df = DataFrame(
-            {
-                col: type(self._parent.array)(result.field(i))  # type: ignore[call-arg]
-                for i, col in enumerate(["year", "week", "day"])
-            }
-        )
-        return iso_calendar_df
+        return cast("ArrowExtensionArray", self._parent.array)._dt_to_pytimedelta()
 
     @property
     def components(self) -> DataFrame:
         from pandas import DataFrame
 
-        components_df = DataFrame(
-            {
-                col: getattr(self._parent.array, f"_dt_{col}")
-                for col in [
-                    "days",
-                    "hours",
-                    "minutes",
-                    "seconds",
-                    "milliseconds",
-                    "microseconds",
-                    "nanoseconds",
-                ]
-            }
+        return (
+            DataFrame(cast("ArrowExtensionArray", self._parent.array)._dt_components)
+            .set_index(self._parent.index)
+            .__finalize__(self._parent)
         )
-        return components_df
 
 
 @delegate_names(
     delegate=DatetimeArray,
-    accessors=DatetimeArray._datetimelike_ops + ["unit"],
+    accessors=[*DatetimeArray._datetimelike_ops, "unit"],
     typ="property",
 )
 @delegate_names(
     delegate=DatetimeArray,
-    accessors=DatetimeArray._datetimelike_methods + ["as_unit"],
+    accessors=[*DatetimeArray._datetimelike_methods, "as_unit"],
     typ="method",
 )
 class DatetimeProperties(Properties):
@@ -334,8 +423,8 @@ class DatetimeProperties(Properties):
 
         Returns
         -------
-        numpy.ndarray
-            Object dtype array containing native Python datetime objects.
+        Series
+            Series containing native Python datetime objects.
 
         See Also
         --------
@@ -370,19 +459,35 @@ class DatetimeProperties(Properties):
         # GH#20306
         from pandas import Series
 
-        return Series(self._get_values().to_pydatetime(), dtype=object)
+        return Series(
+            self._get_values().to_pydatetime(),
+            index=self._parent.index,
+            name=self._parent.name,
+            dtype=object,
+        )
 
     @property
     def freq(self):
         """
-        Tries to return a string representing a frequency generated by infer_freq.
+        Return a string representing a frequency generated by infer_freq.
+
+        .. deprecated:: 3.1.0
+            A future version of pandas will return a :class:`BaseOffset`
+            object (or ``None``) instead of a string. Use
+            ``pd.set_option('future.infer_freq_returns_offset', True)`` to
+            opt in to the future behavior.
 
         Returns None if it can't autodetect the frequency.
 
         See Also
         --------
-        Series.dt.to_period : Cast to PeriodArray/PeriodIndex at a particular
+        Series.dt.to_period : Cast the datetimes to periods at a particular
             frequency.
+
+        Notes
+        -----
+        A Series does not store a ``freq``, so this can differ from the ``freq`` of
+        the :class:`DatetimeIndex` it was created from.
 
         Examples
         --------
@@ -396,11 +501,17 @@ class DatetimeProperties(Properties):
         >>> ser.dt.freq
         '2YS-JAN'
         """
-        return self._get_values().inferred_freq
+        return frequencies.maybe_convert_inferred_freq(
+            self._get_values()._inferred_freq_str, "Series.dt.freq"
+        )
 
     def isocalendar(self) -> DataFrame:
         """
         Calculate year, week, and day according to the ISO 8601 standard.
+
+        The ISO 8601 standard defines the first week of the year as the week
+        containing the first Thursday. This method returns a DataFrame with
+        columns for the ISO year, ISO week number, and ISO day of week.
 
         Returns
         -------
@@ -427,6 +538,70 @@ class DatetimeProperties(Properties):
         Name: week, dtype: UInt32
         """
         return self._get_values().isocalendar().set_index(self._parent.index)
+
+    @property
+    def weekday(self) -> Series:
+        """
+        The day of the week with Monday=0, Sunday=6.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_week` instead.
+        """
+        warnings.warn(
+            "Series.dt.weekday is deprecated and will be removed "
+            "in a future version. Use Series.dt.day_of_week instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_week  # type: ignore[attr-defined]
+
+    @property
+    def dayofweek(self) -> Series:
+        """
+        The day of the week with Monday=0, Sunday=6.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_week` instead.
+        """
+        warnings.warn(
+            "Series.dt.dayofweek is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_week  # type: ignore[attr-defined]
+
+    @property
+    def dayofyear(self) -> Series:
+        """
+        The ordinal day of the year.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_year` instead.
+        """
+        warnings.warn(
+            "Series.dt.dayofyear is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_year instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_year  # type: ignore[attr-defined]
+
+    @property
+    def daysinmonth(self) -> Series:
+        """
+        The number of days in the month.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.days_in_month` instead.
+        """
+        warnings.warn(
+            "Series.dt.daysinmonth is deprecated and will be removed in a "
+            "future version. Use Series.dt.days_in_month instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.days_in_month  # type: ignore[attr-defined]
 
 
 @delegate_names(
@@ -489,7 +664,7 @@ class TimedeltaProperties(Properties):
         2   2 days
         3   3 days
         4   4 days
-        dtype: timedelta64[ns]
+        dtype: timedelta64[us]
 
         >>> s.dt.to_pytimedelta()
         array([datetime.timedelta(0), datetime.timedelta(days=1),
@@ -535,7 +710,7 @@ class TimedeltaProperties(Properties):
         2   0 days 00:00:02
         3   0 days 00:00:03
         4   0 days 00:00:04
-        dtype: timedelta64[ns]
+        dtype: timedelta64[us]
         >>> s.dt.components
            days  hours  minutes  seconds  milliseconds  microseconds  nanoseconds
         0     0      0        0        0             0             0            0
@@ -552,7 +727,40 @@ class TimedeltaProperties(Properties):
 
     @property
     def freq(self):
-        return self._get_values().inferred_freq
+        """
+        Return a string representing a frequency generated by infer_freq.
+
+        .. deprecated:: 3.1.0
+            A future version of pandas will return a :class:`BaseOffset`
+            object (or ``None``) instead of a string. Use
+            ``pd.set_option('future.infer_freq_returns_offset', True)`` to
+            opt in to the future behavior.
+
+        Returns None if it can't autodetect the frequency.
+
+        See Also
+        --------
+        Series.dt.components : Return a DataFrame of the components of the
+            Timedeltas.
+
+        Notes
+        -----
+        A Series does not store a ``freq``, so this can differ from the ``freq`` of
+        the :class:`TimedeltaIndex` it was created from.
+
+        Examples
+        --------
+        >>> ser = pd.Series(pd.timedelta_range("1 day", periods=4))
+        >>> ser.dt.freq
+        'D'
+
+        >>> ser = pd.Series(pd.to_timedelta(["1 day", "3 days", "10 days"]))
+        >>> ser.dt.freq is None
+        True
+        """
+        return frequencies.maybe_convert_inferred_freq(
+            self._get_values()._inferred_freq_str, "Series.dt.freq"
+        )
 
 
 @delegate_names(
@@ -621,12 +829,85 @@ class PeriodProperties(Properties):
     dtype: int64
     """
 
+    @property
+    def weekday(self) -> Series:
+        """
+        The day of the week with Monday=0, Sunday=6.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_week` instead.
+        """
+        warnings.warn(
+            "Series.dt.weekday is deprecated and will be removed "
+            "in a future version. Use Series.dt.day_of_week instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_week  # type: ignore[attr-defined]
+
+    @property
+    def dayofweek(self):
+        """
+        The day of the week with Monday=0, Sunday=6.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_week` instead.
+        """
+        warnings.warn(
+            "Series.dt.dayofweek is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_week  # type: ignore[attr-defined]
+
+    @property
+    def dayofyear(self):
+        """
+        The ordinal day of the year.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.day_of_year` instead.
+        """
+        warnings.warn(
+            "Series.dt.dayofyear is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_year instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.day_of_year  # type: ignore[attr-defined]
+
+    @property
+    def daysinmonth(self):
+        """
+        The number of days in the month.
+
+        .. deprecated:: 3.1.0
+            Use :attr:`Series.dt.days_in_month` instead.
+        """
+        warnings.warn(
+            "Series.dt.daysinmonth is deprecated and will be removed in a "
+            "future version. Use Series.dt.days_in_month instead.",
+            Pandas4Warning,
+            stacklevel=find_stack_level(),
+        )
+        return self.days_in_month  # type: ignore[attr-defined]
+
 
 class CombinedDatetimelikeProperties(
     DatetimeProperties, TimedeltaProperties, PeriodProperties
 ):
     """
     Accessor object for Series values' datetime-like, timedelta and period properties.
+
+    This accessor provides access to properties and methods for datetime-like,
+    timedelta, and period data types. It can be used with Series containing
+    datetime64, timedelta64, or period data.
+
+    Parameters
+    ----------
+    data : Series
+        Series with datetime-like, timedelta, or period dtype.
 
     See Also
     --------
@@ -684,9 +965,11 @@ class CombinedDatetimelikeProperties(
                 index=orig.index,
             )
 
-        if isinstance(data.dtype, ArrowDtype) and data.dtype.kind in "Mm":
-            return ArrowTemporalProperties(data, orig)
-        if lib.is_np_dtype(data.dtype, "M"):
+        if isinstance(data.dtype, ArrowDtype) and data.dtype.kind == "M":
+            return ArrowDatetimeProperties(data, orig)
+        elif isinstance(data.dtype, ArrowDtype) and data.dtype.kind == "m":
+            return ArrowTimedeltaProperties(data, orig)
+        elif lib.is_np_dtype(data.dtype, "M"):
             return DatetimeProperties(data, orig)
         elif isinstance(data.dtype, DatetimeTZDtype):
             return DatetimeProperties(data, orig)

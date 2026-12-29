@@ -13,20 +13,20 @@ from typing import (
 )
 
 from pandas.errors import AbstractMethodError
-from pandas.util._decorators import (
-    cache_readonly,
-    doc,
-)
+from pandas.util._decorators import cache_readonly
 
 from pandas.core.dtypes.common import is_list_like
 from pandas.core.dtypes.missing import isna
 
-from pandas.core.shared_docs import _shared_docs
-
-from pandas.io.common import get_handle
+from pandas.io.common import (
+    get_handle,
+    warn_unused_compression,
+)
 from pandas.io.xml import get_data_from_filepath
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
+
     from pandas._typing import (
         CompressionOptions,
         FilePath,
@@ -38,10 +38,6 @@ if TYPE_CHECKING:
     from pandas import DataFrame
 
 
-@doc(
-    storage_options=_shared_docs["storage_options"],
-    compression_options=_shared_docs["compression_options"] % "path_or_buffer",
-)
 class _BaseXMLFormatter:
     """
     Subclass for formatting data in XML.
@@ -89,9 +85,32 @@ class _BaseXMLFormatter:
     stylesheet : str or file-like
         A URL, file, file-like object, or a raw string containing XSLT.
 
-    {compression_options}
+    compression : str or dict, default 'infer'
+        For on-the-fly compression of the output data. If 'infer' and 'path_or_buffer'
+        is path-like, then detect compression from the following extensions: '.gz',
+        '.bz2', '.zip', '.xz', '.zst', '.tar', '.tar.gz', '.tar.xz' or '.tar.bz2'
+        (otherwise no compression).
+        Set to ``None`` for no compression.
+        Can also be a dict with key ``'method'`` set
+        to one of {``'zip'``, ``'gzip'``, ``'bz2'``, ``'zstd'``, ``'xz'``, ``'tar'``}
+        and other key-value pairs are forwarded to
+        ``zipfile.ZipFile``, ``gzip.GzipFile``,
+        ``bz2.BZ2File``, ``zstandard.ZstdCompressor``, ``lzma.LZMAFile`` or
+        ``tarfile.TarFile``, respectively.
+        As an example, the following could be passed for faster compression and to
+        create a reproducible gzip archive:
+        ``compression={'method': 'gzip', 'compresslevel': 1, 'mtime': 1}``.
 
-    {storage_options}
+    storage_options : dict, optional
+        Extra options that make sense for a particular storage connection, e.g.
+        host, port, username, password, etc. For HTTP(S) URLs the key-value pairs
+        are forwarded to ``urllib.request.Request`` as header options. For other
+        URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
+        forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
+        details, and for more examples on storage options refer to the
+        `remote file storage options guide
+        <https://pandas.pydata.org/docs/user_guide/io.html?
+        highlight=storage_options#reading-writing-remote-files>`_.
 
     See also
     --------
@@ -205,7 +224,8 @@ class _BaseXMLFormatter:
             df = df.reset_index()
 
         if self.na_rep is not None:
-            df = df.fillna(self.na_rep)
+            # cast so a string fill value works for any dtype, GH#54872
+            df = df.astype(object).fillna(self.na_rep)
 
         return df.to_dict(orient="index")
 
@@ -246,7 +266,7 @@ class _BaseXMLFormatter:
         raise AbstractMethodError(self)
 
     @final
-    def _other_namespaces(self) -> dict:
+    def _other_namespaces(self) -> dict[str, str]:
         """
         Define other namespaces.
 
@@ -287,7 +307,7 @@ class _BaseXMLFormatter:
         return elem_row
 
     @final
-    def _get_flat_col_name(self, col: str | tuple) -> str:
+    def _get_flat_col_name(self, col: str | tuple[Hashable, ...]) -> str:
         flat_col = col
         if isinstance(col, tuple):
             flat_col = (
@@ -338,6 +358,7 @@ class _BaseXMLFormatter:
             return None
 
         else:
+            warn_unused_compression(self.compression)
             return xml_doc.decode(self.encoding).rstrip()
 
 
@@ -381,7 +402,7 @@ class EtreeXMLFormatter(_BaseXMLFormatter):
 
         if self.stylesheet is not None:
             raise ValueError(
-                "To use stylesheet, you need lxml installed and selected as parser."
+                "To use stylesheet, you need lxml installed and selected as engine."
             )
 
         return self.out_xml
@@ -423,9 +444,8 @@ class EtreeXMLFormatter(_BaseXMLFormatter):
 
         from xml.dom.minidom import parseString
 
-        dom = parseString(self.out_xml)
-
-        return dom.toprettyxml(indent="  ", encoding=self.encoding)
+        with parseString(self.out_xml) as dom:
+            return dom.toprettyxml(indent="  ", encoding=self.encoding)
 
 
 class LxmlXMLFormatter(_BaseXMLFormatter):
@@ -538,7 +558,7 @@ class LxmlXMLFormatter(_BaseXMLFormatter):
         )
 
         with handle_data as xml_data:
-            curr_parser = XMLParser(encoding=self.encoding)
+            curr_parser = XMLParser(encoding=self.encoding, resolve_entities="internal")
 
             if isinstance(xml_data, io.StringIO):
                 xsl_doc = fromstring(

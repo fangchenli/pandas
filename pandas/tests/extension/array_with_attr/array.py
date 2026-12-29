@@ -66,6 +66,13 @@ class FloatAttrArray(ExtensionArray):
     def __len__(self) -> int:
         return len(self.data)
 
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError(
+                "Unable to avoid copy while creating an array as requested."
+            )
+        return np.array(self.data, dtype=dtype)
+
     def isna(self):
         return np.isnan(self.data)
 
@@ -82,6 +89,7 @@ class FloatAttrArray(ExtensionArray):
     def copy(self):
         return type(self)(self.data.copy(), self.attr)
 
+    # no axis keyword, to test third-party EAs that lack it (GH#47514)
     @classmethod
     def _concat_same_type(cls, to_concat):
         data = np.concatenate([x.data for x in to_concat])

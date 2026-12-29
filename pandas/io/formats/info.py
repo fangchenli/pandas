@@ -4,14 +4,17 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from functools import cached_property
 import sys
-from textwrap import dedent
 from typing import TYPE_CHECKING
 
-from pandas._config import get_option
+from pandas._config.config import _global_config as config
 
 from pandas.io.formats import format as fmt
-from pandas.io.formats.printing import pprint_thing
+from pandas.io.formats.printing import (
+    get_adjustment,
+    pprint_thing,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -32,293 +35,7 @@ if TYPE_CHECKING:
         Series,
     )
 
-
-frame_max_cols_sub = dedent(
-    """\
-    max_cols : int, optional
-        When to switch from the verbose to the truncated output. If the
-        DataFrame has more than `max_cols` columns, the truncated output
-        is used. By default, the setting in
-        ``pandas.options.display.max_info_columns`` is used."""
-)
-
-
-show_counts_sub = dedent(
-    """\
-    show_counts : bool, optional
-        Whether to show the non-null counts. By default, this is shown
-        only if the DataFrame is smaller than
-        ``pandas.options.display.max_info_rows`` and
-        ``pandas.options.display.max_info_columns``. A value of True always
-        shows the counts, and False never shows the counts."""
-)
-
-
-frame_examples_sub = dedent(
-    """\
-    >>> int_values = [1, 2, 3, 4, 5]
-    >>> text_values = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
-    >>> float_values = [0.0, 0.25, 0.5, 0.75, 1.0]
-    >>> df = pd.DataFrame({"int_col": int_values, "text_col": text_values,
-    ...                   "float_col": float_values})
-    >>> df
-        int_col text_col  float_col
-    0        1    alpha       0.00
-    1        2     beta       0.25
-    2        3    gamma       0.50
-    3        4    delta       0.75
-    4        5  epsilon       1.00
-
-    Prints information of all columns:
-
-    >>> df.info(verbose=True)
-    <class 'pandas.DataFrame'>
-    RangeIndex: 5 entries, 0 to 4
-    Data columns (total 3 columns):
-     #   Column     Non-Null Count  Dtype
-    ---  ------     --------------  -----
-     0   int_col    5 non-null      int64
-     1   text_col   5 non-null      object
-     2   float_col  5 non-null      float64
-    dtypes: float64(1), int64(1), object(1)
-    memory usage: 248.0+ bytes
-
-    Prints a summary of columns count and its dtypes but not per column
-    information:
-
-    >>> df.info(verbose=False)
-    <class 'pandas.DataFrame'>
-    RangeIndex: 5 entries, 0 to 4
-    Columns: 3 entries, int_col to float_col
-    dtypes: float64(1), int64(1), object(1)
-    memory usage: 248.0+ bytes
-
-    Pipe output of DataFrame.info to buffer instead of sys.stdout, get
-    buffer content and writes to a text file:
-
-    >>> import io
-    >>> buffer = io.StringIO()
-    >>> df.info(buf=buffer)
-    >>> s = buffer.getvalue()
-    >>> with open("df_info.txt", "w",
-    ...           encoding="utf-8") as f:  # doctest: +SKIP
-    ...     f.write(s)
-    260
-
-    The `memory_usage` parameter allows deep introspection mode, specially
-    useful for big DataFrames and fine-tune memory optimization:
-
-    >>> random_strings_array = np.random.choice(['a', 'b', 'c'], 10 ** 6)
-    >>> df = pd.DataFrame({
-    ...     'column_1': np.random.choice(['a', 'b', 'c'], 10 ** 6),
-    ...     'column_2': np.random.choice(['a', 'b', 'c'], 10 ** 6),
-    ...     'column_3': np.random.choice(['a', 'b', 'c'], 10 ** 6)
-    ... })
-    >>> df.info()
-    <class 'pandas.DataFrame'>
-    RangeIndex: 1000000 entries, 0 to 999999
-    Data columns (total 3 columns):
-     #   Column    Non-Null Count    Dtype
-    ---  ------    --------------    -----
-     0   column_1  1000000 non-null  object
-     1   column_2  1000000 non-null  object
-     2   column_3  1000000 non-null  object
-    dtypes: object(3)
-    memory usage: 22.9+ MB
-
-    >>> df.info(memory_usage='deep')
-    <class 'pandas.DataFrame'>
-    RangeIndex: 1000000 entries, 0 to 999999
-    Data columns (total 3 columns):
-     #   Column    Non-Null Count    Dtype
-    ---  ------    --------------    -----
-     0   column_1  1000000 non-null  object
-     1   column_2  1000000 non-null  object
-     2   column_3  1000000 non-null  object
-    dtypes: object(3)
-    memory usage: 165.9 MB"""
-)
-
-
-frame_see_also_sub = dedent(
-    """\
-    DataFrame.describe: Generate descriptive statistics of DataFrame
-        columns.
-    DataFrame.memory_usage: Memory usage of DataFrame columns."""
-)
-
-
-frame_sub_kwargs = {
-    "klass": "DataFrame",
-    "type_sub": " and columns",
-    "max_cols_sub": frame_max_cols_sub,
-    "show_counts_sub": show_counts_sub,
-    "examples_sub": frame_examples_sub,
-    "see_also_sub": frame_see_also_sub,
-    "version_added_sub": "",
-}
-
-
-series_examples_sub = dedent(
-    """\
-    >>> int_values = [1, 2, 3, 4, 5]
-    >>> text_values = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
-    >>> s = pd.Series(text_values, index=int_values)
-    >>> s.info()
-    <class 'pandas.Series'>
-    Index: 5 entries, 1 to 5
-    Series name: None
-    Non-Null Count  Dtype
-    --------------  -----
-    5 non-null      object
-    dtypes: object(1)
-    memory usage: 80.0+ bytes
-
-    Prints a summary excluding information about its values:
-
-    >>> s.info(verbose=False)
-    <class 'pandas.Series'>
-    Index: 5 entries, 1 to 5
-    dtypes: object(1)
-    memory usage: 80.0+ bytes
-
-    Pipe output of Series.info to buffer instead of sys.stdout, get
-    buffer content and writes to a text file:
-
-    >>> import io
-    >>> buffer = io.StringIO()
-    >>> s.info(buf=buffer)
-    >>> s = buffer.getvalue()
-    >>> with open("df_info.txt", "w",
-    ...           encoding="utf-8") as f:  # doctest: +SKIP
-    ...     f.write(s)
-    260
-
-    The `memory_usage` parameter allows deep introspection mode, specially
-    useful for big Series and fine-tune memory optimization:
-
-    >>> random_strings_array = np.random.choice(['a', 'b', 'c'], 10 ** 6)
-    >>> s = pd.Series(np.random.choice(['a', 'b', 'c'], 10 ** 6))
-    >>> s.info()
-    <class 'pandas.Series'>
-    RangeIndex: 1000000 entries, 0 to 999999
-    Series name: None
-    Non-Null Count    Dtype
-    --------------    -----
-    1000000 non-null  object
-    dtypes: object(1)
-    memory usage: 7.6+ MB
-
-    >>> s.info(memory_usage='deep')
-    <class 'pandas.Series'>
-    RangeIndex: 1000000 entries, 0 to 999999
-    Series name: None
-    Non-Null Count    Dtype
-    --------------    -----
-    1000000 non-null  object
-    dtypes: object(1)
-    memory usage: 55.3 MB"""
-)
-
-
-series_see_also_sub = dedent(
-    """\
-    Series.describe: Generate descriptive statistics of Series.
-    Series.memory_usage: Memory usage of Series."""
-)
-series_max_cols_sub = dedent(
-    """\
-    max_cols : int, optional
-        Unused, exists only for compatibility with DataFrame.info."""
-)
-
-
-series_sub_kwargs = {
-    "klass": "Series",
-    "type_sub": "",
-    "max_cols_sub": series_max_cols_sub,
-    "show_counts_sub": show_counts_sub,
-    "examples_sub": series_examples_sub,
-    "see_also_sub": series_see_also_sub,
-    "version_added_sub": "\n.. versionadded:: 1.4.0\n",
-}
-
-
-INFO_DOCSTRING = dedent(
-    """
-    Print a concise summary of a {klass}.
-
-    This method prints information about a {klass} including
-    the index dtype{type_sub}, non-NA values and memory usage.
-    {version_added_sub}\
-
-    Parameters
-    ----------
-    verbose : bool, optional
-        Whether to print the full summary. By default, the setting in
-        ``pandas.options.display.max_info_columns`` is followed.
-    buf : writable buffer, defaults to sys.stdout
-        Where to send the output. By default, the output is printed to
-        sys.stdout. Pass a writable buffer if you need to further process
-        the output.
-    {max_cols_sub}
-    memory_usage : bool, str, optional
-        Specifies whether total memory usage of the {klass}
-        elements (including the index) should be displayed. By default,
-        this follows the ``pandas.options.display.memory_usage`` setting.
-
-        True always show memory usage. False never shows memory usage.
-        A value of 'deep' is equivalent to "True with deep introspection".
-        Memory usage is shown in human-readable units (base-2
-        representation). Without deep introspection a memory estimation is
-        made based in column dtype and number of rows assuming values
-        consume the same memory amount for corresponding dtypes. With deep
-        memory introspection, a real memory usage calculation is performed
-        at the cost of computational resources. See the
-        :ref:`Frequently Asked Questions <df-memory-usage>` for more
-        details.
-    {show_counts_sub}
-
-    Returns
-    -------
-    None
-        This method prints a summary of a {klass} and returns None.
-
-    See Also
-    --------
-    {see_also_sub}
-
-    Examples
-    --------
-    {examples_sub}
-    """
-)
-
-
-def _put_str(s: str | Dtype, space: int) -> str:
-    """
-    Make string of specified length, padding to the right if necessary.
-
-    Parameters
-    ----------
-    s : Union[str, Dtype]
-        String to be formatted.
-    space : int
-        Length to force string to be of.
-
-    Returns
-    -------
-    str
-        String coerced to given length.
-
-    Examples
-    --------
-    >>> pd.io.formats.info._put_str("panda", 6)
-    'panda '
-    >>> pd.io.formats.info._put_str("panda", 4)
-    'pand'
-    """
-    return str(s)[:space].ljust(space)
+    from pandas.io.formats import printing
 
 
 def _sizeof_fmt(num: float, size_qualifier: str) -> str:
@@ -357,7 +74,7 @@ def _initialize_memory_usage(
 ) -> bool | str:
     """Get memory usage based on inputs and display options."""
     if memory_usage is None:
-        memory_usage = get_option("display.memory_usage")
+        memory_usage = config["display"]["memory_usage"]
     return memory_usage
 
 
@@ -627,7 +344,7 @@ class _DataFrameInfoPrinter(_InfoPrinterAbstract):
     @property
     def max_rows(self) -> int:
         """Maximum info rows to be displayed."""
-        return get_option("display.max_info_rows")
+        return config["display"]["max_info_rows"]
 
     @property
     def exceeds_info_cols(self) -> bool:
@@ -646,7 +363,7 @@ class _DataFrameInfoPrinter(_InfoPrinterAbstract):
 
     def _initialize_max_cols(self, max_cols: int | None) -> int:
         if max_cols is None:
-            return get_option("display.max_info_columns")
+            return config["display"]["max_info_columns"]
         return max_cols
 
     def _initialize_show_counts(self, show_counts: bool | None) -> bool:
@@ -853,6 +570,14 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
     gross_column_widths: Sequence[int]
     with_counts: bool
 
+    @cached_property
+    def _adj(self) -> printing._TextAdjustment:
+        # respects display.unicode.east_asian_width, like DataFrame.__repr__
+        return get_adjustment()
+
+    def _ljust(self, text: str, width: int) -> str:
+        return self._adj.justify([text], width, mode="left")[0]
+
     @property
     @abstractmethod
     def headers(self) -> Sequence[str]:
@@ -861,7 +586,7 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
     @property
     def header_column_widths(self) -> Sequence[int]:
         """Widths of header columns (only titles)."""
-        return [len(col) for col in self.headers]
+        return [self._adj.len(col) for col in self.headers]
 
     def _get_gross_column_widths(self) -> Sequence[int]:
         """Get widths of columns containing both headers and actual content."""
@@ -876,7 +601,7 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
     def _get_body_column_widths(self) -> Sequence[int]:
         """Get widths of table content columns."""
         strcols: Sequence[Sequence[str]] = list(zip(*self.strrows, strict=True))
-        return [max(len(x) for x in col) for col in strcols]
+        return [max(self._adj.len(x) for x in col) for col in strcols]
 
     def _gen_rows(self) -> Iterator[Sequence[str]]:
         """
@@ -900,7 +625,7 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
     def add_header_line(self) -> None:
         header_line = self.SPACING.join(
             [
-                _put_str(header, col_width)
+                self._ljust(header, col_width)
                 for header, col_width in zip(
                     self.headers, self.gross_column_widths, strict=True
                 )
@@ -911,7 +636,7 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
     def add_separator_line(self) -> None:
         separator_line = self.SPACING.join(
             [
-                _put_str("-" * header_colwidth, gross_colwidth)
+                self._ljust("-" * header_colwidth, gross_colwidth)
                 for header_colwidth, gross_colwidth in zip(
                     self.header_column_widths, self.gross_column_widths, strict=True
                 )
@@ -923,7 +648,7 @@ class _TableBuilderVerboseMixin(_TableBuilderAbstract):
         for row in self.strrows:
             body_line = self.SPACING.join(
                 [
-                    _put_str(col, gross_colwidth)
+                    self._ljust(col, gross_colwidth)
                     for col, gross_colwidth in zip(
                         row, self.gross_column_widths, strict=True
                     )

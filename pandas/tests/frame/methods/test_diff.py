@@ -1,19 +1,15 @@
 import numpy as np
 import pytest
 
+import pandas.util._test_decorators as td
+
 import pandas as pd
-from pandas import (
-    DataFrame,
-    Series,
-    Timestamp,
-    date_range,
-)
 import pandas._testing as tm
 
 
 class TestDataFrameDiff:
     def test_diff_requires_integer(self):
-        df = DataFrame(np.random.default_rng(2).standard_normal((2, 2)))
+        df = pd.DataFrame(np.random.default_rng(2).standard_normal((2, 2)))
         with pytest.raises(ValueError, match="periods must be an integer"):
             df.diff(1.5)
 
@@ -30,9 +26,9 @@ class TestDataFrameDiff:
         # int dtype
         a = 10_000_000_000_000_000
         b = a + 1
-        ser = Series([a, b])
+        ser = pd.Series([a, b])
 
-        rs = DataFrame({"s": ser}).diff()
+        rs = pd.DataFrame({"s": ser}).diff()
         assert rs.s[1] == 1
 
     def test_diff_mixed_numeric(self, datetime_frame):
@@ -43,10 +39,10 @@ class TestDataFrameDiff:
 
     def test_diff_axis1_nonconsolidated(self):
         # GH#10907
-        df = DataFrame({"y": Series([2]), "z": Series([3])})
+        df = pd.DataFrame({"y": pd.Series([2]), "z": pd.Series([3])})
         df.insert(0, "x", 1)
         result = df.diff(axis=1)
-        expected = DataFrame({"x": np.nan, "y": Series(1), "z": Series(1)})
+        expected = pd.DataFrame({"x": np.nan, "y": pd.Series(1), "z": pd.Series(1)})
         tm.assert_frame_equal(result, expected)
 
     def test_diff_timedelta64_with_nat(self):
@@ -54,10 +50,12 @@ class TestDataFrameDiff:
         arr = np.arange(6).reshape(3, 2).astype("timedelta64[ns]")
         arr[:, 0] = np.timedelta64("NaT", "ns")
 
-        df = DataFrame(arr)
+        df = pd.DataFrame(arr)
         result = df.diff(1, axis=0)
 
-        expected = DataFrame({0: df[0], 1: [pd.NaT, pd.Timedelta(2), pd.Timedelta(2)]})
+        expected = pd.DataFrame(
+            {0: df[0], 1: [pd.NaT, pd.Timedelta(2), pd.Timedelta(2)]}
+        )
         tm.assert_equal(result, expected)
 
         result = df.diff(0)
@@ -73,7 +71,7 @@ class TestDataFrameDiff:
     def test_diff_datetime_axis0_with_nat(self, tz, unit):
         # GH#32441
         dti = pd.DatetimeIndex(["NaT", "2019-01-01", "2019-01-02"], tz=tz).as_unit(unit)
-        ser = Series(dti)
+        ser = pd.Series(dti)
 
         df = ser.to_frame()
 
@@ -81,14 +79,14 @@ class TestDataFrameDiff:
         ex_index = pd.TimedeltaIndex([pd.NaT, pd.NaT, pd.Timedelta(days=1)]).as_unit(
             unit
         )
-        expected = Series(ex_index).to_frame()
+        expected = pd.Series(ex_index).to_frame()
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize("tz", [None, "UTC"])
     def test_diff_datetime_with_nat_zero_periods(self, tz):
         # diff on NaT values should give NaT, not timedelta64(0)
-        dti = date_range("2016-01-01", periods=4, tz=tz)
-        ser = Series(dti)
+        dti = pd.date_range("2016-01-01", periods=4, tz=tz)
+        ser = pd.Series(dti)
         df = ser.to_frame().copy()
 
         df[1] = ser.copy()
@@ -107,15 +105,15 @@ class TestDataFrameDiff:
     @pytest.mark.parametrize("tz", [None, "UTC"])
     def test_diff_datetime_axis0(self, tz):
         # GH#18578
-        df = DataFrame(
+        df = pd.DataFrame(
             {
-                0: date_range("2010", freq="D", periods=2, tz=tz),
-                1: date_range("2010", freq="D", periods=2, tz=tz),
+                0: pd.date_range("2010", freq="D", periods=2, tz=tz),
+                1: pd.date_range("2010", freq="D", periods=2, tz=tz),
             }
         )
 
         result = df.diff(axis=0)
-        expected = DataFrame(
+        expected = pd.DataFrame(
             {
                 0: pd.TimedeltaIndex(["NaT", "1 days"]),
                 1: pd.TimedeltaIndex(["NaT", "1 days"]),
@@ -126,15 +124,15 @@ class TestDataFrameDiff:
     @pytest.mark.parametrize("tz", [None, "UTC"])
     def test_diff_datetime_axis1(self, tz):
         # GH#18578
-        df = DataFrame(
+        df = pd.DataFrame(
             {
-                0: date_range("2010", freq="D", periods=2, tz=tz),
-                1: date_range("2010", freq="D", periods=2, tz=tz),
+                0: pd.date_range("2010", freq="D", periods=2, tz=tz),
+                1: pd.date_range("2010", freq="D", periods=2, tz=tz),
             }
         )
 
         result = df.diff(axis=1)
-        expected = DataFrame(
+        expected = pd.DataFrame(
             {
                 0: pd.TimedeltaIndex(["NaT", "NaT"], dtype="m8[us]"),
                 1: pd.TimedeltaIndex(["0 days", "0 days"]),
@@ -144,23 +142,23 @@ class TestDataFrameDiff:
 
     def test_diff_timedelta(self, unit):
         # GH#4533
-        df = DataFrame(
+        df = pd.DataFrame(
             {
-                "time": [Timestamp("20130101 9:01"), Timestamp("20130101 9:02")],
+                "time": [pd.Timestamp("20130101 9:01"), pd.Timestamp("20130101 9:02")],
                 "value": [1.0, 2.0],
             }
         )
         df["time"] = df["time"].dt.as_unit(unit)
 
         res = df.diff()
-        exp = DataFrame(
+        exp = pd.DataFrame(
             [[pd.NaT, np.nan], [pd.Timedelta("00:01:00"), 1]], columns=["time", "value"]
         )
         exp["time"] = exp["time"].dt.as_unit(unit)
         tm.assert_frame_equal(res, exp)
 
     def test_diff_mixed_dtype(self):
-        df = DataFrame(np.random.default_rng(2).standard_normal((5, 3)))
+        df = pd.DataFrame(np.random.default_rng(2).standard_normal((5, 3)))
         df["A"] = np.array([1, 2, 3, 4, 5], dtype=object)
 
         result = df.diff()
@@ -178,18 +176,18 @@ class TestDataFrameDiff:
 
     def test_diff_axis(self):
         # GH#9727
-        df = DataFrame([[1.0, 2.0], [3.0, 4.0]])
+        df = pd.DataFrame([[1.0, 2.0], [3.0, 4.0]])
         tm.assert_frame_equal(
-            df.diff(axis=1), DataFrame([[np.nan, 1.0], [np.nan, 1.0]])
+            df.diff(axis=1), pd.DataFrame([[np.nan, 1.0], [np.nan, 1.0]])
         )
         tm.assert_frame_equal(
-            df.diff(axis=0), DataFrame([[np.nan, np.nan], [2.0, 2.0]])
+            df.diff(axis=0), pd.DataFrame([[np.nan, np.nan], [2.0, 2.0]])
         )
 
     def test_diff_period(self):
         # GH#32995 Don't pass an incorrect axis
-        pi = date_range("2016-01-01", periods=3).to_period("D")
-        df = DataFrame({"A": pi})
+        pi = pd.date_range("2016-01-01", periods=3).to_period("D")
+        df = pd.DataFrame({"A": pi})
 
         result = df.diff(1, axis=1)
 
@@ -198,24 +196,24 @@ class TestDataFrameDiff:
 
     def test_diff_axis1_mixed_dtypes(self):
         # GH#32995 operate column-wise when we have mixed dtypes and axis=1
-        df = DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
+        df = pd.DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
 
-        expected = DataFrame({"A": [np.nan, np.nan, np.nan], "B": df["B"] / 2})
+        expected = pd.DataFrame({"A": [np.nan, np.nan, np.nan], "B": df["B"] / 2})
 
         result = df.diff(axis=1)
         tm.assert_frame_equal(result, expected)
 
         # GH#21437 mixed-float-dtypes
-        df = DataFrame(
+        df = pd.DataFrame(
             {"a": np.arange(3, dtype="float32"), "b": np.arange(3, dtype="float64")}
         )
         result = df.diff(axis=1)
-        expected = DataFrame({"a": df["a"] * np.nan, "b": df["b"] * 0})
+        expected = pd.DataFrame({"a": df["a"] * np.nan, "b": df["b"] * 0})
         tm.assert_frame_equal(result, expected)
 
     def test_diff_axis1_mixed_dtypes_large_periods(self):
         # GH#32995 operate column-wise when we have mixed dtypes and axis=1
-        df = DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
+        df = pd.DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
 
         expected = df * np.nan
 
@@ -224,19 +222,157 @@ class TestDataFrameDiff:
 
     def test_diff_axis1_mixed_dtypes_negative_periods(self):
         # GH#32995 operate column-wise when we have mixed dtypes and axis=1
-        df = DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
+        df = pd.DataFrame({"A": range(3), "B": 2 * np.arange(3, dtype=np.float64)})
 
-        expected = DataFrame({"A": -1.0 * df["A"], "B": df["B"] * np.nan})
+        expected = pd.DataFrame({"A": -1.0 * df["A"], "B": df["B"] * np.nan})
 
         result = df.diff(axis=1, periods=-1)
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize(
+        "periods, expected",
+        [
+            (1, {"a": [np.nan, np.nan], "b": [True, False], "c": [True, True]}),
+            (2, {"a": [np.nan, np.nan], "b": [np.nan, np.nan], "c": [False, True]}),
+            (-1, {"a": [True, False], "b": [True, True], "c": [np.nan, np.nan]}),
+            (3, {"a": [np.nan, np.nan], "b": [np.nan, np.nan], "c": [np.nan, np.nan]}),
+        ],
+    )
+    def test_diff_axis1_bool(self, periods, expected):
+        # GH#52579 bool uses xor; columns without a counterpart are object NaN,
+        #  as in mixed frames
+        df = pd.DataFrame({"a": [True, False], "b": [False, False], "c": [True, True]})
+        result = df.diff(periods=periods, axis=1)
+        expected = pd.DataFrame(expected)
+        expected = expected.astype(
+            {k: object for k in expected if expected[k].isna().all()}
+        )
+        tm.assert_frame_equal(result, expected)
+
+    def test_diff_axis1_bool_column_labels(self):
+        # GH#52579 unsorted and duplicate column labels keep their order
+        df = pd.DataFrame([[True, False, True]], columns=["z", "a", "a"])
+        result = df.diff(axis=1)
+        expected = pd.DataFrame(
+            {0: pd.Series([np.nan], dtype=object), 1: [True], 2: [True]}
+        )
+        expected.columns = ["z", "a", "a"]
+        tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        "periods, expected",
+        [
+            (
+                1,
+                {
+                    "a": [None, None, None],
+                    "b": [True, False, None],
+                    "c": [True, None, False],
+                },
+            ),
+            (
+                -1,
+                {
+                    "a": [True, False, None],
+                    "b": [True, None, False],
+                    "c": [None, None, None],
+                },
+            ),
+            (
+                3,
+                {
+                    "a": [None, None, None],
+                    "b": [None, None, None],
+                    "c": [None, None, None],
+                },
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dtype",
+        ["boolean", pytest.param("bool[pyarrow]", marks=td.skip_if_no("pyarrow"))],
+    )
+    def test_diff_axis1_nullable_boolean(self, periods, expected, dtype):
+        # GH#72326 nullable boolean uses xor with NA propagation, like axis=0
+        df = pd.DataFrame(
+            {
+                "a": [True, False, None],
+                "b": [False, False, True],
+                "c": [True, None, True],
+            },
+            dtype=dtype,
+        )
+        result = df.diff(periods=periods, axis=1)
+        tm.assert_frame_equal(result, pd.DataFrame(expected, dtype=dtype))
+
+    @pytest.mark.parametrize(
+        "periods, expected",
+        [
+            (
+                1,
+                {
+                    "a": pd.Series([np.nan, np.nan], dtype=object),
+                    "b": pd.array([False, None], dtype="boolean"),
+                },
+            ),
+            (
+                -1,
+                {
+                    "a": pd.array([False, None], dtype="boolean"),
+                    "b": pd.array([None, None], dtype="boolean"),
+                },
+            ),
+        ],
+    )
+    def test_diff_axis1_bool_and_nullable_boolean(self, periods, expected):
+        # GH#72326 numpy bool next to nullable boolean gives nullable boolean
+        df = pd.DataFrame(
+            {"a": [True, False], "b": pd.array([True, None], dtype="boolean")}
+        )
+        result = df.diff(periods=periods, axis=1)
+        tm.assert_frame_equal(result, pd.DataFrame(expected))
+
+    def test_diff_axis1_mixed_bool(self):
+        # GH#72326 adjacent bool columns use xor, other pairs subtract as before
+        df = pd.DataFrame(
+            {
+                "a": [True, False],
+                "b": [1, 2],
+                "c": [False, True],
+                "d": [True, True],
+                "e": [0.5, 1.5],
+            }
+        )
+        result = df.diff(axis=1)
+        expected = pd.DataFrame(
+            {
+                "a": pd.Series([np.nan, np.nan], dtype=object),
+                "b": [0, 2],
+                "c": [-1, -1],
+                "d": [True, False],
+                "e": [-0.5, 0.5],
+            }
+        )
+        tm.assert_frame_equal(result, expected)
+
+        result = df.diff(periods=-2, axis=1)
+        expected = pd.DataFrame(
+            {
+                "a": [True, True],
+                "b": [0, 1],
+                "c": [-0.5, -0.5],
+                "d": [np.nan, np.nan],
+                "e": [np.nan, np.nan],
+            }
+        )
+        tm.assert_frame_equal(result, expected)
+
     def test_diff_sparse(self):
         # GH#28813 .diff() should work for sparse dataframes as well
-        sparse_df = DataFrame([[0, 1], [1, 0]], dtype="Sparse[int]")
+        sparse_df = pd.DataFrame([[0, 1], [1, 0]], dtype="Sparse[int]")
 
         result = sparse_df.diff()
-        expected = DataFrame(
+        expected = pd.DataFrame(
             [[np.nan, np.nan], [1.0, -1.0]], dtype=pd.SparseDtype("float", 0.0)
         )
 
@@ -247,7 +383,7 @@ class TestDataFrameDiff:
         [
             (
                 0,
-                DataFrame(
+                pd.DataFrame(
                     {
                         "a": [pd.NA, 0, 1, 0, pd.NA, pd.NA, pd.NA, 0],
                         "b": [pd.NA, 1, pd.NA, pd.NA, -2, 1, pd.NA, pd.NA],
@@ -259,7 +395,7 @@ class TestDataFrameDiff:
             ),
             (
                 1,
-                DataFrame(
+                pd.DataFrame(
                     {
                         "a": np.repeat(pd.NA, 8),  # type: ignore[call-overload]
                         "b": [0, 1, pd.NA, 1, pd.NA, pd.NA, pd.NA, 0],
@@ -273,7 +409,7 @@ class TestDataFrameDiff:
     )
     def test_diff_integer_na(self, axis, expected):
         # GH#24171 IntegerNA Support for DataFrame.diff()
-        df = DataFrame(
+        df = pd.DataFrame(
             {
                 "a": np.repeat([0, 1, pd.NA, 2], 2),
                 "b": np.tile([0, 1, pd.NA, 2], 2),
@@ -291,18 +427,18 @@ class TestDataFrameDiff:
         # https://github.com/pandas-dev/pandas/issues/35559
         arr = np.random.default_rng(2).standard_normal((5, 2))
         arr.flags.writeable = False
-        df = DataFrame(arr)
+        df = pd.DataFrame(arr)
         result = df.diff()
-        expected = DataFrame(np.array(df)).diff()
+        expected = pd.DataFrame(np.array(df)).diff()
         tm.assert_frame_equal(result, expected)
 
     def test_diff_all_int_dtype(self, any_int_numpy_dtype):
         # GH 14773
-        df = DataFrame(range(5))
+        df = pd.DataFrame(range(5))
         df = df.astype(any_int_numpy_dtype)
         result = df.diff()
         expected_dtype = (
             "float32" if any_int_numpy_dtype in ("int8", "int16") else "float64"
         )
-        expected = DataFrame([np.nan, 1.0, 1.0, 1.0, 1.0], dtype=expected_dtype)
+        expected = pd.DataFrame([np.nan, 1.0, 1.0, 1.0, 1.0], dtype=expected_dtype)
         tm.assert_frame_equal(result, expected)

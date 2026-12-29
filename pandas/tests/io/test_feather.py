@@ -1,6 +1,7 @@
 """test feather-format compat"""
 
 from datetime import datetime
+import warnings
 import zoneinfo
 
 import numpy as np
@@ -8,17 +9,12 @@ import pytest
 
 from pandas.compat.pyarrow import (
     pa_version_under18p0,
-    pa_version_under19p0,
 )
 
 import pandas as pd
 import pandas._testing as tm
 
 from pandas.io.feather_format import read_feather, to_feather  # isort:skip
-
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:Passing a BlockManager to DataFrame:DeprecationWarning"
-)
 
 
 pa = pytest.importorskip("pyarrow")
@@ -66,7 +62,7 @@ class TestFeather:
             self.check_error_on_write(obj, ValueError, msg, temp_file)
 
     def test_basic(self, temp_file):
-        tz = zoneinfo.ZoneInfo("US/Eastern")
+        tz = zoneinfo.ZoneInfo("America/New_York")
         df = pd.DataFrame(
             {
                 "string": list("abc"),
@@ -98,7 +94,7 @@ class TestFeather:
         df["timedeltas"] = pd.timedelta_range("1 day", periods=3)
         df["intervals"] = pd.interval_range(0, 3, 3)
 
-        assert df.dttz.dtype.tz.key == "US/Eastern"
+        assert df.dttz.dtype.tz.key == "America/New_York"
 
         expected = df.copy()
         expected.loc[1, "bool_with_null"] = None
@@ -139,13 +135,13 @@ class TestFeather:
         self.check_round_trip(df, temp_file, use_threads=True)
         self.check_round_trip(df, temp_file, use_threads=False)
 
-    def test_path_pathlib(self):
+    def test_path_pathlib(self, temp_file):
         df = pd.DataFrame(
             1.1 * np.arange(120).reshape((30, 4)),
             columns=pd.Index(list("ABCD")),
             index=pd.Index([f"i-{i}" for i in range(30)]),
         ).reset_index()
-        result = tm.round_trip_pathlib(df.to_feather, read_feather)
+        result = tm.round_trip_pathlib(df.to_feather, read_feather, temp_file)
         tm.assert_frame_equal(df, result)
 
     def test_passthrough_keywords(self, temp_file):
@@ -154,7 +150,9 @@ class TestFeather:
             columns=pd.Index(list("ABCD")),
             index=pd.Index([f"i-{i}" for i in range(30)]),
         ).reset_index()
-        self.check_round_trip(df, temp_file, write_kwargs={"version": 1})
+        self.check_round_trip(
+            df, temp_file, write_kwargs={"compression": "uncompressed"}
+        )
 
     @pytest.mark.network
     @pytest.mark.single_cpu
@@ -239,45 +237,50 @@ class TestFeather:
         with pytest.raises(ValueError, match=msg):
             read_feather(temp_file, dtype_backend="numpy")
 
-    def test_string_inference(self, tmp_path, using_infer_string):
+    def test_string_inference(self, temp_file):
         # GH#54431
-        path = tmp_path / "test_string_inference.p"
         df = pd.DataFrame(data={"a": ["x", "y"]})
-        df.to_feather(path)
-        with pd.option_context("future.infer_string", True):
-            result = read_feather(path)
-        dtype = pd.StringDtype(na_value=np.nan)
-        expected = pd.DataFrame(
-            data={"a": ["x", "y"]}, dtype=pd.StringDtype(na_value=np.nan)
-        )
-        expected = pd.DataFrame(
-            data={"a": ["x", "y"]},
-            dtype=dtype,
-            columns=pd.Index(
-                ["a"],
-                dtype=object
-                if pa_version_under19p0 and not using_infer_string
-                else dtype,
-            ),
-        )
+        df.to_feather(temp_file)
+        result = read_feather(temp_file)
+        expected = df
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("ordered", [True, False])
+    @pytest.mark.filterwarnings(
+        "ignore:The 'future.infer_string' option:pandas.errors.Pandas4Warning"
+    )
+    def test_categorical_object_categories_no_infer_string(self, temp_file, ordered):
+        # GH#56044 with the string dtype disabled the categories come back as
+        #  object, including for an ordered dtype, where CategoricalDtype.__eq__
+        #  ignores the categories' dtype
+        with pd.option_context("future.infer_string", False):
+            cat = pd.Categorical(["y", "x"], categories=["x", "y"], ordered=ordered)
+            df = pd.DataFrame({"a": cat})
+            df.to_feather(temp_file)
+            result = read_feather(temp_file)
+        assert result["a"].cat.categories.dtype == np.dtype(object)
+        tm.assert_frame_equal(result, df)
+
     @pytest.mark.skipif(pa_version_under18p0, reason="not supported before 18.0")
-    def test_string_inference_string_view_type(self, tmp_path):
+    def test_string_inference_string_view_type(self, temp_file):
         # GH#54798
         import pyarrow as pa
         from pyarrow import feather
 
-        path = tmp_path / "string_view.parquet"
         table = pa.table({"a": pa.array([None, "b", "c"], pa.string_view())})
-        feather.write_feather(table, path)
-
-        with pd.option_context("future.infer_string", True):
-            result = read_feather(path)
-
-            expected = pd.DataFrame(
-                data={"a": [None, "b", "c"]}, dtype=pd.StringDtype(na_value=np.nan)
+        # pyarrow>=24 deprecates feather.write_feather in favor of pyarrow.ipc;
+        # suppress until we migrate the implementation (GH#66177)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                "pyarrow.feather.write_feather is deprecated",
+                FutureWarning,
             )
+            feather.write_feather(table, temp_file)
+
+        result = read_feather(temp_file)
+
+        expected = pd.DataFrame({"a": [None, "b", "c"]})
         tm.assert_frame_equal(result, expected)
 
     def test_out_of_bounds_datetime_to_feather(self, temp_file):

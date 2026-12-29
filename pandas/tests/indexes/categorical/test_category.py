@@ -6,10 +6,6 @@ from pandas._libs.arrays import NDArrayBacked
 from pandas.errors import Pandas4Warning
 
 import pandas as pd
-from pandas import (
-    Categorical,
-    CategoricalDtype,
-)
 import pandas._testing as tm
 from pandas.core.indexes.api import (
     CategoricalIndex,
@@ -192,7 +188,7 @@ class TestCategoricalIndex:
         ],
     )
     def test_unique(self, data, categories, expected_data, ordered):
-        dtype = CategoricalDtype(categories, ordered=ordered)
+        dtype = pd.CategoricalDtype(categories, ordered=ordered)
 
         msg = "Constructing a Categorical with a dtype and values containing"
         warn = None if expected_data == [1] else Pandas4Warning
@@ -215,7 +211,7 @@ class TestCategoricalIndex:
         str(ci)
 
     def test_isin(self):
-        ci = CategoricalIndex(list("aabca") + [np.nan], categories=["c", "a", "b"])
+        ci = CategoricalIndex([*list("aabca"), np.nan], categories=["c", "a", "b"])
         tm.assert_numpy_array_equal(
             ci.isin(["c"]), np.array([False, False, False, True, False, False])
         )
@@ -314,15 +310,15 @@ class TestCategoricalIndex2:
             (lambda idx: idx - idx, "__sub__"),
             (lambda idx: idx + idx, "__add__"),
             (lambda idx: idx - ["a", "b"], "__sub__"),
-            (lambda idx: idx + ["a", "b"], "__add__"),
+            (lambda idx: idx + ["a", "b"], "__add__"),  # noqa: RUF005
             (lambda idx: ["a", "b"] - idx, "__rsub__"),
-            (lambda idx: ["a", "b"] + idx, "__radd__"),
+            (lambda idx: ["a", "b"] + idx, "__radd__"),  # noqa: RUF005
         ],
     )
     def test_disallow_addsub_ops(self, func, op_name):
         # GH 10039
         # set ops (+/-) raise TypeError
-        idx = Index(Categorical(["a", "b"]))
+        idx = Index(pd.Categorical(["a", "b"]))
         cat_or_list = "'(Categorical|list)' and '(Categorical|list)'"
         msg = "|".join(
             [
@@ -364,7 +360,7 @@ class TestCategoricalIndex2:
         result = ci.remove_categories(["c"])
         tm.assert_index_equal(
             result,
-            CategoricalIndex(list("aabb") + [np.nan] + ["a"], categories=list("ab")),
+            CategoricalIndex([*list("aabb"), np.nan, "a"], categories=list("ab")),
         )
 
         ci = CategoricalIndex(list("aabbca"), categories=list("cabdef"))
@@ -379,8 +375,8 @@ class TestCategoricalIndex2:
         )
 
         # invalid
-        msg = "cannot use inplace with CategoricalIndex"
-        with pytest.raises(ValueError, match=msg):
+        msg = "unexpected keyword argument 'inplace'"
+        with pytest.raises(TypeError, match=msg):
             ci.set_categories(list("cab"), inplace=True)
 
     def test_remove_maintains_order(self):
@@ -404,3 +400,22 @@ def test_contains_rangeindex_categories_no_engine():
     assert 2 in ci
     assert 5 not in ci
     assert "_engine" not in ci._cache
+
+
+def test_contains_rangeindex_categories_offset():
+    # GH#72247: membership is checked against the used codes, not the
+    #  range of the category values, so a range starting above zero works.
+    ci = CategoricalIndex(range(1, 11))
+    assert 1 in ci
+    assert 10 in ci
+    assert 0 not in ci
+    assert 11 not in ci
+    assert "_engine" not in ci._cache
+
+
+def test_contains_rangeindex_categories_unused():
+    # GH#72247: unused categories are not members
+    ci = CategoricalIndex([2], categories=range(5))
+    assert 2 in ci
+    assert 0 not in ci
+    assert 4 not in ci

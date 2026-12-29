@@ -46,7 +46,7 @@ Some other important things to know about the docs:
   instructions on how to write a correct docstring.
 
   .. toctree::
-     :maxdepth: 2
+     :maxdepth: 1
 
      contributing_docstring.rst
 
@@ -93,14 +93,9 @@ Some other important things to know about the docs:
   ``doc/source/reference``, else Sphinx
   will emit a warning.
 
-The utility script ``scripts/validate_docstrings.py`` can be used to get a csv
-summary of the API documentation. And also validate common errors in the docstring
-of a specific class, function or method. The summary also compares the list of
-methods documented in the files in ``doc/source/reference`` (which is used to generate
-the `API Reference <https://pandas.pydata.org/pandas-docs/stable/api.html>`_ page)
-and the actual public methods.
-This will identify methods documented in ``doc/source/reference`` that are not actually
-class methods, and existing methods that are not documented in ``doc/source/reference``.
+Docstring validation — both standard numpydoc checks and pandas-specific conventions
+— is enforced automatically during the Sphinx
+documentation build via ``numpydoc_validation_checks`` in ``doc/source/conf.py``.
 
 
 Updating a pandas docstring
@@ -108,19 +103,22 @@ Updating a pandas docstring
 
 When improving a single function or method's docstring, it is not necessarily
 needed to build the full documentation (see next section).
-However, there is a script that checks a docstring (for example for the ``DataFrame.mean`` method)::
+You can validate a single docstring — including both standard numpydoc checks and
+pandas-specific conventions (GL04, PD01, SA05, EX04) — by building a single-page
+doc::
 
-    python scripts/validate_docstrings.py pandas.DataFrame.mean
+    python doc/make.py --warnings-are-errors --no-browser --single pandas.DataFrame.mean
 
-This script will indicate some formatting errors if present, and will also
-run and test the examples included in the docstring.
 Check the :ref:`pandas docstring guide <docstring>` for a detailed guide
 on how to format the docstring.
 
 The examples in the docstring ('doctests') must be valid Python code,
 that in a deterministic way returns the presented output, and that can be
-copied and run by users. This can be checked with the script above, and is
-also tested on Travis. A failing doctest will be a blocker for merging a PR.
+copied and run by users. To run them locally, use ``pytest`` and
+select them by name with ``-k``::
+
+    PANDAS_FUTURE_PYTHON_SCALARS=1 pytest --doctest-modules --doctest-cython --ignore=pandas/tests pandas -k "Series.sum"
+
 Check the :ref:`examples <docstring.examples>` section in the docstring guide
 for some tips and tricks to get the doctests passing.
 
@@ -204,9 +202,19 @@ Building main branch documentation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When pull requests are merged into the pandas ``main`` branch, the main parts of
-the documentation are also built by Travis-CI. These docs are then hosted `here
+the documentation are also built by GitHub Actions. These docs are then hosted as the
+`pandas development documentation
 <https://pandas.pydata.org/docs/dev/>`__, see also
 the :any:`Continuous Integration <contributing.ci>` section.
+
+.. _contributing.website:
+
+Website pages
+~~~~~~~~~~~~~
+
+The pages of the pandas website (about us, community, blog, PDEPs...) are the
+Markdown files in ``doc/source/``. Page data such as maintainers and sponsors
+is configured in ``pandas_website_data`` in ``doc/source/conf.py``.
 
 Previewing changes
 ------------------

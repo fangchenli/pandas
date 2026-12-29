@@ -2,18 +2,12 @@ import numpy as np
 import pytest
 
 from pandas.compat import HAS_PYARROW
-from pandas.compat.numpy import np_version_gt2
+from pandas.errors import Pandas4Warning
+import pandas.util._test_decorators as td
 
 from pandas.core.dtypes.dtypes import DatetimeTZDtype
 
 import pandas as pd
-from pandas import (
-    CategoricalIndex,
-    Series,
-    Timedelta,
-    Timestamp,
-    date_range,
-)
 import pandas._testing as tm
 from pandas.core.arrays import (
     DatetimeArray,
@@ -42,9 +36,9 @@ class TestToIterable:
         ("float16", float),
         ("float32", float),
         ("float64", float),
-        ("datetime64[ns]", Timestamp),
-        ("datetime64[ns, US/Eastern]", Timestamp),
-        ("timedelta64[ns]", Timedelta),
+        ("datetime64[ns]", pd.Timestamp),
+        ("datetime64[ns, America/New_York]", pd.Timestamp),
+        ("timedelta64[ns]", pd.Timedelta),
     ]
 
     @pytest.mark.parametrize("dtype, rdtype", dtypes)
@@ -106,7 +100,7 @@ class TestToIterable:
         # gh-13258
         # test if items yields the correct boxed scalars
         # this only applies to series
-        s = Series([1], dtype=dtype)
+        s = pd.Series([1], dtype=dtype)
         _, result = next(iter(s.items()))
         assert isinstance(result, rdtype)
 
@@ -114,7 +108,7 @@ class TestToIterable:
         assert isinstance(result, rdtype)
 
     @pytest.mark.parametrize(
-        "dtype, rdtype", dtypes + [("object", int), ("category", int)]
+        "dtype, rdtype", [*dtypes, ("object", int), ("category", int)]
     )
     def test_iterable_map(self, index_or_series, dtype, rdtype):
         # gh-13236
@@ -131,6 +125,120 @@ class TestToIterable:
         assert result in rdtype
 
     @pytest.mark.parametrize(
+        "dtype, value, python_type, numpy_type",
+        [
+            ("Int64", 1, int, np.int64),
+            ("UInt8", 1, int, np.uint8),
+            ("Float64", 1.5, float, np.float64),
+            ("Float32", 1.5, float, np.float32),
+            ("boolean", True, bool, np.bool_),
+            ("Sparse[int64]", 1, int, np.int64),
+            ("Sparse[float64]", 1.5, float, np.float64),
+            ("Sparse[bool]", True, bool, np.bool_),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "method",
+        [
+            lambda x: list(x),
+            lambda x: [x.item()],
+            lambda x: [value for _, value in x.items()],
+            lambda x: [row[0] for row in x.to_frame().itertuples(index=False)],
+        ],
+        ids=["iter", "item", "items", "itertuples"],
+    )
+    def test_iterable_ea(
+        self, method, dtype, value, python_type, numpy_type, using_python_scalars
+    ):
+        # GH#64266
+        ser = pd.Series([value], dtype=dtype)
+        result = method(ser)[0]
+        assert result == value
+        expected_type = python_type if using_python_scalars else numpy_type
+        assert type(result) is expected_type
+
+    @pytest.mark.parametrize(
+        "dtype, value, python_type, numpy_type",
+        [
+            ("Int64", 1, int, np.int64),
+            ("Float64", 1.5, float, np.float64),
+            ("boolean", True, bool, np.bool_),
+            ("Sparse[int64]", 1, int, np.int64),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "method",
+        [
+            lambda x: list(x),
+            lambda x: [x.item()],
+            lambda x: list(x.to_series(index=x).to_dict()),
+            lambda x: [key for key, _ in pd.DataFrame(columns=x).items()],
+            pytest.param(
+                lambda x: [key for key, _ in pd.DataFrame(index=x).iterrows()],
+                marks=pytest.mark.filterwarnings(
+                    "ignore:DataFrame.iterrows:pandas.errors.Pandas4Warning"
+                ),
+            ),
+            lambda x: [key for key, _ in pd.Series(0, index=x).groupby(level=0)],
+        ],
+        ids=["iter", "item", "to_dict", "frame_items", "iterrows", "groupby"],
+    )
+    def test_iterable_ea_index(
+        self, method, dtype, value, python_type, numpy_type, using_python_scalars
+    ):
+        # GH#64266
+        idx = pd.Index([value], dtype=dtype)
+        result = method(idx)[0]
+        assert result == value
+        expected_type = python_type if using_python_scalars else numpy_type
+        assert type(result) is expected_type
+
+    @pytest.mark.parametrize(
+        "dtype, data, python_type",
+        [
+            ("Sparse[int64]", [0, 1], int),
+            ("Sparse[float64]", [0.0, 1.5], float),
+            ("Sparse[bool]", [False, True], bool),
+            ("longdouble", [1.5, 2.5], float),
+            ("clongdouble", [1.5 + 1j, 2.5], complex),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "method", [list, lambda x: x.tolist()], ids=["iter", "tolist"]
+    )
+    def test_iterable_python_scalars(
+        self, index_or_series, method, dtype, data, python_type, using_python_scalars
+    ):
+        # GH#64266
+        obj = index_or_series(data, dtype=dtype)
+        result = method(obj)
+        assert result == data
+        if using_python_scalars:
+            assert [type(x) for x in result] == [python_type] * len(data)
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            pd.to_datetime(["2020-01-01", None]),
+            pd.to_timedelta(["1D", None]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "method", [list, lambda x: x.tolist()], ids=["iter", "tolist"]
+    )
+    def test_iterable_sparse_datetimelike_nat(
+        self, index_or_series, method, values, using_python_scalars
+    ):
+        # GH#64266
+        obj = index_or_series(pd.arrays.SparseArray(values))
+        result = method(obj)
+        assert result[0] == values[0]
+        if using_python_scalars:
+            assert result[1] is pd.NaT
+        else:
+            assert isinstance(result[1], (np.datetime64, np.timedelta64))
+
+    @pytest.mark.parametrize(
         "method",
         [
             lambda x: x.tolist(),
@@ -140,52 +248,54 @@ class TestToIterable:
         ],
         ids=["tolist", "to_list", "list", "iter"],
     )
-    def test_categorial_datetimelike(self, method):
-        i = CategoricalIndex([Timestamp("1999-12-31"), Timestamp("2000-12-31")])
+    def test_categorical_datetimelike(self, method):
+        i = pd.CategoricalIndex(
+            [pd.Timestamp("1999-12-31"), pd.Timestamp("2000-12-31")]
+        )
 
         result = method(i)[0]
-        assert isinstance(result, Timestamp)
+        assert isinstance(result, pd.Timestamp)
 
     def test_iter_box_dt64(self, unit):
-        vals = [Timestamp("2011-01-01"), Timestamp("2011-01-02")]
-        ser = Series(vals).dt.as_unit(unit)
+        vals = [pd.Timestamp("2011-01-01"), pd.Timestamp("2011-01-02")]
+        ser = pd.Series(vals).dt.as_unit(unit)
         assert ser.dtype == f"datetime64[{unit}]"
-        for res, exp in zip(ser, vals):
-            assert isinstance(res, Timestamp)
+        for res, exp in zip(ser, vals, strict=True):
+            assert isinstance(res, pd.Timestamp)
             assert res.tz is None
             assert res == exp
             assert res.unit == unit
 
     def test_iter_box_dt64tz(self, unit):
         vals = [
-            Timestamp("2011-01-01", tz="US/Eastern"),
-            Timestamp("2011-01-02", tz="US/Eastern"),
+            pd.Timestamp("2011-01-01", tz="America/New_York"),
+            pd.Timestamp("2011-01-02", tz="America/New_York"),
         ]
-        ser = Series(vals).dt.as_unit(unit)
+        ser = pd.Series(vals).dt.as_unit(unit)
 
-        assert ser.dtype == f"datetime64[{unit}, US/Eastern]"
-        for res, exp in zip(ser, vals):
-            assert isinstance(res, Timestamp)
+        assert ser.dtype == f"datetime64[{unit}, America/New_York]"
+        for res, exp in zip(ser, vals, strict=True):
+            assert isinstance(res, pd.Timestamp)
             assert res.tz == exp.tz
             assert res == exp
             assert res.unit == unit
 
     def test_iter_box_timedelta64(self, unit):
         # timedelta
-        vals = [Timedelta("1 days"), Timedelta("2 days")]
-        ser = Series(vals).dt.as_unit(unit)
+        vals = [pd.Timedelta("1 days"), pd.Timedelta("2 days")]
+        ser = pd.Series(vals).dt.as_unit(unit)
         assert ser.dtype == f"timedelta64[{unit}]"
-        for res, exp in zip(ser, vals):
-            assert isinstance(res, Timedelta)
+        for res, exp in zip(ser, vals, strict=True):
+            assert isinstance(res, pd.Timedelta)
             assert res == exp
             assert res.unit == unit
 
     def test_iter_box_period(self):
         # period
         vals = [pd.Period("2011-01-01", freq="M"), pd.Period("2011-01-02", freq="M")]
-        s = Series(vals)
+        s = pd.Series(vals)
         assert s.dtype == "Period[M]"
-        for res, exp in zip(s, vals):
+        for res, exp in zip(s, vals, strict=True):
             assert isinstance(res, pd.Period)
             assert res.freq == "ME"
             assert res == exp
@@ -198,12 +308,12 @@ class TestToIterable:
         (np.array(["a", "b"]), np.ndarray, "object"),
         (pd.Categorical(["a", "b"]), pd.Categorical, "category"),
         (
-            pd.DatetimeIndex(["2017", "2018"], tz="US/Central"),
+            pd.DatetimeIndex(["2017", "2018"], tz="America/Chicago"),
             DatetimeArray,
-            "datetime64[ns, US/Central]",
+            "datetime64[ns, America/Chicago]",
         ),
         (
-            pd.PeriodIndex([2018, 2019], freq="Y"),
+            pd.PeriodIndex(["2018", "2019"], freq="Y"),
             PeriodArray,
             pd.core.dtypes.dtypes.PeriodDtype("Y-DEC"),
         ),
@@ -223,7 +333,7 @@ class TestToIterable:
 def test_values_consistent(arr, expected_type, dtype, using_infer_string):
     if using_infer_string and dtype == "object":
         expected_type = ArrowStringArray if HAS_PYARROW else StringArray
-    l_values = Series(arr)._values
+    l_values = pd.Series(arr)._values
     r_values = pd.Index(arr)._values
     assert type(l_values) is expected_type
     assert type(l_values) is type(r_values)
@@ -233,14 +343,14 @@ def test_values_consistent(arr, expected_type, dtype, using_infer_string):
 
 @pytest.mark.parametrize("arr", [np.array([1, 2, 3])])
 def test_numpy_array(arr):
-    ser = Series(arr)
+    ser = pd.Series(arr)
     result = ser.array
     expected = NumpyExtensionArray(arr)
     tm.assert_extension_array_equal(result, expected)
 
 
 def test_numpy_array_all_dtypes(any_numpy_dtype):
-    ser = Series(dtype=any_numpy_dtype)
+    ser = pd.Series(dtype=any_numpy_dtype)
     result = ser.array
     if np.dtype(any_numpy_dtype).kind == "M":
         assert isinstance(result, DatetimeArray)
@@ -268,7 +378,7 @@ def test_numpy_array_all_dtypes(any_numpy_dtype):
                 np.array(
                     ["2000-01-01T12:00:00", "2000-01-02T12:00:00"], dtype="M8[ns]"
                 ),
-                dtype=DatetimeTZDtype(tz="US/Central"),
+                dtype=DatetimeTZDtype(tz="America/Chicago"),
             ),
             "_ndarray",
         ),
@@ -299,11 +409,13 @@ def test_array_multiindex_raises():
         (np.array([1, 2], dtype=np.int64), np.array([1, 2], dtype=np.int64), True),
         (pd.Categorical(["a", "b"]), np.array(["a", "b"], dtype=object), False),
         (
-            pd.core.arrays.period_array(["2000", "2001"], freq="D"),
+            pd.PeriodIndex(["2000", "2001"], freq="D").array,
             np.array([pd.Period("2000", freq="D"), pd.Period("2001", freq="D")]),
             False,
         ),
         (pd.array([0, pd.NA], dtype="Int64"), np.array([0, np.nan]), False),
+        # GH#32989 no NAs -> numpy integer dtype, not object
+        (pd.array([0, 1], dtype="Int64"), np.array([0, 1], dtype=np.int64), True),
         (
             IntervalArray.from_breaks([0, 1, 2]),
             np.array([pd.Interval(0, 1), pd.Interval(1, 2)], dtype=object),
@@ -322,11 +434,11 @@ def test_array_multiindex_raises():
                 np.array(["2000-01-01T06:00:00", "2000-01-02T06:00:00"], dtype="M8[ns]")
             )
             .tz_localize("UTC")
-            .tz_convert("US/Central"),
+            .tz_convert("America/Chicago"),
             np.array(
                 [
-                    Timestamp("2000-01-01", tz="US/Central"),
-                    Timestamp("2000-01-02", tz="US/Central"),
+                    pd.Timestamp("2000-01-01", tz="America/Chicago"),
+                    pd.Timestamp("2000-01-02", tz="America/Chicago"),
                 ]
             ),
             False,
@@ -342,11 +454,13 @@ def test_array_multiindex_raises():
         ),
         # GH#26406 tz is preserved in Categorical[dt64tz]
         (
-            pd.Categorical(date_range("2016-01-01", periods=2, tz="US/Pacific")),
+            pd.Categorical(
+                pd.date_range("2016-01-01", periods=2, tz="America/Los_Angeles")
+            ),
             np.array(
                 [
-                    Timestamp("2016-01-01", tz="US/Pacific"),
-                    Timestamp("2016-01-02", tz="US/Pacific"),
+                    pd.Timestamp("2016-01-01", tz="America/Los_Angeles"),
+                    pd.Timestamp("2016-01-02", tz="America/Los_Angeles"),
                 ]
             ),
             False,
@@ -375,10 +489,6 @@ def test_to_numpy(arr, expected, zero_copy, index_or_series_or_array, using_nan_
     # When called with `copy=True` NumPy/we should ensure a copy was made
     assert not np.may_share_memory(result_cp1, result_cp2)
 
-    if not np_version_gt2:
-        # copy=False semantics are only supported in NumPy>=2.
-        return
-
     if not zero_copy:
         with pytest.raises(ValueError, match="Unable to avoid copy while creating"):
             # An error is always acceptable for `copy=False`
@@ -398,7 +508,7 @@ def test_to_numpy(arr, expected, zero_copy, index_or_series_or_array, using_nan_
 def test_to_numpy_copy(arr, as_series, using_infer_string):
     obj = pd.Index(arr, copy=False)
     if as_series:
-        obj = Series(obj.values, copy=False)
+        obj = pd.Series(obj.values, copy=False)
 
     # no copy by default
     result = obj.to_numpy()
@@ -420,15 +530,15 @@ def test_to_numpy_copy(arr, as_series, using_infer_string):
 
 @pytest.mark.parametrize("as_series", [True, False])
 def test_to_numpy_dtype(as_series):
-    tz = "US/Eastern"
+    tz = "America/New_York"
     obj = pd.DatetimeIndex(["2000", "2001"], tz=tz)
     if as_series:
-        obj = Series(obj)
+        obj = pd.Series(obj)
 
     # preserve tz by default
     result = obj.to_numpy()
     expected = np.array(
-        [Timestamp("2000", tz=tz), Timestamp("2001", tz=tz)], dtype=object
+        [pd.Timestamp("2000", tz=tz), pd.Timestamp("2001", tz=tz)], dtype=object
     )
     tm.assert_numpy_array_equal(result, expected)
 
@@ -445,9 +555,13 @@ def test_to_numpy_dtype(as_series):
     [
         ([1, 2, None], "float64", 0, [1.0, 2.0, 0.0]),
         (
-            [Timestamp("2000").as_unit("s"), Timestamp("2000").as_unit("s"), pd.NaT],
+            [
+                pd.Timestamp("2000").as_unit("s"),
+                pd.Timestamp("2000").as_unit("s"),
+                pd.NaT,
+            ],
             None,
-            Timestamp("2000").as_unit("s"),
+            pd.Timestamp("2000").as_unit("s"),
             [np.datetime64("2000-01-01T00:00:00", "s")] * 3,
         ),
     ],
@@ -486,14 +600,18 @@ def test_to_numpy_na_value_numpy_dtype(
             [1, 2, 0, 4],
         ),
         (
-            [Timestamp("2000").as_unit("s"), Timestamp("2000").as_unit("s"), pd.NaT],
             [
-                (0, Timestamp("2021").as_unit("s")),
-                (0, Timestamp("2022").as_unit("s")),
-                (1, Timestamp("2000").as_unit("s")),
+                pd.Timestamp("2000").as_unit("s"),
+                pd.Timestamp("2000").as_unit("s"),
+                pd.NaT,
+            ],
+            [
+                (0, pd.Timestamp("2021").as_unit("s")),
+                (0, pd.Timestamp("2022").as_unit("s")),
+                (1, pd.Timestamp("2000").as_unit("s")),
             ],
             None,
-            Timestamp("2000").as_unit("s"),
+            pd.Timestamp("2000").as_unit("s"),
             [np.datetime64("2000-01-01T00:00:00", "s")] * 3,
         ),
     ],
@@ -502,7 +620,7 @@ def test_to_numpy_multiindex_series_na_value(
     data, multiindex, dtype, na_value, expected
 ):
     index = pd.MultiIndex.from_tuples(multiindex)
-    series = Series(data, index=index)
+    series = pd.Series(data, index=index)
     result = series.to_numpy(dtype=dtype, na_value=na_value)
     expected = np.array(expected)
     tm.assert_numpy_array_equal(result, expected)
@@ -510,13 +628,13 @@ def test_to_numpy_multiindex_series_na_value(
 
 def test_to_numpy_kwargs_raises():
     # numpy
-    s = Series([1, 2, 3])
+    s = pd.Series([1, 2, 3])
     msg = r"to_numpy\(\) got an unexpected keyword argument 'foo'"
     with pytest.raises(TypeError, match=msg):
         s.to_numpy(foo=True)
 
     # extension
-    s = Series([1, 2, 3], dtype="Int64")
+    s = pd.Series([1, 2, 3], dtype="Int64")
     with pytest.raises(TypeError, match=msg):
         s.to_numpy(foo=True)
 
@@ -567,31 +685,97 @@ def test_to_numpy_dataframe_single_block_no_mutate():
     tm.assert_frame_equal(result, expected)
 
 
+@pytest.mark.parametrize(
+    "values, kind",
+    [
+        (pd.to_datetime(["2000-01-01 00:00:00.123456789", None]), "datetime64"),
+        (
+            pd.to_datetime(["2000-01-01 00:00:00.123456789", None]).tz_localize(
+                "America/New_York"
+            ),
+            "datetime64",
+        ),
+        (pd.to_timedelta(["1 days 00:00:00.123456789", None]), "timedelta64"),
+    ],
+)
+@pytest.mark.parametrize("box", [pd.Series, pd.Index, pd.DataFrame, pd.array])
+def test_to_numpy_unitless_dtype_datetimelike(box, values, kind, unit):
+    # GH#59772 tz-aware data raised with NaT and truncated to microseconds otherwise
+    obj = box(values.as_unit(unit))
+    expected = obj.to_numpy(f"{kind}[{unit}]")
+
+    msg = f"Passing a unit-less dtype '{kind}' to to_numpy is deprecated"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = obj.to_numpy(kind)
+    tm.assert_numpy_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", ["datetime64", np.datetime64, "m8"])
+@pytest.mark.parametrize(
+    "values_dtype",
+    [
+        "int64",
+        "Int64",
+        pytest.param("int64[pyarrow]", marks=td.skip_if_no("pyarrow")),
+        pytest.param("timestamp[ns][pyarrow]", marks=td.skip_if_no("pyarrow")),
+        "datetime64[ns]",
+        "timedelta64[ns]",
+        "category",
+    ],
+)
+@pytest.mark.parametrize("box", [pd.Series, pd.Index, pd.DataFrame, pd.array])
+def test_to_numpy_unitless_dtype_deprecated(values_dtype, box, dtype):
+    # GH#59772 warns exactly once on each to_numpy path
+    obj = box(pd.Series([1, 2], dtype=values_dtype))
+    msg = "Passing a unit-less dtype '(datetime|timedelta)64' to to_numpy"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg) as w:
+        obj.to_numpy(dtype)
+    assert len(w) == 1
+
+
+def test_to_numpy_unitless_dtype_deprecated_multiple_blocks():
+    # GH#59772 warns once, not once per extension block
+    df = pd.DataFrame({"a": [1, 2], "b": [3, 4]}, dtype="Int64")
+    msg = "Passing a unit-less dtype 'datetime64' to to_numpy"
+    with tm.assert_produces_warning(Pandas4Warning, match=msg) as w:
+        df.to_numpy("datetime64")
+    assert len(w) == 1
+
+
+def test_masked_astype_unitless_dtype_no_warning():
+    # GH#59772 the deprecation covers to_numpy, not astype
+    arr = pd.array([1, 2], dtype="Int64")
+    with tm.assert_produces_warning(None):
+        result = arr.astype("timedelta64")
+    assert result.dtype == np.dtype("m8")
+    tm.assert_numpy_array_equal(result.view("i8"), np.array([1, 2], dtype=np.int64))
+
+
 class TestAsArray:
-    @pytest.mark.parametrize("tz", [None, "US/Central"])
+    @pytest.mark.parametrize("tz", [None, "America/Chicago"])
     def test_asarray_object_dt64(self, tz):
-        ser = Series(date_range("2000", periods=2, tz=tz))
+        ser = pd.Series(pd.date_range("2000", periods=2, tz=tz))
 
         with tm.assert_produces_warning(None):
             # Future behavior (for tzaware case) with no warning
             result = np.asarray(ser, dtype=object)
 
         expected = np.array(
-            [Timestamp("2000-01-01", tz=tz), Timestamp("2000-01-02", tz=tz)]
+            [pd.Timestamp("2000-01-01", tz=tz), pd.Timestamp("2000-01-02", tz=tz)]
         )
         tm.assert_numpy_array_equal(result, expected)
 
     def test_asarray_tz_naive(self):
         # This shouldn't produce a warning.
-        ser = Series(date_range("2000", periods=2, unit="ns"))
+        ser = pd.Series(pd.date_range("2000", periods=2, unit="ns"))
         expected = np.array(["2000-01-01", "2000-01-02"], dtype="M8[ns]")
         result = np.asarray(ser)
 
         tm.assert_numpy_array_equal(result, expected)
 
     def test_asarray_tz_aware(self):
-        tz = "US/Central"
-        ser = Series(date_range("2000", periods=2, tz=tz))
+        tz = "America/Chicago"
+        ser = pd.Series(pd.date_range("2000", periods=2, tz=tz))
         expected = np.array(["2000-01-01T06", "2000-01-02T06"], dtype="M8[ns]")
         result = np.asarray(ser, dtype="datetime64[ns]")
 
@@ -601,3 +785,14 @@ class TestAsArray:
         result = np.asarray(ser, dtype="M8[ns]")
 
         tm.assert_numpy_array_equal(result, expected)
+
+
+def test_to_numpy_non_keyword_deprecated(index_or_series):
+    obj = index_or_series([1, 2])
+    msg = (
+        rf"all arguments of {index_or_series.__name__}\.to_numpy except for the "
+        "argument 'dtype' will be keyword-only"
+    )
+    with tm.assert_produces_warning(Pandas4Warning, match=msg):
+        result = obj.to_numpy("float64", True)
+    tm.assert_numpy_array_equal(result, np.array([1.0, 2.0]))

@@ -1,18 +1,10 @@
 import numpy as np
 import pytest
 
-import pandas as pd
-from pandas import (
-    DataFrame,
-    Index,
-    MultiIndex,
-    Series,
-)
-import pandas._testing as tm
+from pandas.errors import Pandas4Warning
 
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:Passing a BlockManager|Passing a SingleBlockManager:DeprecationWarning"
-)
+import pandas as pd
+import pandas._testing as tm
 
 
 class TestDataFrameSubclassing:
@@ -31,7 +23,7 @@ class TestDataFrameSubclassing:
         # Subclass frame and ensure it returns the right class on slicing it
         # In reference to PR 9632
 
-        class CustomSeries(Series):
+        class CustomSeries(pd.Series):
             @property
             def _constructor(self):
                 return CustomSeries
@@ -39,7 +31,7 @@ class TestDataFrameSubclassing:
             def custom_series_function(self):
                 return "OK"
 
-        class CustomDataFrame(DataFrame):
+        class CustomDataFrame(pd.DataFrame):
             """
             Subclasses pandas DF, fills DF with simulation results, adds some
             custom plotting functions.
@@ -74,15 +66,15 @@ class TestDataFrameSubclassing:
         assert cdf_rows.custom_frame_function() == "OK"
 
         # Make sure sliced part of multi-index frame is custom class
-        mcol = MultiIndex.from_tuples([("A", "A"), ("A", "B")])
+        mcol = pd.MultiIndex.from_tuples([("A", "A"), ("A", "B")])
         cdf_multi = CustomDataFrame([[0, 1], [2, 3]], columns=mcol)
         assert isinstance(cdf_multi["A"], CustomDataFrame)
 
-        mcol = MultiIndex.from_tuples([("A", ""), ("B", "")])
+        mcol = pd.MultiIndex.from_tuples([("A", ""), ("B", "")])
         cdf_multi2 = CustomDataFrame([[0, 1], [2, 3]], columns=mcol)
         assert isinstance(cdf_multi2["A"], CustomSeries)
 
-    def test_dataframe_metadata(self):
+    def test_dataframe_metadata(self, temp_file):
         df = tm.SubclassedDataFrame(
             {"X": [1, 2, 3], "Y": [1, 2, 3]}, index=["a", "b", "c"]
         )
@@ -97,10 +89,24 @@ class TestDataFrameSubclassing:
         assert df.iloc[0:1, :].testattr == "XXX"
 
         # see gh-10553
-        unpickled = tm.round_trip_pickle(df)
+        unpickled = tm.round_trip_pickle(df, temp_file)
         tm.assert_frame_equal(df, unpickled)
         assert df._metadata == unpickled._metadata
         assert df.testattr == unpickled.testattr
+
+    def test_dataframe_metadata_arithmetic(self, all_arithmetic_operators):
+        # GH#34177
+        df = tm.SubclassedDataFrame({"X": [1, 2, 3], "Y": [4, 5, 6]})
+        df.testattr = "XXX"
+        op = getattr(tm.SubclassedDataFrame, all_arithmetic_operators)
+
+        result = op(df, 2)
+        assert isinstance(result, tm.SubclassedDataFrame)
+        assert result.testattr == "XXX"
+
+        result = op(df, df)
+        assert isinstance(result, tm.SubclassedDataFrame)
+        assert result.testattr == "XXX"
 
     def test_indexing_sliced(self):
         # GH 11559
@@ -139,7 +145,7 @@ class TestDataFrameSubclassing:
 
     def test_subclass_attr_err_propagation(self):
         # GH 11808
-        class A(DataFrame):
+        class A(pd.DataFrame):
             @property
             def nonexistence(self):
                 return self.i_dont_exist
@@ -207,9 +213,10 @@ class TestDataFrameSubclassing:
     def test_subclass_iterrows(self):
         # GH 13977
         df = tm.SubclassedDataFrame({"a": [1]})
-        for i, row in df.iterrows():
-            assert isinstance(row, tm.SubclassedSeries)
-            tm.assert_series_equal(row, df.loc[i])
+        with tm.assert_produces_warning(Pandas4Warning, match="iterrows"):
+            for i, row in df.iterrows():
+                assert isinstance(row, tm.SubclassedSeries)
+                tm.assert_series_equal(row, df.loc[i])
 
     def test_subclass_stack(self):
         # GH 15564
@@ -221,7 +228,8 @@ class TestDataFrameSubclassing:
 
         res = df.stack()
         exp = tm.SubclassedSeries(
-            [1, 2, 3, 4, 5, 6, 7, 8, 9], index=[list("aaabbbccc"), list("XYZXYZXYZ")]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            index=pd.MultiIndex.from_arrays([list("aaabbbccc"), list("XYZXYZXYZ")]),
         )
 
         tm.assert_series_equal(res, exp)
@@ -230,11 +238,11 @@ class TestDataFrameSubclassing:
         # GH 15564
         df = tm.SubclassedDataFrame(
             [[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33], [40, 41, 42, 43]],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AABB"), list("cdcd"))), names=["aaa", "ccc"]
+            index=pd.MultiIndex.from_tuples(
+                list(zip(list("AABB"), list("cdcd"), strict=True)), names=["aaa", "ccc"]
             ),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWXX"), list("yzyz"))), names=["www", "yyy"]
+            columns=pd.MultiIndex.from_tuples(
+                list(zip(list("WWXX"), list("yzyz"), strict=True)), names=["www", "yyy"]
             ),
         )
 
@@ -249,11 +257,18 @@ class TestDataFrameSubclassing:
                 [40, 42],
                 [41, 43],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AAAABBBB"), list("ccddccdd"), list("yzyzyzyz"))),
+            index=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("AAAABBBB"),
+                        list("ccddccdd"),
+                        list("yzyzyzyz"),
+                        strict=True,
+                    )
+                ),
                 names=["aaa", "ccc", "yyy"],
             ),
-            columns=Index(["W", "X"], name="www"),
+            columns=pd.Index(["W", "X"], name="www"),
         )
 
         res = df.stack()
@@ -273,11 +288,18 @@ class TestDataFrameSubclassing:
                 [40, 41],
                 [42, 43],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AAAABBBB"), list("ccddccdd"), list("WXWXWXWX"))),
+            index=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("AAAABBBB"),
+                        list("ccddccdd"),
+                        list("WXWXWXWX"),
+                        strict=True,
+                    )
+                ),
                 names=["aaa", "ccc", "www"],
             ),
-            columns=Index(["y", "z"], name="yyy"),
+            columns=pd.Index(["y", "z"], name="yyy"),
         )
 
         res = df.stack("www")
@@ -292,11 +314,11 @@ class TestDataFrameSubclassing:
                 [30, 31, 32.0, 33.0],
                 [40, 41, 42.0, 43.0],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AABB"), list("cdcd"))), names=["aaa", "ccc"]
+            index=pd.MultiIndex.from_tuples(
+                list(zip(list("AABB"), list("cdcd"), strict=True)), names=["aaa", "ccc"]
             ),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWXX"), list("yzyz"))), names=["www", "yyy"]
+            columns=pd.MultiIndex.from_tuples(
+                list(zip(list("WWXX"), list("yzyz"), strict=True)), names=["www", "yyy"]
             ),
         )
 
@@ -311,11 +333,18 @@ class TestDataFrameSubclassing:
                 [40, 42.0],
                 [41, 43.0],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AAAABBBB"), list("ccddccdd"), list("yzyzyzyz"))),
+            index=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("AAAABBBB"),
+                        list("ccddccdd"),
+                        list("yzyzyzyz"),
+                        strict=True,
+                    )
+                ),
                 names=["aaa", "ccc", "yyy"],
             ),
-            columns=Index(["W", "X"], name="www"),
+            columns=pd.Index(["W", "X"], name="www"),
         )
 
         res = df.stack()
@@ -335,11 +364,18 @@ class TestDataFrameSubclassing:
                 [40.0, 41.0],
                 [42.0, 43.0],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AAAABBBB"), list("ccddccdd"), list("WXWXWXWX"))),
+            index=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("AAAABBBB"),
+                        list("ccddccdd"),
+                        list("WXWXWXWX"),
+                        strict=True,
+                    )
+                ),
                 names=["aaa", "ccc", "www"],
             ),
-            columns=Index(["y", "z"], name="yyy"),
+            columns=pd.Index(["y", "z"], name="yyy"),
         )
 
         res = df.stack("www")
@@ -355,7 +391,8 @@ class TestDataFrameSubclassing:
 
         res = df.unstack()
         exp = tm.SubclassedSeries(
-            [1, 4, 7, 2, 5, 8, 3, 6, 9], index=[list("XXXYYYZZZ"), list("abcabcabc")]
+            [1, 4, 7, 2, 5, 8, 3, 6, 9],
+            index=pd.MultiIndex.from_arrays([list("XXXYYYZZZ"), list("abcabcabc")]),
         )
 
         tm.assert_series_equal(res, exp)
@@ -364,19 +401,26 @@ class TestDataFrameSubclassing:
         # GH 15564
         df = tm.SubclassedDataFrame(
             [[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33], [40, 41, 42, 43]],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AABB"), list("cdcd"))), names=["aaa", "ccc"]
+            index=pd.MultiIndex.from_tuples(
+                list(zip(list("AABB"), list("cdcd"), strict=True)), names=["aaa", "ccc"]
             ),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWXX"), list("yzyz"))), names=["www", "yyy"]
+            columns=pd.MultiIndex.from_tuples(
+                list(zip(list("WWXX"), list("yzyz"), strict=True)), names=["www", "yyy"]
             ),
         )
 
         exp = tm.SubclassedDataFrame(
             [[10, 20, 11, 21, 12, 22, 13, 23], [30, 40, 31, 41, 32, 42, 33, 43]],
-            index=Index(["A", "B"], name="aaa"),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWWWXXXX"), list("yyzzyyzz"), list("cdcdcdcd"))),
+            index=pd.Index(["A", "B"], name="aaa"),
+            columns=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("WWWWXXXX"),
+                        list("yyzzyyzz"),
+                        list("cdcdcdcd"),
+                        strict=True,
+                    )
+                ),
                 names=["www", "yyy", "ccc"],
             ),
         )
@@ -389,9 +433,16 @@ class TestDataFrameSubclassing:
 
         exp = tm.SubclassedDataFrame(
             [[10, 30, 11, 31, 12, 32, 13, 33], [20, 40, 21, 41, 22, 42, 23, 43]],
-            index=Index(["c", "d"], name="ccc"),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWWWXXXX"), list("yyzzyyzz"), list("ABABABAB"))),
+            index=pd.Index(["c", "d"], name="ccc"),
+            columns=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("WWWWXXXX"),
+                        list("yyzzyyzz"),
+                        list("ABABABAB"),
+                        strict=True,
+                    )
+                ),
                 names=["www", "yyy", "aaa"],
             ),
         )
@@ -408,11 +459,11 @@ class TestDataFrameSubclassing:
                 [30, 31, 32.0, 33.0],
                 [40, 41, 42.0, 43.0],
             ],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AABB"), list("cdcd"))), names=["aaa", "ccc"]
+            index=pd.MultiIndex.from_tuples(
+                list(zip(list("AABB"), list("cdcd"), strict=True)), names=["aaa", "ccc"]
             ),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWXX"), list("yzyz"))), names=["www", "yyy"]
+            columns=pd.MultiIndex.from_tuples(
+                list(zip(list("WWXX"), list("yzyz"), strict=True)), names=["www", "yyy"]
             ),
         )
 
@@ -421,9 +472,16 @@ class TestDataFrameSubclassing:
                 [10, 20, 11, 21, 12.0, 22.0, 13.0, 23.0],
                 [30, 40, 31, 41, 32.0, 42.0, 33.0, 43.0],
             ],
-            index=Index(["A", "B"], name="aaa"),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWWWXXXX"), list("yyzzyyzz"), list("cdcdcdcd"))),
+            index=pd.Index(["A", "B"], name="aaa"),
+            columns=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("WWWWXXXX"),
+                        list("yyzzyyzz"),
+                        list("cdcdcdcd"),
+                        strict=True,
+                    )
+                ),
                 names=["www", "yyy", "ccc"],
             ),
         )
@@ -439,9 +497,16 @@ class TestDataFrameSubclassing:
                 [10, 30, 11, 31, 12.0, 32.0, 13.0, 33.0],
                 [20, 40, 21, 41, 22.0, 42.0, 23.0, 43.0],
             ],
-            index=Index(["c", "d"], name="ccc"),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWWWXXXX"), list("yyzzyyzz"), list("ABABABAB"))),
+            index=pd.Index(["c", "d"], name="ccc"),
+            columns=pd.MultiIndex.from_tuples(
+                list(
+                    zip(
+                        list("WWWWXXXX"),
+                        list("yyzzyyzz"),
+                        list("ABABABAB"),
+                        strict=True,
+                    )
+                ),
                 names=["www", "yyy", "aaa"],
             ),
         )
@@ -507,7 +572,7 @@ class TestDataFrameSubclassing:
                 "A1980": {0: "d", 1: "e", 2: "f"},
                 "B1970": {0: 2.5, 1: 1.2, 2: 0.7},
                 "B1980": {0: 3.2, 1: 1.3, 2: 0.1},
-                "X": dict(zip(range(3), x)),
+                "X": dict(zip(range(3), x, strict=True)),
             }
         )
 
@@ -603,11 +668,11 @@ class TestDataFrameSubclassing:
 
         df = tm.SubclassedDataFrame(
             [[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33], [40, 41, 42, 43]],
-            index=MultiIndex.from_tuples(
-                list(zip(list("AABB"), list("cdcd"))), names=["aaa", "ccc"]
+            index=pd.MultiIndex.from_tuples(
+                list(zip(list("AABB"), list("cdcd"), strict=True)), names=["aaa", "ccc"]
             ),
-            columns=MultiIndex.from_tuples(
-                list(zip(list("WWXX"), list("yzyz"))), names=["www", "yyy"]
+            columns=pd.MultiIndex.from_tuples(
+                list(zip(list("WWXX"), list("yzyz"), strict=True)), names=["www", "yyy"]
             ),
         )
         result = df.count()
@@ -616,6 +681,36 @@ class TestDataFrameSubclassing:
         df = tm.SubclassedDataFrame()
         result = df.count()
         assert isinstance(result, tm.SubclassedSeries)
+
+    @pytest.mark.parametrize(
+        "dropna_kwargs", [{}, {"how": "all"}, {"thresh": 2}, {"subset": ["A", "B"]}]
+    )
+    @pytest.mark.parametrize("multi_block", [False, True])
+    def test_dropna_does_not_transpose(self, dropna_kwargs, multi_block):
+        # GH#50708 a transpose runs the subclass constructor on a frame with
+        # one column per row, which is very slow for tall frames
+        widths = []
+
+        class WidthRecordingFrame(pd.DataFrame):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                widths.append(self.shape[1])
+
+            @property
+            def _constructor(self):
+                return WidthRecordingFrame
+
+        values = np.arange(30, dtype=np.float64).reshape(10, 3)
+        values[::3, 0] = np.nan
+        df = WidthRecordingFrame(values, columns=["A", "B", "C"])
+        if multi_block:
+            df["C"] = df["C"].astype(np.int64)
+            assert len(df._mgr.blocks) == 2
+
+        widths.clear()
+        result = df.dropna(**dropna_kwargs)
+        assert isinstance(result, WidthRecordingFrame)
+        assert max(widths) <= 3
 
     def test_isin(self):
         df = tm.SubclassedDataFrame(
@@ -718,7 +813,7 @@ class TestDataFrameSubclassing:
         assert isinstance(result, tm.SubclassedDataFrame)
 
     def test_convert_dtypes_preserves_subclass_with_constructor(self):
-        class SubclassedDataFrame(DataFrame):
+        class SubclassedDataFrame(pd.DataFrame):
             @property
             def _constructor(self):
                 return SubclassedDataFrame
@@ -737,13 +832,13 @@ class TestDataFrameSubclassing:
     def test_equals_subclass(self):
         # https://github.com/pandas-dev/pandas/pull/34402
         # allow subclass in both directions
-        df1 = DataFrame({"a": [1, 2, 3]})
+        df1 = pd.DataFrame({"a": [1, 2, 3]})
         df2 = tm.SubclassedDataFrame({"a": [1, 2, 3]})
         assert df1.equals(df2)
         assert df2.equals(df1)
 
 
-class MySubclassWithMetadata(DataFrame):
+class MySubclassWithMetadata(pd.DataFrame):
     _metadata = ["my_metadata"]
 
     def __init__(self, *args, **kwargs) -> None:
@@ -776,42 +871,42 @@ def test_constructor_with_metadata_from_records():
     assert type(df) is MySubclassWithMetadata
 
 
-class SimpleDataFrameSubClass(DataFrame):
+class SimpleDataFrameSubClass(pd.DataFrame):
     """A subclass of DataFrame that does not define a constructor."""
 
 
-class SimpleSeriesSubClass(Series):
+class SimpleSeriesSubClass(pd.Series):
     """A subclass of Series that does not define a constructor."""
 
 
 class TestSubclassWithoutConstructor:
     def test_copy_df(self):
-        expected = DataFrame({"a": [1, 2, 3]})
+        expected = pd.DataFrame({"a": [1, 2, 3]})
         result = SimpleDataFrameSubClass(expected).copy()
 
         assert (
-            type(result) is DataFrame
+            type(result) is pd.DataFrame
         )  # assert_frame_equal only checks isinstance(lhs, type(rhs))
         tm.assert_frame_equal(result, expected)
 
     def test_copy_series(self):
-        expected = Series([1, 2, 3])
+        expected = pd.Series([1, 2, 3])
         result = SimpleSeriesSubClass(expected).copy()
 
         tm.assert_series_equal(result, expected)
 
     def test_series_to_frame(self):
-        orig = Series([1, 2, 3])
+        orig = pd.Series([1, 2, 3])
         expected = orig.to_frame()
         result = SimpleSeriesSubClass(orig).to_frame()
 
         assert (
-            type(result) is DataFrame
+            type(result) is pd.DataFrame
         )  # assert_frame_equal only checks isinstance(lhs, type(rhs))
         tm.assert_frame_equal(result, expected)
 
     def test_groupby(self):
-        df = SimpleDataFrameSubClass(DataFrame({"a": [1, 2, 3]}))
+        df = SimpleDataFrameSubClass(pd.DataFrame({"a": [1, 2, 3]}))
 
         for _, v in df.groupby("a"):
-            assert type(v) is DataFrame
+            assert type(v) is pd.DataFrame

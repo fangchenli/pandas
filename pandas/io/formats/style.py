@@ -7,7 +7,6 @@ from __future__ import annotations
 import copy
 from functools import partial
 import operator
-import textwrap
 from typing import (
     TYPE_CHECKING,
     Concatenate,
@@ -17,13 +16,11 @@ from typing import (
 
 import numpy as np
 
-from pandas._config import get_option
+from pandas._config.config import _global_config as config
 
 from pandas.compat._optional import import_optional_dependency
-from pandas.util._decorators import (
-    Substitution,
-    doc,
-)
+from pandas.errors import Pandas4Warning
+from pandas.util._decorators import deprecate_first_arg_keyword
 
 import pandas as pd
 from pandas import (
@@ -35,8 +32,6 @@ from pandas.core.frame import (
     DataFrame,
     Series,
 )
-from pandas.core.generic import NDFrame
-from pandas.core.shared_docs import _shared_docs
 
 from pandas.io.formats.format import save_to_buffer
 
@@ -66,6 +61,7 @@ if TYPE_CHECKING:
 
     from pandas._typing import (
         Any,
+        Axes,
         Axis,
         AxisInt,
         ExcelWriterMergeCells,
@@ -83,34 +79,7 @@ if TYPE_CHECKING:
     )
 
     from pandas import ExcelWriter
-
-
-####
-# Shared Doc Strings
-
-subset_args = """subset : label, array-like, IndexSlice, optional
-            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
-            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
-            prioritised, to limit ``data`` to *before* applying the function."""
-
-properties_args = """props : str, default None
-           CSS properties to use for highlighting. If ``props`` is given, ``color``
-           is not used."""
-
-coloring_args = """color : str, default '{default}'
-           Background color to use for highlighting."""
-
-buffering_args = """buf : str, path object, file-like object, optional
-         String, path object (implementing ``os.PathLike[str]``), or file-like
-         object implementing a string ``write()`` function. If ``None``, the result is
-         returned as a string."""
-
-encoding_args = """encoding : str, optional
-              Character encoding setting for file output (and meta tags if available).
-              Defaults to ``pandas.options.styler.render.encoding`` value of "utf-8"."""
-
-#
-###
+    from pandas.core.generic import NDFrame
 
 
 class Styler(StylerRenderer):
@@ -121,7 +90,8 @@ class Styler(StylerRenderer):
     The styled output can be rendered as HTML or LaTeX, and it supports CSS-based
     styling, allowing users to control colors, font styles, and other visual aspects of
     tabular data. It is particularly useful for presenting DataFrame objects in a
-    Jupyter Notebook environment or when exporting styled tables for reports and
+    Jupyter Notebook environment or when exporting styled tables for reports or
+    other human-readable documents.
 
     Parameters
     ----------
@@ -160,11 +130,11 @@ class Styler(StylerRenderer):
         given uses ``pandas.options.styler.format.thousands``.
     escape : str, optional
         Use 'html' to replace the characters ``&``, ``<``, ``>``, ``'``, and ``"``
-        in cell display string with HTML-safe sequences.
+        in the display strings of data cells with HTML-safe sequences.
 
         Use 'latex' to replace the characters ``&``, ``%``, ``$``, ``#``, ``_``,
-        ``{``, ``}``, ``~``, ``^``, and ``\`` in the cell display string with
-        LaTeX-safe sequences. Use 'latex-math' to replace the characters
+        ``{``, ``}``, ``~``, ``^``, and ``\`` in the display strings of data cells
+        with LaTeX-safe sequences. Use 'latex-math' to replace the characters
         the same way as in 'latex' mode, except for math substrings,
         which either are surrounded by two characters ``$`` or start with
         the character ``\(`` and end with ``\)``.
@@ -182,6 +152,8 @@ class Styler(StylerRenderer):
     template_html_table : Jinja2 Template
     template_html_style : Jinja2 Template
     template_latex : Jinja2 Template
+    template_typst : Jinja2 Template
+    template_string : Jinja2 Template
     loader : Jinja2 Loader
 
     See Also
@@ -194,14 +166,27 @@ class Styler(StylerRenderer):
     .. warning::
 
        ``Styler`` is primarily intended for use on safe input that you control.
-       When using ``Styler`` on untrusted, user-provided input to serve HTML,
-       you should set ``escape="html"`` to prevent security vulnerabilities.
-       See the Jinja2 documentation on escaping HTML for more.
+       Each ``escape`` option replaces special characters only in the display
+       strings it applies to:
+
+       - ``escape`` in the constructor, ``Styler.format``, and the
+         ``styler.format.escape`` option apply to data cells.
+       - ``escape`` in ``Styler.format_index`` applies to index and column labels.
+       - ``escape`` in ``Styler.format_index_names`` applies to index and column
+         names.
+
+       Captions, tooltips, CSS classes, CSS styles, and table attributes are
+       never escaped.
 
     Most styling will be done by passing style functions into
     ``Styler.apply`` or ``Styler.map``. Style functions should
     return values with strings containing CSS ``'attr: value'`` that will
     be applied to the indicated cells.
+
+    Styling methods such as ``Styler.map`` and ``Styler.format`` modify the
+    ``Styler`` in place and return it, to allow method chaining. Style functions
+    are evaluated lazily at render time, so a faulty one stays queued until
+    ``Styler.clear`` resets the Styler.
 
     If using in the Jupyter notebook, Styler has defined a ``_repr_html_``
     to automatically render itself. Otherwise call Styler.to_html to get
@@ -250,7 +235,7 @@ class Styler(StylerRenderer):
         precision: int | None = None,
         table_styles: CSSStyles | None = None,
         uuid: str | None = None,
-        caption: str | tuple | list | None = None,
+        caption: str | tuple[str, str] | list[str] | None = None,
         table_attributes: str | None = None,
         cell_ids: bool = True,
         na_rep: str | None = None,
@@ -272,11 +257,11 @@ class Styler(StylerRenderer):
         )
 
         # validate ordered args
-        thousands = thousands or get_option("styler.format.thousands")
-        decimal = decimal or get_option("styler.format.decimal")
-        na_rep = na_rep or get_option("styler.format.na_rep")
-        escape = escape or get_option("styler.format.escape")
-        formatter = formatter or get_option("styler.format.formatter")
+        thousands = thousands or config["styler"]["format"]["thousands"]
+        decimal = decimal or config["styler"]["format"]["decimal"]
+        na_rep = na_rep or config["styler"]["format"]["na_rep"]
+        escape = escape or config["styler"]["format"]["escape"]
+        formatter = formatter or config["styler"]["format"]["formatter"]
         # precision is handled by superclass as default for performance
 
         self.format(
@@ -292,6 +277,11 @@ class Styler(StylerRenderer):
         """
         Append another Styler to combine the output into a single table.
 
+        This method enables combining multiple styled DataFrames into a single
+        HTML, LaTeX, or string output by appending additional summary rows or
+        related data beneath the original table. Styles, formatting, and CSS
+        classes applied to each Styler are preserved in the concatenated result.
+
         Parameters
         ----------
         other : Styler
@@ -302,7 +292,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with specified Styler appended.
+            This Styler, with specified Styler appended.
 
         See Also
         --------
@@ -329,16 +319,16 @@ class Styler(StylerRenderer):
 
         The following should be noted:
 
-          - ``table_styles``, ``table_attributes``, ``caption`` and ``uuid`` are all
-            inherited from the original Styler and not ``other``.
-          - hidden columns and hidden index levels will be inherited from the
-            original Styler
-          - ``css`` will be inherited from the original Styler, and the value of
-            keys ``data``, ``row_heading`` and ``row`` will be prepended with
-            ``foot0_``. If more concats are chained, their styles will be prepended
-            with ``foot1_``, ''foot_2'', etc., and if a concatenated style have
-            another concatenated style, the second style will be prepended with
-            ``foot{parent}_foot{child}_``.
+        - ``table_styles``, ``table_attributes``, ``caption`` and ``uuid`` are all
+          inherited from the original Styler and not ``other``.
+        - hidden columns and hidden index levels will be inherited from the
+          original Styler
+        - ``css`` will be inherited from the original Styler, and the value of
+          keys ``data``, ``row_heading`` and ``row`` will be prepended with
+          ``foot0_``. If more concats are chained, their styles will be prepended
+          with ``foot1_``, ''foot_2'', etc., and if a concatenated style have
+          another concatenated style, the second style will be prepended with
+          ``foot{parent}_foot{child}_``.
 
         A common use case is to concatenate user defined functions with
         ``DataFrame.agg`` or with described statistics via ``DataFrame.describe``.
@@ -404,14 +394,23 @@ class Styler(StylerRenderer):
         Hooks into Jupyter notebook rich display system, which calls _repr_html_ by
         default if an object is returned at the end of a cell.
         """
-        if get_option("styler.render.repr") == "html":
+        if config["styler"]["render"]["repr"] == "html":
             return self.to_html()
         return None
 
     def _repr_latex_(self) -> str | None:
-        if get_option("styler.render.repr") == "latex":
+        if config["styler"]["render"]["repr"] == "latex":
             return self.to_latex()
         return None
+
+    def __repr__(self) -> str:
+        # Jupyter computes text/plain on every display, so avoid a full render.
+        data = self.data
+        if len(self.hidden_rows) or len(self.hidden_columns):
+            rows = np.setdiff1d(np.arange(data.shape[0]), self.hidden_rows)
+            cols = np.setdiff1d(np.arange(data.shape[1]), self.hidden_columns)
+            data = data.iloc[rows, cols]
+        return repr(data)
 
     def set_tooltips(
         self,
@@ -447,7 +446,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with DataFrame set for strings on ``Styler``
+            This Styler, with DataFrame set for strings on ``Styler``
                 generating ``:hover`` tooltips.
 
         See Also
@@ -541,32 +540,15 @@ class Styler(StylerRenderer):
 
         return self
 
-    @doc(
-        NDFrame.to_excel,
-        klass="Styler",
-        storage_options=_shared_docs["storage_options"],
-        storage_options_versionadded="1.5.0",
-        encoding_parameter=textwrap.dedent(
-            """\
-        encoding : str or None, default None
-            Unused parameter, present for compatibility.
-        """
-        ),
-        verbose_parameter=textwrap.dedent(
-            """\
-        verbose : str, default True
-            Optional unused parameter, present for compatibility.
-        """
-        ),
-        extra_parameters="",
-    )
+    @deprecate_first_arg_keyword(Pandas4Warning, "excel_writer")
     def to_excel(
         self,
-        excel_writer: FilePath | WriteExcelBuffer | ExcelWriter,
+        destination: FilePath | WriteExcelBuffer | ExcelWriter[Any],
+        /,
         sheet_name: str = "Sheet1",
         na_rep: str = "",
         float_format: str | None = None,
-        columns: Sequence[Hashable] | None = None,
+        columns: Axes | None = None,
         header: Sequence[Hashable] | bool = True,
         index: bool = True,
         index_label: IndexLabel | None = None,
@@ -581,6 +563,160 @@ class Styler(StylerRenderer):
         storage_options: StorageOptions | None = None,
         autofilter: bool = False,
     ) -> None:
+        """
+        Write Styler to an Excel sheet.
+
+        To write a single Styler to an Excel .xlsx file it is only necessary to
+        specify a target file name. To write to multiple sheets it is necessary to
+        create an `ExcelWriter` object with a target file name, and specify a sheet
+        in the file to write to.
+
+        Multiple sheets may be written to by specifying unique `sheet_name`.
+        With all data written to the file it is necessary to save the changes.
+        Note that creating an `ExcelWriter` object with a file name that already exists
+        will overwrite the existing file because the default mode is write.
+
+        Parameters
+        ----------
+        destination : path-like, file-like, or ExcelWriter object
+            File path or existing ExcelWriter.
+
+            .. versionchanged:: 3.2.0
+
+                Renamed from ``excel_writer``. Passing it by keyword is deprecated.
+        sheet_name : str, default 'Sheet1'
+            Name of sheet which will contain DataFrame.
+        na_rep : str, default ''
+            Missing data representation.
+        float_format : str, optional
+            Format string for floating point numbers. For example
+            ``float_format="%.2f"`` will format 0.1234 to 0.12.
+        columns : sequence or list of str, optional
+            Columns to write.
+        header : bool or list of str, default True
+            Write out the column names. If a list of string is given it is
+            assumed to be aliases for the column names.
+        index : bool, default True
+            Write row names (index).
+        index_label : str or sequence, optional
+            Column label for index column(s) if desired. If not specified, and
+            `header` and `index` are True, then the index names are used. A
+            sequence should be given if the DataFrame uses MultiIndex.
+        startrow : int, default 0
+            Upper left cell row to dump data frame.
+        startcol : int, default 0
+            Upper left cell column to dump data frame.
+        engine : str, optional
+            Write engine to use, 'openpyxl', 'xlsxwriter' or 'odf'. Use 'odf'
+            to write OpenDocument spreadsheets (.ods). You can also set this
+            via the options ``io.excel.xlsx.writer``, ``io.excel.xlsm.writer``
+            or ``io.excel.ods.writer``.
+        merge_cells : bool or 'columns', default True
+            If True, write MultiIndex index and columns as merged cells.
+            If 'columns', merge MultiIndex column cells only.
+        encoding : str or None, default None
+            Unused parameter, present for compatibility.
+        inf_rep : str, default 'inf'
+            Representation for infinity (there is no native representation for
+            infinity in Excel).
+        verbose : str, default True
+            Optional unused parameter, present for compatibility.
+        freeze_panes : tuple of int (length 2), optional
+            Specifies the one-based bottommost row and rightmost column that
+            is to be frozen.
+        storage_options : dict, optional
+            Extra options that make sense for a particular storage connection, e.g.
+            host, port, username, password, etc. For HTTP(S) URLs the key-value pairs
+            are forwarded to ``urllib.request.Request`` as header options. For other
+            URLs (e.g. starting with "s3://", and "gcs://") the key-value pairs are
+            forwarded to ``fsspec.open``. Please see ``fsspec`` and ``urllib`` for more
+            details, and for more examples on storage options refer to the
+            `remote file storage options guide
+            <https://pandas.pydata.org/docs/user_guide/io.html?
+            highlight=storage_options#reading-writing-remote-files>`_.
+
+        autofilter : bool, default False
+            If True, add automatic filters to all columns.
+
+        See Also
+        --------
+        to_csv : Write DataFrame to a comma-separated values (csv) file.
+        ExcelWriter : Class for writing DataFrame objects into excel sheets.
+        read_excel : Read an Excel file into a pandas DataFrame.
+        read_csv : Read a comma-separated values (csv) file into DataFrame.
+        io.formats.style.Styler.to_excel : Add styles to Excel sheet.
+
+        Notes
+        -----
+        For compatibility with :meth:`~DataFrame.to_csv`,
+        to_excel serializes lists and dicts to strings before writing.
+
+        Once a workbook has been saved it is not possible to write further
+        data without rewriting the whole workbook.
+
+        pandas will check the number of rows, columns,
+        and cell character count does not exceed Excel's limitations.
+        All other limitations must be checked by the user.
+
+        Styles from :meth:`Styler.set_table_styles` and
+        :meth:`Styler.set_td_classes` are not exported, and only a subset of CSS
+        properties is supported; see
+        `Table Visualization <../../user_guide/style.ipynb>`_.
+        Display formatting from :meth:`Styler.format` is ignored. To control how
+        values are displayed in Excel, set an Excel format code with the
+        ``number-format`` property, writing ``§`` in place of Excel's ``;`` section
+        separator.
+
+        .. warning::
+
+           Strings starting with ``=`` may be written as formulas; see
+           :meth:`pandas.DataFrame.to_excel`. Any workaround options must be
+           passed to :class:`pandas.ExcelWriter`.
+
+        Examples
+        --------
+
+        Create, write to and save a workbook:
+
+        >>> df1 = pd.DataFrame(
+        ...     [["a", "b"], ["c", "d"]],
+        ...     index=["row 1", "row 2"],
+        ...     columns=["col 1", "col 2"],
+        ... )
+        >>> df1.to_excel("output.xlsx")  # doctest: +SKIP
+
+        To specify the sheet name:
+
+        >>> df1.to_excel("output.xlsx", sheet_name="Sheet_name_1")  # doctest: +SKIP
+
+        If you wish to write to more than one sheet in the workbook, it is
+        necessary to specify an ExcelWriter object:
+
+        >>> df2 = df1.copy()
+        >>> with pd.ExcelWriter("output.xlsx") as writer:  # doctest: +SKIP
+        ...     df1.to_excel(writer, sheet_name="Sheet_name_1")
+        ...     df2.to_excel(writer, sheet_name="Sheet_name_2")
+
+        ExcelWriter can also be used to append to an existing Excel file:
+
+        >>> with pd.ExcelWriter("output.xlsx", mode="a") as writer:  # doctest: +SKIP
+        ...     df1.to_excel(writer, sheet_name="Sheet_name_3")
+
+        To set the library that is used to write the Excel file,
+        you can pass the `engine` keyword (the default engine is
+        automatically chosen depending on the file extension):
+
+        >>> df1.to_excel("output1.xlsx", engine="xlsxwriter")  # doctest: +SKIP
+
+        To set Excel number formats, here showing negative totals in red:
+
+        >>> df3 = pd.DataFrame({"share": [0.25, -0.1], "total": [1234.5, -99.0]})
+        >>> styler = df3.style.map(lambda v: "number-format: 0.0%;", subset=["share"])
+        >>> styler = styler.map(
+        ...     lambda v: "number-format: #,##0.00§[Red]-#,##0.00;", subset=["total"]
+        ... )
+        >>> styler.to_excel("styled.xlsx")  # doctest: +SKIP
+        """
         from pandas.io.formats.excel import ExcelFormatter
 
         formatter = ExcelFormatter(
@@ -596,7 +732,7 @@ class Styler(StylerRenderer):
             autofilter=autofilter,
         )
         formatter.write(
-            excel_writer,
+            destination,
             sheet_name=sheet_name,
             startrow=startrow,
             startcol=startcol,
@@ -608,7 +744,8 @@ class Styler(StylerRenderer):
     @overload
     def to_latex(
         self,
-        buf: FilePath | WriteBuffer[str],
+        destination: FilePath | WriteBuffer[str],
+        /,
         *,
         column_format: str | None = ...,
         position: str | None = ...,
@@ -616,7 +753,7 @@ class Styler(StylerRenderer):
         hrules: bool | None = ...,
         clines: str | None = ...,
         label: str | None = ...,
-        caption: str | tuple | None = ...,
+        caption: str | tuple[str, str] | None = ...,
         sparse_index: bool | None = ...,
         sparse_columns: bool | None = ...,
         multirow_align: str | None = ...,
@@ -630,7 +767,8 @@ class Styler(StylerRenderer):
     @overload
     def to_latex(
         self,
-        buf: None = ...,
+        destination: None = ...,
+        /,
         *,
         column_format: str | None = ...,
         position: str | None = ...,
@@ -638,7 +776,7 @@ class Styler(StylerRenderer):
         hrules: bool | None = ...,
         clines: str | None = ...,
         label: str | None = ...,
-        caption: str | tuple | None = ...,
+        caption: str | tuple[str, str] | None = ...,
         sparse_index: bool | None = ...,
         sparse_columns: bool | None = ...,
         multirow_align: str | None = ...,
@@ -649,9 +787,11 @@ class Styler(StylerRenderer):
         convert_css: bool = ...,
     ) -> str: ...
 
+    @deprecate_first_arg_keyword(Pandas4Warning, "buf")
     def to_latex(
         self,
-        buf: FilePath | WriteBuffer[str] | None = None,
+        destination: FilePath | WriteBuffer[str] | None = None,
+        /,
         *,
         column_format: str | None = None,
         position: str | None = None,
@@ -659,7 +799,7 @@ class Styler(StylerRenderer):
         hrules: bool | None = None,
         clines: str | None = None,
         label: str | None = None,
-        caption: str | tuple | None = None,
+        caption: str | tuple[str, str] | None = None,
         sparse_index: bool | None = None,
         sparse_columns: bool | None = None,
         multirow_align: str | None = None,
@@ -672,12 +812,21 @@ class Styler(StylerRenderer):
         r"""
         Write Styler to a file, buffer or string in LaTeX format.
 
+        Output includes a ``\\begin{tabular}`` tag or, when using
+        ``environment`` parameter, can include table/longtable tags. Various
+        LaTeX packages (e.g. booktabs, siunitx, multirow) can be leveraged for
+        enhanced formatting through the method's parameters.
+
         Parameters
         ----------
-        buf : str, path object, file-like object, or None, default None
+        destination : str, path object, file-like object, or None, default None
             String, path object (implementing ``os.PathLike[str]``), or file-like
-            object implementing a string ``write()`` function. If None, the result is
-            returned as a string.
+            object implementing a string ``write()`` function. If None, the result
+            is returned as a string.
+
+            .. versionchanged:: 3.2.0
+
+                Renamed from ``buf``. Passing it by keyword is deprecated.
         column_format : str, optional
             The LaTeX column specification placed in location:
 
@@ -706,16 +855,22 @@ class Styler(StylerRenderer):
             Use to control adding \\cline commands for the index labels separation.
             Possible values are:
 
-              - `None`: no cline commands are added (default).
-              - `"all;data"`: a cline is added for every index value extending the
-                width of the table, including data entries.
-              - `"all;index"`: as above with lines extending only the width of the
-                index entries.
-              - `"skip-last;data"`: a cline is added for each index value except the
-                last level (which is never sparsified), extending the widtn of the
-                table.
-              - `"skip-last;index"`: as above with lines extending only the width of the
-                index entries.
+            - `None`: no cline commands are added (default).
+            - `"all;data"`: a cline is added for every index value extending the
+              width of the table, including data entries.
+            - `"all;index"`: as above with lines extending only the width of the
+              index entries.
+            - `"skip-last;data"`: a cline is added for each index value except the
+              last level (which is never sparsified), extending the width of the
+              table.
+            - `"skip-last;index"`: as above with lines extending only the width of the
+              index entries.
+
+            If the whole index is hidden, the `"data"` options still add clines
+            between its groups, spanning the data columns.
+
+            .. versionchanged:: 3.2.0
+                Clines are added when the whole index is hidden.
 
         label : str, optional
             The LaTeX label included as: \\label{<label>}.
@@ -764,7 +919,8 @@ class Styler(StylerRenderer):
         Returns
         -------
         str or None
-            If `buf` is None, returns the result as a string. Otherwise returns `None`.
+            If `destination` is None, returns the result as a string. Otherwise
+            returns `None`.
 
         See Also
         --------
@@ -951,7 +1107,7 @@ class Styler(StylerRenderer):
 
         **CSS Conversion**
 
-        This method can convert a Styler constructured with HTML-CSS to LaTeX using
+        This method can convert a Styler constructed with HTML-CSS to LaTeX using
         the following limited conversions.
 
         ================== ==================== ============= ==========================
@@ -975,7 +1131,7 @@ class Styler(StylerRenderer):
                            | rgb(25%,255,50%)                 | [rgb]{0.25,1,0.5}
         ================== ==================== ============= ==========================
 
-        It is also possible to add user-defined LaTeX only styles to a HTML-CSS Styler
+        It is also possible to add user-defined LaTeX only styles to an HTML-CSS Styler
         using the ``--latex`` flag, and to add LaTeX parsing options that the
         converter will detect within a CSS-comment.
 
@@ -1166,7 +1322,7 @@ class Styler(StylerRenderer):
                 overwrite=False,
             )
 
-        hrules = get_option("styler.latex.hrules") if hrules is None else hrules
+        hrules = config["styler"]["latex"]["hrules"] if hrules is None else hrules
         if hrules:
             obj.set_table_styles(
                 [
@@ -1187,12 +1343,12 @@ class Styler(StylerRenderer):
             obj.set_caption(caption)
 
         if sparse_index is None:
-            sparse_index = get_option("styler.sparse.index")
+            sparse_index = config["styler"]["sparse"]["index"]
         if sparse_columns is None:
-            sparse_columns = get_option("styler.sparse.columns")
-        environment = environment or get_option("styler.latex.environment")
-        multicol_align = multicol_align or get_option("styler.latex.multicol_align")
-        multirow_align = multirow_align or get_option("styler.latex.multirow_align")
+            sparse_columns = config["styler"]["sparse"]["columns"]
+        environment = environment or config["styler"]["latex"]["environment"]
+        multicol_align = multicol_align or config["styler"]["latex"]["multicol_align"]
+        multirow_align = multirow_align or config["styler"]["latex"]["multirow_align"]
         latex = obj._render_latex(
             sparse_index=sparse_index,
             sparse_columns=sparse_columns,
@@ -1205,16 +1361,17 @@ class Styler(StylerRenderer):
         )
 
         encoding = (
-            (encoding or get_option("styler.render.encoding"))
-            if isinstance(buf, str)  # i.e. a filepath
+            (encoding or config["styler"]["render"]["encoding"])
+            if isinstance(destination, str)  # i.e. a filepath
             else encoding
         )
-        return save_to_buffer(latex, buf=buf, encoding=encoding)
+        return save_to_buffer(latex, buf=destination, encoding=encoding)
 
     @overload
     def to_typst(
         self,
-        buf: FilePath | WriteBuffer[str],
+        destination: FilePath | WriteBuffer[str],
+        /,
         *,
         encoding: str | None = ...,
         sparse_index: bool | None = ...,
@@ -1226,7 +1383,8 @@ class Styler(StylerRenderer):
     @overload
     def to_typst(
         self,
-        buf: None = ...,
+        destination: None = ...,
+        /,
         *,
         encoding: str | None = ...,
         sparse_index: bool | None = ...,
@@ -1235,10 +1393,11 @@ class Styler(StylerRenderer):
         max_columns: int | None = ...,
     ) -> str: ...
 
-    @Substitution(buf=buffering_args, encoding=encoding_args)
+    @deprecate_first_arg_keyword(Pandas4Warning, "buf")
     def to_typst(
         self,
-        buf: FilePath | WriteBuffer[str] | None = None,
+        destination: FilePath | WriteBuffer[str] | None = None,
+        /,
         *,
         encoding: str | None = None,
         sparse_index: bool | None = None,
@@ -1253,8 +1412,17 @@ class Styler(StylerRenderer):
 
         Parameters
         ----------
-        %(buf)s
-        %(encoding)s
+        destination : str, path object, file-like object, optional
+            String, path object (implementing ``os.PathLike[str]``), or file-like
+            object implementing a string ``write()`` function. If ``None``, the result
+            is returned as a string.
+
+            .. versionchanged:: 3.2.0
+
+                Renamed from ``buf``. Passing it by keyword is deprecated.
+        encoding : str, optional
+              Character encoding setting for file output (and meta tags if available).
+              Defaults to ``pandas.options.styler.render.encoding`` value of "utf-8".
         sparse_index : bool, optional
             Whether to sparsify the display of a hierarchical index. Setting to False
             will display each explicit level element in a hierarchical key for each row.
@@ -1277,12 +1445,12 @@ class Styler(StylerRenderer):
         Returns
         -------
         str or None
-            If `buf` is None, returns the result as a string. Otherwise returns `None`.
+            If `destination` is None, returns the result as a string. Otherwise
+            returns `None`.
 
         See Also
         --------
-        DataFrame.to_typst : Write a DataFrame to a file,
-            buffer or string in Typst format.
+        Styler.to_latex : Write Styler to a file, buffer or string in LaTeX format.
 
         Examples
         --------
@@ -1302,9 +1470,9 @@ class Styler(StylerRenderer):
         obj = self._copy(deepcopy=True)
 
         if sparse_index is None:
-            sparse_index = get_option("styler.sparse.index")
+            sparse_index = config["styler"]["sparse"]["index"]
         if sparse_columns is None:
-            sparse_columns = get_option("styler.sparse.columns")
+            sparse_columns = config["styler"]["sparse"]["columns"]
 
         text = obj._render_typst(
             sparse_columns=sparse_columns,
@@ -1313,13 +1481,16 @@ class Styler(StylerRenderer):
             max_cols=max_columns,
         )
         return save_to_buffer(
-            text, buf=buf, encoding=(encoding if buf is not None else None)
+            text,
+            buf=destination,
+            encoding=(encoding if destination is not None else None),
         )
 
     @overload
     def to_html(
         self,
-        buf: FilePath | WriteBuffer[str],
+        destination: FilePath | WriteBuffer[str],
+        /,
         *,
         table_uuid: str | None = ...,
         table_attributes: str | None = ...,
@@ -1338,7 +1509,8 @@ class Styler(StylerRenderer):
     @overload
     def to_html(
         self,
-        buf: None = ...,
+        destination: None = ...,
+        /,
         *,
         table_uuid: str | None = ...,
         table_attributes: str | None = ...,
@@ -1354,10 +1526,11 @@ class Styler(StylerRenderer):
         **kwargs,
     ) -> str: ...
 
-    @Substitution(buf=buffering_args, encoding=encoding_args)
+    @deprecate_first_arg_keyword(Pandas4Warning, "buf")
     def to_html(
         self,
-        buf: FilePath | WriteBuffer[str] | None = None,
+        destination: FilePath | WriteBuffer[str] | None = None,
+        /,
         *,
         table_uuid: str | None = None,
         table_attributes: str | None = None,
@@ -1375,9 +1548,20 @@ class Styler(StylerRenderer):
         """
         Write Styler to a file, buffer or string in HTML-CSS format.
 
+        The output includes ``<style>`` and ``<table>`` HTML elements with inline
+        CSS, suitable for embedding in web pages or Jupyter notebooks. Use
+        ``doctype_html=True`` to produce a fully structured HTML document.
+
         Parameters
         ----------
-        %(buf)s
+        destination : str, path object, file-like object, optional
+            String, path object (implementing ``os.PathLike[str]``), or file-like
+            object implementing a string ``write()`` function. If ``None``, the result
+            is returned as a string.
+
+            .. versionchanged:: 3.2.0
+
+                Renamed from ``buf``. Passing it by keyword is deprecated.
         table_uuid : str, optional
             Id attribute assigned to the <table> HTML element in the format:
 
@@ -1412,8 +1596,9 @@ class Styler(StylerRenderer):
             Rows and columns may be reduced if the number of total elements is
             large. This value is set to ``pandas.options.styler.render.max_elements``,
             which is 262144 (18 bit browser rendering).
-
-        %(encoding)s
+        encoding : str, optional
+              Character encoding setting for file output (and meta tags if available).
+              Defaults to ``pandas.options.styler.render.encoding`` value of "utf-8".
         doctype_html : bool, default False
             Whether to output a fully structured HTML file including all
             HTML elements, or just the core ``<style>`` and ``<table>`` elements.
@@ -1429,7 +1614,8 @@ class Styler(StylerRenderer):
         Returns
         -------
         str or None
-            If `buf` is None, returns the result as a string. Otherwise returns `None`.
+            If `destination` is None, returns the result as a string. Otherwise
+            returns `None`.
 
         See Also
         --------
@@ -1459,9 +1645,9 @@ class Styler(StylerRenderer):
             obj.set_table_attributes(table_attributes)
 
         if sparse_index is None:
-            sparse_index = get_option("styler.sparse.index")
+            sparse_index = config["styler"]["sparse"]["index"]
         if sparse_columns is None:
-            sparse_columns = get_option("styler.sparse.columns")
+            sparse_columns = config["styler"]["sparse"]["columns"]
 
         if bold_headers:
             obj.set_table_styles(
@@ -1478,19 +1664,22 @@ class Styler(StylerRenderer):
             max_rows=max_rows,
             max_cols=max_columns,
             exclude_styles=exclude_styles,
-            encoding=encoding or get_option("styler.render.encoding"),
+            encoding=encoding or config["styler"]["render"]["encoding"],
             doctype_html=doctype_html,
             **kwargs,
         )
 
         return save_to_buffer(
-            html, buf=buf, encoding=(encoding if buf is not None else None)
+            html,
+            buf=destination,
+            encoding=(encoding if destination is not None else None),
         )
 
     @overload
     def to_string(
         self,
-        buf: FilePath | WriteBuffer[str],
+        destination: FilePath | WriteBuffer[str],
+        /,
         *,
         encoding: str | None = ...,
         sparse_index: bool | None = ...,
@@ -1503,7 +1692,8 @@ class Styler(StylerRenderer):
     @overload
     def to_string(
         self,
-        buf: None = ...,
+        destination: None = ...,
+        /,
         *,
         encoding: str | None = ...,
         sparse_index: bool | None = ...,
@@ -1513,10 +1703,11 @@ class Styler(StylerRenderer):
         delimiter: str = ...,
     ) -> str: ...
 
-    @Substitution(buf=buffering_args, encoding=encoding_args)
+    @deprecate_first_arg_keyword(Pandas4Warning, "buf")
     def to_string(
         self,
-        buf: FilePath | WriteBuffer[str] | None = None,
+        destination: FilePath | WriteBuffer[str] | None = None,
+        /,
         *,
         encoding: str | None = None,
         sparse_index: bool | None = None,
@@ -1528,10 +1719,23 @@ class Styler(StylerRenderer):
         """
         Write Styler to a file, buffer or string in text format.
 
+        Produces a plain text representation of the styled DataFrame, without
+        any HTML or CSS formatting. This is useful for console output or
+        writing to text files.
+
         Parameters
         ----------
-        %(buf)s
-        %(encoding)s
+        destination : str, path object, file-like object, optional
+            String, path object (implementing ``os.PathLike[str]``), or file-like
+            object implementing a string ``write()`` function. If ``None``, the result
+            is returned as a string.
+
+            .. versionchanged:: 3.2.0
+
+                Renamed from ``buf``. Passing it by keyword is deprecated.
+        encoding : str, optional
+              Character encoding setting for file output (and meta tags if available).
+              Defaults to ``pandas.options.styler.render.encoding`` value of "utf-8".
         sparse_index : bool, optional
             Whether to sparsify the display of a hierarchical index. Setting to False
             will display each explicit level element in a hierarchical key for each row.
@@ -1556,7 +1760,8 @@ class Styler(StylerRenderer):
         Returns
         -------
         str or None
-            If `buf` is None, returns the result as a string. Otherwise returns `None`.
+            If `destination` is None, returns the result as a string. Otherwise
+            returns `None`.
 
         See Also
         --------
@@ -1571,9 +1776,9 @@ class Styler(StylerRenderer):
         obj = self._copy(deepcopy=True)
 
         if sparse_index is None:
-            sparse_index = get_option("styler.sparse.index")
+            sparse_index = config["styler"]["sparse"]["index"]
         if sparse_columns is None:
-            sparse_columns = get_option("styler.sparse.columns")
+            sparse_columns = config["styler"]["sparse"]["columns"]
 
         text = obj._render_string(
             sparse_columns=sparse_columns,
@@ -1583,12 +1788,20 @@ class Styler(StylerRenderer):
             delimiter=delimiter,
         )
         return save_to_buffer(
-            text, buf=buf, encoding=(encoding if buf is not None else None)
+            text,
+            buf=destination,
+            encoding=(encoding if destination is not None else None),
         )
 
     def set_td_classes(self, classes: DataFrame) -> Styler:
         """
         Set the ``class`` attribute of ``<td>`` HTML elements.
+
+        This method accepts a DataFrame of CSS class names and maps them to
+        the corresponding ``<td>`` elements in the rendered HTML table using
+        matching index and column keys. It can be used in combination with
+        ``Styler.set_table_styles`` to build a self-contained CSS styling
+        solution.
 
         Parameters
         ----------
@@ -1601,7 +1814,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with ``class`` attribute set for ``<td>``
+            This Styler, with ``class`` attribute set for ``<td>``
                 HTML elements.
 
         See Also
@@ -1632,10 +1845,14 @@ class Styler(StylerRenderer):
         >>> df = pd.DataFrame(
         ...     [[1, 2], [3, 4]],
         ...     index=["a", "b"],
-        ...     columns=[["level0", "level0"], ["level1a", "level1b"]],
+        ...     columns=pd.MultiIndex.from_arrays(
+        ...         [["level0", "level0"], ["level1a", "level1b"]]
+        ...     ),
         ... )
         >>> classes = pd.DataFrame(
-        ...     ["min-val"], index=["a"], columns=[["level0"], ["level1a"]]
+        ...     ["min-val"],
+        ...     index=["a"],
+        ...     columns=pd.MultiIndex.from_arrays([["level0"], ["level1a"]]),
         ... )
         >>> df.style.set_td_classes(classes)  # doctest: +SKIP
 
@@ -1696,7 +1913,7 @@ class Styler(StylerRenderer):
                     continue
                 css_list = maybe_convert_css_to_tuples(c)
                 i = self.index.get_loc(rn)
-                self.ctx[(i, j)].extend(css_list)
+                self.ctx[(i, j)].extend(css_list)  # type: ignore[index]
 
     def _update_ctx_header(self, attrs: DataFrame, axis: AxisInt) -> None:
         """
@@ -1842,13 +2059,13 @@ class Styler(StylerRenderer):
 
     def _apply(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         axis: Axis | None = 0,
         subset: Subset | None = None,
         **kwargs,
     ) -> Styler:
         subset = slice(None) if subset is None else subset
-        subset = non_reducing_slice(subset)
+        subset = non_reducing_slice(subset, self.data)
         data = self.data.loc[subset]
         if data.empty:
             result = DataFrame()
@@ -1899,10 +2116,9 @@ class Styler(StylerRenderer):
         self._update_ctx(result)
         return self
 
-    @Substitution(subset=subset_args)
     def apply(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         axis: Axis | None = 0,
         subset: Subset | None = None,
         **kwargs,
@@ -1925,14 +2141,17 @@ class Styler(StylerRenderer):
             Apply to each column (``axis=0`` or ``'index'``), to each row
             (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
             with ``axis=None``.
-        %(subset)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
         **kwargs : dict
             Pass along to ``func``.
 
         Returns
         -------
         Styler
-            Instance of class with CSS applied to its HTML representation.
+            This Styler, with CSS applied to its HTML representation.
 
         See Also
         --------
@@ -1990,7 +2209,7 @@ class Styler(StylerRenderer):
 
     def _apply_index(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         axis: Axis = 0,
         level: Level | list[Level] | None = None,
         method: str = "apply",
@@ -2010,27 +2229,15 @@ class Styler(StylerRenderer):
         self._update_ctx_header(result, axis)
         return self
 
-    @doc(
-        this="apply",
-        wise="level-wise",
-        alt="map",
-        altwise="elementwise",
-        func="take a Series and return a string array of the same length",
-        input_note="the index as a Series, if an Index, or a level of a MultiIndex",
-        output_note="an identically sized array of CSS styles as strings",
-        var="label",
-        ret='np.where(label == "B", "background-color: yellow;", "")',
-        ret2='["background-color: yellow;" if "x" in v else "" for v in label]',
-    )
     def apply_index(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         axis: AxisInt | str = 0,
         level: Level | list[Level] | None = None,
         **kwargs,
     ) -> Styler:
         """
-        Apply a CSS-styling function to the index or column headers, {wise}.
+        Apply a CSS-styling function to the index or column headers, level-wise.
 
         Updates the HTML representation with the result.
 
@@ -2040,8 +2247,8 @@ class Styler(StylerRenderer):
         Parameters
         ----------
         func : function
-            ``func`` should {func}.
-        axis : {{0, 1, "index", "columns"}}
+            ``func`` should take a Series and return a string array of the same length.
+        axis : {0, 1, "index", "columns"}
             The headers over which to apply the function.
         level : int, str, list, optional
             If index is MultiIndex the level(s) over which to apply the function.
@@ -2051,28 +2258,30 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with CSS applied to its HTML representation.
+            This Styler, with CSS applied to its HTML representation.
 
         See Also
         --------
-        Styler.{alt}_index: Apply a CSS-styling function to headers {altwise}.
+        Styler.map_index: Apply a CSS-styling function to headers elementwise.
         Styler.apply: Apply a CSS-styling function column-wise, row-wise, or table-wise.
         Styler.map: Apply a CSS-styling function elementwise.
 
         Notes
         -----
-        Each input to ``func`` will be {input_note}. The output of ``func`` should be
-        {output_note}, in the format 'attribute: value; attribute2: value2; ...'
-        or, if nothing is to be applied to that element, an empty string or ``None``.
+        Each input to ``func`` will be the index as a Series, if an Index, or a level
+        of a MultiIndex. The output of ``func`` should be an identically sized array
+        of CSS styles as strings, in the format
+        'attribute: value; attribute2: value2; ...' or, if nothing is to be applied
+        to that element, an empty string or ``None``.
 
         Examples
         --------
         Basic usage to conditionally highlight values in the index.
 
         >>> df = pd.DataFrame([[1, 2], [3, 4]], index=["A", "B"])
-        >>> def color_b({var}):
-        ...     return {ret}
-        >>> df.style.{this}_index(color_b)  # doctest: +SKIP
+        >>> def color_b(label):
+        ...     return np.where(label == "B", "background-color: yellow;", "")
+        >>> df.style.apply_index(color_b)  # doctest: +SKIP
 
         .. figure:: ../../_static/style/appmaphead1.png
 
@@ -2080,10 +2289,11 @@ class Styler(StylerRenderer):
 
         >>> midx = pd.MultiIndex.from_product([["ix", "jy"], [0, 1], ["x3", "z4"]])
         >>> df = pd.DataFrame([np.arange(8)], columns=midx)
-        >>> def highlight_x({var}):
-        ...     return {ret2}
-        >>> df.style.{this}_index(
-        ...     highlight_x, axis="columns", level=[0, 2])  # doctest: +SKIP
+        >>> def highlight_x(label):
+        ...     return ["background-color: yellow;" if "x" in v else "" for v in label]
+        >>> df.style.apply_index(
+        ...     highlight_x, axis="columns", level=[0, 2]
+        ... )  # doctest: +SKIP
 
         .. figure:: ../../_static/style/appmaphead2.png
         """
@@ -2096,26 +2306,73 @@ class Styler(StylerRenderer):
         )
         return self
 
-    @doc(
-        apply_index,
-        this="map",
-        wise="elementwise",
-        alt="apply",
-        altwise="level-wise",
-        func="take a scalar and return a string",
-        input_note="an index value, if an Index, or a level value of a MultiIndex",
-        output_note="CSS styles as a string",
-        var="label",
-        ret='"background-color: yellow;" if label == "B" else None',
-        ret2='"background-color: yellow;" if "x" in label else None',
-    )
     def map_index(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         axis: AxisInt | str = 0,
         level: Level | list[Level] | None = None,
         **kwargs,
     ) -> Styler:
+        """
+        Apply a CSS-styling function to the index or column headers, elementwise.
+
+        Updates the HTML representation with the result.
+
+        .. versionadded:: 2.1.0
+           Styler.applymap_index was deprecated and renamed to Styler.map_index.
+
+        Parameters
+        ----------
+        func : function
+            ``func`` should take a scalar and return a string.
+        axis : {0, 1, "index", "columns"}
+            The headers over which to apply the function.
+        level : int, str, list, optional
+            If index is MultiIndex the level(s) over which to apply the function.
+        **kwargs : dict
+            Pass along to ``func``.
+
+        Returns
+        -------
+        Styler
+            This Styler, with CSS applied to its HTML representation.
+
+        See Also
+        --------
+        Styler.apply_index: Apply a CSS-styling function to headers level-wise.
+        Styler.apply: Apply a CSS-styling function column-wise, row-wise, or table-wise.
+        Styler.map: Apply a CSS-styling function elementwise.
+
+        Notes
+        -----
+        Each input to ``func`` will be an index value, if an Index, or a level value of
+        a MultiIndex. The output of ``func`` should be CSS styles as a string, in the
+        format 'attribute: value; attribute2: value2; ...' or, if nothing is to be
+        applied to that element, an empty string or ``None``.
+
+        Examples
+        --------
+        Basic usage to conditionally highlight values in the index.
+
+        >>> df = pd.DataFrame([[1, 2], [3, 4]], index=["A", "B"])
+        >>> def color_b(label):
+        ...     return "background-color: yellow;" if label == "B" else None
+        >>> df.style.map_index(color_b)  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/appmaphead1.png
+
+        Selectively applying to specific levels of MultiIndex columns.
+
+        >>> midx = pd.MultiIndex.from_product([["ix", "jy"], [0, 1], ["x3", "z4"]])
+        >>> df = pd.DataFrame([np.arange(8)], columns=midx)
+        >>> def highlight_x(label):
+        ...     return "background-color: yellow;" if "x" in label else None
+        >>> df.style.map_index(
+        ...     highlight_x, axis="columns", level=[0, 2]
+        ... )  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/appmaphead2.png
+        """
         self._todo.append(
             (
                 lambda instance: instance._apply_index,
@@ -2125,17 +2382,20 @@ class Styler(StylerRenderer):
         )
         return self
 
-    def _map(self, func: Callable, subset: Subset | None = None, **kwargs) -> Styler:
+    def _map(
+        self, func: Callable[..., Any], subset: Subset | None = None, **kwargs
+    ) -> Styler:
         func = partial(func, **kwargs)  # map doesn't take kwargs?
         if subset is None:
             subset = IndexSlice[:]
-        subset = non_reducing_slice(subset)
+        subset = non_reducing_slice(subset, self.data)
         result = self.data.loc[subset].map(func)
         self._update_ctx(result)
         return self
 
-    @Substitution(subset=subset_args)
-    def map(self, func: Callable, subset: Subset | None = None, **kwargs) -> Styler:
+    def map(
+        self, func: Callable[..., Any], subset: Subset | None = None, **kwargs
+    ) -> Styler:
         """
         Apply a CSS-styling function elementwise.
 
@@ -2145,14 +2405,17 @@ class Styler(StylerRenderer):
         ----------
         func : function
             ``func`` should take a scalar and return a string.
-        %(subset)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
         **kwargs : dict
             Pass along to ``func``.
 
         Returns
         -------
         Styler
-            Instance of class with CSS-styling function applied elementwise.
+            This Styler, with CSS-styling function applied elementwise.
 
         See Also
         --------
@@ -2208,7 +2471,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with specified table attributes set.
+            This Styler, with specified table attributes set.
 
         See Also
         --------
@@ -2250,20 +2513,20 @@ class Styler(StylerRenderer):
 
         The following items are exported since they are not generally data dependent:
 
-          - Styling functions added by the ``apply`` and ``map``
-          - Whether axes and names are hidden from the display, if unambiguous.
-          - Table attributes
-          - Table styles
+        - Styling functions added by the ``apply`` and ``map``
+        - Whether axes and names are hidden from the display, if unambiguous.
+        - Table attributes
+        - Table styles
 
         The following attributes are considered data dependent and therefore not
         exported:
 
-          - Caption
-          - UUID
-          - Tooltips
-          - Any hidden rows or columns identified by Index labels
-          - Any formatting applied using ``Styler.format``
-          - Any CSS classes added using ``Styler.set_td_classes``
+        - Caption
+        - UUID
+        - Tooltips
+        - Any hidden rows or columns identified by Index labels
+        - Any formatting applied using ``Styler.format``
+        - Any CSS classes added using ``Styler.set_td_classes``
 
         Examples
         --------
@@ -2312,7 +2575,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with defined styler attributes added.
+            This Styler, with defined styler attributes added.
 
         See Also
         --------
@@ -2357,6 +2620,10 @@ class Styler(StylerRenderer):
         """
         Set the uuid applied to ``id`` attributes of HTML elements.
 
+        Useful for controlling the HTML ``id`` attributes when embedding
+        multiple styled DataFrames in the same HTML page, ensuring there are
+        no CSS conflicts between them.
+
         Parameters
         ----------
         uuid : str
@@ -2365,7 +2632,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with specified uuid for `id` attributes set.
+            This Styler, with specified uuid for `id` attributes set.
 
         See Also
         --------
@@ -2399,9 +2666,14 @@ class Styler(StylerRenderer):
         self.uuid = uuid
         return self
 
-    def set_caption(self, caption: str | tuple | list) -> Styler:
+    def set_caption(self, caption: str | tuple[str, str] | list[str]) -> Styler:
         """
         Set the text added to a ``<caption>`` HTML element.
+
+        This method sets the table caption that is rendered as a ``<caption>``
+        element in HTML output or as a ``\\caption`` command in LaTeX output.
+        For LaTeX, a tuple of two strings can be provided to specify both a
+        full caption and a short caption.
 
         Parameters
         ----------
@@ -2413,7 +2685,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with text set for ``<caption>`` HTML element.
+            This Styler, with text set for ``<caption>`` HTML element.
 
         See Also
         --------
@@ -2452,6 +2724,11 @@ class Styler(StylerRenderer):
         """
         Add CSS to permanently display the index or column headers in a scrolling frame.
 
+        This method applies CSS ``position: sticky`` rules so that the index
+        or column headers remain visible while scrolling through large tables.
+        It supports both regular and MultiIndex axes, with configurable pixel
+        sizes for header cell dimensions.
+
         Parameters
         ----------
         axis : {0 or 'index', 1 or 'columns'}, default 0
@@ -2467,7 +2744,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with CSS set for permanently displaying headers
+            This Styler, with CSS set for permanently displaying headers
                 in scrolling frame.
 
         See Also
@@ -2480,8 +2757,8 @@ class Styler(StylerRenderer):
         This method uses the CSS 'position: sticky;' property to display. It is
         designed to work with visible axes, therefore both:
 
-          - `styler.set_sticky(axis="index").hide(axis="index")`
-          - `styler.set_sticky(axis="columns").hide(axis="columns")`
+        - `styler.set_sticky(axis="index").hide(axis="index")`
+        - `styler.set_sticky(axis="columns").hide(axis="columns")`
 
         may produce strange behaviour due to CSS controls with missing elements.
 
@@ -2538,9 +2815,9 @@ class Styler(StylerRenderer):
 
         else:
             # handle the MultiIndex case
-            range_idx = list(range(obj.nlevels))
-            levels_: list[int] = refactor_levels(levels, obj) if levels else range_idx
-            levels_ = sorted(levels_)
+            if isinstance(levels, list) and not levels:
+                levels = None  # an empty list sticks all levels, like None
+            levels_ = sorted(refactor_levels(levels, obj))
 
             if axis == 1:
                 styles = []
@@ -2632,7 +2909,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with specified table styles set.
+            This Styler, with specified table styles set.
 
         See Also
         --------
@@ -2708,7 +2985,11 @@ class Styler(StylerRenderer):
         elif isinstance(table_styles, dict):
             axis = self.data._get_axis_number(axis)
             obj = self.data.index if axis == 1 else self.data.columns
-            idf = f".{self.css['row']}" if axis == 1 else f".{self.css['col']}"
+            idf = (
+                f".{self.css['row']}"  # pyright: ignore[reportOptionalSubscript]
+                if axis == 1
+                else f".{self.css['col']}"  # pyright: ignore[reportOptionalSubscript]
+            )
 
             table_styles = [
                 {
@@ -2744,9 +3025,15 @@ class Styler(StylerRenderer):
         """
         Hide the entire index / column headers, or specific rows / columns from display.
 
+        This method controls the visibility of rows, columns, and axis headers
+        in the rendered output. It can hide the entire index or column headers,
+        specific levels of a MultiIndex, individual data rows or columns, or
+        just the axis-level names, depending on the combination of arguments
+        provided.
+
         Parameters
         ----------
-        subset : label, array-like, IndexSlice, optional
+        subset : label, array-like, IndexSlice, callable, optional
             A valid 1d input or single key along the axis within
             `DataFrame.loc[<subset>, :]` or `DataFrame.loc[:, <subset>]` depending
             upon ``axis``, to limit ``data`` to select hidden rows / columns.
@@ -2762,7 +3049,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with specified headers/rows/columns hidden from display.
+            This Styler, with specified headers/rows/columns hidden from display.
 
         See Also
         --------
@@ -2772,13 +3059,6 @@ class Styler(StylerRenderer):
 
         Notes
         -----
-        .. warning::
-           This method only works with the output methods ``to_html``, ``to_string``
-           and ``to_latex``.
-
-           Other output methods, including ``to_excel``, ignore this hiding method
-           and will display all data.
-
         This method has multiple functionality depending upon the combination
         of the ``subset``, ``level`` and ``names`` arguments (see examples). The
         ``axis`` argument is used only to control whether the method is applied to row
@@ -2918,10 +3198,15 @@ class Styler(StylerRenderer):
             )
         else:
             if axis == 0:
-                subset_ = IndexSlice[subset, :]  # new var so mypy reads not Optional
+                subset_1 = IndexSlice[
+                    subset, :
+                ]  # separate var so mypy reads different type
+                subset = non_reducing_slice(subset_1, self.data)
             else:
-                subset_ = IndexSlice[:, subset]  # new var so mypy reads not Optional
-            subset = non_reducing_slice(subset_)
+                subset_2 = IndexSlice[
+                    :, subset
+                ]  # separate var so mypy reads different type
+                subset = non_reducing_slice(subset_2, self.data)
             hide = self.data.loc[subset]
             h_els = getattr(self, objs).get_indexer_for(getattr(hide, objs))
             setattr(self, f"hidden_{alt}", h_els)
@@ -2938,18 +3223,10 @@ class Styler(StylerRenderer):
         # Returns a boolean mask indicating where `self.data` has numerical columns.
         # Choosing a mask as opposed to the column names also works for
         # boolean column labels (GH47838).
-        return self.data.columns.isin(self.data.select_dtypes(include=np.number))
+        return self.data.columns.isin(
+            self.data.select_dtypes(include=np.number).columns
+        )
 
-    @doc(
-        name="background",
-        alt="text",
-        image_prefix="bg",
-        text_threshold="""text_color_threshold : float or int\n
-            Luminance threshold for determining text color in [0, 1]. Facilitates text\n
-            visibility across varying background colors. All text is dark if 0, and\n
-            light if 1, defaults to 0.408.""",
-    )
-    @Substitution(subset=subset_args)
     def background_gradient(
         self,
         cmap: str | Colormap = "PuBu",
@@ -2960,12 +3237,12 @@ class Styler(StylerRenderer):
         text_color_threshold: float = 0.408,
         vmin: float | None = None,
         vmax: float | None = None,
-        gmap: Sequence | None = None,
+        gmap: Sequence[Any] | None = None,
     ) -> Styler:
         """
-        Color the {name} in a gradient style.
+        Color the background in a gradient style.
 
-        The {name} color is determined according
+        The background color is determined according
         to the data in each column, row or frame, or by a given
         gradient map. Requires matplotlib.
 
@@ -2981,12 +3258,18 @@ class Styler(StylerRenderer):
             Compress the color range at the high end. This is a multiple of the data
             range to extend above the maximum; good values usually in [0, 1],
             defaults to 0.
-        axis : {{0, 1, "index", "columns", None}}, default 0
+        axis : {0, 1, "index", "columns", None}, default 0
             Apply to each column (``axis=0`` or ``'index'``), to each row
             (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
             with ``axis=None``.
-        %(subset)s
-        {text_threshold}
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        text_color_threshold : float or int
+            Luminance threshold for determining text color in [0, 1]. Facilitates text
+            visibility across varying background colors. All text is dark if 0, and
+            light if 1, defaults to 0.408.
         vmin : float, optional
             Minimum data value that corresponds to colormap minimum value.
             If not specified the minimum value of the data (or gmap) will be used.
@@ -2994,7 +3277,7 @@ class Styler(StylerRenderer):
             Maximum data value that corresponds to colormap maximum value.
             If not specified the maximum value of the data (or gmap) will be used.
         gmap : array-like, optional
-            Gradient map for determining the {name} colors. If not supplied
+            Gradient map for determining the background colors. If not supplied
             will use the underlying data from rows, columns or frame. If given as an
             ndarray or list-like must be an identical shape to the underlying data
             considering ``axis`` and ``subset``. If given as DataFrame or Series must
@@ -3005,11 +3288,11 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Instance of class with {name} colored in gradient style.
+            This Styler, with background colored in gradient style.
 
         See Also
         --------
-        Styler.{alt}_gradient: Color the {alt} in a gradient style.
+        Styler.text_gradient: Color the text in a gradient style.
 
         Notes
         -----
@@ -3039,44 +3322,51 @@ class Styler(StylerRenderer):
 
         Shading the values column-wise, with ``axis=0``, preselecting numeric columns
 
-        >>> df.style.{name}_gradient(axis=0)  # doctest: +SKIP
+        >>> df.style.background_gradient(axis=0)  # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_ax0.png
+        .. figure:: ../../_static/style/bg_ax0.png
 
         Shading all values collectively using ``axis=None``
 
-        >>> df.style.{name}_gradient(axis=None)  # doctest: +SKIP
+        >>> df.style.background_gradient(axis=None)  # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_axNone.png
+        .. figure:: ../../_static/style/bg_axNone.png
 
         Compress the color map from the both ``low`` and ``high`` ends
 
-        >>> df.style.{name}_gradient(axis=None, low=0.75, high=1.0)  # doctest: +SKIP
+        >>> df.style.background_gradient(
+        ...     axis=None, low=0.75, high=1.0
+        ... )  # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_axNone_lowhigh.png
+        .. figure:: ../../_static/style/bg_axNone_lowhigh.png
 
         Manually setting ``vmin`` and ``vmax`` gradient thresholds
 
-        >>> df.style.{name}_gradient(axis=None, vmin=6.7, vmax=21.6)  # doctest: +SKIP
+        >>> df.style.background_gradient(
+        ...     axis=None, vmin=6.7, vmax=21.6
+        ... )  # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_axNone_vminvmax.png
+        .. figure:: ../../_static/style/bg_axNone_vminvmax.png
 
         Setting a ``gmap`` and applying to all columns with another ``cmap``
 
-        >>> df.style.{name}_gradient(axis=0, gmap=df['Temp (c)'], cmap='YlOrRd')
+        >>> df.style.background_gradient(axis=0, gmap=df["Temp (c)"], cmap="YlOrRd")
         ... # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_gmap.png
+        .. figure:: ../../_static/style/bg_gmap.png
 
         Setting the gradient map for a dataframe (i.e. ``axis=None``), we need to
         explicitly state ``subset`` to match the ``gmap`` shape
 
         >>> gmap = np.array([[1, 2, 3], [2, 3, 4], [3, 4, 5]])
-        >>> df.style.{name}_gradient(axis=None, gmap=gmap,
-        ...     cmap='YlOrRd', subset=['Temp (c)', 'Rain (mm)', 'Wind (m/s)']
+        >>> df.style.background_gradient(
+        ...     axis=None,
+        ...     gmap=gmap,
+        ...     cmap="YlOrRd",
+        ...     subset=["Temp (c)", "Rain (mm)", "Wind (m/s)"],
         ... )  # doctest: +SKIP
 
-        .. figure:: ../../_static/style/{image_prefix}_axNone_gmap.png
+        .. figure:: ../../_static/style/bg_axNone_gmap.png
         """
         if subset is None and gmap is None:
             subset = self._get_numeric_subset_default()
@@ -3095,13 +3385,6 @@ class Styler(StylerRenderer):
         )
         return self
 
-    @doc(
-        background_gradient,
-        name="text",
-        alt="background",
-        image_prefix="tg",
-        text_threshold="",
-    )
     def text_gradient(
         self,
         cmap: str | Colormap = "PuBu",
@@ -3111,8 +3394,129 @@ class Styler(StylerRenderer):
         subset: Subset | None = None,
         vmin: float | None = None,
         vmax: float | None = None,
-        gmap: Sequence | None = None,
+        gmap: Sequence[Any] | None = None,
     ) -> Styler:
+        """
+        Color the text in a gradient style.
+
+        The text color is determined according
+        to the data in each column, row or frame, or by a given
+        gradient map. Requires matplotlib.
+
+        Parameters
+        ----------
+        cmap : str or colormap
+            Matplotlib colormap.
+        low : float
+            Compress the color range at the low end. This is a multiple of the data
+            range to extend below the minimum; good values usually in [0, 1],
+            defaults to 0.
+        high : float
+            Compress the color range at the high end. This is a multiple of the data
+            range to extend above the maximum; good values usually in [0, 1],
+            defaults to 0.
+        axis : {0, 1, "index", "columns", None}, default 0
+            Apply to each column (``axis=0`` or ``'index'``), to each row
+            (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
+            with ``axis=None``.
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        vmin : float, optional
+            Minimum data value that corresponds to colormap minimum value.
+            If not specified the minimum value of the data (or gmap) will be used.
+        vmax : float, optional
+            Maximum data value that corresponds to colormap maximum value.
+            If not specified the maximum value of the data (or gmap) will be used.
+        gmap : array-like, optional
+            Gradient map for determining the text colors. If not supplied
+            will use the underlying data from rows, columns or frame. If given as an
+            ndarray or list-like must be an identical shape to the underlying data
+            considering ``axis`` and ``subset``. If given as DataFrame or Series must
+            have same index and column labels considering ``axis`` and ``subset``.
+            If supplied, ``vmin`` and ``vmax`` should be given relative to this
+            gradient map.
+
+        Returns
+        -------
+        Styler
+            This Styler, with text colored in gradient style.
+
+        See Also
+        --------
+        Styler.background_gradient: Color the background in a gradient style.
+
+        Notes
+        -----
+        When using ``low`` and ``high`` the range
+        of the gradient, given by the data if ``gmap`` is not given or by ``gmap``,
+        is extended at the low end effectively by
+        `map.min - low * map.range` and at the high end by
+        `map.max + high * map.range` before the colors are normalized and determined.
+
+        If combining with ``vmin`` and ``vmax`` the `map.min`, `map.max` and
+        `map.range` are replaced by values according to the values derived from
+        ``vmin`` and ``vmax``.
+
+        This method will preselect numeric columns and ignore non-numeric columns
+        unless a ``gmap`` is supplied in which case no preselection occurs.
+
+        Examples
+        --------
+        >>> df = pd.DataFrame(
+        ...     columns=["City", "Temp (c)", "Rain (mm)", "Wind (m/s)"],
+        ...     data=[
+        ...         ["Stockholm", 21.6, 5.0, 3.2],
+        ...         ["Oslo", 22.4, 13.3, 3.1],
+        ...         ["Copenhagen", 24.5, 0.0, 6.7],
+        ...     ],
+        ... )
+
+        Shading the values column-wise, with ``axis=0``, preselecting numeric columns
+
+        >>> df.style.text_gradient(axis=0)  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_ax0.png
+
+        Shading all values collectively using ``axis=None``
+
+        >>> df.style.text_gradient(axis=None)  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_axNone.png
+
+        Compress the color map from the both ``low`` and ``high`` ends
+
+        >>> df.style.text_gradient(axis=None, low=0.75, high=1.0)  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_axNone_lowhigh.png
+
+        Manually setting ``vmin`` and ``vmax`` gradient thresholds
+
+        >>> df.style.text_gradient(axis=None, vmin=6.7, vmax=21.6)  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_axNone_vminvmax.png
+
+        Setting a ``gmap`` and applying to all columns with another ``cmap``
+
+        >>> df.style.text_gradient(axis=0, gmap=df["Temp (c)"], cmap="YlOrRd")
+        ... # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_gmap.png
+
+        Setting the gradient map for a dataframe (i.e. ``axis=None``), we need to
+        explicitly state ``subset`` to match the ``gmap`` shape
+
+        >>> gmap = np.array([[1, 2, 3], [2, 3, 4], [3, 4, 5]])
+        >>> df.style.text_gradient(
+        ...     axis=None,
+        ...     gmap=gmap,
+        ...     cmap="YlOrRd",
+        ...     subset=["Temp (c)", "Rain (mm)", "Wind (m/s)"],
+        ... )  # doctest: +SKIP
+
+        .. figure:: ../../_static/style/tg_axNone_gmap.png
+        """
         if subset is None and gmap is None:
             subset = self._get_numeric_subset_default()
 
@@ -3129,21 +3533,28 @@ class Styler(StylerRenderer):
             text_only=True,
         )
 
-    @Substitution(subset=subset_args)
     def set_properties(self, subset: Subset | None = None, **kwargs) -> Styler:
         """
         Set defined CSS-properties to each ``<td>`` HTML element for the given subset.
 
+        This is a convenience method that applies one or more CSS property-value
+        pairs uniformly to every ``<td>`` element in the specified subset. It
+        wraps :meth:`Styler.map` with a function that returns the given CSS
+        properties regardless of the cell data.
+
         Parameters
         ----------
-        %(subset)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
         **kwargs : dict
             A dictionary of property, value pairs to be set for each cell.
 
         Returns
         -------
         Styler
-            Instance of class with CSS-properties set for each ``<td>`` HTML element
+            This Styler, with CSS-properties set for each ``<td>`` HTML element
                 in the given subset
 
         See Also
@@ -3168,17 +3579,16 @@ class Styler(StylerRenderer):
         values = "".join([f"{p}: {v};" for p, v in kwargs.items()])
         return self.map(lambda x: values, subset=subset)
 
-    @Substitution(subset=subset_args)
     def bar(
         self,
         subset: Subset | None = None,
         axis: Axis | None = 0,
         *,
-        color: str | list | tuple | None = None,
+        color: str | list[str] | tuple[str, str] | None = None,
         cmap: Any | None = None,
         width: float = 100,
         height: float = 100,
-        align: str | float | Callable = "mid",
+        align: str | float | Callable[..., Any] = "mid",
         vmin: float | None = None,
         vmax: float | None = None,
         props: str = "width: 10em;",
@@ -3186,9 +3596,16 @@ class Styler(StylerRenderer):
         """
         Draw bar chart in the cell backgrounds.
 
+        Renders horizontal bars as CSS gradients within table cells,
+        proportional to the underlying cell values. Colors can be customized
+        with a single color, a positive/negative pair, or a colormap.
+
         Parameters
         ----------
-        %(subset)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
         axis : {0 or 'index', 1 or 'columns', None}, default 0
             Apply to each column (``axis=0`` or ``'index'``), to each row
             (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
@@ -3237,7 +3654,7 @@ class Styler(StylerRenderer):
         Returns
         -------
         Styler
-            Contains list-like attribute with bar chart data as formatted CSS.
+            This Styler, with bar chart CSS applied.
 
         See Also
         --------
@@ -3293,11 +3710,6 @@ class Styler(StylerRenderer):
 
         return self
 
-    @Substitution(
-        subset=subset_args,
-        props=properties_args,
-        color=coloring_args.format(default="red"),
-    )
     def highlight_null(
         self,
         color: str = "red",
@@ -3307,18 +3719,25 @@ class Styler(StylerRenderer):
         """
         Highlight missing values with a style.
 
+        Applies a background color or custom CSS properties to cells
+        containing missing (NaN) values in the DataFrame.
+
         Parameters
         ----------
-        %(color)s
-
-        %(subset)s
-
-        %(props)s
+        color : str, default 'red'
+           Background color to use for highlighting.
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        props : str, default None
+           CSS properties to use for highlighting. If ``props`` is given, ``color``
+           is not used.
 
         Returns
         -------
         Styler
-            Instance of class where null values are highlighted with given style.
+            This Styler, where null values are highlighted with given style.
 
         See Also
         --------
@@ -3343,11 +3762,6 @@ class Styler(StylerRenderer):
             props = f"background-color: {color};"
         return self.apply(f, axis=None, subset=subset, props=props)
 
-    @Substitution(
-        subset=subset_args,
-        color=coloring_args.format(default="yellow"),
-        props=properties_args,
-    )
     def highlight_max(
         self,
         subset: Subset | None = None,
@@ -3358,20 +3772,29 @@ class Styler(StylerRenderer):
         """
         Highlight the maximum with a style.
 
+        Applies a background color or custom CSS properties to cells
+        containing the maximum value along the specified axis.
+
         Parameters
         ----------
-        %(subset)s
-        %(color)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        color : str, default 'yellow'
+           Background color to use for highlighting.
         axis : {0 or 'index', 1 or 'columns', None}, default 0
             Apply to each column (``axis=0`` or ``'index'``), to each row
             (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
             with ``axis=None``.
-        %(props)s
+        props : str, default None
+           CSS properties to use for highlighting. If ``props`` is given, ``color``
+           is not used.
 
         Returns
         -------
         Styler
-            Instance of class where max value is highlighted in given style.
+            This Styler, where max value is highlighted in given style.
 
         See Also
         --------
@@ -3398,11 +3821,6 @@ class Styler(StylerRenderer):
             props=props,
         )
 
-    @Substitution(
-        subset=subset_args,
-        color=coloring_args.format(default="yellow"),
-        props=properties_args,
-    )
     def highlight_min(
         self,
         subset: Subset | None = None,
@@ -3413,20 +3831,29 @@ class Styler(StylerRenderer):
         """
         Highlight the minimum with a style.
 
+        Applies a background color or custom CSS properties to cells
+        containing the minimum value along the specified axis.
+
         Parameters
         ----------
-        %(subset)s
-        %(color)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        color : str, default 'yellow'
+           Background color to use for highlighting.
         axis : {0 or 'index', 1 or 'columns', None}, default 0
             Apply to each column (``axis=0`` or ``'index'``), to each row
             (``axis=1`` or ``'columns'``), or to the entire DataFrame at once
             with ``axis=None``.
-        %(props)s
+        props : str, default None
+           CSS properties to use for highlighting. If ``props`` is given, ``color``
+           is not used.
 
         Returns
         -------
         Styler
-            Instance of class where min value is highlighted in given style.
+            This Styler, where min value is highlighted in given style.
 
         See Also
         --------
@@ -3453,28 +3880,30 @@ class Styler(StylerRenderer):
             props=props,
         )
 
-    @Substitution(
-        subset=subset_args,
-        color=coloring_args.format(default="yellow"),
-        props=properties_args,
-    )
     def highlight_between(
         self,
         subset: Subset | None = None,
         color: str = "yellow",
         axis: Axis | None = 0,
-        left: Scalar | Sequence | None = None,
-        right: Scalar | Sequence | None = None,
+        left: Scalar | Sequence[Any] | None = None,
+        right: Scalar | Sequence[Any] | None = None,
         inclusive: IntervalClosedType = "both",
         props: str | None = None,
     ) -> Styler:
         """
         Highlight a defined range with a style.
 
+        Applies a background color or custom CSS properties to cells whose
+        values fall within the range defined by ``left`` and ``right`` bounds.
+
         Parameters
         ----------
-        %(subset)s
-        %(color)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        color : str, default 'yellow'
+           Background color to use for highlighting.
         axis : {0 or 'index', 1 or 'columns', None}, default 0
             If ``left`` or ``right`` given as sequence, axis along which to apply those
             boundaries. See examples.
@@ -3484,12 +3913,14 @@ class Styler(StylerRenderer):
             Right bound for defining the range.
         inclusive : {'both', 'neither', 'left', 'right'}
             Identify whether bounds are closed or open.
-        %(props)s
+        props : str, default None
+           CSS properties to use for highlighting. If ``props`` is given, ``color``
+           is not used.
 
         Returns
         -------
         Styler
-            Instance of class with range highlighted in given style.
+            This Styler, with range highlighted in given style.
 
         See Also
         --------
@@ -3568,11 +3999,6 @@ class Styler(StylerRenderer):
             inclusive=inclusive,
         )
 
-    @Substitution(
-        subset=subset_args,
-        color=coloring_args.format(default="yellow"),
-        props=properties_args,
-    )
     def highlight_quantile(
         self,
         subset: Subset | None = None,
@@ -3587,10 +4013,18 @@ class Styler(StylerRenderer):
         """
         Highlight values defined by a quantile with a style.
 
+        Applies a background color or custom CSS properties to cells whose
+        values fall within the quantile range specified by ``q_left`` and
+        ``q_right``.
+
         Parameters
         ----------
-        %(subset)s
-        %(color)s
+        subset : label, array-like, IndexSlice, callable, optional
+            A valid 2d input to `DataFrame.loc[<subset>]`, or, in the case of a 1d input
+            or single key, to `DataFrame.loc[:, <subset>]` where the columns are
+            prioritised, to limit ``data`` to *before* applying the function.
+        color : str, default 'yellow'
+            Background color to use for highlighting.
         axis : {0 or 'index', 1 or 'columns', None}, default 0
             Axis along which to determine and highlight quantiles. If ``None`` quantiles
             are measured over the entire DataFrame. See examples.
@@ -3603,12 +4037,14 @@ class Styler(StylerRenderer):
             quantile estimation.
         inclusive : {'both', 'neither', 'left', 'right'}
             Identify whether quantile bounds are closed or open.
-        %(props)s
+        props : str, default None
+            CSS properties to use for highlighting. If ``props`` is given, ``color``
+            is not used.
 
         Returns
         -------
         Styler
-            Instance of class where values in quantile highlighted with given style.
+            This Styler, where values in quantile highlighted with given style.
 
         See Also
         --------
@@ -3650,7 +4086,7 @@ class Styler(StylerRenderer):
         .. figure:: ../../_static/style/hq_props.png
         """
         subset_ = slice(None) if subset is None else subset
-        subset_ = non_reducing_slice(subset_)
+        subset_ = non_reducing_slice(subset_, self.data)
         data = self.data.loc[subset_]
 
         # after quantile is found along axis, e.g. along rows,
@@ -3763,6 +4199,9 @@ class Styler(StylerRenderer):
     ) -> T:
         """
         Apply ``func(self, *args, **kwargs)``, and return the result.
+
+        This is useful for chaining multiple user-defined styling operations
+        in a readable manner, rather than nesting function calls.
 
         Parameters
         ----------
@@ -3880,7 +4319,7 @@ class Styler(StylerRenderer):
 
 
 def _validate_apply_axis_arg(
-    arg: NDFrame | Sequence | np.ndarray,
+    arg: NDFrame | Sequence[Any] | np.ndarray,
     arg_name: str,
     dtype: Any | None,
     data: NDFrame,
@@ -3940,7 +4379,7 @@ def _background_gradient(
     text_color_threshold: float = 0.408,
     vmin: float | None = None,
     vmax: float | None = None,
-    gmap: Sequence | np.ndarray | DataFrame | Series | None = None,
+    gmap: Sequence[Any] | np.ndarray | DataFrame | Series | None = None,
     text_only: bool = False,
 ) -> list[str] | DataFrame:
     """
@@ -3959,11 +4398,13 @@ def _background_gradient(
     )
     # extend lower / upper bounds, compresses color range
     norm = _matplotlib.colors.Normalize(smin - (rng * low), smax + (rng * high))
+    # Normalize maps NaN to 0 when vmin == vmax; keep NaN so it gets the "bad" color
+    normed = np.where(np.isnan(gmap), np.nan, norm(gmap))
 
     if cmap is None:
-        rgbas = _matplotlib.colormaps[_matplotlib.rcParams["image.cmap"]](norm(gmap))
+        rgbas = _matplotlib.colormaps[_matplotlib.rcParams["image.cmap"]](normed)
     else:
-        rgbas = _matplotlib.colormaps.get_cmap(cmap)(norm(gmap))
+        rgbas = _matplotlib.colormaps.get_cmap(cmap)(normed)
 
     def relative_luminance(rgba) -> float:
         """
@@ -3974,7 +4415,7 @@ def _background_gradient(
 
         Parameters
         ----------
-        color : rgb or rgba tuple
+        rgba : rgb or rgba tuple
 
         Returns
         -------
@@ -4011,8 +4452,8 @@ def _background_gradient(
 def _highlight_between(
     data: NDFrame,
     props: str,
-    left: Scalar | Sequence | np.ndarray | NDFrame | None = None,
-    right: Scalar | Sequence | np.ndarray | NDFrame | None = None,
+    left: Scalar | Sequence[Any] | np.ndarray | NDFrame | None = None,
+    right: Scalar | Sequence[Any] | np.ndarray | NDFrame | None = None,
     inclusive: bool | str = True,
 ) -> np.ndarray:
     """
@@ -4078,8 +4519,8 @@ def _highlight_value(data: DataFrame | Series, op: str, props: str) -> np.ndarra
 
 def _bar(
     data: NDFrame,
-    align: str | float | Callable,
-    colors: str | list | tuple,
+    align: str | float | Callable[..., Any],
+    colors: str | list[str] | tuple[str, str],
     cmap: Any,
     width: float,
     height: float,
@@ -4144,7 +4585,13 @@ def _bar(
             cell_css += f" {color} {end * 100:.1f}%, transparent {end * 100:.1f}%)"
         return cell_css
 
-    def css_calc(x, left: float, right: float, align: str, color: str | list | tuple):
+    def css_calc(
+        x,
+        left: float,
+        right: float,
+        align: str,
+        color: str | list[str] | tuple[str, str],
+    ):
         """
         Return the correct CSS for bar placement based on calculated values.
 
@@ -4220,6 +4667,9 @@ def _bar(
             return ret
 
     values = data.to_numpy()
+    if values.dtype == object:
+        # pd.NA breaks np.nanmean, callable aligns and cmap, GH#56425
+        values = data.to_numpy(na_value=np.nan).astype(float)
     # A tricky way to address the issue where np.nanmin/np.nanmax fail to handle pd.NA.
     left = np.nanmin(data.min(skipna=True)) if vmin is None else vmin
     right = np.nanmax(data.max(skipna=True)) if vmax is None else vmax

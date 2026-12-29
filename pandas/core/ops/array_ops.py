@@ -57,9 +57,13 @@ from pandas.core.construction import (
     ensure_wrapped_if_datetimelike,
     sanitize_array,
 )
+from pandas.core.nanops import warn_complex_unordered
 from pandas.core.ops import missing
 from pandas.core.ops.dispatch import should_extension_dispatch
-from pandas.core.ops.invalid import invalid_comparison
+from pandas.core.ops.invalid import (
+    disallow_datetimelike_logical_op,
+    invalid_comparison,
+)
 
 if TYPE_CHECKING:
     from pandas._typing import (
@@ -200,7 +204,7 @@ def _na_arithmetic_op(left: np.ndarray, right, op, is_cmp: bool = False):
     right : np.ndarray or scalar
         Excludes DataFrame, Series, Index, ExtensionArray.
     is_cmp : bool, default False
-        If this a comparison operation.
+        If this is a comparison operation.
 
     Returns
     -------
@@ -291,6 +295,54 @@ def arithmetic_op(left: ArrayLike, right: Any, op):
     return res_values
 
 
+def unary_op(values: ArrayLike, op):
+    """
+    Evaluate a unary operation `-`, `+`, or `abs`.
+
+    If the operator raises on object-dtype values, it is retried on the
+    non-missing entries and missing entries become NaN, as in arithmetic_op.
+
+    Parameters
+    ----------
+    values : np.ndarray or ExtensionArray
+    op : {operator.neg, operator.pos, operator.abs, np.abs}
+
+    Returns
+    -------
+    ndarray or ExtensionArray
+    """
+    try:
+        return op(values)
+    except TypeError:
+        if not (isinstance(values, np.ndarray) and values.dtype == object):
+            raise
+        # GH#42862
+        mask = notna(values)
+        result = np.full(values.shape, np.nan, dtype=object)
+        result[mask] = op(values[mask])
+        return result
+
+
+def maybe_warn_complex_ordering(lvalues, rvalues, op) -> None:
+    """
+    Warn on an ordering comparison of numpy data where either side is complex.
+
+    An ExtensionArray on the left is not checked here; NumpyExtensionArray,
+    SparseArray, and masked arrays warn from their own comparison methods.
+    An object operand already raises TypeError on complex.
+    """
+    if op not in {operator.lt, operator.le, operator.gt, operator.ge}:
+        return
+    if not isinstance(lvalues, np.ndarray) or lvalues.dtype.kind not in "biufc":
+        return
+    rkind = rvalues.dtype.kind if isinstance(rvalues, np.ndarray) else None
+    if rkind != "O" and (
+        lvalues.dtype.kind == "c" or rkind == "c" or lib.is_complex(rvalues)
+    ):
+        # GH#43770 complex has no natural ordering
+        warn_complex_unordered()
+
+
 def comparison_op(left: ArrayLike, right: Any, op) -> ArrayLike:
     """
     Evaluate a comparison operation `=`, `!=`, `>=`, `>`, `<=`, or `<`.
@@ -314,13 +366,17 @@ def comparison_op(left: ArrayLike, right: Any, op) -> ArrayLike:
     rvalues = ensure_wrapped_if_datetimelike(right)
 
     rvalues = lib.item_from_zerodim(rvalues)
+
+    # Special handling needed if rvalues is a zerodim np.ndarray subclass, see GH#63205
+    rvalues_is_zerodim: bool = getattr(rvalues, "ndim", None) == 0
+
     if isinstance(rvalues, list):
         # We don't catch tuple here bc we may be comparing e.g. MultiIndex
         #  to a tuple that represents a single entry, see test_compare_tuple_strs
         rvalues = sanitize_array(rvalues, None)
     rvalues = ensure_wrapped_if_datetimelike(rvalues)
 
-    if isinstance(rvalues, (np.ndarray, ABCExtensionArray)):
+    if isinstance(rvalues, (np.ndarray, ABCExtensionArray)) and not rvalues_is_zerodim:
         # TODO: make this treatment consistent across ops and classes.
         #  We are not catching all listlikes here (e.g. frozenset, tuple)
         #  The ambiguous case is object-dtype.  See GH#27803
@@ -329,6 +385,8 @@ def comparison_op(left: ArrayLike, right: Any, op) -> ArrayLike:
                 "Lengths must match to compare", lvalues.shape, rvalues.shape
             )
 
+    maybe_warn_complex_ordering(lvalues, rvalues, op)
+
     if should_extension_dispatch(lvalues, rvalues) or (
         (isinstance(rvalues, (Timedelta, BaseOffset, Timestamp)) or right is NaT)
         and lvalues.dtype != object
@@ -336,7 +394,8 @@ def comparison_op(left: ArrayLike, right: Any, op) -> ArrayLike:
         # Call the method on lvalues
         res_values = op(lvalues, rvalues)
 
-    elif is_scalar(rvalues) and isna(rvalues):  # TODO: but not pd.NA?
+    # TODO: but not pd.NA?
+    elif (is_scalar(rvalues) or rvalues_is_zerodim) and isna(rvalues):
         # numpy does not like comparisons vs None
         if op is operator.ne:
             res_values = np.ones(lvalues.shape, dtype=bool)
@@ -442,6 +501,8 @@ def logical_op(left: ArrayLike, right: Any, op) -> ArrayLike:
     lvalues = ensure_wrapped_if_datetimelike(left)
     rvalues = right
 
+    disallow_datetimelike_logical_op(lvalues, rvalues, op)
+
     if should_extension_dispatch(lvalues, rvalues):
         # Call the method on lvalues
         res_values = op(lvalues, rvalues)
@@ -462,6 +523,21 @@ def logical_op(left: ArrayLike, right: Any, op) -> ArrayLike:
         #   integer dtypes.  Otherwise these are boolean ops
         if not (left.dtype.kind in "iu" and is_other_int_dtype):
             res_values = fill_bool(res_values)
+
+        if lvalues.dtype == object and (lmask := isna(lvalues)).any():
+            # GH#51267 NA on the left counts as False, as fill_bool does on the
+            #  right. Patch the result rather than filling lvalues, which would
+            #  expose e.g. `False & 1.5` to op and raise.
+            if isinstance(rvalues, np.ndarray):
+                # pair elements as na_logical_op did: one-to-one or by broadcasting
+                other = rvalues
+                if other.size != lvalues.size:
+                    shape = np.broadcast_shapes(lvalues.shape, other.shape)
+                    other = np.broadcast_to(other, shape)
+                other = other.reshape(lvalues.shape)[lmask]
+                res_values[lmask] = op(False, other.astype(bool))
+            elif not isna(rvalues):
+                res_values[lmask] = op(False, bool(rvalues))
 
     return res_values
 

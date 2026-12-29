@@ -1,9 +1,15 @@
 import numpy as np
 import pytest
 
+from pandas.errors import Pandas4Warning
+
 import pandas as pd
 import pandas._testing as tm
 
+from pandas.io.sas.sas_xport import (
+    XportReader,
+    _parse_float_vec,
+)
 from pandas.io.sas.sasreader import read_sas
 
 # CSV versions of test xpt files were obtained using the R foreign library
@@ -50,7 +56,7 @@ class TestXport:
 
         # Test read in loop
         m = 0
-        with read_sas(file01, format="xport", chunksize=100) as reader:
+        with read_sas(file01, format="xport", chunksize=1000) as reader:
             for x in reader:
                 m += x.shape[0]
         assert m == num_rows
@@ -132,6 +138,29 @@ class TestXport:
         data = read_sas(file03, encoding="utf-8")
         tm.assert_frame_equal(data, data_csv)
 
+    def test_encoding_default_deprecated(self, datapath):
+        # GH#66470
+        file03 = datapath("io", "sas", "data", "DRXFCD_G.xpt")
+        msg = "The default value of 'encoding' in read_sas is deprecated"
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            result = read_sas(file03)
+        assert result["DRXFCSD"].iloc[0] == b"MILK, HUMAN"
+
+        for encoding in [None, "infer", "utf-8"]:
+            with tm.assert_produces_warning(None):
+                read_sas(file03, encoding=encoding)
+
+    def test_encoding_infer(self, datapath):
+        # GH#66470 XPORT files record no encoding, so "infer" means the
+        #  XportReader default and must not raise
+        file03 = datapath("io", "sas", "data", "DRXFCD_G.xpt")
+        result = read_sas(file03, encoding="infer")
+        expected = read_sas(file03, encoding=XportReader._default_encoding)
+        tm.assert_frame_equal(result, expected)
+
+        with XportReader(file03) as reader:
+            tm.assert_frame_equal(reader.read(), expected)
+
     def test_truncated_float_support(self, datapath):
         # Test with paxraw_d_short.xpt, a shortened version of:
         # http://wwwn.cdc.gov/Nchs/Nhanes/2005-2006/PAXRAW_D.ZIP
@@ -143,6 +172,72 @@ class TestXport:
 
         data = read_sas(file04, format="xport")
         tm.assert_frame_equal(data.astype("int64"), data_csv)
+
+    @pytest.mark.parametrize("fname", ["DEMO_G.xpt", "paxraw_d_short.xpt"])
+    def test_zero_read_exactly(self, datapath, fname):
+        # GH#50670 IBM zero was read as 5.397605e-79, which assert_frame_equal's
+        # default tolerance hides; paxraw_d_short.xpt has truncated floats
+        path = datapath("io", "sas", "data", fname)
+        expected = pd.read_csv(path.replace(".xpt", ".csv"))
+
+        result = read_sas(path, format="xport", encoding="infer")
+        assert (expected == 0).any(axis=None)
+        tm.assert_frame_equal(result == 0, expected == 0)
+
+    def test_parse_float_vec_zero(self):
+        # GH#50670 negative zero and a zero fraction with nonzero exponent
+        vec = np.array(
+            [b"\x00" * 8, b"\x80" + b"\x00" * 7, b"\x40" + b"\x00" * 7], dtype="S8"
+        )
+        result = _parse_float_vec(vec)
+        tm.assert_numpy_array_equal(result, np.zeros(3))
+        assert list(np.signbit(result)) == [False, True, False]
+
+    def test_convert_dates(self, datapath):
+        # GH#70876 numeric columns with a SAS date or datetime format are
+        # converted like the SAS7BDAT reader does. dates.xpt was written with
+        # pyreadstat (file_format_version=5): DT has format DATE9., DTTM has
+        # DATETIME20., NUM has the non-date format BEST12., ID has none.
+        path = datapath("io", "sas", "data", "dates.xpt")
+        expected = pd.DataFrame(
+            {
+                "ID": [1.0, 2.0, 3.0, 4.0],
+                "DT": pd.to_datetime(
+                    ["1960-01-01", "2021-02-16", None, "1899-12-31"]
+                ).as_unit("s"),
+                "DTTM": pd.to_datetime(
+                    [
+                        "1960-01-01 00:00:00",
+                        "2021-02-16 10:07:55",
+                        None,
+                        "1959-12-31 23:59:59",
+                    ]
+                ).as_unit("ms"),
+                "NUM": [1.5, -2.25, np.nan, 1e10],
+                "TXT": ["a", "bb", "", "dddd"],
+            }
+        )
+
+        result = read_sas(path, encoding="infer")
+        tm.assert_frame_equal(result, expected)
+
+        with XportReader(path, encoding="infer") as reader:
+            tm.assert_frame_equal(reader.read(), expected)
+
+    def test_convert_dates_chunked(self, datapath):
+        # GH#70876 every chunk is converted, not only the first
+        path = datapath("io", "sas", "data", "dates.xpt")
+        expected = read_sas(path, encoding="infer")
+        assert expected["DT"].dtype == "M8[s]"
+        assert expected["DTTM"].dtype == "M8[ms]"
+
+        with read_sas(path, encoding="infer", chunksize=3) as reader:
+            chunks = list(reader)
+        assert [len(chunk) for chunk in chunks] == [3, 1]
+        for chunk in chunks:
+            assert chunk["DT"].dtype == "M8[s]"
+            assert chunk["DTTM"].dtype == "M8[ms]"
+        tm.assert_frame_equal(pd.concat(chunks), expected)
 
     def test_cport_header_found_raises(self, datapath):
         # Test with DEMO_PUF.cpt, the beginning of puf2019_1_fall.xpt
