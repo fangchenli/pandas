@@ -15,6 +15,10 @@ the plans and standings of 2026 are in the history of this file
 | windows of calendar months in `group_by_dynamic` | fixed lengths only |
 | `scan` of JSON | raises `NotImplementedError` |
 | frames with two columns of one name | raise a clear error |
+| column labels that are not text, or in two levels | raise with what to write (`df.rename(columns=str).lazy()`) |
+| an array or list as the constant of an expression | refused: its values would not follow the rows through a filter or a sort; put them into a column first. `isin` takes a list |
+| a parameter in SQL (`?`, `$1`) | refused: write the value |
+| CSV text that is not UTF-8 | comes back as bytes; `scan` takes no `encoding` |
 
 SQL: [SQL.md](SQL.md) lists what is refused.
 
@@ -23,6 +27,14 @@ SQL: [SQL.md](SQL.md) lists what is refused.
 - **Python objects** (decimals, mixed columns) go through pandas, on one thread.
 - **An engine kernel** for as-of joins and windows by time, which use pandas' own.
 - **Partitioned folders** (`year=2026/`): the columns in the path are not read.
+- **Files of one folder** take the columns and types of the first file. A later file that
+  lacks a column gives missing values, its extra columns are dropped, and a column held as
+  another kind of type (a number in one file, text in the next) is refused with the two
+  file names. Another width of the same kind is read, but a result made of the rows of
+  one file can come back in that file's width.
+- **A time beside a date.** An Arrow column of times compared with a column of dates
+  compares them as times. A NumPy column of times follows eager pandas there: never
+  equal, and an order raises.
 - **Small frames.** A query costs about half a millisecond to plan and start. A single
   filter is faster than eager pandas only from some hundred thousand rows on; a group-by
   or a join is about level at 1,000 rows.

@@ -57,6 +57,10 @@ codes cross from one format to the other:
   copied, and results get the Arrow type.
   So are conditions that only compare (`backends/arrow/conditions.py`): not arithmetic,
   as a division by zero differs, and not `uint64`. Text keys beside them stay in Arrow.
+  Four comparisons stay with Arrow, which answers them in another way than NumPy: a
+  float32 column with a Python float that float32 cannot hold (0.1), a constant outside
+  of int64, a whole number column with a fraction column (Arrow refuses to lose digits),
+  and a column that has a view with one that has none, such as a time with a date.
 - **Arrow keys of floats in a sort** are read as NumPy numbers from 4,000 rows, with NaN
   for a missing value, unless the column holds NaN too. That copy only gives the order of
   the rows, which are then taken from the Arrow columns.

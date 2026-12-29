@@ -152,6 +152,38 @@ def _chunked(arr: ArrayLike) -> pa.ChunkedArray:
     return arr if arr.num_chunks else pa.chunked_array([pa.nulls(0, arr.type)])
 
 
+def _frame_to_merge(arrays: ArrayDict, keep_index: bool = False) -> DataFrame:
+    """The columns as a frame for ``pd.merge``: without index columns unless
+    ``keep_index``, Arrow ones as they are."""
+    from pandas.arrays import ArrowExtensionArray
+
+    cols: dict[str, np.ndarray | ExtensionArray] = {}
+    for name, arr in arrays.items():
+        if is_index_col(name) and not keep_index:
+            continue
+        if is_arrow(arr):
+            ca = _chunked(arr)
+            # int32-offset string/binary columns overflow past 2 GB
+            # inside merge's pyarrow take (SEGFAULT, not a clean
+            # raise — TPC-H q2/q18 at SF-100). Upcast to 64-bit
+            # offsets before merge; only the offsets buffer is
+            # rebuilt, not the string bytes.
+            if ca.type == pa.string():
+                ca = ca.cast(pa.large_string())
+            elif ca.type == pa.binary():
+                ca = ca.cast(pa.large_binary())
+            elif pa.types.is_dictionary(ca.type):
+                # a categorical: merge cannot build its join index
+                # from an Arrow dictionary of numbers
+                cols[name] = ca.to_pandas().array
+                continue
+            # (a cast of no rows leaves no chunk)
+            cols[name] = ArrowExtensionArray(_chunked(ca))
+        else:
+            cols[name] = arr
+    return frame_of_arrays(cols)
+
+
 def _in_planned_arrow(arrays: ArrayDict, schema: Schema | None) -> ArrayDict:
     """``arrays`` with NumPy's integers and booleans in Arrow where ``schema`` plans
     Arrow integers and booleans."""
@@ -813,60 +845,18 @@ class PhysicalHashJoin(PhysicalPlan):
         raw_update(out, take_or_missing(wanted, right_rows))
         return self.widened(self._reorder_columns(with_late(out)))
 
-    def _execute_pandas_merge(
+    def _keys_of_one_type(
         self,
         left_arrays: ArrayDict,
         right_arrays: ArrayDict,
-        keep_left_index: bool = False,
+        left_df: DataFrame,
+        right_df: DataFrame,
     ) -> ArrayDict:
-        """Equi-join through ``pd.merge`` - the eager semantics, fastest path.
-
-        Index columns are dropped (the merged row order is itself the eager
-        order; the default RangeIndex regenerates at output), but the left's
-        with ``keep_left_index`` (missing for a right row alone). Arrow-backed
-        columns ride through as ArrowExtensionArray so string keys/payload
-        stay columnar.
-        """
-        import pandas as pd
+        """Give the keys of the two frames to merge types that ``pd.merge`` joins
+        without a cast that not every value fits. Returns the key columns whose
+        storage the result takes again."""
         from pandas.arrays import ArrowExtensionArray
 
-        fast = self._try_cython_join(left_arrays, right_arrays)
-        if fast is None and self.how == "left":
-            fast = self._try_cython_left_join(left_arrays, right_arrays)
-        if fast is None and self.how == "outer" and not keep_left_index:
-            fast = self._outer_join(left_arrays, right_arrays)
-        if fast is not None:
-            return self._reorder_columns(fast)
-
-        def to_frame(arrays: ArrayDict, keep_index: bool = False) -> DataFrame:
-            cols: dict[str, np.ndarray | ExtensionArray] = {}
-            for name, arr in arrays.items():
-                if is_index_col(name) and not keep_index:
-                    continue
-                if is_arrow(arr):
-                    ca = _chunked(arr)
-                    # int32-offset string/binary columns overflow past 2 GB
-                    # inside merge's pyarrow take (SEGFAULT, not a clean
-                    # raise — TPC-H q2/q18 at SF-100). Upcast to 64-bit
-                    # offsets before merge; only the offsets buffer is
-                    # rebuilt, not the string bytes.
-                    if ca.type == pa.string():
-                        ca = ca.cast(pa.large_string())
-                    elif ca.type == pa.binary():
-                        ca = ca.cast(pa.large_binary())
-                    elif pa.types.is_dictionary(ca.type):
-                        # a categorical: merge cannot build its join index
-                        # from an Arrow dictionary of numbers
-                        cols[name] = ca.to_pandas().array
-                        continue
-                    # (a cast of no rows leaves no chunk)
-                    cols[name] = ArrowExtensionArray(_chunked(ca))
-                else:
-                    cols[name] = arr
-            return frame_of_arrays(cols)
-
-        left_df = to_frame(left_arrays, keep_left_index)
-        right_df = to_frame(right_arrays)
         retyped: ArrayDict = {}
         for a, b in self.key_pairs():
             # integers in Arrow and floats: pd.merge would cast the one to
@@ -892,6 +882,35 @@ class PhysicalHashJoin(PhysicalPlan):
                     right_df[b] = ArrowExtensionArray(_chunked(same[1]))
                 if a != b:
                     retyped |= {a: la, b: ra}
+        return retyped
+
+    def _execute_pandas_merge(
+        self,
+        left_arrays: ArrayDict,
+        right_arrays: ArrayDict,
+        keep_left_index: bool = False,
+    ) -> ArrayDict:
+        """Equi-join through ``pd.merge`` - the eager semantics, fastest path.
+
+        Index columns are dropped (the merged row order is itself the eager
+        order; the default RangeIndex regenerates at output), but the left's
+        with ``keep_left_index`` (missing for a right row alone). Arrow-backed
+        columns ride through as ArrowExtensionArray so string keys/payload
+        stay columnar.
+        """
+        import pandas as pd
+
+        fast = self._try_cython_join(left_arrays, right_arrays)
+        if fast is None and self.how == "left":
+            fast = self._try_cython_left_join(left_arrays, right_arrays)
+        if fast is None and self.how == "outer" and not keep_left_index:
+            fast = self._outer_join(left_arrays, right_arrays)
+        if fast is not None:
+            return self._reorder_columns(fast)
+
+        left_df = _frame_to_merge(left_arrays, keep_left_index)
+        right_df = _frame_to_merge(right_arrays)
+        retyped = self._keys_of_one_type(left_arrays, right_arrays, left_df, right_df)
         if self.on is not None:
             merged = pd.merge(
                 left_df,

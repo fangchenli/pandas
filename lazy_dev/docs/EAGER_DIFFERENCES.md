@@ -161,5 +161,14 @@ decision.
   column).
 - `~`, `&` and `|` work on string tests of an object column with missing rows. A missing
   test is false, or missing beside a nullable column (eager raises for `~`).
+- A wrong argument (a window of 2.5 rows, an unknown `how`, a column that is not there)
+  raises when the query is written, not at `collect()`. Wrong types of operands, such as
+  a number added to text, still raise at `collect()`, with eager's message.
+- A CSV or Parquet file with one column name twice is refused (`read_csv` names the
+  second `a.1`).
+- `collect(preserve_index=True)` after a join gives the row labels of the left frame
+  (`pd.merge` numbers the rows anew).
+- A constant time in a zone compared with a column of times in none raises for `==` too
+  when the rows come from a Parquet file (eager, and a frame: no row is equal).
 - `var` and `std` of a group with `inf` are missing in a large table. In a small one
   eager's function runs, which gives `inf` for some orders of the rows.
