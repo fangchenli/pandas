@@ -18,6 +18,7 @@ import time
 TRACKER = Path(__file__).with_name("TRACKER.md")
 REPOS = {
     "arrow": "apache/arrow",
+    "duckdb": "duckdb/duckdb",
     "datafusion": "apache/datafusion",
     "datafusion-python": "apache/datafusion-python",
     "numpy": "numpy/numpy",

@@ -67,7 +67,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
 | AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
-| AG33 | Arrow (27.0.0 and `main` of 2026-12-28): `read_dictionary` raises "Not yet implemented" for text in `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` pages, which DuckDB writes in V2 files; without it they read (searched 2026-12-28) | missing |
+| AG33 | Arrow (27.0.0 and `main` of 2026-12-28): `read_dictionary` raises "Not yet implemented" for text in `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` pages, which DuckDB writes in V2 files; without it they read, and the engine does that since 5f72687fab (searched 2026-12-28) | missing |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
 | AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
