@@ -108,7 +108,8 @@ def test_group_by_for_the_rows_left(tables):
 
 
 def test_three_readers_with_other_names(tables, monkeypatch):
-    monkeypatch.setattr(semijoin, "_MOST_KEYS", 1.0)
+    # (each of the three asks for some twenty of the sixty items)
+    monkeypatch.setattr(semijoin, "_MOST_KEYS", 2.0)
     other = "IN (SELECT number FROM (SELECT i_item AS number, n FROM often) x)"
     text = "{} {} UNION ALL {} UNION ALL {}".format(
         OFTEN,

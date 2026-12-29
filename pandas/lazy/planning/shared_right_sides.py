@@ -30,11 +30,11 @@ from pandas.lazy.optimize.join_reorder import (
     drops_rows,
     rows_of_joins,
 )
+from pandas.lazy.optimize.key_sets import is_plain_int_key
 from pandas.lazy.optimize.semijoin import (
     only_for_keys,
     reads_groups,
 )
-from pandas.lazy.optimize.utils import is_plain_int_key
 from pandas.lazy.plan import (
     Concat,
     Filter,

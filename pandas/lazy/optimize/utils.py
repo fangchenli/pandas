@@ -14,7 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 
 from pandas.lazy.expr_props import (
     child_nodes,
@@ -533,20 +532,6 @@ def can_push_predicate_through_join(
         can_push_right = False
 
     return (can_push_left, can_push_right, left_refs, right_refs)
-
-
-def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
-    """Is column ``name`` of ``plan`` a non-nullable NumPy integer: a key
-    the integer join and group-by kernels take as it is?"""
-    dt = plan.resolve_schema().fields.get(name)
-    return (
-        dt is not None
-        and dt.arrow_type is None
-        and not dt.nullable
-        and dt.numpy_dtype is not None
-        and np.dtype(dt.numpy_dtype).kind in "iu"
-        and not plan.may_hide_missing()
-    )
 
 
 def rewritten(

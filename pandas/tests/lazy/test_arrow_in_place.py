@@ -1,5 +1,5 @@
 """Arrow columns read where they lie by the kernels for NumPy columns
-(physical/groupby/in_place.py, physical/fused.py)."""
+(physical/groupby/in_place.py, physical/fused.py), and the plans for them."""
 
 import numpy as np
 import pytest
@@ -11,6 +11,7 @@ from pandas.lazy.backends.arrow.views import (
     number_view,
     whole_numbers,
 )
+from pandas.lazy.optimize.key_sets import is_plain_int_key
 from pandas.lazy.physical.fused import PhysicalFusedFilterAgg
 from pandas.lazy.physical.groupby import (
     aggregate,
@@ -211,3 +212,48 @@ def test_filter_and_aggregate_in_one_pass(monkeypatch, missing, keys):
     result = _check(query)
     assert all(isinstance(dtype, pd.ArrowDtype) for dtype in result.dtypes)
     assert [found is None for found in done] == [missing]
+
+
+class TestPlans:
+    def _tables(self, arrow):
+        rng = np.random.default_rng(1)
+        sales = pd.DataFrame(
+            {"o": rng.integers(0, 50_000, 200_000), "q": rng.integers(0, 50, 200_000)}
+        )
+        orders = pd.DataFrame({"k": range(50_000), "day": np.arange(50_000) % 1_000})
+        if arrow:
+            sales, orders = (
+                pd.DataFrame({name: _arrow(df[name].to_numpy()) for name in df})
+                for df in (sales, orders)
+            )
+        return sales, orders
+
+    def _query(self, sales, orders):
+        # (TPC-H q17) an average for the few keys that a filter leaves
+        few = orders.lazy().filter(col("day") < 5)
+        means = sales.lazy().group_by("o").agg(col("q").mean().alias("m"))
+        return few.join(means, left_on="k", right_on="o")
+
+    def test_same_plan_as_for_numpy(self):
+        of_arrow, of_numpy = (
+            self._query(*self._tables(arrow)) for arrow in (True, False)
+        )
+        assert "how='semi'" in of_numpy.explain()
+        assert of_arrow.explain() == of_numpy.explain()
+        result = of_arrow.collect()
+        expected = of_numpy.collect().astype(result.dtypes)
+        tm.assert_frame_equal(result, expected)
+
+    def test_missing_keys(self):
+        sales, orders = self._tables(True)
+        plan = sales.lazy()._plan
+        assert is_plain_int_key(plan, "o")
+        sales.loc[3, "o"] = pd.NA
+        source = sales.lazy()
+        assert not is_plain_int_key(source._plan, "o")
+        # (a group-by drops the missing key)
+        groups = source.group_by("o").agg(col("q").sum().alias("s"))
+        assert is_plain_int_key(groups._plan, "o")
+        assert not is_plain_int_key(source.distinct()._plan, "o")
+        assert is_plain_int_key(source.distinct()._plan, "q")
+        _check(self._query(sales, orders))

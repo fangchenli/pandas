@@ -820,10 +820,9 @@ class PhysicalHashAggregate(PhysicalUnary):
             arr = keys[c]
             miss = None
             if is_arrow(arr):
-                if pa.types.is_floating(arr.type):
-                    return None  # Arrow NaN is a value, unlike pandas'
-                if arr.null_count:
-                    miss = selection_to_numpy(pc.is_null(arr))
+                # (NaN is a missing key in acero's group-by too)
+                if arr.null_count or pa.types.is_floating(arr.type):
+                    miss = selection_to_numpy(pc.is_null(arr, nan_is_null=True))
             else:
                 m = np.asarray(pd.isna(arr))
                 if m.any():
