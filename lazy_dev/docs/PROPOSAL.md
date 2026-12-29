@@ -151,7 +151,7 @@ is in [EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md) with its reason.
 
 ## How it is tested
 
-About 48,000 tests in `pandas/tests/lazy`, run on Linux, macOS and Windows, with the newest
+About 49,000 tests in `pandas/tests/lazy`, run on Linux, macOS and Windows, with the newest
 and the oldest supported versions of Python, NumPy and pyarrow, and without pyarrow. Four
 kinds matter most:
 
@@ -168,8 +168,8 @@ The Cython kernels were also run with checks of every address and index
 
 | | Lines |
 |---|---:|
-| `pandas/lazy`: Python | 127,000 |
-| `pandas/_libs/lazy_*`: Cython and C++ | 15,000 |
+| `pandas/lazy`: Python | 126,000 |
+| `pandas/_libs/lazy_*`: Cython and C++ | 16,000 |
 | `pandas/tests/lazy` | 86,000 |
 
 By part: operators 34,000, capture of eager code 19,000, kernels 17,000, optimizer 12,000,

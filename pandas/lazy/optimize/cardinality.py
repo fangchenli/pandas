@@ -1,11 +1,10 @@
 """
 Predicate-aware selectivity estimation for cardinality propagation.
 
-Logical nodes' ``estimate_row_count`` feed the physical decision layer — join
-build-side selection today, parallelism degree and partitioning as
-those mature. A ``Filter`` previously multiplied its input by a flat ``0.3``
-regardless of predicate; this module refines that into a per-predicate
-estimate so a selective equality and a broad range no longer look alike.
+Logical nodes' ``estimate_row_count`` feed the choices of the planner, such as
+the build side of a join. This module estimates the share of rows that a
+``Filter`` keeps from its predicate, so that a selective equality and a broad
+range do not look alike.
 
 Reference: P. Griffiths Selinger, M. M. Astrahan, D. D. Chamberlin, R. A.
 Lorie & T. G. Price, "Access Path Selection in a Relational Database

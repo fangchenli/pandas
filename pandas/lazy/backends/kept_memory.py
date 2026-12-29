@@ -53,7 +53,7 @@ def kept_memory(budget: MemoryBudget | None) -> Iterator[None]:
     finally:
         lazy_memory.use_memory_of(before)
         with _lock:
-            _running -= 1
+            _running = max(_running - 1, 0)  # (0 before, in a fork of the process)
             _last_end = time.monotonic()
             if _running or _giving_back is not None:
                 pass
@@ -78,11 +78,15 @@ def _give_back_later() -> None:
                 return
 
 
-def _after_fork() -> None:
+def _after_fork_in_child() -> None:
     global _lock, _running, _giving_back
     lazy_memory.after_fork()
     _lock, _running, _giving_back = threading.Lock(), 0, None
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_after_fork)
+    os.register_at_fork(
+        before=lazy_memory.before_fork,
+        after_in_parent=lazy_memory.after_fork,
+        after_in_child=_after_fork_in_child,
+    )

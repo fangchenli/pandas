@@ -153,9 +153,8 @@ class LazyDtype:
         # Categorical -> Arrow dictionary. extract_array wraps Categorical
         # zero-copy as a pa.DictionaryArray, and acero hash-aggregates
         # dictionary keys ~5x faster than raw strings; the schema must
-        # report arrow storage so the decision layer routes accordingly
-        # (with the old object/numpy mapping, a 10M category groupby ran
-        # 313 ms through the NumPy kernel's object path vs ~20 ms here).
+        # report arrow storage so that the group-by gets it (10M rows by a
+        # category: ~20 ms, against 313 as Python objects).
         if isinstance(dtype, pd.CategoricalDtype):
             import pyarrow as pa
 
@@ -592,11 +591,10 @@ class Schema:
     def from_dataframe(cls, df: DataFrame) -> Schema:
         """Build schema from DataFrame.
 
-        Plan construction must be O(1) per column: a previous version
-        scanned every column with isna().any() to set the nullability
-        flag, adding ~5 ms per df.lazy() at 10M rows x 3 columns. The
-        flag only feeds advisory dtype inference, so it is now derived
-        from metadata that is free to read: Arrow null counts (chunk
+        This must be O(1) per column: to scan 3 columns of 10M rows with
+        isna().any() for the nullability flag takes ~5 ms. The flag only
+        feeds advisory dtype inference, so it is derived from metadata
+        that is free to read: Arrow null counts (chunk
         metadata), extension-array masks, and the fact that NumPy
         int/uint/bool arrays cannot hold nulls. NumPy float/object
         columns report has_nulls=False without scanning; actual NaN

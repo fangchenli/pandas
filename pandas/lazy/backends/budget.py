@@ -31,6 +31,8 @@ from typing import (
 )
 import weakref
 
+from pandas._config import get_option
+
 from pandas._libs import lazy_memory
 from pandas.errors import PerformanceWarning
 
@@ -345,12 +347,7 @@ class MemoryBudget:
 
 
 def _option(name: str) -> Any:
-    try:
-        import pandas as pd
-
-        return pd.get_option(f"compute.lazy.{name}")
-    except (ImportError, KeyError, OSError):
-        return None
+    return get_option(f"compute.lazy.{name}")
 
 
 @functools.cache

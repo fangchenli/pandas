@@ -179,12 +179,14 @@ at 8. The shared pools are rebuilt when the count changes
 (`shared_pool`). Arrow keeps its own pool; `arrow_use_threads()` lets an
 Arrow group-by or join use it only from the calling thread, never from
 inside one of the engine's `lazy-*` workers, so the two pools do not
-multiply. What is still not shared: the engine's pools are separate
-objects of the same size, so two stages running at once (concurrent
-input pipelines) can together exceed the count. A thread that runs one of
-several inputs (`lazy-inputs`) works alone while the others run too, and
-hands work to the pools while they are done or wait for a shared subplan
-(`threads.runs_pipeline`): TPC-DS q23 475 to 399 ms.
+multiply. The engine's pools are separate objects of the same size. When
+several inputs of a join run side by side (threads `lazy-inputs-*`), each hands
+its work to these pools, and `threads.core_turn` lets no more tasks compute at
+once than the engine may use threads: with more, the thread that holds
+Python's lock is often not running (TPC-DS q4, q14, q23).
+
+A process forked after a query (`multiprocessing` on Linux) has none of these
+threads, so it starts with new pools.
 
 ## Row order and query scope
 
