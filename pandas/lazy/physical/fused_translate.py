@@ -14,6 +14,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends.arrow.views import viewed_dtype
 from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Alias,
@@ -59,8 +60,9 @@ def _column_dtypes(
     fused: PhysicalFusedPipeline,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """``(kinds, plain)``: the NumPy kind of each input column that has
-    one, and the dtype of each plain NumPy column (no Arrow storage, NaN
-    semantics: its values are all there is)."""
+    one, and the dtype of each column whose values the kernel can read: a
+    plain NumPy one (NaN semantics: its values are all there is), or an Arrow
+    one of a type with a view (whether it has missing values shows later)."""
     kinds: dict[str, str] = {}
     plain: dict[str, Any] = {}
     schema = fused.input.output_schema
@@ -72,6 +74,10 @@ def _column_dtypes(
             kinds[name] = dt.kind
             if lazy_dtype.arrow_type is None and lazy_dtype.na_semantics == "nan":
                 plain[name] = dt
+        viewed = viewed_dtype(lazy_dtype.arrow_type)
+        if viewed is not None:
+            kinds[name] = viewed.kind
+            plain[name] = viewed
     return kinds, plain
 
 

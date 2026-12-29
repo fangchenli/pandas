@@ -22,6 +22,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends.arrow.views import whole_numbers
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -52,8 +53,7 @@ def _source_fds(node: DataFrameSource, candidates: set[str]) -> list[_FD]:
     names = frozenset(str(c) for c in df.columns)
     out: list[_FD] = []
     for c in candidates & names:
-        dtype = df[c].dtype
-        if not isinstance(dtype, np.dtype) or dtype.kind not in "iu":
+        if whole_numbers(df[c].array) is None:
             continue
         stats = node.column_statistics(c)
         if stats is None or not stats.ndv or stats.ndv < 0.9 * n:

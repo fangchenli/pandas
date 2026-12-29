@@ -85,6 +85,10 @@ from pandas.lazy.physical.groupby.coded import (
     _quantiles_together,
     grouped_by_place,
 )
+from pandas.lazy.physical.groupby.in_place import (
+    group_views,
+    in_arrow_types,
+)
 from pandas.lazy.physical.groupby.keys import (
     _first_appearance_key_codes,
     few_text_distinct_count,
@@ -167,6 +171,18 @@ def relevant_storage(storages: set[str]) -> str:
     if len(storages) > 1:
         return "mixed"
     return next(iter(storages))
+
+
+def _put_counts_in_arrow(
+    values: ArrayDict, input_arrays: ArrayDict, agg_specs: list[AggSpec]
+) -> None:
+    """The counts of Arrow columns in Arrow, so that what is computed with them is in
+    one storage."""
+    for name, column, func in agg_specs:
+        if func == "count" and isinstance(values[name], np.ndarray):
+            counted = dict.get(input_arrays, column)
+            if isinstance(counted, LateColumn) or is_arrow(counted):
+                values[name] = pa.array(values[name])
 
 
 def _with_arguments(func: str, arguments: dict[str, int]) -> Callable[..., Any]:
@@ -708,6 +724,12 @@ class PhysicalHashAggregate(PhysicalUnary):
         that shape does not apply."""
         if len(group_cols) != 1 or self.deferred_keys or self.dependent_keys:
             return None
+        views = group_views(selected, group_cols, agg_specs)
+        if views is not None:
+            done = self._execute_selected(
+                SelectedArrays(views, selected.rows), group_cols, agg_specs, context
+            )
+            return None if done is None else in_arrow_types(done, selected, agg_specs)
         relevant = self._relevant_columns(group_cols, agg_specs)
         if not all(isinstance(selected.get(c), np.ndarray) for c in relevant):
             return None
@@ -747,8 +769,9 @@ class PhysicalHashAggregate(PhysicalUnary):
             _known_complete(deferred[c][0] if c in deferred else input_arrays[c])
             for c in self.dependent_keys
         )
+        views = group_views(input_arrays, reduced, agg_specs)
         coded = _coded_grouped_arrays(
-            input_arrays,
+            input_arrays if views is None else views,
             reduced,
             agg_specs,
             selection,
@@ -760,6 +783,10 @@ class PhysicalHashAggregate(PhysicalUnary):
         if coded is None:
             return None
         values, reps = coded
+        if views is None:
+            _put_counts_in_arrow(values, input_arrays, agg_specs)
+        else:
+            values = in_arrow_types(values, input_arrays, agg_specs)
 
         keys = take_all_columns(
             {k: input_arrays[k] for k in group_cols if k not in deferred}, reps
@@ -793,10 +820,9 @@ class PhysicalHashAggregate(PhysicalUnary):
             arr = keys[c]
             miss = None
             if is_arrow(arr):
-                if pa.types.is_floating(arr.type):
-                    return None  # Arrow NaN is a value, unlike pandas'
-                if arr.null_count:
-                    miss = selection_to_numpy(pc.is_null(arr))
+                # (NaN is a missing key in acero's group-by too)
+                if arr.null_count or pa.types.is_floating(arr.type):
+                    miss = selection_to_numpy(pc.is_null(arr, nan_is_null=True))
             else:
                 m = np.asarray(pd.isna(arr))
                 if m.any():
@@ -966,6 +992,12 @@ class PhysicalHashAggregate(PhysicalUnary):
             return self._execute_pandas_groupby(
                 input_arrays, group_cols, agg_specs, context
             )
+        if backend == "arrow":
+            done = self._grouped_in_place(
+                input_arrays, group_cols, agg_specs, context, selection
+            )
+            if done is not None:
+                return done
         if selection is not None:
             done = self._grouped_selected(
                 input_arrays, group_cols, agg_specs, backend, context, selection
@@ -973,8 +1005,57 @@ class PhysicalHashAggregate(PhysicalUnary):
             if done is not None:
                 return done
             input_arrays = _apply_selection(input_arrays, selection)
+            if backend == "arrow":
+                # (the rows kept, now in one chunk)
+                done = self._grouped_in_place(
+                    input_arrays, group_cols, agg_specs, context
+                )
+                if done is not None:
+                    return done
         if backend == "arrow":
             return self._grouped_arrow(input_arrays, group_cols, agg_specs, context)
+        done = self._grouped_numpy(
+            input_arrays, group_cols, agg_specs, backend, context
+        )
+        if done is not None:
+            return done
+        # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
+        # frame of the relevant columns (each stays in its own format).
+        return self._execute_pandas_groupby(
+            input_arrays, group_cols, agg_specs, context
+        )
+
+    def _grouped_in_place(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        context: ExecutionContext,
+        selection: np.ndarray | None = None,
+    ) -> ArrayDict | None:
+        """Arrow columns through the kernels for NumPy columns, which read them where
+        they lie. None if they cannot, or have none for these aggregates."""
+        views = group_views(input_arrays, group_cols, agg_specs)
+        if views is None:
+            return None
+        if selection is None:
+            done = self._grouped_numpy(views, group_cols, agg_specs, "numpy", context)
+        else:
+            done = self._grouped_selected(
+                views, group_cols, agg_specs, "numpy", context, selection
+            )
+        return None if done is None else in_arrow_types(done, input_arrays, agg_specs)
+
+    def _grouped_numpy(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        backend: str,
+        context: ExecutionContext,
+    ) -> ArrayDict | None:
+        """The kernels for NumPy columns, some of them beside Arrow ones. None when
+        none applies."""
         if backend == "numpy":
             # one sorted int key: fused, parallel per key range
             kept = self._try_sorted_having(
@@ -997,15 +1078,9 @@ class PhysicalHashAggregate(PhysicalUnary):
             top=self.top_groups,
             ordered=self._keeps_order(),
         )
-        if coded is not None:
-            return self._coded_result(
-                input_arrays, group_cols, agg_specs, coded, context
-            )
-        # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
-        # frame of the relevant columns (each stays in its own format).
-        return self._execute_pandas_groupby(
-            input_arrays, group_cols, agg_specs, context
-        )
+        if coded is None:
+            return None
+        return self._coded_result(input_arrays, group_cols, agg_specs, coded, context)
 
     def _grouped_selected(
         self,
@@ -1138,12 +1213,7 @@ class PhysicalHashAggregate(PhysicalUnary):
     ) -> ArrayDict:
         """A coded group-by's values beside the group keys at ``reps``."""
         values, reps = coded
-        for name, column, func in agg_specs:
-            if func == "count" and isinstance(values[name], np.ndarray):
-                # (so that what is computed with it is in one storage)
-                counted = dict.get(input_arrays, column)
-                if isinstance(counted, LateColumn) or is_arrow(counted):
-                    values[name] = pa.array(values[name])
+        _put_counts_in_arrow(values, input_arrays, agg_specs)
         # (a late key stays late: only the groups' rows are taken)
         keys = take_all_columns(
             {k: dict.get(input_arrays, k) for k in group_cols}, reps

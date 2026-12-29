@@ -11,6 +11,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
     col,
+    concat,
     scan,
 )
 from pandas.lazy.optimize import semijoin
@@ -954,6 +955,31 @@ def test_right_side_of_the_keys_of_a_chain(request, how, right):
     ]
     # (the mean is that of every order)
     assert bool(applied) != all_groups
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    assert len(expected)
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+@pytest.mark.parametrize("n_kept, reduced", [(20, 2), (4_000, 0)])
+def test_groups_read_by_two_chains(monkeypatch, n_kept, reduced):
+    # (TPC-DS q23) computed once for both, unless very few of its keys are asked for
+    chain, sent = _chain_and_large_table()
+    groups = sent.group_by("o").agg(col("w").n_unique().alias("n")).filter(col("n") > 3)
+    monkeypatch.setattr(semijoin, "rows_of_joins", lambda plan: n_kept)
+    query = concat(
+        [
+            chain.join(groups, left_on="order", right_on="o", how="semi"),
+            chain.filter(col("order") > 9).join(
+                groups, left_on="order", right_on="o", how="semi"
+            ),
+        ]
+    )
+    applied = [
+        join
+        for join in _nodes(SemiJoinSides().optimize(query._plan))
+        if isinstance(join, Join) and join.right_on == ("order",)
+    ]
+    assert len(applied) == reduced
     expected = query.collect(optimize=False, use_physical_planner=False)
     assert len(expected)
     tm.assert_frame_equal(query.collect(), expected)

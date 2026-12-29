@@ -46,10 +46,10 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.join_reorder import rows_of_joins
+from pandas.lazy.optimize.key_sets import is_plain_int_key
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     get_referenced_columns,
-    is_plain_int_key,
 )
 from pandas.lazy.plan import (
     Aggregate,
@@ -62,6 +62,7 @@ from pandas.lazy.plan import (
     Project,
     with_fields,
 )
+from pandas.lazy.walk import reader_counts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -604,6 +605,9 @@ _MOST_KEYS = 0.5
 # ... or this one for a group-by that is joined: with a 20th of the keys two semi joins
 # took longer than TPC-H q21's group-bys, whose keys come in runs.
 _MOST_KEYS_OF_GROUPS = 0.01
+# ... or this one for a group-by that is read elsewhere too, and is then done once more:
+# with a quarter and a tenth of the keys TPC-DS q23 took 15% longer.
+_MOST_KEYS_OF_SHARED = 0.01
 
 
 class SemiJoinSides(PlanVisitor):
@@ -617,7 +621,21 @@ class SemiJoinSides(PlanVisitor):
     (``_reduce_semi_right`` does this where the keys come from one filtered table.)
     """
 
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        self._readers = reader_counts(plan)
+        return super().optimize(plan)
+
+    def _is_shared(self, plan: LogicalPlan) -> bool:
+        """Whether ``plan`` is a group-by, or what is taken from its groups, that is
+        read elsewhere too."""
+        shared = self._readers[id(plan)] > 1
+        while isinstance(plan, (Filter, Project)):
+            plan = plan.input
+            shared = shared or self._readers[id(plan)] > 1
+        return shared and isinstance(plan, (Aggregate, Distinct))
+
     def visit_join(self, plan: Join) -> LogicalPlan:
+        shared = self._is_shared(plan.right)
         plan = self.over_visited(plan)
         if plan.how not in ("semi", "anti") and not (
             plan.how == "inner" and _is_grouped(plan.right)
@@ -628,7 +646,7 @@ class SemiJoinSides(PlanVisitor):
         if len(pairs) != 1 or _is_table(left):
             return plan
         ((name, right_name),) = pairs
-        most_keys = _MOST_KEYS
+        most_keys = _MOST_KEYS_OF_SHARED if shared else _MOST_KEYS
         table = left
         if plan.how == "inner":
             most_keys = _MOST_KEYS_OF_GROUPS

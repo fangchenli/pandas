@@ -88,6 +88,13 @@ it, so the remaining direct calls were audited by hand (see below).
     aggregation, the group codes below are computed in Arrow; `nunique` comes
     from (group, value-code) pairs and the other aggregations run in acero
     keyed by the group id.
+  - All Arrow, where every key and value is a column of integers, floats or times in
+    one chunk with no missing value: the kernels for NumPy columns read its memory
+    (`backends/arrow/views.py`, `physical/groupby/in_place.py`). No column is copied or
+    changes format, and the result is handed back in the Arrow types that acero gives.
+    Float keys and columns with a missing value or several chunks go the ways above.
+  - acero gets `large_string` keys as `string` (new offsets, the same text), which its
+    fast way to find groups needs, and gives them back as `large_string`.
   - All NumPy: the direct-address kernel for a dense single-int key.
   - NumPy values, with keys in either format: the **coded group-by** for
     sum/count/mean/nunique.
@@ -134,8 +141,9 @@ it, so the remaining direct calls were audited by hand (see below).
   `convert.concat_parts`. All-Arrow parts become one `ChunkedArray`, all-NumPy
   parts are concatenated with `np.concatenate`, and mixed parts go through
   eager `pd.concat`, a recorded fallback.
-- **Fused filter+aggregate kernels** read NumPy buffers. An Arrow column now
-  bails to the regular path instead of being copied.
+- **Fused filter+aggregate kernels** read NumPy columns, and Arrow ones in place under
+  the same rule as the group-by. An Arrow column with a missing value or several chunks
+  goes to the regular path instead of being copied.
 - **Spill** writes NumPy columns into IPC/Parquet with their dtypes in the
   file metadata, and restores them to NumPy on reload. Grace-join partition
   ids come from `pd.util.hash_pandas_object` over the key in its own storage.

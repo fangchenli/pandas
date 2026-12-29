@@ -30,6 +30,7 @@ from pandas.lazy.backends.arrow.codes import (
     selection_table,
 )
 from pandas.lazy.backends.arrow.string import string_literals_mask
+from pandas.lazy.backends.arrow.views import number_view
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
     selection_to_numpy,
@@ -1345,8 +1346,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         agg_c: list[np.ndarray | None],
         n: int,
         n_workers: int,
-        context: ExecutionContext,
-    ) -> ArrayDict:
+    ) -> ArrayDict | None:
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
         codes, cards, key_decode, total_card, key_bytes = group_info
@@ -1391,7 +1391,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
         idx = np.flatnonzero(counts > 0)
         if len(idx) == 0:
-            return self.fallback.execute(context)
+            return None
         # groups in order of first appearance among the kept rows, as every
         # other group-by path gives them (the ids are in key order)
         idx = idx[np.argsort(first[idx], kind="stable")]
@@ -1399,7 +1399,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # the kernel skips no NaN: a NaN sum means a NaN (or inf - inf)
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
-                return self.fallback.execute(context)
+                return None
         built = _decoded_group_keys(spec.group_names, idx, cards, key_decode)
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
             if oname in spec.mean_outs or oname.startswith("__fused_"):
@@ -1412,8 +1412,21 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return {name: built[name] for name in self.schema.names}
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        arrays = self.scan.execute(context)
+        result = self._in_one_pass(context)
+        if result is None:
+            return self.fallback.execute(context)
+        for name, values in result.items():
+            kind = self.schema[name].arrow_type
+            if kind is not None and isinstance(values, np.ndarray):
+                result[name] = pa.array(values, type=kind, from_pandas=True)
+        return result
+
+    def _in_one_pass(self, context: ExecutionContext) -> ArrayDict | None:
+        """The aggregates in NumPy, or None if the kernels cannot make them."""
         spec = self.spec
+        scanned = self.scan.execute(context)
+        n = row_count(scanned)
+        arrays = _viewed(scanned, spec)
 
         # Grouped: derive group codes FIRST — the cardinality cap is the
         # common bail (q20's 600k x 30k key space), and bailing after the
@@ -1422,12 +1435,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         if spec.group_cols:
             group_info = self._derive_group_codes(arrays, spec)
             if group_info is None:
-                return self.fallback.execute(context)
+                return None
 
         inputs = _kernel_inputs(arrays, spec)
-        n = row_count(arrays)
         if inputs is None or n == 0:
-            return self.fallback.execute(context)
+            return None
         n_workers = thread_count()
 
         if group_info is not None:
@@ -1447,12 +1459,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 inputs.agg_c,
                 n,
                 n_workers,
-                context,
             )
 
         totals = _ungrouped_fused_aggs(inputs, n, n_workers)
         if totals is None:
-            return self.fallback.execute(context)
+            return None
         out, kept = totals
         length = int(kept) if self.broadcast else 1
         result: ArrayDict = {}
@@ -1476,6 +1487,19 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return {name: result[name] for name in self.schema.names if name in result}
 
 
+def _viewed(arrays: ArrayDict, spec: FusedAggSpec) -> ArrayDict:
+    """The columns that ``spec`` reads, Arrow ones as views where they have one."""
+    names = [pred[0] for pred in (*spec.i64_preds, *spec.f64_preds)]
+    names += [name for _out, _kind, *read in spec.aggs for name in read if name]
+    found = {}
+    for name in dict.fromkeys([*spec.group_cols, *names]):
+        if name in arrays:
+            values = arrays[name]
+            view = number_view(values)
+            found[name] = values if view is None else view
+    return found
+
+
 def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     """The column as the fused kernel reads it (a datetime as its int64
     values), or None."""
@@ -1483,8 +1507,7 @@ def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     if arr is None:
         return None
     if is_arrow(arr):
-        # the fused kernel reads NumPy buffers; an Arrow column keeps
-        # its storage and runs on the regular (fallback) path
+        # (``_viewed`` found no view: missing values, or several chunks)
         return None
     arr = np.asarray(arr)
     if arr.dtype.kind == "M":
