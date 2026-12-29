@@ -90,6 +90,8 @@ NumPy 2.5.3.
 | P53 | `isin` of a `double[pyarrow]` column tells `-0.0` from `0.0`: `Series([0.0, -0.0]).isin([0.0])` is `[True, False]`, while `== 0.0` and `isin` on NumPy and `Float64` find both (Arrow's `is_in` hashes the bits, `equal` compares) | wrong values | 2 | searched 2026-12-28: arrow #46183 (open) comes from this; a fix of `is_in`, arrow #54915, was closed on 2026-11-27 without a merge. #55948 and #56272 (both open) are about skipped row groups of Parquet files |
 | P54 | `merge(how="outer")` on a `datetime64` or `timedelta64` key puts `NaT` first. `NaN`, `None`, `Int64`'s `NA` and a missing `timestamp[pyarrow]` go last. The same in 3.1.2 | order of rows | 3 | searched 2026-12-29, none found |
 | P55 | `merge` of a NumPy `bool` key with a `bool[pyarrow]` key that has a missing value raises `ArrowInvalid: Could not convert 1 with type int`. It works without missing values, with the two sides swapped, and with `boolean`. The same in 3.1.2 | error | 3 | searched 2026-12-29, none found |
+| P56 | Comparing a `timestamp[ns][pyarrow]` or `duration[ns][pyarrow]` column with a `Timestamp` or `Timedelta` beyond the range of ns: `ser < pd.Timestamp("3000-01-01")` is `[False]` for 2020 with NumPy 2.4 (NumPy wraps), and raises `OverflowError` with 2.5 and 2.6. The NumPy column gives `[True]`. With `datetime(3000, 1, 1)` it raises `TypeError`. 3.1.2 and `main` | wrong value or error | 2 | searched 2026-12-29, none found |
+| P57 | `isin` of a NumPy `datetime64[ns]` or `timedelta64[ns]` column with a value beyond the range of ns raises `OutOfBoundsDatetime` or `OutOfBoundsTimedelta`; `==` gives `False`. `duration[ns][pyarrow]` raises too, `timestamp[ns][pyarrow]` does not. 3.1.2 and `main` | error | 3 | searched 2026-12-29, none found |
 
 ### Output
 
