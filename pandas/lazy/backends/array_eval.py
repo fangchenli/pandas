@@ -17,6 +17,7 @@ from dataclasses import (
     dataclass,
     field,
 )
+from datetime import datetime
 from itertools import chain
 import operator
 import re
@@ -493,6 +494,21 @@ def _coerce_temporal_scalar(arg: Any) -> Any:
     if to_td64 is not None:
         return to_td64()
     return arg
+
+
+def _in_a_zone(value: object) -> bool:
+    """Whether ``value`` is one time in a zone."""
+    return isinstance(value, datetime) and value.tzinfo is not None
+
+
+def _times_without_zone(values: object) -> bool:
+    if isinstance(values, np.ndarray):
+        return values.dtype.kind == "M"
+    return (
+        isinstance(values, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_timestamp(values.type)
+        and values.type.tz is None
+    )
 
 
 _MASK_COMBINATORS = frozenset({"and_", "or_", "xor"})
@@ -2105,6 +2121,9 @@ class ArrayEvaluator:
         # np.greater_equal(datetime64_array, pd.Timestamp) falls to a
         # ~1000x-slower element-wise object comparison, where the same
         # against a np.datetime64 is vectorized.
+        if any(map(_in_a_zone, args)) and any(map(_times_without_zone, args)):
+            # eager raises: such times are not moments, so none is before another
+            return self._eager_call(node, args, "a time in a zone beside times in none")
         converted_args = [
             arg
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray))

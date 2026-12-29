@@ -48,7 +48,9 @@ def _table(gaps=False, chunks=1):
         "t": pa.array(
             rng.integers(0, 90 * 86_400, N) * 10**6 + 1_704_067_200 * 10**6
         ).cast(pa.timestamp("us")),
-        "s": pa.array(rng.choice(["x", "yy", "zzz", ""], N), pa.large_string()),
+        "s": pa.array(
+            rng.choice(["x", "yy", "zzz", ""], N).tolist(), pa.large_string()
+        ),
         "k": pa.array(rng.integers(0, 3_000, N)),
     }
     table = pa.table(columns)
@@ -155,6 +157,56 @@ def test_filter_below_join(name, gaps, monkeypatch):
     assert len(result)
 
 
+ONLY_ARROW_TELLS = {
+    "float32 and 0.1": col("f") == 0.1,
+    "float32 above 0.1": (col("f") > 0.1) & (col("i") >= 0),
+    "constant past int64": col("i") < 2**64,
+    "constant below int64": (col("i") > -(2**63) - 1) | (col("f") < 0),
+    "whole number and float32": col("j") == col("f"),
+    "whole number and fraction": col("i") <= col("x"),
+    "time and date": col("t") >= col("d"),
+}
+
+
+@pytest.mark.parametrize("below_join", [False, True])
+@pytest.mark.parametrize("name", ONLY_ARROW_TELLS)
+def test_compared_as_arrow_compares(name, below_join, monkeypatch):
+    # NumPy would answer each of these in another way than Arrow does, so a
+    # column in one piece must give what a column in two pieces gives
+    monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
+    monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
+    monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
+    n = 4_000
+    days = pd.date_range("2024-01-01", periods=n, freq="12h")
+    table = pa.table(
+        {
+            "k": np.arange(n) % 50,
+            "i": np.r_[2**53 + 1, 2**53, np.arange(n - 2)],
+            "j": np.r_[2**24 + 1, np.arange(n - 1)].astype("int32"),
+            "f": np.r_[0.1, 2.0**24, np.arange(n - 2) / 10].astype("float32"),
+            "x": np.r_[2.0**53, np.arange(n - 1) / 4],
+            "t": days.as_unit("us"),
+            "d": pa.array(days.date),
+        }
+    )
+    query = table.to_pandas(types_mapper=pd.ArrowDtype).lazy()
+    query = query.filter(ONLY_ARROW_TELLS[name])
+    if below_join:
+        small = pd.DataFrame({"k": np.arange(40), "w": np.arange(40.0)})
+        query = query.join(small.lazy(), on="k").filter(col("w") > 2)
+    query = query.agg(col("k").count().alias("rows"), col("k").sum().alias("sum"))
+
+    def outcome():
+        try:
+            return query.collect().iloc[0].tolist()
+        except (OverflowError, pa.ArrowInvalid) as err:
+            return type(err)
+
+    in_place = outcome()
+    _by_arrow(monkeypatch)
+    assert in_place == outcome()
+
+
 def test_only_compares():
     def test(expr):
         return only_compares(expr._ir)
@@ -167,6 +219,8 @@ def test_only_compares():
     assert not test(col("a") == "1")
     assert not test(col("a") == True)  # noqa: E712
     assert not test(col("t") < DAY.tz_localize("UTC"))
+    assert test(col("a") > 2**63 - 1) and not test(col("a") > 2**63)
+    assert not test(col("a") < -(2**63) - 1)
     assert not test(col("a").isin([1, 2.5]))
     assert not test(~(col("a") > 1))
 

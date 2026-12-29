@@ -1477,3 +1477,19 @@ def test_median_of_no_values_is_missing(dtype, mode):
         got = query.collect(**mode)
         assert got["m"].iloc[0] is pd.NA
         assert not got["m"].notna().any()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("keys", [["k"], ["k", "j"]])
+def test_float32_key_keeps_its_type(keys, mode):
+    # the evaluator of expressions made an Arrow float32 key a float64 one
+    frame = pd.DataFrame(
+        {
+            "k": pd.array([0.5, -0.0, 0.5, 0.0, None], dtype="float[pyarrow]"),
+            "j": [1, 1, 1, 1, 1],
+            "v": [1, 2, 3, 4, 5],
+        }
+    )
+    got = frame.lazy().group_by(*keys).agg(col("v").sum().alias("v")).collect(**mode)
+    assert got["k"].dtype == frame["k"].dtype
+    assert sorted(got["v"]) == [4, 6]  # (the two zeros are one group)

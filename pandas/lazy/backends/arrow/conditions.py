@@ -13,10 +13,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas.lazy.backends.arrow.views import (
-    in_place,
-    number_view,
-)
+from pandas.lazy.backends.arrow.views import in_place
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
@@ -31,6 +28,8 @@ from pandas.lazy.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.ir import IRNode
 
@@ -57,9 +56,42 @@ def only_compares(node: IRNode) -> bool:
         value = node.value
         if isinstance(value, (datetime, np.datetime64)):
             return bool(value == value) and getattr(value, "tzinfo", None) is None
-        number = isinstance(value, (int, float, np.integer, np.floating))
-        return number and not isinstance(value, bool) and bool(value == value)
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, np.integer)):
+            # (Arrow has no whole number outside of these, NumPy compares with one)
+            return -(2**63) <= int(value) < 2**63
+        return isinstance(value, (float, np.floating)) and bool(value == value)
     return isinstance(node, FieldRef)
+
+
+_KINDS = {"i": "whole", "u": "whole", "f": "fraction", "M": "time"}
+
+
+def _compares_alike(node: IRNode, dtypes: Mapping[str, np.dtype]) -> bool:
+    """Whether NumPy compares columns of ``dtypes`` as Arrow does, for a condition
+    that ``only_compares``.
+
+    Arrow refuses to compare a whole number with a fraction if digits would be
+    lost, where NumPy rounds. A Python float is a float64 for Arrow and takes the
+    type of a float32 column in NumPy, so that only Arrow tells 0.1 from the
+    nearest float32.
+    """
+    if not isinstance(node, Call) or _is_one_of_some(node):
+        return True
+    if node.function in ("and_", "or_"):
+        return all(_compares_alike(arg, dtypes) for arg in node.args)
+    columns = [dtypes[arg.name] for arg in node.args if isinstance(arg, FieldRef)]
+    if len({_KINDS.get(dtype.kind) for dtype in columns}) > 1:
+        return False
+    if any(dtype == np.float32 for dtype in columns):
+        with np.errstate(over="ignore"):
+            return all(
+                float(np.float32(arg.value)) == arg.value
+                for arg in node.args
+                if isinstance(arg, Literal) and type(arg.value) is float
+            )
+    return True
 
 
 def _is_one_of_some(node: Call) -> bool:
@@ -91,19 +123,28 @@ def filtered_in_place(
     ``condition`` only compares: its tests then read them as NumPy columns."""
     if schema is None or type(arrays) is not dict:
         return arrays, schema
-    views: set[str] = set()
+    seen: dict[str, np.ndarray] = {}
     others: set[str] = set()
     for part in split_conjuncts(condition):
         names: set[str] = set()
         collect_columns(part, names)
-        (views if only_compares(part) else others).update(names)
+        here = {name: in_place(arrays.get(name)) for name in names}
+        if (
+            only_compares(part)
+            and all(view is not None for view in here.values())
+            and _compares_alike(part, {n: v.dtype for n, v in here.items()})  # type: ignore[union-attr]
+        ):
+            seen.update(here)  # type: ignore[arg-type]
+        else:
+            # (a view beside an Arrow column is compared as neither would be)
+            others.update(names)
     whole = _whole_number_columns(condition)
     found = {}
-    for name in views - others:
-        values = arrays.get(name)
-        view = number_view(values) if is_arrow(values) else None
+    for name, view in seen.items():
+        if name in others or name not in schema or not is_arrow(arrays[name]):
+            continue
         # (NumPy compares an uint64 with an int64 as floats)
-        if view is None or view.dtype == np.uint64 or name not in schema:
+        if view.dtype == np.uint64:
             continue
         if name not in whole or view.dtype.kind in "iu":
             found[name] = view
@@ -132,5 +173,9 @@ def columns_in_place(
         if seen is not values and name in whole and seen.dtype.kind not in "iu":
             return None
         found[name] = seen
-    viewed = any(found[name] is not columns[name] for name in found)
-    return None if viewed and not only_compares(condition) else (found, viewed)
+    if all(found[name] is columns[name] for name in found):
+        return found, False
+    dtypes = {name: seen.dtype for name, seen in found.items()}
+    if only_compares(condition) and _compares_alike(condition, dtypes):
+        return found, True
+    return None
