@@ -1898,8 +1898,12 @@ def arrays_to_dataframe(
     index_cols = {name: arr for name, arr in arrays.items() if is_index_col(name)}
 
     if not data_cols:
-        # Empty DataFrame
-        return pd.DataFrame()
+        if not (preserve_index and index_cols):
+            return pd.DataFrame()
+        # (all columns became the index)
+        df = pd.DataFrame(columns=pd.Index([], dtype="str"))
+        _restore_index(df, index_cols, index_names, index_is_multi)
+        return df
 
     if schema is not None:
         pandas_data = {

@@ -40,6 +40,10 @@ from pandas.lazy.physical.reshape import (
     PhysicalTimeRolling,
 )
 from pandas.lazy.physical.scan.csv import PhysicalCSVScan
+from pandas.lazy.physical.scan.first_rows import (
+    MOST_ROWS,
+    FirstRows,
+)
 from pandas.lazy.physical.scan.footer_agg import (
     PhysicalFooterAggregate,
     footer_specs,
@@ -501,6 +505,13 @@ class PhysicalPlanner:
         by = [e._ir.name for e in node.by if isinstance(e._ir, FieldRef)]
         if len(by) == len(node.by) and not any(node.descending[1:]):
             hand_top_to_aggregate(planned, by, node.descending[0], node.k)
+        first = node.by[0]._ir
+        if (
+            isinstance(planned, PhysicalParquetScan)
+            and isinstance(first, FieldRef)
+            and node.k <= MOST_ROWS
+        ):
+            planned.first_rows = FirstRows(first.name, node.descending[0], node.k)
         return PhysicalTopK(
             input=planned,
             k=node.k,

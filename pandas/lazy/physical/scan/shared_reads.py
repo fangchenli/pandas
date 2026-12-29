@@ -104,7 +104,7 @@ def share_reads(scans: list[PhysicalParquetScan]) -> None:
             group.append(scan)
     for group in groups:
         if len(group) > 1:
-            shared = SharedRead(replace(group[0]), len(group))
+            shared = SharedRead(replace(group[0], first_rows=None), len(group))
             for scan in group:
                 scan.shared = shared
 

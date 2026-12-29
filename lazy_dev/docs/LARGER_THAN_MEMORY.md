@@ -472,6 +472,40 @@ slower. In q9 the filtered lineitem has fewer rows than orders, so the chain of 
 starts from orders. Starting from the table with the most joins instead saves 25 ms there,
 but makes TPC-H q3, q10 and q18 in memory 3 to 4 times as slow.
 
+### First rows, few rows and samples
+
+ClickBench from files, 10M rows on four threads, was 1.6 times Polars' time (December 28,
+2026). Decoding takes Arrow about as long as Polars; the rest of the gap had other causes.
+
+- **First rows of a sort** (`physical/scan/first_rows.py`). The ten earliest rows need only
+  the row groups that start early enough. The scan below a top-k reads the sort key of the
+  row groups whose statistics begin first (a quarter of the rows at most), takes the tenth
+  value, and leaves out every row group that begins after it. Ties stay, so the rows and
+  their order are those of the whole read. Numbers, dates and times; not where the row
+  numbers of the file are read.
+- **Few rows** (`ParquetRows._read_few`). The other columns of up to 1,000 rows are read
+  batch by batch, a few columns a task, and only as far as the last row wanted. Arrow
+  cannot skip to a row (AG31 in `upstream/`).
+- **Samples.** What decides between batches and a whole read (`few_groups`, `many_rows`)
+  read its row groups one after the other, up to 150 ms a query. They are read on threads,
+  and not at all where the statistics leave less than a quarter of the file.
+- **Texts without the empty ones** (`parquet_filter._without_empty`). After `URL != ""` the
+  texts kept lie one after the other in memory: only their ends are written, no text is
+  copied.
+
+| ms, old and new in turns, best of 15 | before | now |
+| --- | --- | --- |
+| 43 queries, one run | 10,564 | 9,915 |
+| typical query (geometric mean) | 105 | 95 |
+| q25 / q27 | 129 / 135 | 67 / 66 |
+| q37 / q38 / q39 / q40 | 190 / 122 / 164 / 230 | 112 / 68 / 85 / 167 |
+| q28 / q29 | 432 / 1,241 | 371 / 1,149 |
+
+TPC-H from files takes as long as before. Largest gaps left: q34 and q35, which group by
+URL (1.6 times Polars). A quarter of their time is a hash table that Arrow fills with each
+dictionary (AG32). Reading plain texts instead takes as long. A count that reads the
+cheapest column instead of `WatchID` gains 1 to 4%, so it was left.
+
 ### Join lookups at SF-50
 
 q9 at SF-50 peaked at 12.5 GB at the default budget (9.8 GB here): the
@@ -1776,6 +1810,9 @@ cuts of a run and the file of the parts.
 and group-bys whose groups do not all fit it.
 `pandas/tests/lazy/test_groupby_numbered.py` does so for text keys, stored as codes
 and plain, with budgets that all, some or hardly any of the texts fit.
+
+`pandas/tests/lazy/test_parquet_first_rows.py` compares the first rows of sorts by every
+kind of key with a read of the whole file.
 
 `pandas/tests/lazy/test_seen_keys.py` checks the table of the keys seen, its
 kernels and the distincts that use it.

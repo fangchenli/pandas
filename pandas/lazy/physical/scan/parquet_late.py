@@ -26,6 +26,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.distinct import sorted_distinct
@@ -34,7 +35,10 @@ from pandas.lazy.physical.late import (
     LateColumn,
     stats,
 )
-from pandas.lazy.threads import arrow_use_threads
+from pandas.lazy.threads import (
+    arrow_use_threads,
+    on_threads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,6 +53,13 @@ if TYPE_CHECKING:
 # Late reads pay when the columns put off decode to at least this many
 # times the predicate's columns.
 LATE_MIN_WIDTH = 2
+
+# So few rows are looked for batch by batch, and a row group is read no further than the
+# last of them, from this many rows on
+_FEW_ROWS = 1000
+_FEW_OF_MIN_ROWS = 1 << 17
+_BATCH_ROWS = 1 << 14
+_COLUMNS_A_TASK = 13
 
 
 @dataclass(frozen=True)
@@ -112,6 +123,22 @@ class ParquetRows:
         wanted, inverse = np.unique(rows, return_inverse=True)
         group_of = np.searchsorted(self.starts, wanted, side="right") - 1
         used = sorted_distinct(group_of)
+        table = None
+        if len(wanted) <= _FEW_ROWS:
+            table = self._read_few(names, wanted, group_of, used)
+        if table is None:
+            table = self._read_groups(names, wanted, group_of, used)
+        table = table.take(pa.array(inverse))
+        stats["gathered"] += len(names)
+        stats["rows"] += len(rows) * len(names)
+        arrays = self.convert(table, names)
+        arrays.pop(INDEX_COL_NAME, None)
+        return arrays
+
+    def _read_groups(
+        self, names: list[str], wanted: np.ndarray, group_of: np.ndarray, used: Any
+    ) -> pa.Table:
+        """The ascending rows ``wanted`` out of the whole row groups ``used``."""
         # the read groups' rows in order, and where each wanted row lands
         sizes = self.starts[used + 1] - self.starts[used]
         offset = np.zeros(len(used), dtype=np.int64)
@@ -134,12 +161,71 @@ class ParquetRows:
         if not parts:  # (no rows are left: the types are still asked for)
             parts.append(self.groups[0].fragment.head(0, columns=names))
         table = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
-        table = take_sorted(table, local).take(pa.array(inverse))
-        stats["gathered"] += len(names)
-        stats["rows"] += len(rows) * len(names)
-        arrays = self.convert(table, names)
-        arrays.pop(INDEX_COL_NAME, None)
-        return arrays
+        return take_sorted(table, local)
+
+    def _read_few(
+        self, names: list[str], wanted: np.ndarray, group_of: np.ndarray, used: Any
+    ) -> pa.Table | None:
+        """As ``_read_groups``, some columns of a row group at a time and no further
+        than its last wanted row. None where that is not faster, or the files hold
+        other types than the scan has."""
+        groups = [self.groups[g] for g in used]
+        sizes = self.starts[used + 1] - self.starts[used]
+        if not groups or sizes.min() < _FEW_OF_MIN_ROWS:
+            return None
+        schema = pa.schema([groups[0].fragment.physical_schema.field(n) for n in names])
+        for group in groups:
+            fragment = group.fragment
+            stored = fragment.metadata.schema.to_arrow_schema()
+            if fragment.buffer is not None or not all(
+                n in kinds.names and kinds.field(n).type.equals(schema.field(n).type)
+                for kinds in (stored, fragment.physical_schema)
+                for n in names
+            ):
+                return None
+
+        n_tasks = -(-len(names) // _COLUMNS_A_TASK)
+
+        def rows_of(task: tuple[int, int]) -> pa.Table:
+            at, first = task
+            group = groups[at]
+            local = wanted[group_of == used[at]] - group.start
+            file = pq.ParquetFile(
+                group.fragment.path,
+                filesystem=group.fragment.filesystem,
+                metadata=group.fragment.metadata,
+            )
+            found = []
+            start = 0
+            for batch in file.iter_batches(
+                _BATCH_ROWS,
+                [group.row_group],
+                names[first::n_tasks],
+                use_threads=False,
+            ):
+                lo, hi = np.searchsorted(local, (start, start + batch.num_rows))
+                if hi > lo:
+                    found.append(batch.take(pa.array(local[lo:hi] - start)))
+                start += batch.num_rows
+                if hi == len(local):
+                    break
+            return pa.Table.from_batches(found)
+
+        tasks = [(at, first) for at in range(len(groups)) for first in range(n_tasks)]
+        read = on_threads(rows_of, tasks)
+        columns = {
+            name: pa.chunked_array(
+                [
+                    chunk
+                    for (_, first), table in zip(tasks, read, strict=True)
+                    if first == place % n_tasks
+                    for chunk in table.column(name).chunks
+                ],
+                schema.field(name).type,
+            )
+            for place, name in enumerate(names)
+        }
+        return pa.table(columns, schema=schema).combine_chunks()
 
 
 def take_sorted(table: pa.Table, rows: np.ndarray) -> pa.Table:
