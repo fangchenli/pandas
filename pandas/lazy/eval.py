@@ -199,6 +199,8 @@ _WINDOW_AGGREGATES = {
     "any": "any",
     "all": "all",
 }
+# the aggregates that add values up (those of float32 values in float64)
+_ADDED_UP = frozenset({"sum", "mean", "std", "var"})
 # summaries of a partition broadcast to its rows, as the aggregate without
 # ``over()`` computes them (first / last skip missing values, n_unique counts
 # -0.0 and 0.0 once)
@@ -283,6 +285,16 @@ _WINDOW_ROLLING = {
     "rolling_count": "count",
     "rolling_median": "median",
 }
+
+
+def _not_a_window(function: str) -> str:
+    return (
+        f"Window function not supported: {function}. over() takes an aggregate, "
+        "a ranking, a running or a shifted value; put other steps outside it, "
+        "as in col('a').sum().over('g') + 1"
+    )
+
+
 _WINDOW_CUMULATIVE = {
     "cum_sum": "cumsum",
     "cum_min": "cummin",
@@ -612,6 +624,9 @@ class Evaluator:
         from pandas import Series
 
         func_name = inner_node.function
+        if func_name in _ADDED_UP:
+            agg_value = _accumulated(col_series, func_name, **_ddof_of(inner_node))
+            return self._repeated(node, agg_value)
         if func_name in _WINDOW_AGGREGATES:
             aggregate = getattr(col_series, _WINDOW_AGGREGATES[func_name])
             agg_value = aggregate(**_ddof_of(inner_node))
@@ -635,7 +650,7 @@ class Evaluator:
             return getattr(_arrow_bool_as_int(col_series), method)()
         if func_name == "cum_mean":
             return _cumulative_mean(col_series)
-        raise NotImplementedError(f"Window function not supported: {func_name}")
+        raise NotImplementedError(_not_a_window(func_name))
 
     def _grouped_rolling(
         self,
@@ -745,9 +760,19 @@ class Evaluator:
 
         if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
-            return column_groups().transform(
+            result = column_groups().transform(
                 _WINDOW_AGGREGATES[func_name], **_ddof_of(inner_node)
             )
+            wide = float32_as_float64(col_series)
+            if func_name in _ADDED_UP and wide is not col_series:
+                # (added up in float64 and rounded once, as without over())
+                keys = [
+                    self._df[c] if isinstance(c, str) else c for c in partition_cols
+                ]
+                wide_groups: Any = wide.groupby(keys, sort=False)
+                exact = wide_groups.transform(func_name, **_ddof_of(inner_node))
+                return exact.astype(result.dtype)
+            return result
         if func_name in _WINDOW_SUMMARIES:
             return self._partition_summary(inner_node, col_series, partition_cols)
         if func_name in _WINDOW_RANKS:
@@ -794,7 +819,7 @@ class Evaluator:
             return getattr(column_groups(), func_name)(
                 limit=inner_node.kwargs.get("limit")
             )
-        raise NotImplementedError(f"Window function not supported: {func_name}")
+        raise NotImplementedError(_not_a_window(func_name))
 
     def _evaluate_fill_null(self, series: pd.Series, fill_value: Any) -> pd.Series:
         """Evaluate fill_null operation."""
@@ -1102,7 +1127,7 @@ def _arrow_bool_extreme(values: pd.Series, func: str) -> pd.Series:
 
 def _call_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return _arrow_bool_as_int(args[0]).std(ddof=ddof)
+    return _accumulated(_arrow_bool_as_int(args[0]), "std", ddof=ddof)
 
 
 def _call_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -1111,7 +1136,7 @@ def _call_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 def _call_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return _arrow_bool_as_int(args[0]).var(ddof=ddof)
+    return _accumulated(_arrow_bool_as_int(args[0]), "var", ddof=ddof)
 
 
 def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
@@ -1226,13 +1251,15 @@ def _first_valid(values: pd.Series, last: bool = False) -> Any:
     return valid.iloc[-1 if last else 0]
 
 
-def _accumulated(values: pd.Series, func: str) -> float | np.floating | NAType:
-    """The sum or mean of a column; of a float32 one, added up in float64
-    and rounded once (see ``float32_as_float64``)."""
+def _accumulated(
+    values: pd.Series, func: str, **options: int
+) -> float | np.floating | NAType:
+    """The sum, mean, std or var of a column; of a float32 one, added up in
+    float64 and rounded once (see ``float32_as_float64``)."""
     import pandas as pd
 
     wide = float32_as_float64(values)
-    result = getattr(wide, func)()
+    result = getattr(wide, func)(**options)
     if wide is not values and str(values.dtype) != "float[pyarrow]":
         return result if result is pd.NA else np.float32(result)
     return result

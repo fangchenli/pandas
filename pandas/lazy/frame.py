@@ -8,11 +8,13 @@ query that can be optimized and executed.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from numbers import Integral
 import os
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    NoReturn,
     cast,
 )
 import warnings
@@ -22,6 +24,7 @@ from pandas.util._exceptions import find_stack_level
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
         Mapping,
     )
@@ -80,6 +83,7 @@ from pandas.lazy.expr import (
     Expr,
     col,
     extract_output_name,
+    given_exprs,
     lit,
     normalize_exprs,
 )
@@ -111,6 +115,7 @@ from pandas.lazy.plan import (
     Filter,
     GroupByHead,
     Join,
+    JoinHow,
     Limit,
     LogicalPlan,
     ParquetSource,
@@ -137,6 +142,57 @@ def _as_lazy(frame: DataFrame) -> LazyDataFrame:
     """An eager frame given as the other side of a join, as a lazy one."""
     plan = Project(DataFrameSource(frame), tuple(col(c) for c in frame.columns))
     return LazyDataFrame(plan, plan.resolve_schema())
+
+
+def _whole(name: str, value: object) -> int:
+    """``value`` as a whole number of rows (a count or a position)."""
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be a whole number of rows, got {value!r}")
+    return int(value)
+
+
+def _row_count(name: str, value: object) -> int:
+    """``value`` as a number of rows."""
+    count = _whole(name, value)
+    if count < 0:
+        raise ValueError(f"{name} must be non-negative, got {count}")
+    return count
+
+
+_JOIN_KINDS = ("inner", "left", "right", "outer", "cross", "semi", "anti")
+
+
+def _key_names(argument: str, given: object) -> tuple[str, ...]:
+    """The key columns of a join, given as one name or a list of names."""
+    names = (given,) if isinstance(given, str) else given
+    if (
+        not isinstance(names, (list, tuple))
+        or not names
+        or not all(isinstance(name, str) for name in names)
+    ):
+        raise TypeError(
+            f"{argument} takes a column name or a list of names, got {given!r}"
+        )
+    return tuple(names)
+
+
+# what a method of eager pandas is called here
+_EAGER_NAMES = {
+    "merge": "join",
+    "groupby": "group_by",
+    "sort_values": "sort",
+    "drop_duplicates": "distinct",
+    "dropna": "drop_nulls",
+    "fillna": "fill_null",
+    "assign": "with_columns",
+    "astype": "cast",
+    "query": "filter",
+    "nlargest": "top_k",
+    "nsmallest": "bottom_k",
+    "compute": "collect",
+    "to_pandas": "collect",
+    "to_parquet": "sink_parquet",
+}
 
 
 def _names(given: str | list[str] | None) -> tuple[str, ...]:
@@ -323,14 +379,18 @@ class LazyDataFrame:
 
     # --- Chainable Operations ---
 
-    def select(self, *exprs: Expr | str) -> LazyDataFrame:
+    def select(self, *exprs: Expr | str, **named: Expr) -> LazyDataFrame:
         """
         Add projection of columns/expressions.
 
         Parameters
         ----------
         *exprs : Expr or str
-            Column references or expressions to select.
+            Column references or expressions to select, one by one or as
+            one list.
+        **named : Expr
+            Expressions by the name of their column:
+            ``select(total=col("a") + col("b"))``.
 
         Returns
         -------
@@ -343,12 +403,37 @@ class LazyDataFrame:
         >>> ldf.select(col("a"), col("b"))
         """
 
+        exprs = given_exprs(exprs, named)
         if not exprs:
             raise ValueError("select() requires at least one expression")
 
         exprs = normalize_exprs(exprs)
+        self._check_columns(*exprs)
         new_plan = Project(self._plan, exprs)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
+
+    def _check_columns(self, *exprs: Expr | str) -> None:
+        """Raise the KeyError of the schema for a column that ``exprs`` name
+        and this frame lacks (a source may still have a column that a select
+        left out, so the plan alone would not tell)."""
+        for e in exprs:
+            names = [e] if isinstance(e, str) else sorted(get_referenced_columns(e))
+            for name in names:
+                if name not in self._schema.index_fields:
+                    self._schema[name]
+
+    def _check_names(self, names: Iterable[object]) -> None:
+        """Raise for a name in ``names`` that is no column of this frame."""
+        for name in names:
+            if not isinstance(name, str):
+                raise TypeError(
+                    f"Expected a column name, got {type(name).__name__}: {name!r}"
+                )
+            if name not in self._schema.names:
+                raise KeyError(
+                    f"Column {name!r} not found in schema. "
+                    f"Available: {self._schema.names}"
+                )
 
     def filter(self, predicate: Expr) -> LazyDataFrame:
         """
@@ -375,10 +460,7 @@ class LazyDataFrame:
                 f"predicate must be an Expr, got {type(predicate).__name__}"
             )
 
-        # (a source may still have a column that a select left out)
-        for name in sorted(get_referenced_columns(predicate)):
-            if name not in self._schema.index_fields:
-                self._schema[name]
+        self._check_columns(predicate)
 
         # The predicate must be a boolean mask. A non-boolean expression (e.g.
         # a bare integer column) is reordered by eager pandas via label-based
@@ -402,7 +484,7 @@ class LazyDataFrame:
         new_plan = Filter(self._plan, predicate)
         return LazyDataFrame(new_plan, self._schema)
 
-    def with_columns(self, *exprs: Expr) -> LazyDataFrame:
+    def with_columns(self, *exprs: Expr, **named: Expr) -> LazyDataFrame:
         """
         Add or replace columns with computed expressions.
 
@@ -411,6 +493,9 @@ class LazyDataFrame:
         *exprs : Expr
             Expressions to add as columns. Each expression must have
             an alias (use .alias("name")) to specify the output column name.
+        **named : Expr
+            Expressions by the name of their column:
+            ``with_columns(total=col("a") + col("b"))``.
 
         Returns
         -------
@@ -428,6 +513,7 @@ class LazyDataFrame:
         ... )
         """
 
+        exprs = given_exprs(exprs, named)
         if not exprs:
             raise ValueError("with_columns() requires at least one expression")
 
@@ -439,13 +525,14 @@ class LazyDataFrame:
                 )
 
         # a column that is there is replaced in its place, as ``assign`` does
-        named = [(extract_output_name(e), e) for e in exprs]
-        new = dict(named)
+        self._check_columns(*exprs)
+        outputs = [(extract_output_name(e), e) for e in exprs]
+        new = dict(outputs)
         existing = self._schema.names
         all_exprs = [new[name] if name in new else col(name) for name in existing]
         # (one name twice is an error of the plan)
         all_exprs += [
-            e for name, e in named if name not in existing or new[name] is not e
+            e for name, e in outputs if name not in existing or new[name] is not e
         ]
 
         new_plan = Project(self._plan, tuple(all_exprs))
@@ -593,7 +680,8 @@ class LazyDataFrame:
         Parameters
         ----------
         *by : Expr or str
-            Columns to group by. Can be column names or expressions.
+            Columns to group by. Can be column names or expressions, one by
+            one or as one list.
 
         Returns
         -------
@@ -610,10 +698,12 @@ class LazyDataFrame:
         ... )
         """
 
+        by = given_exprs(by)
         if not by:
             raise ValueError("group_by() requires at least one column")
 
         group_exprs = normalize_exprs(by)
+        self._check_columns(*group_exprs)
         return LazyGroupBy(self._plan, group_exprs, self._schema)
 
     def group_by_dynamic(
@@ -805,10 +895,12 @@ class LazyDataFrame:
         >>> ldf.sort(col("a") + col("b"))
         """
 
+        by = given_exprs(by)
         if not by:
             raise ValueError("sort() requires at least one column")
 
         sort_exprs = normalize_exprs(by)
+        self._check_columns(*sort_exprs)
 
         # Normalize descending to tuple
         if isinstance(descending, bool):
@@ -844,10 +936,7 @@ class LazyDataFrame:
         >>> ldf.head(10)
         """
 
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}")
-
-        new_plan = Limit(self._plan, n)
+        new_plan = Limit(self._plan, _row_count("n", n))
         return LazyDataFrame(new_plan, self._schema)
 
     def tail(self, n: int = 5) -> LazyDataFrame:
@@ -873,8 +962,7 @@ class LazyDataFrame:
         >>> ldf.tail(10)
         """
 
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}")
+        n = _row_count("n", n)
 
         # Use negative offset to indicate "from end"
         # The evaluator will handle this specially
@@ -943,7 +1031,8 @@ class LazyDataFrame:
         >>> ldf.slice(10, 5)
         >>> ldf.slice(-3)
         """
-        if length is not None and length < 0:
+        offset = _whole("offset", offset)
+        if length is not None and _whole("length", length) < 0:
             raise ValueError(f"length must be non-negative, got {length}")
         if offset < 0:
             rows = self.tail(-offset)
@@ -998,6 +1087,7 @@ class LazyDataFrame:
         >>> ldf.gather_every(10)
         >>> ldf.gather_every(10, offset=3)
         """
+        n, offset = _whole("n", n), _whole("offset", offset)
         if n < 1:
             raise ValueError(f"n must be at least 1, got {n}")
         if offset < 0:
@@ -1083,8 +1173,8 @@ class LazyDataFrame:
         Parameters
         ----------
         *subset : str
-            Column names to consider for identifying duplicates.
-            If not provided, all columns are used.
+            Column names to consider for identifying duplicates, one by one
+            or as one list. If not provided, all columns are used.
 
         Returns
         -------
@@ -1097,28 +1187,36 @@ class LazyDataFrame:
         >>> ldf.distinct("a", "b")  # Only consider columns a and b
         """
 
+        subset = given_exprs(subset)
+        self._check_names(subset)
         subset_tuple = subset if subset else None
         new_plan = Distinct(self._plan, subset_tuple)
         return LazyDataFrame(new_plan, self._schema)
 
-    def rename(self, mapping: dict[str, str]) -> LazyDataFrame:
+    def rename(self, mapping: dict[str, str] | Callable[[str], str]) -> LazyDataFrame:
         """
         Rename columns.
 
         Parameters
         ----------
-        mapping : dict of str to str
-            Maps existing column names to new names.
+        mapping : dict of str to str, or function
+            Maps existing column names to new names; a function is called
+            with each name.
 
         Examples
         --------
         >>> ldf.rename({"a": "x", "b": "y"})
+        >>> ldf.rename(str.upper)
         """
 
-        unknown = set(mapping) - set(self._schema.names)
-        if unknown:
-            raise ValueError(f"rename: unknown columns {sorted(unknown)}")
-
+        if callable(mapping):
+            mapping = {name: mapping(name) for name in self._schema.names}
+        if not isinstance(mapping, dict):
+            raise TypeError(
+                "rename takes a dict of old names to new names, or a function "
+                f"of a name; got {type(mapping).__name__}"
+            )
+        self._check_names(mapping)
         exprs = tuple(
             col(name).alias(mapping[name]) if name in mapping else col(name)
             for name in self._schema.names
@@ -1133,17 +1231,16 @@ class LazyDataFrame:
         Parameters
         ----------
         *columns : str
-            Names of columns to remove.
+            Names of columns to remove, one by one or as one list.
 
         Examples
         --------
         >>> ldf.drop("a", "b")
         """
 
+        columns = given_exprs(columns)
+        self._check_names(columns)
         drop_set = set(columns)
-        unknown = drop_set - set(self._schema.names)
-        if unknown:
-            raise ValueError(f"drop: unknown columns {sorted(unknown)}")
         keep = [name for name in self._schema.names if name not in drop_set]
         if not keep:
             raise ValueError("drop: cannot drop all columns")
@@ -1161,10 +1258,9 @@ class LazyDataFrame:
         >>> ldf.drop_nulls("a", "b")  # null in a or b
         """
 
+        subset = given_exprs(subset)
+        self._check_names(subset)
         cols = list(subset) if subset else self._schema.names
-        unknown = set(cols) - set(self._schema.names)
-        if unknown:
-            raise ValueError(f"drop_nulls: unknown columns {sorted(unknown)}")
 
         predicate = None
         for name in cols:
@@ -1206,9 +1302,12 @@ class LazyDataFrame:
         >>> ldf.cast({"a": "float64", "b": "int32"})
         """
 
-        unknown = set(dtypes) - set(self._schema.names)
-        if unknown:
-            raise ValueError(f"cast: unknown columns {sorted(unknown)}")
+        if not isinstance(dtypes, dict):
+            raise TypeError(
+                "cast takes a dict of column names to dtypes, got "
+                f"{type(dtypes).__name__}"
+            )
+        self._check_names(dtypes)
 
         exprs = tuple(
             col(name).cast(dtypes[name]).alias(name) if name in dtypes else col(name)
@@ -1345,7 +1444,7 @@ class LazyDataFrame:
         given = {**(tables or {}), **frames}
         return to_query(self, given, dialect, not_null, row_order)
 
-    def agg(self, *aggs: Expr) -> LazyDataFrame:
+    def agg(self, *aggs: Expr, **named: Expr) -> LazyDataFrame:
         """
         Aggregate the whole frame to one row.
 
@@ -1367,6 +1466,7 @@ class LazyDataFrame:
         --------
         >>> ldf.agg(col("a").sum().alias("total"), col("a").count().alias("n"))
         """
+        aggs = given_exprs(aggs, named)
         if not aggs:
             raise ValueError("agg needs at least one aggregate expression")
         return LazyGroupBy(self._plan, (), self._schema).agg(*aggs)
@@ -1385,42 +1485,90 @@ class LazyDataFrame:
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
     def sum(self) -> LazyDataFrame:
-        """Sum each numeric column, returning a single-row frame."""
+        """
+        Sum of each numeric column, as one row.
+
+        Examples
+        --------
+        >>> ldf.sum()
+        """
         return self._frame_agg("sum", numeric_only=True)
 
     def mean(self) -> LazyDataFrame:
-        """Mean of each numeric column, returning a single-row frame."""
+        """
+        Mean of each numeric column, as one row.
+
+        Examples
+        --------
+        >>> ldf.mean()
+        """
         return self._frame_agg("mean", numeric_only=True)
 
     def min(self) -> LazyDataFrame:
-        """Minimum of each column, returning a single-row frame."""
+        """
+        Minimum of each column, as one row.
+
+        Examples
+        --------
+        >>> ldf.min()
+        """
         return self._frame_agg("min", numeric_only=False)
 
     def max(self) -> LazyDataFrame:
-        """Maximum of each column, returning a single-row frame."""
+        """
+        Maximum of each column, as one row.
+
+        Examples
+        --------
+        >>> ldf.max()
+        """
         return self._frame_agg("max", numeric_only=False)
 
     def std(self) -> LazyDataFrame:
-        """Standard deviation of each numeric column (single-row frame)."""
+        """
+        Standard deviation of each numeric column, as one row.
+
+        Examples
+        --------
+        >>> ldf.std()
+        """
         return self._frame_agg("std", numeric_only=True)
 
     def var(self) -> LazyDataFrame:
-        """Variance of each numeric column (single-row frame)."""
+        """
+        Variance of each numeric column, as one row.
+
+        Examples
+        --------
+        >>> ldf.var()
+        """
         return self._frame_agg("var", numeric_only=True)
 
     def median(self) -> LazyDataFrame:
-        """Median of each numeric column (single-row frame)."""
+        """
+        Median of each numeric column, as one row.
+
+        Examples
+        --------
+        >>> ldf.median()
+        """
         return self._frame_agg("median", numeric_only=True)
 
     def count(self) -> LazyDataFrame:
-        """Count of non-null values in each column (single-row frame)."""
+        """
+        Number of values that are not missing in each column, as one row.
+
+        Examples
+        --------
+        >>> ldf.count()
+        """
         return self._frame_agg("count", numeric_only=False)
 
     def unpivot(
         self,
-        on: list[str] | None = None,
+        on: str | list[str] | None = None,
         *,
-        index: list[str] | None = None,
+        index: str | list[str] | None = None,
         variable_name: str = "variable",
         value_name: str = "value",
     ) -> LazyDataFrame:
@@ -1429,9 +1577,9 @@ class LazyDataFrame:
 
         Parameters
         ----------
-        on : list of str, optional
+        on : str or list of str, optional
             Columns to unpivot. Defaults to every column not in ``index``.
-        index : list of str, optional
+        index : str or list of str, optional
             Identifier columns to keep on each row.
         variable_name, value_name : str
             Output column names for the melted names and values.
@@ -1442,14 +1590,17 @@ class LazyDataFrame:
         """
 
         names = self._schema.names
-        index_cols = list(index) if index else []
+        index_cols = _names(index)
         if on is not None:
-            on_cols = list(on)
+            on_cols = _names(on)
         else:
-            on_cols = [name for name in names if name not in set(index_cols)]
+            on_cols = tuple(name for name in names if name not in set(index_cols))
         unknown = (set(index_cols) | set(on_cols)) - set(names)
         if unknown:
-            raise ValueError(f"unpivot: unknown columns {sorted(unknown)}")
+            raise KeyError(
+                f"Column {sorted(unknown)[0]!r} not found in schema. "
+                f"Available: {self._schema.names}"
+            )
         if not on_cols:
             raise ValueError("unpivot: no columns to unpivot")
 
@@ -1472,7 +1623,7 @@ class LazyDataFrame:
         on: str | list[str] | None = None,
         left_on: str | list[str] | None = None,
         right_on: str | list[str] | None = None,
-        how: Literal["inner", "left", "right", "outer", "cross"] = "inner",
+        how: JoinHow = "inner",
         suffix: tuple[str, str] = ("_x", "_y"),
     ) -> LazyDataFrame:
         """
@@ -1489,8 +1640,10 @@ class LazyDataFrame:
             Column(s) from the left DataFrame to join on.
         right_on : str or list of str, optional
             Column(s) from the right DataFrame to join on.
-        how : {"inner", "left", "right", "outer", "cross"}, default "inner"
-            Type of join to perform.
+        how : {"inner", "left", "right", "outer", "cross", "semi", "anti"}
+            Type of join to perform, "inner" by default. "semi" keeps the
+            rows of this frame that have a match in ``other`` and "anti"
+            those that have none; both give the columns of this frame only.
         suffix : tuple of str, default ("_x", "_y")
             Suffixes to apply to overlapping column names.
 
@@ -1510,6 +1663,23 @@ class LazyDataFrame:
 
         if isinstance(other, DataFrame):
             other = _as_lazy(other)
+        if not isinstance(other, LazyDataFrame):
+            raise TypeError(
+                f"join takes a LazyDataFrame or a DataFrame, got {type(other).__name__}"
+            )
+        if how not in _JOIN_KINDS:
+            raise ValueError(f"how must be one of {_JOIN_KINDS}, got {how!r}")
+        if not (
+            isinstance(suffix, (tuple, list))
+            and len(suffix) == 2
+            and all(isinstance(part, str) for part in suffix)
+        ):
+            raise TypeError(
+                f"suffix takes two texts, such as ('_x', '_y'); got {suffix!r}"
+            )
+        suffix = (suffix[0], suffix[1])
+        if on is not None and (left_on is not None or right_on is not None):
+            raise ValueError("Pass either 'on', or 'left_on' and 'right_on', not both")
 
         # A cross join takes no keys; passing on/left_on/right_on is
         # contradictory. pandas raises MergeError, but the ``on`` branch below
@@ -1523,15 +1693,13 @@ class LazyDataFrame:
 
         # Normalize on/left_on/right_on to tuples
         if on is not None:
-            on_tuple = (on,) if isinstance(on, str) else tuple(on)
+            on_tuple = _key_names("on", on)
             left_on_tuple = None
             right_on_tuple = None
         elif left_on is not None and right_on is not None:
             on_tuple = None
-            left_on_tuple = (left_on,) if isinstance(left_on, str) else tuple(left_on)
-            right_on_tuple = (
-                (right_on,) if isinstance(right_on, str) else tuple(right_on)
-            )
+            left_on_tuple = _key_names("left_on", left_on)
+            right_on_tuple = _key_names("right_on", right_on)
             if len(left_on_tuple) != len(right_on_tuple):
                 raise ValueError(
                     f"left_on and right_on must have same length, "
@@ -1551,6 +1719,8 @@ class LazyDataFrame:
                 "(unless how='cross')"
             )
 
+        self._check_columns(*(on_tuple or left_on_tuple or ()))
+        other._check_columns(*(on_tuple or right_on_tuple or ()))
         left, right = self, other
         if how == "outer":
             pairs = join_key_pairs(on_tuple, left_on_tuple, right_on_tuple)
@@ -2625,6 +2795,28 @@ class LazyDataFrame:
     def __repr__(self) -> str:
         return f"LazyDataFrame(columns={self.columns})"
 
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> NoReturn:
+            # (only reached for a name the class lacks)
+            if name.startswith("_"):
+                raise AttributeError(name)
+            if name in _EAGER_NAMES:
+                hint = f"; it is called {_EAGER_NAMES[name]} here"
+            elif name in self._schema.names:
+                hint = f"; name the column with col({name!r}) or select({name!r})"
+            else:
+                hint = "; collect() gives the pandas DataFrame"
+            raise AttributeError(
+                f"'LazyDataFrame' object has no attribute {name!r}{hint}"
+            )
+
+    def __getitem__(self, key: object) -> NoReturn:
+        raise TypeError(
+            "a LazyDataFrame is not indexed: choose columns with select(...), "
+            "rows with filter(...), and name a column in an expression with col(...)"
+        )
+
 
 def _write_parquet(
     plan: LogicalPlan,
@@ -2957,7 +3149,7 @@ class LazyGroupBy:
         group_by = tuple(col(extract_output_name(g)) for g in self._group_by)
         return base_plan, group_by, base_plan.resolve_schema()
 
-    def agg(self, *exprs: Expr) -> LazyDataFrame:
+    def agg(self, *exprs: Expr, **named: Expr) -> LazyDataFrame:
         """
         Specify aggregation expressions.
 
@@ -2982,9 +3174,9 @@ class LazyGroupBy:
         ... )
         """
 
+        exprs = given_exprs(exprs, named)
         if not exprs:
             raise ValueError("agg() requires at least one expression")
-
         for e in exprs:
             if not isinstance(e, Expr):
                 raise TypeError(
@@ -3062,7 +3254,7 @@ class LazyGroupBy:
         # Materialize computed group keys so both engines can group by name
         # (the physical kernel otherwise looks up an unmaterialized key).
         base_plan, group_by, _ = self._materialize_computed_keys()
-        new_plan = GroupByHead(base_plan, group_by, n)
+        new_plan = GroupByHead(base_plan, group_by, _row_count("n", n))
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
     def __repr__(self) -> str:

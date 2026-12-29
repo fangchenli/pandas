@@ -72,14 +72,14 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
 
 
 @register_kernel("median", "arrow")
-def arrow_median(arr: PyArrowArray) -> float:
-    """Median of array elements (exact, skipping nulls/NaN)."""
+def arrow_median(arr: PyArrowArray) -> float | None:
+    """Median of array elements (exact, skipping nulls/NaN); None if there are none."""
     # pc.approximate_median is a t-digest approximation; pandas median is
     # exact. pc.quantile is exact and skips nulls and NaN, so the column stays
     # in Arrow.
     result = pc.quantile(arr, q=0.5, interpolation="linear").to_pylist()
     if not result or result[0] is None:
-        return float("nan")
+        return None
     return float(result[0])
 
 

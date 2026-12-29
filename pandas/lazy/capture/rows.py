@@ -535,7 +535,7 @@ class Rows:
             ldf, on = self._key_column(ldf, flag, key)
             # the values keep their name: the optimizer filters a large table
             # by the keys first, but does not look for its column behind another
-            ldf = ldf.join(values, left_on=on, right_on=values.columns[0], how=how)  # type: ignore[arg-type]
+            ldf = ldf.join(values, left_on=on, right_on=values.columns[0], how=how)
         return ldf
 
     def reading(self, exprs: Iterable[Expr]) -> LazyDataFrame:

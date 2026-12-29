@@ -1463,3 +1463,17 @@ def test_first_category_of_a_group():
     df = pd.DataFrame({"g": [1, 1, 2], "s": pd.Categorical(["b", "a", "a"])})
     query = df.lazy().group_by("g").agg(col("s").first().alias("f"))
     assert _all_modes(query)["f"].astype(str).tolist() == ["b", "a"]
+
+
+@pytest.mark.parametrize(
+    "dtype", ["Int64", "Float64", "int64[pyarrow]", "double[pyarrow]"]
+)
+@pytest.mark.parametrize("mode", MODES)
+def test_median_of_no_values_is_missing(dtype, mode):
+    # the Arrow kernel gave NaN, which is a value in these columns
+    frame = pd.DataFrame({"v": pd.array([None, None, None], dtype=dtype)})
+    measure = col("v").median().alias("m")
+    for query in (frame.lazy().agg(measure), frame.lazy().select(measure)):
+        got = query.collect(**mode)
+        assert got["m"].iloc[0] is pd.NA
+        assert not got["m"].notna().any()

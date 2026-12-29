@@ -11,9 +11,16 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal as OneOf,
+    NoReturn,
+    cast,
 )
 
 import numpy as np
+
+from pandas.core.dtypes.common import (
+    is_list_like,
+    pandas_dtype,
+)
 
 from pandas.lazy.ir import (
     Alias,
@@ -24,20 +31,33 @@ from pandas.lazy.ir import (
     Literal,
 )
 from pandas.lazy.naming import extract_output_name  # noqa: F401
-from pandas.lazy.types import column_names
+from pandas.lazy.types import (
+    LazyDtype,
+    column_names,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from pandas import Index
-    from pandas.lazy.types import LazyDtype
 
 
 def _to_expr(value: Any) -> Expr:
     """Convert a value to an Expr, wrapping non-Expr values as Literal."""
     if isinstance(value, Expr):
         return value
-    return Expr(Literal(value))
+    return Expr(Literal(_one_value(value)))
+
+
+def _one_value[T](value: T) -> T:
+    """``value`` if it is a single value, the only kind of constant there is."""
+    if is_list_like(value):
+        raise TypeError(
+            f"a constant in an expression is one value, got {type(value).__name__}. "
+            "Put an array into a column of the frame before .lazy(), and test "
+            "membership with .isin(values)"
+        )
+    return value
 
 
 def _arithmetic(function: str, left: Any, right: Any) -> Expr:
@@ -56,6 +76,81 @@ def _operand(value: Any) -> IRNode:
     ):
         return Literal(node.value.item())
     return node
+
+
+def _whole(name: str, value: object, least: int | None = None) -> int:
+    """``value`` as the whole number that an argument such as a row count is."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be a whole number, got {value!r}")
+    if least is not None and value < least:
+        raise ValueError(f"{name} must be at least {least}, got {value}")
+    return int(value)
+
+
+def _whole_or_none(name: str, value: object, least: int | None = None) -> int | None:
+    return None if value is None else _whole(name, value, least)
+
+
+def _fraction(name: str, value: object) -> float:
+    """``value`` as a number from 0 to 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        raise TypeError(f"{name} must be one number from 0 to 1, got {value!r}")
+    if not 0 <= value <= 1:
+        raise ValueError(f"{name} must be from 0 to 1, got {value}")
+    return float(value)
+
+
+_INTERPOLATIONS = ("linear", "lower", "higher", "midpoint", "nearest")
+
+
+def _is_dtype(dtype: object) -> bool:
+    """Whether a cast can name ``dtype``."""
+    if isinstance(dtype, str):
+        return _is_dtype_name(dtype)
+    if dtype is None:
+        # (NumPy would read float64)
+        return False
+    if isinstance(dtype, LazyDtype):
+        return True
+    try:
+        pandas_dtype(dtype)
+    except TypeError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=256)
+def _is_dtype_name(name: str) -> bool:
+    try:
+        pandas_dtype(name)
+    except TypeError:
+        return False
+    return True
+
+
+def _text(name: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be text, got {value!r}")
+    return value
+
+
+def _fill(value: object) -> str:
+    if not isinstance(value, str) or len(value) != 1:
+        raise TypeError(f"fillchar must be one character, got {value!r}")
+    return value
+
+
+def _affixes(value: object) -> str | tuple[str, ...]:
+    """The text, or tuple of texts, that startswith and endswith look for."""
+    if isinstance(value, tuple) and all(isinstance(item, str) for item in value):
+        return value
+    return _text("pattern", value)
+
+
+def _one_of(name: str, value: object, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+    return value
 
 
 def col(name: str) -> Expr:
@@ -98,6 +193,19 @@ def whole_frame(columns: Index) -> tuple[Expr, ...]:
     if isinstance(columns.dtype, StringDtype) and not columns.hasnans:
         # (known from the last query on the frame)
         names = column_names(columns)
+    other = next((name for name in names if not isinstance(name, str)), None)
+    if columns.nlevels > 1:
+        raise TypeError(
+            "lazy pandas names columns by text, and this frame's columns are a "
+            f"MultiIndex (first label {other!r}). Flatten them first, for example "
+            "df.set_axis(['_'.join(label) for label in df.columns], axis=1).lazy()"
+        )
+    if other is not None:
+        raise TypeError(
+            "lazy pandas names columns by text, and this frame has the label "
+            f"{other!r} ({type(other).__name__}). Rename the columns first, for "
+            "example df.rename(columns=str).lazy()"
+        )
     return tuple(map(col, names))
 
 
@@ -124,7 +232,59 @@ def lit(value: Any, dtype: LazyDtype | None = None) -> Expr:
     >>> expr
     Expr(Literal(42))
     """
-    return Expr(Literal(value, dtype))
+    return Expr(Literal(_one_value(value), dtype))
+
+
+# the method of an expression for a NumPy function of one argument, and the
+# operator (and its reflection) for one of two
+_UFUNC_METHODS = {
+    "sqrt": "sqrt",
+    "exp": "exp",
+    "log": "log",
+    "log2": "log2",
+    "log10": "log10",
+    "log1p": "log1p",
+    "floor": "floor",
+    "ceil": "ceil",
+    "absolute": "abs",
+    "negative": "__neg__",
+    "positive": "__pos__",
+    "invert": "__invert__",
+}
+_UFUNC_OPERATORS = {
+    "add": ("__add__", "__radd__"),
+    "subtract": ("__sub__", "__rsub__"),
+    "multiply": ("__mul__", "__rmul__"),
+    "divide": ("__truediv__", "__rtruediv__"),
+    "floor_divide": ("__floordiv__", "__rfloordiv__"),
+    "remainder": ("__mod__", "__rmod__"),
+    "power": ("__pow__", "__rpow__"),
+    "bitwise_and": ("__and__", "__rand__"),
+    "bitwise_or": ("__or__", "__ror__"),
+    "greater": ("__gt__", "__lt__"),
+    "greater_equal": ("__ge__", "__le__"),
+    "less": ("__lt__", "__gt__"),
+    "less_equal": ("__le__", "__ge__"),
+    "equal": ("__eq__", "__eq__"),
+    "not_equal": ("__ne__", "__ne__"),
+}
+
+# what a method of eager pandas is called here
+_EAGER_NAMES = {
+    "isna": "is_null",
+    "isnull": "is_null",
+    "notna": "is_not_null",
+    "notnull": "is_not_null",
+    "fillna": "fill_null",
+    "astype": "cast",
+    "cumsum": "cum_sum",
+    "cumprod": "cum_prod",
+    "cummax": "cum_max",
+    "cummin": "cum_min",
+    "nunique": "n_unique",
+    "prod": "product",
+    "rename": "alias",
+}
 
 
 class Expr:
@@ -173,6 +333,41 @@ class Expr:
 
     def __repr__(self) -> str:
         return f"Expr({self._ir!r})"
+
+    # an array or a Series beside an expression is refused as a constant;
+    # without these NumPy and pandas make an expression of each element
+    __pandas_priority__ = 5000
+
+    def __array_ufunc__(
+        self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
+    ) -> Expr:
+        """``np.sqrt(col("a"))`` and the like, as the method of that name."""
+        if method == "__call__" and not kwargs:
+            name = ufunc.__name__
+            if len(inputs) == 1 and name in _UFUNC_METHODS:
+                return getattr(self, _UFUNC_METHODS[name])()
+            if len(inputs) == 2 and name in _UFUNC_OPERATORS:
+                # (NumPy hands its own numbers over as arrays without dimensions)
+                left, right = (
+                    value[()]
+                    if isinstance(value, np.ndarray) and value.ndim == 0
+                    else value
+                    for value in inputs
+                )
+                forward, reflected = _UFUNC_OPERATORS[name]
+                if isinstance(left, Expr):
+                    return getattr(left, forward)(right)
+                return getattr(right, reflected)(left)
+        raise TypeError(f"np.{ufunc.__name__} cannot be applied to an expression")
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> NoReturn:
+            # (only reached for a name the class lacks)
+            hint = ""
+            if name in _EAGER_NAMES:
+                hint = f"; it is called {_EAGER_NAMES[name]} here"
+            raise AttributeError(f"'Expr' object has no attribute {name!r}{hint}")
 
     # -------------------------------------------------------------------------
     # Arithmetic operators
@@ -248,6 +443,16 @@ class Expr:
 
     def __abs__(self) -> Expr:
         """Absolute value: abs(col("a"))"""
+        return Expr(Call("abs", (self._ir,)))
+
+    def abs(self) -> Expr:
+        """
+        Absolute value of each element.
+
+        Examples
+        --------
+        >>> col("change").abs()
+        """
         return Expr(Call("abs", (self._ir,)))
 
     # -------------------------------------------------------------------------
@@ -328,14 +533,14 @@ class Expr:
         """Check if values are not null/NA: col("a").is_not_null()"""
         return Expr(Call("is_not_null", (self._ir,)))
 
-    def isin(self, values: list[Any] | tuple[Any, ...] | set[Any]) -> Expr:
+    def isin(self, values: Iterable[Any]) -> Expr:
         """
         Check if values are contained in a set of values.
 
         Parameters
         ----------
-        values : list, tuple, or set
-            The set of values to check membership against.
+        values : list, tuple, set, array, Series or other iterable
+            The values to check membership against.
 
         Returns
         -------
@@ -347,13 +552,12 @@ class Expr:
         >>> col("payment_type").isin([1, 2])
         >>> col("region").isin(["North", "South", "East"])
         """
-        # Convert to list for consistent handling
-        if isinstance(values, (set, tuple)):
-            values = list(values)
-        if not isinstance(values, list):
+        if isinstance(values, Expr) or not is_list_like(values):
             raise TypeError(
-                f"values must be a list, tuple, or set, got {type(values).__name__}"
+                "isin takes a list of values (or a tuple, set, array or Series), "
+                f"got {type(values).__name__}"
             )
+        values = list(values)
         # Pass values as a kwarg since it's a set, not a column reference
         return Expr(Call("isin", (self._ir,), {"values": values}))
 
@@ -409,7 +613,8 @@ class Expr:
         >>> col("a").cast(int)
         >>> col("a").cast("string")
         """
-
+        if not _is_dtype(dtype):
+            raise TypeError(f"cast: {dtype!r} is not a dtype")
         return Expr(Cast(self._ir, dtype))
 
     # -------------------------------------------------------------------------
@@ -509,7 +714,11 @@ class Expr:
         --------
         >>> col("a").std()
         """
-        return Expr(Call("std", (self._ir,), {"ddof": ddof}, is_aggregate=True))
+        return Expr(
+            Call(
+                "std", (self._ir,), {"ddof": _whole("ddof", ddof, 0)}, is_aggregate=True
+            )
+        )
 
     def var(self, ddof: int = 1) -> Expr:
         """
@@ -529,7 +738,11 @@ class Expr:
         --------
         >>> col("a").var()
         """
-        return Expr(Call("var", (self._ir,), {"ddof": ddof}, is_aggregate=True))
+        return Expr(
+            Call(
+                "var", (self._ir,), {"ddof": _whole("ddof", ddof, 0)}, is_aggregate=True
+            )
+        )
 
     def corr(self, other: Expr) -> Expr:
         """
@@ -649,7 +862,12 @@ class Expr:
             Call(
                 "quantile",
                 (self._ir,),
-                {"q": q, "interpolation": interpolation},
+                {
+                    "q": _fraction("q", q),
+                    "interpolation": _one_of(
+                        "interpolation", interpolation, _INTERPOLATIONS
+                    ),
+                },
                 is_aggregate=True,
             )
         )
@@ -729,10 +947,18 @@ class Expr:
         >>> col("price").round(2)
         """
         if mode == "half_away_from_zero":
-            return Expr(Call("round_away", (self._ir,), {"decimals": decimals}))
+            return Expr(
+                Call(
+                    "round_away",
+                    (self._ir,),
+                    {"decimals": _whole("decimals", decimals)},
+                )
+            )
         if mode != "half_to_even":
             raise ValueError(f"mode is half_to_even or half_away_from_zero, not {mode}")
-        return Expr(Call("round", (self._ir,), {"decimals": decimals}))
+        return Expr(
+            Call("round", (self._ir,), {"decimals": _whole("decimals", decimals)})
+        )
 
     def sqrt(self) -> Expr:
         """
@@ -895,7 +1121,7 @@ class Expr:
         >>> col("a").diff()
         >>> col("a").diff(periods=2)
         """
-        return Expr(Call("diff", (self._ir,), {"periods": periods}))
+        return Expr(Call("diff", (self._ir,), {"periods": _whole("periods", periods)}))
 
     def pct_change(self, periods: int = 1) -> Expr:
         """
@@ -915,7 +1141,9 @@ class Expr:
         --------
         >>> col("price").pct_change()
         """
-        return Expr(Call("pct_change", (self._ir,), {"periods": periods}))
+        return Expr(
+            Call("pct_change", (self._ir,), {"periods": _whole("periods", periods)})
+        )
 
     def shift(self, periods: int = 1, fill_value: Any = None) -> Expr:
         """
@@ -939,7 +1167,11 @@ class Expr:
         >>> col("a").shift(-1, fill_value=0)
         """
         return Expr(
-            Call("shift", (self._ir,), {"periods": periods, "fill_value": fill_value})
+            Call(
+                "shift",
+                (self._ir,),
+                {"periods": _whole("periods", periods), "fill_value": fill_value},
+            )
         )
 
     def between(self, left: Any, right: Any, inclusive: str = "both") -> Expr:
@@ -969,7 +1201,13 @@ class Expr:
             Call(
                 "between",
                 (self._ir,),
-                {"left": left, "right": right, "inclusive": inclusive},
+                {
+                    "left": left,
+                    "right": right,
+                    "inclusive": _one_of(
+                        "inclusive", inclusive, ("both", "neither", "left", "right")
+                    ),
+                },
             )
         )
 
@@ -992,7 +1230,9 @@ class Expr:
         >>> col("a").ffill()
         >>> col("a").ffill(limit=2)
         """
-        return Expr(Call("ffill", (self._ir,), {"limit": limit}))
+        return Expr(
+            Call("ffill", (self._ir,), {"limit": _whole_or_none("limit", limit, 1)})
+        )
 
     def bfill(self, limit: int | None = None) -> Expr:
         """
@@ -1013,7 +1253,9 @@ class Expr:
         >>> col("a").bfill()
         >>> col("a").bfill(limit=2)
         """
-        return Expr(Call("bfill", (self._ir,), {"limit": limit}))
+        return Expr(
+            Call("bfill", (self._ir,), {"limit": _whole_or_none("limit", limit, 1)})
+        )
 
     # -------------------------------------------------------------------------
     # Window functions
@@ -1161,7 +1403,9 @@ class Expr:
         >>> col("value").lag(2, default=0).over("group")
         """
         default_node = _to_expr(default)._ir if default is not None else None
-        return Expr(Call("lag", (self._ir,), {"n": n, "default": default_node}))
+        return Expr(
+            Call("lag", (self._ir,), {"n": _whole("n", n), "default": default_node})
+        )
 
     def lead(self, n: int = 1, default: Any = None) -> Expr:
         """
@@ -1185,7 +1429,9 @@ class Expr:
         >>> col("value").lead(2, default=0).over("group")
         """
         default_node = _to_expr(default)._ir if default is not None else None
-        return Expr(Call("lead", (self._ir,), {"n": n, "default": default_node}))
+        return Expr(
+            Call("lead", (self._ir,), {"n": _whole("n", n), "default": default_node})
+        )
 
     def cum_sum(self) -> Expr:
         """
@@ -1290,7 +1536,10 @@ class Expr:
             Call(
                 "rolling_sum",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1318,7 +1567,10 @@ class Expr:
             Call(
                 "rolling_mean",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1346,7 +1598,10 @@ class Expr:
             Call(
                 "rolling_min",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1374,7 +1629,10 @@ class Expr:
             Call(
                 "rolling_max",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1406,7 +1664,11 @@ class Expr:
             Call(
                 "rolling_std",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods, "ddof": ddof},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                    "ddof": _whole("ddof", ddof, 0),
+                },
             )
         )
 
@@ -1438,7 +1700,11 @@ class Expr:
             Call(
                 "rolling_var",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods, "ddof": ddof},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                    "ddof": _whole("ddof", ddof, 0),
+                },
             )
         )
 
@@ -1466,7 +1732,10 @@ class Expr:
             Call(
                 "rolling_median",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1494,7 +1763,10 @@ class Expr:
             Call(
                 "rolling_argmax",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1522,7 +1794,10 @@ class Expr:
             Call(
                 "rolling_argmin",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1555,7 +1830,11 @@ class Expr:
             Call(
                 "rolling_rank",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods, "pct": pct},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                    "pct": pct,
+                },
             )
         )
 
@@ -1583,7 +1862,10 @@ class Expr:
             Call(
                 "rolling_count",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1616,7 +1898,11 @@ class Expr:
             Call(
                 "rolling_quantile",
                 (self._ir,),
-                {"window": window, "quantile": quantile, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "quantile": _fraction("quantile", quantile),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1644,7 +1930,10 @@ class Expr:
             Call(
                 "rolling_skew",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1672,7 +1961,10 @@ class Expr:
             Call(
                 "rolling_kurt",
                 (self._ir,),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1708,9 +2000,9 @@ class Expr:
                 "rolling_apply",
                 (self._ir,),
                 {
-                    "window": window,
+                    "window": _whole("window", window, 0),
                     "func": func,
-                    "min_periods": min_periods,
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
                     "raw": raw,
                 },
             )
@@ -1747,7 +2039,10 @@ class Expr:
             Call(
                 "rolling_cov",
                 (self._ir, other_expr._ir),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1782,7 +2077,10 @@ class Expr:
             Call(
                 "rolling_corr",
                 (self._ir, other_expr._ir),
-                {"window": window, "min_periods": min_periods},
+                {
+                    "window": _whole("window", window, 0),
+                    "min_periods": _whole_or_none("min_periods", min_periods, 0),
+                },
             )
         )
 
@@ -1961,7 +2259,7 @@ class ExprStringAccessor:
         >>> col("text").str.contains("foo")
         >>> col("text").str.contains("foo", regex=False)
         """
-        return self._make_call("str_contains", pattern, regex=regex)
+        return self._make_call("str_contains", _text("pattern", pattern), regex=regex)
 
     def startswith(self, pattern: str) -> Expr:
         """
@@ -1981,7 +2279,9 @@ class ExprStringAccessor:
         --------
         >>> col("name").str.startswith("Dr.")
         """
-        return self._make_call("str_startswith", pattern)
+        return Expr(
+            Call("str_startswith", (self._expr._ir, Literal(_affixes(pattern))))
+        )
 
     def endswith(self, pattern: str) -> Expr:
         """
@@ -2001,7 +2301,7 @@ class ExprStringAccessor:
         --------
         >>> col("name").str.endswith(".txt")
         """
-        return self._make_call("str_endswith", pattern)
+        return Expr(Call("str_endswith", (self._expr._ir, Literal(_affixes(pattern)))))
 
     def replace(self, pat: str, repl: str, *, regex: bool = True) -> Expr:
         """
@@ -2026,7 +2326,9 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.replace("old", "new")
         """
-        return self._make_call("str_replace", pat, repl, regex=regex)
+        return self._make_call(
+            "str_replace", _text("pat", pat), _text("repl", repl), regex=regex
+        )
 
     def slice(self, start: int | None = None, stop: int | None = None) -> Expr:
         """
@@ -2048,7 +2350,11 @@ class ExprStringAccessor:
         --------
         >>> col("name").str.slice(0, 3)
         """
-        return self._make_call("str_slice", start=start, stop=stop)
+        return self._make_call(
+            "str_slice",
+            start=_whole_or_none("start", start),
+            stop=_whole_or_none("stop", stop),
+        )
 
     def capitalize(self) -> Expr:
         """
@@ -2116,7 +2422,7 @@ class ExprStringAccessor:
         >>> col("name").str.center(10)
         >>> col("name").str.center(10, "-")
         """
-        return self._make_call("str_center", width, fillchar)
+        return self._make_call("str_center", _whole("width", width), _fill(fillchar))
 
     def pad(self, width: int, side: str = "left", fillchar: str = " ") -> Expr:
         """
@@ -2140,7 +2446,12 @@ class ExprStringAccessor:
         --------
         >>> col("name").str.pad(10, side="left")
         """
-        return self._make_call("str_pad", width, side=side, fillchar=fillchar)
+        return self._make_call(
+            "str_pad",
+            _whole("width", width),
+            side=_one_of("side", side, ("left", "right", "both")),
+            fillchar=_fill(fillchar),
+        )
 
     def zfill(self, width: int) -> Expr:
         """
@@ -2160,7 +2471,7 @@ class ExprStringAccessor:
         --------
         >>> col("id").str.zfill(5)
         """
-        return self._make_call("str_zfill", width)
+        return self._make_call("str_zfill", _whole("width", width))
 
     def count(self, pattern: str) -> Expr:
         """
@@ -2180,7 +2491,7 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.count("a")
         """
-        return self._make_call("str_count", pattern)
+        return self._make_call("str_count", _text("pattern", pattern))
 
     def find(self, sub: str, start: int = 0, end: int | None = None) -> Expr:
         """
@@ -2204,7 +2515,12 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.find("needle")
         """
-        return self._make_call("str_find", sub, start=start, end=end)
+        return self._make_call(
+            "str_find",
+            _text("sub", sub),
+            start=_whole("start", start),
+            end=_whole_or_none("end", end),
+        )
 
     def match(self, pattern: str) -> Expr:
         """
@@ -2224,7 +2540,7 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.match(r"^[A-Z]")
         """
-        return self._make_call("str_match", pattern)
+        return self._make_call("str_match", _text("pattern", pattern))
 
     def reverse(self) -> Expr:
         """
@@ -2399,7 +2715,9 @@ class ExprStringAccessor:
         >>> col("text").str.split(" ")
         >>> col("text").str.split(",", n=2)
         """
-        return self._make_call("str_split", pattern, n, regex=regex)
+        return self._make_call(
+            "str_split", _text("pattern", pattern), _whole("n", n), regex=regex
+        )
 
     def rsplit(self, pattern: str = " ", n: int = -1) -> Expr:
         """
@@ -2421,7 +2739,7 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.rsplit(" ", n=2)
         """
-        return self._make_call("str_rsplit", pattern, n)
+        return self._make_call("str_rsplit", _text("pattern", pattern), _whole("n", n))
 
     def repeat(self, repeats: int) -> Expr:
         """
@@ -2441,6 +2759,8 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.repeat(3)
         """
+        if not isinstance(repeats, Expr):
+            repeats = _whole("repeats", repeats, 0)
         return self._make_call("str_repeat", repeats)
 
     def get(self, index: int) -> Expr:
@@ -2462,7 +2782,7 @@ class ExprStringAccessor:
         >>> col("text").str.get(0)  # First character
         >>> col("text").str.get(-1)  # Last character
         """
-        return self._make_call("str_get", index)
+        return self._make_call("str_get", _whole("index", index))
 
     def ljust(self, width: int, fillchar: str = " ") -> Expr:
         """
@@ -2484,7 +2804,7 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.ljust(10)
         """
-        return self._make_call("str_ljust", width, fillchar)
+        return self._make_call("str_ljust", _whole("width", width), _fill(fillchar))
 
     def rjust(self, width: int, fillchar: str = " ") -> Expr:
         """
@@ -2506,7 +2826,7 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.rjust(10)
         """
-        return self._make_call("str_rjust", width, fillchar)
+        return self._make_call("str_rjust", _whole("width", width), _fill(fillchar))
 
     def normalize(self, form: str = "NFC") -> Expr:
         """
@@ -2526,7 +2846,9 @@ class ExprStringAccessor:
         --------
         >>> col("text").str.normalize("NFC")
         """
-        return self._make_call("str_normalize", form)
+        return self._make_call(
+            "str_normalize", _one_of("form", form, ("NFC", "NFKC", "NFD", "NFKD"))
+        )
 
 
 class ExprDatetimeAccessor:
@@ -3138,6 +3460,14 @@ class Then:
     def __init__(self, cases: tuple[tuple[Expr, Expr], ...]) -> None:
         self._cases = cases
 
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> NoReturn:
+            raise AttributeError(
+                "when(...).then(...) is not an expression yet: finish it with "
+                f".otherwise(value) before .{name}"
+            )
+
     def when(self, condition: Expr) -> When:
         """
         Add another condition to the chain.
@@ -3231,6 +3561,36 @@ def coalesce(*exprs: Expr | Any) -> Expr:
 
     expr_nodes = tuple(_to_expr(e)._ir for e in exprs)
     return Expr(Call("coalesce", expr_nodes))
+
+
+def given_exprs[T](
+    exprs: tuple[T, ...], named: dict[str, Expr] | None = None
+) -> tuple[T, ...]:
+    """
+    The expressions of a call such as ``select("a", b, c=d)``.
+
+    They may be given one by one or as one list; a keyword is the name of
+    its expression, and a cast of a column keeps the column's name.
+    """
+    if len(exprs) == 1 and isinstance(exprs[0], (list, tuple)):
+        exprs = tuple(exprs[0])
+    out = [_cast_keeps_name(e) for e in exprs]
+    for name, e in (named or {}).items():
+        if not isinstance(e, Expr):
+            raise TypeError(
+                f"{name}= takes an expression, got {type(e).__name__}. "
+                "Use lit(value) for a constant or col('name') for a column."
+            )
+        out.append(cast("T", e.alias(name)))
+    return tuple(out)
+
+
+def _cast_keeps_name[T](e: T) -> T:
+    if isinstance(e, Expr):
+        node = e._ir
+        if isinstance(node, Cast) and isinstance(node.arg, FieldRef):
+            return cast("T", e.alias(node.arg.name))
+    return e
 
 
 def normalize_exprs(exprs: tuple[Expr | str, ...]) -> tuple[Expr, ...]:

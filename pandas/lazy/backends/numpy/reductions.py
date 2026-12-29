@@ -209,9 +209,33 @@ def numpy_count(arr: np.ndarray) -> int:
         return len(arr)
 
 
+# Rows of float32 that are converted at a time: they stay in the processor's cache
+_SINGLE_BLOCK = 1 << 16
+
+
+def _single_var(arr: np.ndarray, ddof: int) -> float:
+    """The variance of float32 values, added up in float64 as the sum and the mean
+    are: in float32 the last digits of a few hundred values are already off."""
+    blocks = [arr[at : at + _SINGLE_BLOCK] for at in range(0, len(arr), _SINGLE_BLOCK)]
+    if _has_nan(arr):
+        blocks = [block[~np.isnan(block)] for block in blocks]
+    count = sum(map(len, blocks))
+    if count <= ddof:
+        return np.nan
+    mean = sum(block.sum(dtype=np.float64) for block in blocks) / count
+    squares = 0.0
+    for block in blocks:
+        off = block.astype(np.float64)
+        off -= mean
+        squares += float(off @ off)
+    return squares / (count - ddof)
+
+
 @register_kernel("std", "numpy")
 def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Standard deviation (ignoring NaN)."""
+    if arr.dtype == np.float32:
+        return np.float32(np.sqrt(_single_var(arr, ddof)))
     if use_bottleneck() and arr.dtype.kind == "f":
         if len(arr) <= ddof:
             return arr.dtype.type(np.nan)
@@ -224,6 +248,8 @@ def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
 @register_kernel("var", "numpy")
 def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Variance (ignoring NaN)."""
+    if arr.dtype == np.float32:
+        return np.float32(_single_var(arr, ddof))
     if use_bottleneck() and arr.dtype.kind == "f":
         if len(arr) <= ddof:
             return arr.dtype.type(np.nan)
