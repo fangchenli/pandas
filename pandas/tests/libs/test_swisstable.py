@@ -13,7 +13,9 @@ import pytest
 
 from pandas._libs import swisstable
 
+import pandas as pd
 import pandas._testing as tm
+from pandas.core import algorithms as algos
 
 
 class TestSwissInt64Map:
@@ -965,3 +967,111 @@ class TestDuplicated:
         values = np.array([1, 2, 3], dtype=np.int64)
         with pytest.raises(ValueError, match="keep must be either"):
             swisstable.duplicated_int64(values, keep="invalid")
+
+
+INTS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
+DTYPES = [*INTS, "float32", "float64", "complex64", "complex128"]
+
+
+def _map_class(dtype):
+    name = dtype.replace("uint", "UInt") if dtype[0] == "u" else dtype.capitalize()
+    return getattr(swisstable, f"Swiss{name}Map")
+
+
+class TestGrowth:
+    @pytest.mark.parametrize("n", [26, 27, 32, 53, 64, 105, 1000])
+    def test_no_key_lost_when_growing(self, n):
+        # keys whose probe wrapped around the end were overwritten on rehash
+        table = swisstable.SwissInt64Map()
+        values = np.arange(n)
+        for value in values:
+            table[value] = value
+        assert len(table) == n
+        tm.assert_numpy_array_equal(table.lookup(values), values)
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    def test_sized_for_all_values(self, dtype):
+        values = np.arange(100).astype(dtype)
+        table = _map_class(dtype)(len(values))
+        capacity = table.capacity
+        table.map_locations(values)
+        assert table.capacity == capacity
+
+    def test_matches_dict_with_deletes(self):
+        rng = np.random.default_rng(2)
+        table = swisstable.SwissInt64Map()
+        expected = {}
+        for key, delete in zip(
+            rng.integers(0, 60, 20_000).tolist(),
+            (rng.random(20_000) < 0.5).tolist(),
+            strict=True,
+        ):
+            if delete:
+                assert table.delete(key) == (expected.pop(key, None) is not None)
+            else:
+                table[key] = expected[key] = key
+            assert len(table) == len(expected)
+        assert dict(table.items()) == expected
+        # tombstones are dropped on rehash instead of growing the table
+        assert table.capacity <= 256
+
+
+@pytest.mark.parametrize("dtype", [*DTYPES, "M8[ns]", "m8[ns]"])
+class TestMatchesKhash:
+    """The option must not change any result."""
+
+    @pytest.fixture(params=["contiguous", "strided", "reversed"])
+    def values(self, dtype, request):
+        values = (np.arange(90) % 40).astype(dtype)
+        if values.dtype.kind in "fcmM":
+            values[::7] = "NaT" if values.dtype.kind in "mM" else np.nan
+        if request.param == "strided":
+            return np.repeat(values, 2)[::2]
+        return values[::-1] if request.param == "reversed" else values
+
+    @pytest.fixture(
+        params=[
+            lambda x: algos.factorize_array(x),
+            lambda x: algos.factorize_array(x, use_na_sentinel=False),
+            lambda x: algos.factorize_array(x, size_hint=1),
+            lambda x: algos.factorize_array(x, mask=np.arange(len(x)) % 5 == 0),
+            algos.unique,
+            algos.duplicated,
+            lambda x: algos.duplicated(x, keep="last"),
+            lambda x: algos.duplicated(x, keep=False),
+            lambda x: algos.isin(x, x[:30]),
+            lambda x: algos.isin(x[:30], x[20:]),
+        ]
+    )
+    def func(self, request):
+        return request.param
+
+    def test_matches_khash(self, values, func):
+        with pd.option_context("compute.use_swisstable", False):
+            expected = func(values)
+        with pd.option_context("compute.use_swisstable", True):
+            result = func(values)
+        if not isinstance(expected, tuple):
+            result, expected = (result,), (expected,)
+        for left, right in zip(result, expected, strict=True):
+            tm.assert_numpy_array_equal(left, right)
+
+
+@pytest.mark.parametrize("dtype", INTS)
+def test_factorize_na_value(dtype):
+    values = np.array([3, 1, 3, 2], dtype=dtype)
+    uniques, codes = _map_class(dtype)().factorize(values, na_value=3)
+    tm.assert_numpy_array_equal(codes, np.array([-1, 0, -1, 1], dtype=np.intp))
+    tm.assert_numpy_array_equal(uniques, np.array([1, 2], dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_unique_inverse_mask(dtype):
+    values = np.array([3, 1, 3, 2, 1], dtype=dtype)
+    mask = np.array([0, 1, 0, 0, 1], dtype=np.uint8)
+    uniques, labels, result_mask = _map_class(dtype)().unique(
+        values, return_inverse=True, mask=mask
+    )
+    tm.assert_numpy_array_equal(labels, np.array([0, 1, 0, 2, 1], dtype=np.intp))
+    tm.assert_numpy_array_equal(result_mask, np.array([0, 1, 0], dtype=np.uint8))
+    tm.assert_numpy_array_equal(uniques, np.array([3, 1, 2], dtype=dtype))

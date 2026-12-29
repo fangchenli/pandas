@@ -31,7 +31,6 @@ Integration Methods (matching khash HashTable API):
 - duplicated_*(): Standalone functions for finding duplicated values
 """
 
-cimport cython
 from libc.math cimport isnan
 from libc.stddef cimport size_t
 from libc.stdint cimport (
@@ -59,13 +58,9 @@ ctypedef intp_t c_ssize_t
 
 cnp.import_array()
 
-# Core functions from swisstable_core.h for inlining
 cdef extern from "swisstable/swisstable_core.h" nogil:
-    int8_t swiss_h2(uint64_t hash)
-
-# Hash functions for int64
-cdef extern from "swisstable/swisstable_types.h" nogil:
-    uint64_t hash_int64(int64_t key)
+    size_t swiss_capacity_for(size_t n)
+    size_t swiss_capacity_hint(size_t n)
 
 # External declarations for all Swiss Table types
 cdef extern from "swisstable/swisstable_types.h" nogil:
@@ -404,22 +399,6 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
 
 
 # =============================================================================
-# Inline helper functions for hot paths
-# These avoid C function call overhead by directly accessing table internals
-# =============================================================================
-
-# Control byte constants
-DEF CTRL_EMPTY = -128  # 0x80
-DEF CTRL_DELETED = -2  # 0xFE
-
-
-@cython.cdivision(True)
-cdef inline bint _is_full(int8_t ctrl) noexcept nogil:
-    """Check if control byte indicates occupied slot (0x00-0x7F)"""
-    return ctrl >= 0
-
-
-# =============================================================================
 # Int64 Map
 # =============================================================================
 cdef class SwissInt64Map:
@@ -432,7 +411,7 @@ cdef class SwissInt64Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_int64_init_with_capacity(size_hint)
+            self.table = swiss_int64_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_int64_init()
         if self.table == NULL:
@@ -541,6 +520,10 @@ cdef class SwissInt64Map:
             Py_ssize_t n = len(values)
             int ret = 0
 
+        # The C functions below read a contiguous buffer
+        if values.shape[0] > 1 and values.strides[0] != sizeof(int64_t):
+            values = np.ascontiguousarray(values)
+
         with nogil:
             ret = swiss_int64_map_locations(self.table, &values[0], <size_t>n)
         if ret == -1:
@@ -568,6 +551,10 @@ cdef class SwissInt64Map:
         cdef:
             Py_ssize_t n = len(values)
             int64_t[::1] locs = np.empty(n, dtype=np.int64)
+
+        # The C functions below read a contiguous buffer
+        if values.shape[0] > 1 and values.strides[0] != sizeof(int64_t):
+            values = np.ascontiguousarray(values)
 
         with nogil:
             swiss_int64_lookup_batch(self.table, &values[0], <size_t>n, &locs[0])
@@ -599,7 +586,7 @@ cdef class SwissInt64Map:
             Mask indicating which uniques are NA (1=NA, 0=valid)
         """
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             int64_t val
             size_t idx
             int ret = 0
@@ -625,16 +612,11 @@ cdef class SwissInt64Map:
                             uniques_arr[count] = values[i]  # Value irrelevant for NA
                             result_mask_arr[count] = 1  # Mark as NA
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            # Subsequent NA - find previous NA index
-                            # Since NA is always first in the unique order among NAs
-                            # we need to find it by scanning result_mask
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_int64_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -728,13 +710,15 @@ cdef class SwissInt64Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            int64_t na_value2 = na_value if use_na_value else 0
 
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_int64_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
+        # The C functions below read a contiguous buffer
+        if values.shape[0] > 1 and values.strides[0] != sizeof(int64_t):
+            values = np.ascontiguousarray(values)
 
         # Fast path: no mask - use C batch function for maximum performance
-        if not uses_mask:
+        if not uses_mask and not use_na_value:
             with nogil:
                 count = swiss_int64_factorize_batch(
                     self.table, &values[0], <size_t>n,
@@ -746,11 +730,12 @@ cdef class SwissInt64Map:
             return uniques, np.asarray(labels)
 
         # Slow path: handle masked values
-        mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
+        if uses_mask:
+            mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
 
         with nogil:
             for i in range(n):
-                if mask_view[i]:
+                if uses_mask and mask_view[i]:
                     # Masked value - treat as NA
                     if ignore_na:
                         labels[i] = na_sentinel
@@ -764,6 +749,8 @@ cdef class SwissInt64Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     # Find-first approach: check if key exists before insert
@@ -817,8 +804,14 @@ def ismember_int64(const int64_t[:] arr, const int64_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result_view
 
+    # The C functions below read a contiguous buffer
+    if arr.shape[0] > 1 and arr.strides[0] != sizeof(int64_t):
+        arr = np.ascontiguousarray(arr)
+    if values.shape[0] > 1 and values.strides[0] != sizeof(int64_t):
+        values = np.ascontiguousarray(values)
+
     # Build the lookup table from values
-    table = swiss_int64_init_with_capacity(<size_t>n_values)
+    table = swiss_int64_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -869,7 +862,11 @@ def value_count_int64(const int64_t[:] values, bint dropna=True):
         size_t[::1] indices_arr = np.empty(n, dtype=np.uintp)
         int64_t[::1] counts_arr
 
-    table = swiss_int64_init_with_capacity(<size_t>n)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(int64_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_int64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -937,7 +934,7 @@ def duplicated_int64(const int64_t[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_int64_init_with_capacity(<size_t>n)
+    table = swiss_int64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -1031,7 +1028,7 @@ cdef class SwissUInt64Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_uint64_init_with_capacity(size_hint)
+            self.table = swiss_uint64_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_uint64_init()
         if self.table == NULL:
@@ -1059,7 +1056,9 @@ cdef class SwissUInt64Map:
     def clear(self):
         swiss_uint64_clear(self.table)
 
-    def __getitem__(self, uint64_t key):
+    def __getitem__(self, object item):
+        # a uint64_t argument is converted through Py_ssize_t and overflows
+        cdef uint64_t key = item
         cdef size_t val
         if swiss_uint64_get(self.table, key, &val):
             return val
@@ -1146,7 +1145,7 @@ cdef class SwissUInt64Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             uint64_t val
             size_t idx
             int ret = 0
@@ -1170,13 +1169,11 @@ cdef class SwissUInt64Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_uint64_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -1240,13 +1237,11 @@ cdef class SwissUInt64Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            uint64_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_uint64_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -1262,6 +1257,8 @@ cdef class SwissUInt64Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_uint64_get(self.table, val, &idx):
@@ -1290,7 +1287,11 @@ def ismember_uint64(const uint64_t[:] arr, const uint64_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_uint64_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(uint64_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_uint64_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -1325,11 +1326,11 @@ def value_count_uint64(const uint64_t[:] values, bint dropna=True):
         uint64_t[::1] keys_arr = np.empty(n, dtype=np.uint64)
         int64_t[::1] counts_arr
 
-    table = swiss_uint64_init_with_capacity(<size_t>n)
+    table = swiss_uint64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_uint64_init_with_capacity(<size_t>n)
+    order_table = swiss_uint64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_uint64_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -1388,7 +1389,7 @@ def duplicated_uint64(const uint64_t[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_uint64_init_with_capacity(<size_t>n)
+    table = swiss_uint64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -1473,7 +1474,7 @@ cdef class SwissInt32Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_int32_init_with_capacity(size_hint)
+            self.table = swiss_int32_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_int32_init()
         if self.table == NULL:
@@ -1588,7 +1589,7 @@ cdef class SwissInt32Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             int32_t val
             size_t idx
             int ret = 0
@@ -1612,13 +1613,11 @@ cdef class SwissInt32Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_int32_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -1682,13 +1681,11 @@ cdef class SwissInt32Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            int32_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_int32_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -1704,6 +1701,8 @@ cdef class SwissInt32Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_int32_get(self.table, val, &idx):
@@ -1732,7 +1731,11 @@ def ismember_int32(const int32_t[:] arr, const int32_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_int32_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(int32_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_int32_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -1767,11 +1770,11 @@ def value_count_int32(const int32_t[:] values, bint dropna=True):
         int32_t[::1] keys_arr = np.empty(n, dtype=np.int32)
         int64_t[::1] counts_arr
 
-    table = swiss_int32_init_with_capacity(<size_t>n)
+    table = swiss_int32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_int32_init_with_capacity(<size_t>n)
+    order_table = swiss_int32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_int32_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -1830,7 +1833,7 @@ def duplicated_int32(const int32_t[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_int32_init_with_capacity(<size_t>n)
+    table = swiss_int32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -1915,7 +1918,7 @@ cdef class SwissUInt32Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_uint32_init_with_capacity(size_hint)
+            self.table = swiss_uint32_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_uint32_init()
         if self.table == NULL:
@@ -2013,7 +2016,7 @@ cdef class SwissUInt32Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             uint32_t val
             size_t idx
             int ret = 0
@@ -2037,13 +2040,11 @@ cdef class SwissUInt32Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_uint32_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -2107,13 +2108,11 @@ cdef class SwissUInt32Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            uint32_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_uint32_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -2129,6 +2128,8 @@ cdef class SwissUInt32Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_uint32_get(self.table, val, &idx):
@@ -2157,7 +2158,11 @@ def ismember_uint32(const uint32_t[:] arr, const uint32_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_uint32_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(uint32_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_uint32_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -2192,11 +2197,11 @@ def value_count_uint32(const uint32_t[:] values, bint dropna=True):
         uint32_t[::1] keys_arr = np.empty(n, dtype=np.uint32)
         int64_t[::1] counts_arr
 
-    table = swiss_uint32_init_with_capacity(<size_t>n)
+    table = swiss_uint32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_uint32_init_with_capacity(<size_t>n)
+    order_table = swiss_uint32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_uint32_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -2255,7 +2260,7 @@ def duplicated_uint32(const uint32_t[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_uint32_init_with_capacity(<size_t>n)
+    table = swiss_uint32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -2345,7 +2350,7 @@ cdef class SwissFloat64Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_float64_init_with_capacity(size_hint)
+            self.table = swiss_float64_init_with_capacity(swiss_capacity_hint(size_hint))  # noqa: E501
         else:
             self.table = swiss_float64_init()
         if self.table == NULL:
@@ -2460,7 +2465,7 @@ cdef class SwissFloat64Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             double val
             size_t idx
             int ret = 0
@@ -2484,13 +2489,11 @@ cdef class SwissFloat64Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_float64_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -2554,13 +2557,11 @@ cdef class SwissFloat64Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            double na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_float64_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -2578,7 +2579,9 @@ cdef class SwissFloat64Map:
                             count += 1
                         else:
                             labels[i] = na_idx
-                elif ignore_na and isnan(val):
+                elif ignore_na and not uses_mask and isnan(val):
+                    labels[i] = na_sentinel
+                elif use_na_value and val == na_value2:
                     labels[i] = na_sentinel
                 else:
                     if not swiss_float64_get(self.table, val, &idx):
@@ -2607,7 +2610,11 @@ def ismember_float64(const double[:] arr, const double[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_float64_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(double):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_float64_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -2643,11 +2650,11 @@ def value_count_float64(const double[:] values, bint dropna=True):
         int64_t[::1] counts_arr
         Py_ssize_t na_count = 0
 
-    table = swiss_float64_init_with_capacity(<size_t>n)
+    table = swiss_float64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_float64_init_with_capacity(<size_t>n)
+    order_table = swiss_float64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_float64_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -2740,7 +2747,7 @@ def duplicated_float64(const double[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_float64_init_with_capacity(<size_t>n)
+    table = swiss_float64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -2837,7 +2844,7 @@ cdef class SwissFloat32Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_float32_init_with_capacity(size_hint)
+            self.table = swiss_float32_init_with_capacity(swiss_capacity_hint(size_hint))  # noqa: E501
         else:
             self.table = swiss_float32_init()
         if self.table == NULL:
@@ -2952,7 +2959,7 @@ cdef class SwissFloat32Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             float val
             size_t idx
             int ret = 0
@@ -2976,13 +2983,11 @@ cdef class SwissFloat32Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_float32_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -3046,13 +3051,11 @@ cdef class SwissFloat32Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            float na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_float32_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -3070,7 +3073,9 @@ cdef class SwissFloat32Map:
                             count += 1
                         else:
                             labels[i] = na_idx
-                elif ignore_na and isnan(val):
+                elif ignore_na and not uses_mask and isnan(val):
+                    labels[i] = na_sentinel
+                elif use_na_value and val == na_value2:
                     labels[i] = na_sentinel
                 else:
                     if not swiss_float32_get(self.table, val, &idx):
@@ -3099,7 +3104,11 @@ def ismember_float32(const float[:] arr, const float[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_float32_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(float):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_float32_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -3136,11 +3145,11 @@ def value_count_float32(const float[:] values, bint dropna=True):
         Py_ssize_t na_count = 0
         bint skip_na = dropna
 
-    table = swiss_float32_init_with_capacity(<size_t>n)
+    table = swiss_float32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_float32_init_with_capacity(<size_t>n)
+    order_table = swiss_float32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_float32_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -3230,7 +3239,7 @@ def duplicated_float32(const float[:] values, object keep="first",
     if not (keep_first or keep_last or keep_none):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_float32_init_with_capacity(<size_t>n)
+    table = swiss_float32_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -3322,7 +3331,7 @@ cdef class SwissInt16Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_int16_init_with_capacity(size_hint)
+            self.table = swiss_int16_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_int16_init()
         if self.table == NULL:
@@ -3437,7 +3446,7 @@ cdef class SwissInt16Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             int16_t val
             size_t idx
             int ret = 0
@@ -3461,13 +3470,11 @@ cdef class SwissInt16Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_int16_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -3531,13 +3538,11 @@ cdef class SwissInt16Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            int16_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_int16_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -3553,6 +3558,8 @@ cdef class SwissInt16Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_int16_get(self.table, val, &idx):
@@ -3581,7 +3588,11 @@ def ismember_int16(const int16_t[:] arr, const int16_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_int16_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(int16_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_int16_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -3616,11 +3627,11 @@ def value_count_int16(const int16_t[:] values, bint dropna=True):
         int16_t[::1] keys_arr = np.empty(n, dtype=np.int16)
         int64_t[::1] counts_arr
 
-    table = swiss_int16_init_with_capacity(<size_t>n)
+    table = swiss_int16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_int16_init_with_capacity(<size_t>n)
+    order_table = swiss_int16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_int16_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -3698,7 +3709,7 @@ def duplicated_int16(const int16_t[:] values, object keep="first",
     if not (keep_first or keep_last or keep_none):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_int16_init_with_capacity(<size_t>n)
+    table = swiss_int16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -3789,7 +3800,7 @@ cdef class SwissUInt16Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_uint16_init_with_capacity(size_hint)
+            self.table = swiss_uint16_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_uint16_init()
         if self.table == NULL:
@@ -3904,7 +3915,7 @@ cdef class SwissUInt16Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             uint16_t val
             size_t idx
             int ret = 0
@@ -3928,13 +3939,11 @@ cdef class SwissUInt16Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_uint16_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -3998,13 +4007,11 @@ cdef class SwissUInt16Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            uint16_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_uint16_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -4020,6 +4027,8 @@ cdef class SwissUInt16Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_uint16_get(self.table, val, &idx):
@@ -4048,7 +4057,11 @@ def ismember_uint16(const uint16_t[:] arr, const uint16_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_uint16_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(uint16_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_uint16_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -4083,11 +4096,11 @@ def value_count_uint16(const uint16_t[:] values, bint dropna=True):
         uint16_t[::1] keys_arr = np.empty(n, dtype=np.uint16)
         int64_t[::1] counts_arr
 
-    table = swiss_uint16_init_with_capacity(<size_t>n)
+    table = swiss_uint16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_uint16_init_with_capacity(<size_t>n)
+    order_table = swiss_uint16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_uint16_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -4165,7 +4178,7 @@ def duplicated_uint16(const uint16_t[:] values, object keep="first",
     if not (keep_first or keep_last or keep_none):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_uint16_init_with_capacity(<size_t>n)
+    table = swiss_uint16_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -4256,7 +4269,7 @@ cdef class SwissInt8Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_int8_init_with_capacity(size_hint)
+            self.table = swiss_int8_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_int8_init()
         if self.table == NULL:
@@ -4371,7 +4384,7 @@ cdef class SwissInt8Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             int8_t val
             size_t idx
             int ret = 0
@@ -4395,13 +4408,11 @@ cdef class SwissInt8Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_int8_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -4465,13 +4476,11 @@ cdef class SwissInt8Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            int8_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_int8_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -4487,6 +4496,8 @@ cdef class SwissInt8Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_int8_get(self.table, val, &idx):
@@ -4515,7 +4526,11 @@ def ismember_int8(const int8_t[:] arr, const int8_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_int8_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(int8_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_int8_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -4550,11 +4565,11 @@ def value_count_int8(const int8_t[:] values, bint dropna=True):
         int8_t[::1] keys_arr = np.empty(n, dtype=np.int8)
         int64_t[::1] counts_arr
 
-    table = swiss_int8_init_with_capacity(<size_t>n)
+    table = swiss_int8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_int8_init_with_capacity(<size_t>n)
+    order_table = swiss_int8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_int8_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -4632,7 +4647,7 @@ def duplicated_int8(const int8_t[:] values, object keep="first",
     if not (keep_first or keep_last or keep_none):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_int8_init_with_capacity(<size_t>n)
+    table = swiss_int8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -4723,7 +4738,7 @@ cdef class SwissUInt8Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_uint8_init_with_capacity(size_hint)
+            self.table = swiss_uint8_init_with_capacity(swiss_capacity_hint(size_hint))
         else:
             self.table = swiss_uint8_init()
         if self.table == NULL:
@@ -4838,7 +4853,7 @@ cdef class SwissUInt8Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             uint8_t val
             size_t idx
             int ret = 0
@@ -4862,13 +4877,11 @@ cdef class SwissUInt8Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         val = values[i]
                         ret = swiss_uint8_insert_if_absent(self.table, val, <size_t>count, &idx)  # noqa: E501
@@ -4932,13 +4945,11 @@ cdef class SwissUInt8Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            uint8_t na_value2 = na_value if use_na_value else 0
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_uint8_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -4954,6 +4965,8 @@ cdef class SwissUInt8Map:
                             count += 1
                         else:
                             labels[i] = na_idx
+                elif use_na_value and values[i] == na_value2:
+                    labels[i] = na_sentinel
                 else:
                     val = values[i]
                     if not swiss_uint8_get(self.table, val, &idx):
@@ -4982,7 +4995,11 @@ def ismember_uint8(const uint8_t[:] arr, const uint8_t[:] values) -> ndarray:
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_uint8_init_with_capacity(<size_t>n_values)
+    # The C functions below read a contiguous buffer
+    if values.shape[0] > 1 and values.strides[0] != sizeof(uint8_t):
+        values = np.ascontiguousarray(values)
+
+    table = swiss_uint8_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -5017,11 +5034,11 @@ def value_count_uint8(const uint8_t[:] values, bint dropna=True):
         uint8_t[::1] keys_arr = np.empty(n, dtype=np.uint8)
         int64_t[::1] counts_arr
 
-    table = swiss_uint8_init_with_capacity(<size_t>n)
+    table = swiss_uint8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_uint8_init_with_capacity(<size_t>n)
+    order_table = swiss_uint8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_uint8_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -5099,7 +5116,7 @@ def duplicated_uint8(const uint8_t[:] values, object keep="first",
     if not (keep_first or keep_last or keep_none):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_uint8_init_with_capacity(<size_t>n)
+    table = swiss_uint8_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -5194,7 +5211,7 @@ cdef class SwissComplex64Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_complex64_init_with_capacity(size_hint)
+            self.table = swiss_complex64_init_with_capacity(swiss_capacity_hint(size_hint))  # noqa: E501
         else:
             self.table = swiss_complex64_init()
         if self.table == NULL:
@@ -5328,7 +5345,7 @@ cdef class SwissComplex64Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             swiss_complex64_t c_key
             size_t idx
             int ret = 0
@@ -5352,13 +5369,11 @@ cdef class SwissComplex64Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         c_key.real = values[i].real
                         c_key.imag = values[i].imag
@@ -5424,14 +5439,12 @@ cdef class SwissComplex64Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            float complex na_value2 = na_value if use_na_value else 0
             float real_part, imag_part
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_complex64_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -5452,7 +5465,9 @@ cdef class SwissComplex64Map:
                             count += 1
                         else:
                             labels[i] = na_idx
-                elif ignore_na and (isnan(real_part) or isnan(imag_part)):
+                elif ignore_na and not uses_mask and (isnan(real_part) or isnan(imag_part)):  # noqa: E501
+                    labels[i] = na_sentinel
+                elif use_na_value and values[i] == na_value2:
                     labels[i] = na_sentinel
                 else:
                     if not swiss_complex64_get(self.table, c_key, &idx):
@@ -5483,7 +5498,7 @@ def ismember_complex64(
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_complex64_init_with_capacity(<size_t>n_values)
+    table = swiss_complex64_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -5526,11 +5541,11 @@ def value_count_complex64(const float complex[:] values, bint dropna=True):
         Py_ssize_t na_count = 0
         float real_part, imag_part
 
-    table = swiss_complex64_init_with_capacity(<size_t>n)
+    table = swiss_complex64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_complex64_init_with_capacity(<size_t>n)
+    order_table = swiss_complex64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_complex64_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -5625,7 +5640,7 @@ def duplicated_complex64(const float complex[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_complex64_init_with_capacity(<size_t>n)
+    table = swiss_complex64_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -5717,7 +5732,7 @@ cdef class SwissComplex128Map:
 
     def __cinit__(self, size_t size_hint=0):
         if size_hint > 0:
-            self.table = swiss_complex128_init_with_capacity(size_hint)
+            self.table = swiss_complex128_init_with_capacity(swiss_capacity_hint(size_hint))  # noqa: E501
         else:
             self.table = swiss_complex128_init()
         if self.table == NULL:
@@ -5851,7 +5866,7 @@ cdef class SwissComplex128Map:
                object mask=None):
         """Calculate unique values and optionally their inverse mapping."""
         cdef:
-            Py_ssize_t i, n = len(values), count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
             swiss_complex128_t c_key
             size_t idx
             int ret = 0
@@ -5875,13 +5890,11 @@ cdef class SwissComplex128Map:
                             uniques_arr[count] = values[i]
                             result_mask_arr[count] = 1
                             labels[i] = count
+                            na_idx = count
                             seen_na = True
                             count += 1
                         else:
-                            for idx in range(<size_t>count):
-                                if result_mask_arr[idx] == 1:
-                                    labels[i] = <intp_t>idx
-                                    break
+                            labels[i] = na_idx
                     else:
                         c_key.real = values[i].real
                         c_key.imag = values[i].imag
@@ -5947,14 +5960,12 @@ cdef class SwissComplex128Map:
             bint uses_mask = mask is not None
             bint seen_na = False
             const uint8_t[:] mask_view
+            bint use_na_value = na_value is not None and mask is None and ignore_na
+            double complex na_value2 = na_value if use_na_value else 0
             double real_part, imag_part
 
         if uses_mask:
             mask_view = mask if mask.dtype == np.uint8 else mask.view(np.uint8)
-
-        # Pre-reserve capacity to avoid resize checks in hot loop
-        if not swiss_complex128_reserve(self.table, <size_t>n):
-            raise MemoryError("Failed to reserve capacity in Swiss table")
 
         with nogil:
             for i in range(n):
@@ -5975,7 +5986,9 @@ cdef class SwissComplex128Map:
                             count += 1
                         else:
                             labels[i] = na_idx
-                elif ignore_na and (isnan(real_part) or isnan(imag_part)):
+                elif ignore_na and not uses_mask and (isnan(real_part) or isnan(imag_part)):  # noqa: E501
+                    labels[i] = na_sentinel
+                elif use_na_value and values[i] == na_value2:
                     labels[i] = na_sentinel
                 else:
                     if not swiss_complex128_get(self.table, c_key, &idx):
@@ -6006,7 +6019,7 @@ def ismember_complex128(
         int ret = 0
         np_uint8_t[::1] result
 
-    table = swiss_complex128_init_with_capacity(<size_t>n_values)
+    table = swiss_complex128_init_with_capacity(swiss_capacity_for(<size_t>n_values))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
@@ -6049,11 +6062,11 @@ def value_count_complex128(const double complex[:] values, bint dropna=True):
         Py_ssize_t na_count = 0
         double real_part, imag_part
 
-    table = swiss_complex128_init_with_capacity(<size_t>n)
+    table = swiss_complex128_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 
-    order_table = swiss_complex128_init_with_capacity(<size_t>n)
+    order_table = swiss_complex128_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if order_table == NULL:
         swiss_complex128_destroy(table)
         raise MemoryError("Failed to allocate Swiss table")
@@ -6148,7 +6161,7 @@ def duplicated_complex128(const double complex[:] values, object keep="first",
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_complex128_init_with_capacity(<size_t>n)
+    table = swiss_complex128_init_with_capacity(swiss_capacity_hint(<size_t>n))
     if table == NULL:
         raise MemoryError("Failed to allocate Swiss table")
 

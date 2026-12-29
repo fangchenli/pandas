@@ -44,8 +44,9 @@
  * Used by: All integer types (int8 through int64, uint8 through uint64)
  * ============================================================================ */
 static inline uint64_t swiss_mix64(uint64_t x) {
+    x ^= x >> 32;                /* Keys may differ only in their high bits */
     x *= 0x9e3779b97f4a7c15ULL;  /* 2^64 / phi (golden ratio constant) */
-    x ^= x >> 33;                 /* Mix high bits back into low bits */
+    x ^= x >> 33;                /* Mix high bits back into low bits */
     return x;
 }
 

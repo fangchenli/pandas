@@ -808,8 +808,8 @@ def _get_ismember_func(dtype: np.dtype):
     """
     Get the appropriate ismember function based on dtype and use_swisstable setting.
 
-    Swiss Tables provide significant speedups (3-5x) for membership lookups but
-    don't support object types.
+    Swiss Tables are typically 1.2-2x faster for membership lookups but don't
+    support object types.
     """
     from pandas.core.config_init import get_use_swisstable
 

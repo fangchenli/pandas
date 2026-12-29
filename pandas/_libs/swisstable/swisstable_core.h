@@ -144,34 +144,6 @@ static inline uint16_t group_match_empty(Group g) {
     return group_match(g, CTRL_EMPTY);
 }
 
-// Match EMPTY or DELETED control bytes
-static inline uint16_t group_match_empty_or_deleted(Group g) {
-#ifdef SWISSTABLE_SIMD_SSE2
-    __m128i ctrl_bytes = g.ctrl;
-    __m128i msb_mask = _mm_set1_epi8((char)0x80);
-    __m128i result = _mm_and_si128(ctrl_bytes, msb_mask);
-    __m128i cmp = _mm_cmpeq_epi8(result, msb_mask);
-    return (uint16_t)_mm_movemask_epi8(cmp);
-#elif defined(SWISSTABLE_SIMD_NEON)
-    // Empty: 0x80 (-128), Deleted: 0xFE (-2)
-    // Both have MSB set (< 0 when signed)
-    uint8x16_t msb_set = vcltq_s8(g.ctrl, vdupq_n_s8(0));
-    // Fast-reject: if no matches, skip expensive movemask
-    if (vmaxvq_u8(msb_set) == 0) {
-        return 0;
-    }
-    return neon_movemask(msb_set);
-#else
-    uint16_t mask = 0;
-    for (int i = 0; i < 16; i++) {
-        if (g.ctrl[i] == CTRL_EMPTY || g.ctrl[i] == CTRL_DELETED) {
-            mask |= (1 << i);
-        }
-    }
-    return mask;
-#endif
-}
-
 // Check if control byte indicates occupied slot
 static inline bool is_full(int8_t ctrl) {
     return ctrl >= 0;  // 0x00-0x7F
@@ -244,6 +216,27 @@ static inline size_t capacity_to_growth(size_t capacity) {
     // 13/16 = 81.25% load factor
     // Multiply first to preserve precision (though capacity is always power-of-2)
     return capacity * 13 / 16;
+}
+
+// Smallest capacity that holds n elements without growing
+static inline size_t swiss_capacity_for(size_t n) {
+    return n == 0 ? 0 : normalize_capacity((n * 16 + 12) / 13);
+}
+
+// Starting capacity for a table that is offered n values, many of which may
+// be duplicates. Capped like khash's SIZE_HINT_LIMIT: a table far larger than
+// the number of distinct values is slow to allocate and to touch.
+static inline size_t swiss_capacity_hint(size_t n) {
+    const size_t limit = (size_t)1 << 21;
+    size_t capacity = n < limit ? swiss_capacity_for(n) : limit;
+    return capacity < limit ? capacity : limit;
+}
+
+// Capacity to rehash to when no slot is left: the same one if tombstones
+// used up at least half of the slots, else double
+static inline size_t swiss_grown_capacity(size_t capacity, size_t size) {
+    if (capacity == 0) return 16;
+    return size < capacity_to_growth(capacity) / 2 ? capacity : capacity * 2;
 }
 
 #endif  // PANDAS_SWISSTABLE_CORE_H

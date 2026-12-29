@@ -78,7 +78,7 @@ use_swisstable_doc = """
 : bool
     Use Swiss Tables (SIMD-accelerated hash tables) for hash table operations
     like isin(), instead of the default khash implementation.
-    Swiss Tables provide significant speedups (3-5x) for membership lookups.
+    isin() is typically 1.2-2x faster; other operations are about the same.
     This is experimental. Default is False.
     Valid values: False, True
 """
