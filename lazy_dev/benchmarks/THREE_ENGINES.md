@@ -16,6 +16,12 @@ which names two ways to time DuckDB unfairly. Our scripts had both.
   V1 and V2 are its two sets of Parquet encodings; V2 stores numbers as
   differences (`DELTA_BINARY_PACKED`) and texts by their lengths.
 - **Times:** least of all runs of a query, then added up.
+- **Lazy pandas is faster now than in these tables.** They were taken before `f9639c4b09`.
+  Until then, in a container with a memory limit, files read more than once counted as
+  used memory, so a repeated query had about half its memory budget. That commit and the two
+  before it also made queries faster. Measured apart from these tables, scale 10, V1
+  files, 4 threads, least of 3, lazy pandas and DuckDB: TPC-H 13.8 and 10.1 s, TPC-DS
+  38.0 and 32.8 s. Polars and Quixote were not run again.
 
 Total (ms), lower is better:
 
