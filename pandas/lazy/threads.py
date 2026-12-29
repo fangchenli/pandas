@@ -356,6 +356,19 @@ def shared_pool(
         return pool
 
 
+def _after_fork() -> None:
+    """A child process has none of its parent's threads: tasks given to the parent's
+    pools would wait forever."""
+    global _lock
+    _lock = threading.Lock()
+    _pools.clear()
+    _turns.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
 def elementwise_pool() -> LazyPool:
     """The pool row slices of elementwise kernels run on. Work already on
     one of its threads (``on_elementwise_thread``) must not wait on it."""
