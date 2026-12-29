@@ -14,9 +14,10 @@ once and the codes in the file could be handed on as they are.
 | as dictionary | 472 |
 | the same texts and codes, written as two plain columns | 137 |
 
-ClickBench, 10M rows, four threads, as text and as dictionary: URL 217 and 431 ms, Title 396
-and 530, Referer 258 and 452. In q34 the hash table takes about a quarter of the
-processor time.
+**ClickBench gains nothing** (2026-12-29, the fixed build and 26.0.1 in turns, q34 976 and
+984 ms at best, URL as dictionary 407 and 417). DuckDB wrote URL with plain pages in 18 of
+the file's 20 row groups, Title in 13, Referer in 19. There the hash table makes the
+dictionary, so it is needed. The first version of this note had that wrong.
 
 Searched on 2026-12-28 and 2026-12-29: no issue about the time or the wrong values. arrow
 #47151 (open) says that `InsertMemoValues`, the function behind both, should not drop
@@ -28,6 +29,12 @@ The hash table drops a value that a dictionary holds twice, and the codes behind
 point at the wrong text. pyarrow 27.0.0 reads `first, first, third` as `first, third, ...`,
 or raises `ArrowIndexError`. Arrow's own writer never writes such a file, so `dup.py`
 changes a text in one; the Parquet format asks for no unique values that we know of.
+
+The lazy engine reads text as codes, so with a released pyarrow it has these errors for such
+a file: a filter by text gave a wrong sum, a group-by raised `IndexError`. With the fix all
+six queries tried were right (group-by, distinct, filter, `isin`, sort, distinct count),
+read whole and in batches. We know of no writer that makes such files, so the engine has no
+guard.
 
 ## Fix
 

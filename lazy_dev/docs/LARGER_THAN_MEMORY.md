@@ -502,8 +502,9 @@ ClickBench from files, 10M rows on four threads, was 1.6 times Polars' time (Dec
 | q28 / q29 | 432 / 1,241 | 371 / 1,149 |
 
 TPC-H from files takes as long as before. Largest gaps left: q34 and q35, which group by
-URL (1.6 times Polars). A quarter of their time is a hash table that Arrow fills with each
-dictionary (AG32). Reading plain texts instead takes as long. A count that reads the
+URL (1.6 times Polars). 18 of the 20 row groups hold it as plain texts, and a quarter of the
+time goes to the hash table by which Arrow makes codes of them. Reading them as texts takes
+as long: then our own table takes every row. A count that reads the
 cheapest column instead of `WatchID` gains 1 to 4%, so it was left.
 
 ### Join lookups at SF-50
