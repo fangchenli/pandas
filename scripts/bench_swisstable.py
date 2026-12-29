@@ -8,11 +8,14 @@ the same build and are switched with the option compute.use_swisstable.
 
 Each case alternates between the two tables. The time is the fastest of at
 least 5 samples (3 if slow), a sample being a loop of at least 1 ms. Run it
-several times: rows are appended, with the number of the run. memory needs Linux: it gives the
-peak in MB above that of the input, in the columns for the times.
+several times: rows are appended, with the number of the run.
+
+memory needs Linux with glibc. It gives the peak memory of the call in MB, in
+the columns for the times.
 """
 
 import csv
+import ctypes
 import os
 import sys
 import time
@@ -158,6 +161,10 @@ def peak_mb(f, s, v, swiss):
     """Peak memory of a call, in a child process"""
     read, write = os.pipe()
     if os.fork() == 0:
+        # give free memory back, and get large arrays straight from the system
+        libc = ctypes.CDLL(None)
+        libc.mallopt(-3, 65536)
+        libc.malloc_trim(0)
         pd.set_option(OPTION, swiss)
         f(s.iloc[:100], v if isinstance(v, tuple) else v[:50])
 
