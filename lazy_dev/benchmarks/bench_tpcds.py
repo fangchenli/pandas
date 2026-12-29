@@ -16,25 +16,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import time
 
 import duckdb
-
-import pandas as pd
-from pandas.tests.lazy.sql_cases import (
-    cell,
-    in_any_order,
+from sql_engines import (
+    copy_options,
+    duckdb_connection,
 )
 
+import pandas as pd
 from pandas.lazy import (
     UnsupportedSQLError,
     scan,
     sql,
 )
+from pandas.tests.lazy.sql_cases import (
+    cell,
+    in_any_order,
+)
 
 
-def make(directory: Path, sf: float, extension: str) -> None:
+def make(directory: Path, sf: float, extension: str, version: str) -> None:
     con = duckdb.connect()
     if extension == "tpcds":
         con.execute("INSTALL tpcds")
@@ -48,7 +52,9 @@ def make(directory: Path, sf: float, extension: str) -> None:
             for column, kind, *_ in columns
         )
         path = directory / f"{name}.parquet"
-        con.execute(f"COPY (SELECT {plain} FROM {name}) TO '{path}'")
+        con.execute(
+            f"COPY (SELECT {plain} FROM {name}) TO '{path}' ({copy_options(version)})"
+        )
     queries = dict(
         con.execute("SELECT query_nr, query FROM tpcds_queries()").fetchall()
     )
@@ -90,15 +96,16 @@ def main():
     ap.add_argument("--make", type=Path, help="write the tables and queries here")
     ap.add_argument("--extension", default="tpcds", help="path of the extension")
     ap.add_argument("--sf", type=float, default=1.0)
+    ap.add_argument("--parquet-version", choices=["V1", "V2"], default="V1")
     ap.add_argument("--data", type=Path)
     ap.add_argument("--queries", help="comma list, e.g. 1,6")
     ap.add_argument("--storage", choices=("numpy", "arrow", "parquet"), default="numpy")
     args = ap.parse_args()
 
     if args.make is not None:
-        make(args.make, args.sf, args.extension)
+        make(args.make, args.sf, args.extension, args.parquet_version)
         return
-    con = duckdb.connect()
+    con = duckdb_connection(os.cpu_count())
     tables = {}
     for path in sorted(args.data.glob("*.parquet")):
         con.execute(f"CREATE TABLE {path.stem} AS SELECT * FROM '{path}'")

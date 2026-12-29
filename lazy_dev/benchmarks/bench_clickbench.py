@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ClickBench: lazy pandas vs Polars (lazy), DuckDB and ClickHouse on one machine.
+ClickBench: lazy pandas vs Polars (lazy), DuckDB, ClickHouse and Quixote.
 
 The 43 ClickBench queries over the ``hits`` table (one wide table of web
 analytics events, 105 columns, many of them text). Unlike TPC-H, nothing in
@@ -15,13 +15,16 @@ result fully materialized:
 - DuckDB: ClickBench's ``duckdb/queries.sql``
 - ClickHouse: ClickBench's ``clickhouse/queries.sql`` through ``chdb``, the
   embedded ClickHouse (pip install chdb)
+- Quixote (Parquet source only): DuckDB's text of the queries, see
+  sql_engines.py for this engine and for how DuckDB is run
 
 ``--source memory`` (default) gives each engine its own native table, loaded
 before the clock starts: a pandas frame, a Polars frame, a DuckDB table and
 a ClickHouse MergeTree table with ClickBench's sort key (the sort key is how
 ClickHouse is meant to be used, and it is what makes its filtered queries
 fast). ``--source parquet`` makes every engine read one Parquet file inside
-the timed query instead.
+the timed query instead, with ``--parquet-version V2`` one with the newer
+encodings.
 
 Data: the partitioned Parquet files of ClickBench (each about a million
 rows; all hundred are the full 100M-row table):
@@ -78,6 +81,14 @@ if _threads_from_argv() is not None:
 import duckdb
 import numpy as np
 import polars as pl
+from sql_engines import (
+    copy_options,
+    duckdb_connection,
+    quixote,
+    quixote_session,
+    run_duckdb,
+    run_quixote,
+)
 
 import pandas as pd
 from pandas.lazy import (
@@ -87,7 +98,7 @@ from pandas.lazy import (
     when,
 )
 
-ENGINES = ["lazy pandas", "Polars", "DuckDB", "ClickHouse"]
+ENGINES = ["lazy pandas", "Polars", "DuckDB", "ClickHouse", "Quixote"]
 SORT_KEY = "CounterID, EventDate, UserID, EventTime, WatchID"
 REFERER_HOST = r"^https?://(?:www\.)?([^/]+)/.*$"
 JULY = (dt.date(2013, 7, 1), dt.date(2013, 7, 31))
@@ -958,9 +969,10 @@ POLARS = {n: globals()[f"pl_q{n}"] for n in range(1, 44)}
 # ---------------------------------------------------------------------------
 # data
 # ---------------------------------------------------------------------------
-def normalized_parquet(data: Path, files: int) -> Path:
+def normalized_parquet(data: Path, files: int, version: str = "V1") -> Path:
     """One Parquet file with text, date and timestamp types, written once."""
-    out = data / f"hits_norm_{files}.parquet"
+    suffix = "" if version == "V1" else "_v2"
+    out = data / f"hits_norm_{files}{suffix}.parquet"
     if out.exists():
         return out
     parts = [str(data / f"hits_{i}.parquet") for i in range(files)]
@@ -976,7 +988,7 @@ def normalized_parquet(data: Path, files: int) -> Path:
                 epoch_ms(EventTime * 1000) AS EventTime
             )
             FROM read_parquet({parts!r}, binary_as_string=True)
-        ) TO '{out}' (FORMAT parquet, ROW_GROUP_SIZE 500000)
+        ) TO '{out}' ({copy_options(version)}, ROW_GROUP_SIZE 500000)
         """
     )
     con.close()
@@ -1045,6 +1057,7 @@ def main() -> None:
     ap.add_argument("--sql", required=True, help="dir of duckdb.sql, clickhouse.sql")
     ap.add_argument("--files", type=int, default=1, help="partition files to use")
     ap.add_argument("--source", choices=["memory", "parquet"], default="memory")
+    ap.add_argument("--parquet-version", choices=["V1", "V2"], default="V1")
     ap.add_argument("--queries", default=None, help="comma list, e.g. 1,6")
     ap.add_argument("--engines", default=None, help="comma list of engines")
     ap.add_argument("--runs", type=int, default=3)
@@ -1065,13 +1078,14 @@ def main() -> None:
         if args.engines
         else list(ENGINES)
     )
-    path = normalized_parquet(data, args.files)
+    if "Quixote" in engines and (quixote is None or args.source == "memory"):
+        engines.remove("Quixote")
+    path = normalized_parquet(data, args.files, args.parquet_version)
     duck_sql = _queries(Path(args.sql) / "duckdb.sql")
     click_sql = _queries(Path(args.sql) / "clickhouse.sql")
 
     pd.set_option("compute.lazy.threads", args.threads)
-    con = duckdb.connect()
-    con.execute(f"SET threads = {args.threads}")
+    con = duckdb_connection(args.threads)
     # the official queries wrap the integer event time; here it is a timestamp
     con.execute("CREATE MACRO toDateTime(t) AS t")
     click = chdb_session.Session()
@@ -1100,6 +1114,9 @@ def main() -> None:
         con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{path}')")
         lazy_hits = scan(str(path))
         polars_hits = pl.scan_parquet(path)
+        if "Quixote" in engines:
+            session = quixote_session(args.threads)
+            session.register("hits", session.scan_parquet(path))
         click.query(
             f"""
             CREATE VIEW hits AS SELECT * FROM file('{path}', Parquet)
@@ -1113,14 +1130,16 @@ def main() -> None:
             use_physical_planner=True
         ),
         "Polars": lambda n: POLARS[n](polars_hits).collect(),
-        "DuckDB": lambda n: con.sql(duck_sql[n]).to_arrow_table(),
+        "DuckDB": lambda n: run_duckdb(con, duck_sql[n]),
         "ClickHouse": lambda n: click.query(click_sql[n], "ArrowTable"),
+        "Quixote": lambda n: run_quixote(session, duck_sql[n]),
     }
     as_pandas = {
         "lazy pandas": lambda r: r,
         "Polars": lambda r: r.to_pandas(),
         "DuckDB": lambda r: r.to_pandas(),
         "ClickHouse": lambda r: r.to_pandas(),
+        "Quixote": lambda r: r.to_pandas(),
     }
 
     print(

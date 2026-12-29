@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TPC-DS: lazy pandas vs Polars (lazy) and DuckDB on one machine.
+TPC-DS: lazy pandas vs Polars (lazy), DuckDB and Quixote on one machine.
 
 Every engine runs the same 99 queries on the same data, timed as best-of-N
 after a warm-up run, with the result fully materialized:
@@ -9,6 +9,8 @@ after a warm-up run, with the result fully materialized:
   included
 - Polars: hand-written ``LazyFrame`` translations (``collect()``)
 - DuckDB: the same SQL text as lazy pandas, on native DuckDB tables
+- Quixote (Parquet source only): the same SQL text; see sql_engines.py for
+  this engine and for how DuckDB is run
 
 The Polars translations and the SQL text they answer to come from the
 ``cudf-polars`` package (Apache-2.0, NVIDIA), which has each query in both
@@ -64,17 +66,22 @@ def _threads_from_argv() -> int | None:
 if _threads_from_argv() is not None:
     os.environ["POLARS_MAX_THREADS"] = str(_threads_from_argv())
 
-import duckdb
 import polars as pl
+from sql_engines import (
+    duckdb_connection,
+    quixote,
+    quixote_session,
+    run_duckdb,
+    run_quixote,
+)
 
 import pandas as pd
-
 from pandas.lazy import (
     scan,
     sql,
 )
 
-ENGINES = ["lazy pandas", "Polars", "DuckDB"]
+ENGINES = ["lazy pandas", "Polars", "DuckDB", "Quixote"]
 _PACKAGE = "cudf_polars.streaming.benchmarks"
 
 
@@ -198,12 +205,14 @@ def main() -> None:
     engines = (
         [e for e in ENGINES if e in args.engines.split(",")]
         if args.engines
-        else ENGINES
+        else list(ENGINES)
     )
+    if "Quixote" in engines and (quixote is None or args.source == "memory"):
+        engines.remove("Quixote")
     which = [int(q) for q in args.queries.split(",")] if args.queries else range(1, 100)
     pd.set_option("compute.lazy.threads", args.threads)
-    con = duckdb.connect()
-    con.execute(f"SET threads = {args.threads}")
+    con = duckdb_connection(args.threads)
+    session = quixote_session(args.threads) if "Quixote" in engines else None
     lazy_tables, polars_tables = {}, {}
     for path in sorted(args.data.glob("*.parquet")):
         name = path.stem
@@ -211,6 +220,8 @@ def main() -> None:
             con.execute(f"CREATE VIEW {name} AS SELECT * FROM '{path}'")
             lazy_tables[name] = scan(path)
             polars_tables[name] = pl.scan_parquet(path)
+            if session is not None:
+                session.register(name, session.scan_parquet(path))
             continue
         con.execute(f"CREATE TABLE {name} AS SELECT * FROM '{path}'")
         if "lazy pandas" in engines:
@@ -222,7 +233,8 @@ def main() -> None:
     runners = {
         "lazy pandas": lambda n: sql(queries[n][0], lazy_tables).collect(),
         "Polars": lambda n: queries[n][1]().collect(engine=args.polars_engine),
-        "DuckDB": lambda n: con.sql(queries[n][0]).to_arrow_table(),
+        "DuckDB": lambda n: run_duckdb(con, queries[n][0]),
+        "Quixote": lambda n: run_quixote(session, queries[n][0]),
     }
 
     print(
