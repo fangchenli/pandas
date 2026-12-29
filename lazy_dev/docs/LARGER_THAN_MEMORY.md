@@ -369,6 +369,11 @@ Tried and dropped:
 - **Long texts from small tasks**, written in place as numbers are: the same time as
   now.
 
+Not where a row group of the file has the text in a delta encoding (Parquet version 2;
+DuckDB and Java writers use them where a dictionary does not pay): Arrow raises when
+asked for codes of such pages, so the column is read as plain texts in all row groups
+(`parquet_files.reads_as_codes`, `test_parquet_v2.py`).
+
 ### The filter's columns first
 
 A filtered scan was read by Arrow's dataset scanner, which decodes every

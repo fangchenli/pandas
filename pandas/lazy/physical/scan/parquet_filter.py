@@ -23,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pandas.lazy.backends.numpy.slices import nonzero_rows
+from pandas.lazy.backends.parquet_files import reads_as_codes
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
@@ -76,16 +77,12 @@ def coded_columns(
             and any("DICTIONARY" in e for e in chunk.encodings)
             and _coded_size(chunk, many_values) <= _CODED_MAX_WIDTH * group.num_rows
         ):
-            out[name] = _dictionary_bytes(metadata, i)
+            chunks = [
+                metadata.row_group(g).column(i) for g in range(metadata.num_row_groups)
+            ]
+            if all(map(reads_as_codes, chunks)):
+                out[name] = sum(map(dictionary_page, chunks))
     return out
-
-
-def _dictionary_bytes(metadata: pq.FileMetaData, column: int) -> int:
-    """The bytes of a column's dictionary pages in the file."""
-    return sum(
-        dictionary_page(metadata.row_group(i).column(column))
-        for i in range(metadata.num_row_groups)
-    )
 
 
 def dictionary_page(chunk: pq.ColumnChunkMetaData) -> int:
