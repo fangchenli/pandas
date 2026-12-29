@@ -28,6 +28,7 @@ import pyarrow as pa
 
 from pandas._libs import lazy_morsel as lm
 
+from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -159,27 +160,34 @@ _PARTIAL_SLOTS_PER_ROW = 4
 
 
 def reduce_sums(
-    keys: list[np.ndarray],
-    values: list[np.ndarray],
+    keys: list[ArrayLike],
+    values: list[ArrayLike],
     n: int,
     order: np.ndarray | None = None,
-) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray | None] | None:
+) -> tuple[list[ArrayLike], list[ArrayLike], np.ndarray | None] | None:
     """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
     key order; ``first`` is each group's smallest value of ``order`` (the
     rows' int64 ranks in the result's row order), None without it. The
     whole result is None when the rows are better handed on as they are: keys that
-    are not integer-like NumPy columns or too spread out to address
-    directly, values that are not float64, too many groups, or a sum that
+    are not integer-like NumPy columns (or Arrow booleans) or too spread out to address
+    directly, values that are not float64 or int64, too many groups, or a sum that
     is not a number (the aggregate skips missing values row by row, which
     a NaN partial sum would hide)."""
     if n < 2:
         return None
     for v in values:
-        if not isinstance(v, np.ndarray) or v.dtype != np.float64:
+        if not isinstance(v, np.ndarray) or v.dtype not in (np.float64, np.int64):
             return None
     limit = _PARTIAL_SLOTS_PER_ROW * n + 64
     total = 1
     parts = []
+    kinds = [a.type if isinstance(a, pa.Array) else None for a in keys]
+    keys = [
+        selection_to_numpy(a)
+        if isinstance(a, pa.BooleanArray) and not a.null_count
+        else a
+        for a in keys
+    ]
     for a in keys:
         if not isinstance(a, np.ndarray) or a.dtype.kind not in "iubmM":
             return None
@@ -203,12 +211,9 @@ def reduce_sums(
     present = lm.slot_groups(comp, total)
     if 2 * len(present) > n:
         return None
-    sums = []
-    for v in values:
-        s = lm.slot_sums(comp, v, present, total)
-        if s is None:
-            return None
-        sums.append(s)
+    sums = lm.slot_sums(comp, values, present, total)
+    if sums is None:
+        return None
     out_keys: list[Any] = [None] * len(parts)
     rest = present
     for i in range(len(parts) - 1, -1, -1):
@@ -221,7 +226,7 @@ def reduce_sums(
             key = key.astype(np.int64, copy=False).view(a.dtype)
         else:
             key = key.astype(a.dtype, copy=False)
-        out_keys[i] = key
+        out_keys[i] = key if kinds[i] is None else pa.array(key, kinds[i])
     first = None
     if order is not None:
         first = lm.slot_mins(comp, order, present, total)

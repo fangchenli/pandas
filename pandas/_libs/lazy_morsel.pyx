@@ -1044,34 +1044,84 @@ def slot_groups(const Py_ssize_t[::1] comp, Py_ssize_t total):
     return out
 
 
+cdef void _add_slots(
+    const Py_ssize_t* comp, Py_ssize_t n, const char* values, Py_ssize_t step,
+    bint whole, int64_t* acc,
+) noexcept nogil:
+    """Add ``n`` int64 (``whole``) or float64 values to the sums ``acc``, of the same
+    type, at ``comp``."""
+    cdef Py_ssize_t i
+    cdef double* sums = <double*>acc
+    if whole:
+        for i in range(n):
+            acc[comp[i]] += (<const int64_t*>(values + i * step))[0]
+    else:
+        for i in range(n):
+            sums[comp[i]] += (<const double*>(values + i * step))[0]
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def slot_sums(
     const Py_ssize_t[::1] comp,
-    const double[:] values,
+    list columns,
     const Py_ssize_t[::1] present,
     Py_ssize_t total,
 ):
-    """The sum of ``values`` per slot of ``present``, rows added in row
-    order; None when a sum is not a number."""
-    cdef Py_ssize_t i, n = comp.shape[0], m = present.shape[0]
-    cdef double* acc = <double*>calloc(total if total > 0 else 1, sizeof(double))
-    cdef cnp.ndarray[double, ndim=1] out
+    """For each of ``columns`` (int64 or float64) its sum per slot of ``present``, rows
+    added in row order; None when a sum is not a number."""
+    cdef Py_ssize_t i, k, n = comp.shape[0], m = present.shape[0]
+    cdef Py_ssize_t size = total if total > 0 else 1, n_columns = len(columns)
+    cdef int64_t[:, ::1] acc = np.zeros((n_columns, size), dtype=np.int64)
+    cdef int64_t[:, ::1] sums = np.empty((n_columns, m), dtype=np.int64)
+    cdef const char** starts
+    cdef Py_ssize_t* steps
+    cdef bint* whole
+    cdef double value
     cdef bint bad = False
+    cdef cnp.ndarray column
     cdef PyThreadState* save
-    if acc == NULL:
+    if n_columns == 0:
+        return []
+    for column in columns:
+        if (
+            column.ndim != 1
+            or column.shape[0] != n
+            or column.dtype not in (np.float64, np.int64)
+        ):
+            raise ValueError("int64 or float64 columns of one length are needed")
+    starts = <const char**>malloc(n_columns * sizeof(char*))
+    steps = <Py_ssize_t*>malloc(n_columns * sizeof(Py_ssize_t))
+    whole = <bint*>malloc(n_columns * sizeof(bint))
+    if starts == NULL or steps == NULL or whole == NULL:
+        free(starts)
+        free(steps)
+        free(whole)
         raise MemoryError
-    out = np.empty(m, dtype=np.float64)
-    save = _release_long(n)
-    for i in range(n):
-        acc[comp[i]] += values[i]
-    for i in range(m):
-        out[i] = acc[present[i]]
-        if out[i] != out[i]:
-            bad = True
+    for k in range(n_columns):
+        column = columns[k]
+        starts[k] = cnp.PyArray_BYTES(column)
+        steps[k] = column.strides[0]
+        whole[k] = column.dtype == np.int64
+    save = _release_long(n * n_columns)
+    for k in range(n_columns):
+        if n:
+            _add_slots(&comp[0], n, starts[k], steps[k], whole[k], &acc[k, 0])
+        for i in range(m):
+            sums[k, i] = acc[k, present[i]]
+            if not whole[k]:
+                value = (<double*>&sums[k, i])[0]
+                bad = bad or value != value
     _restore(save)
-    free(acc)
-    return None if bad else out
+    kinds = [np.int64 if whole[k] else np.float64 for k in range(n_columns)]
+    free(starts)
+    free(steps)
+    free(whole)
+    if bad:
+        return None
+    return [
+        np.asarray(sums[k]).view(kind) for k, kind in enumerate(kinds)
+    ]
 
 
 @cython.boundscheck(False)

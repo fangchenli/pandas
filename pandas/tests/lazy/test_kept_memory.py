@@ -186,7 +186,8 @@ class TestContainerLimit:
     def test_what_the_limit_leaves(self, tmp_path):
         self._group(tmp_path / "a", 50_000, memory_current="20000\n")
         assert budget.available_memory() == 30_000
-        stat = "anon 5\ninactive_file 4000\n"
+        # (files that were read again give way too)
+        stat = "anon 5\ninactive_file 1000\nactive_file 3000\n"
         self._group(tmp_path / "b", 40_000, memory_current="30000", memory_stat=stat)
         assert budget.available_memory() == 14_000
 

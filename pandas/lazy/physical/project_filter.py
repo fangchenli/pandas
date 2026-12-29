@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+import functools
 from typing import (
     TYPE_CHECKING,
 )
@@ -42,6 +43,7 @@ from pandas.lazy.physical.numbered_texts import (
     late_values,
     partitions_as_numbers,
 )
+from pandas.lazy.repeated_parts import repeated_parts
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -52,6 +54,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.types import Schema
 
@@ -84,6 +87,10 @@ class PhysicalProject(PhysicalUnary):
 
     exprs: tuple[Expr, ...]
     schema: Schema
+
+    @functools.cached_property
+    def merged_exprs(self) -> tuple[tuple[Expr, ...], dict[int, IRNode]]:
+        return repeated_parts(self.exprs)
 
     def projection_levels(self) -> ProjectionLevels | None:
         return (self.exprs,)
@@ -185,12 +192,15 @@ class PhysicalProject(PhysicalUnary):
     ) -> ArrayDict:
         """Evaluate expressions sequentially."""
 
-        evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
+        exprs, repeated = self.merged_exprs
+        evaluator = ArrayEvaluator(
+            input_arrays, schema=self.input.output_schema, repeated=repeated
+        )
 
         result: ArrayDict = {}
         arr_len = row_count(input_arrays)
 
-        for expr in self.exprs:
+        for expr in exprs:
             name = extract_output_name(expr)
             value = evaluator.evaluate(expr._ir)
             # Ensure result is an array (not scalar for column expressions)

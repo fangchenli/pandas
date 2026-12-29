@@ -17,6 +17,7 @@ from dataclasses import (
     dataclass,
     field,
 )
+from itertools import chain
 import operator
 import re
 from typing import (
@@ -104,6 +105,7 @@ from pandas.lazy.types import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Mapping,
         Sequence,
     )
     from datetime import tzinfo
@@ -1082,6 +1084,7 @@ class ArrayEvaluator:
         arrays: ArrayDict,
         use_numexpr: bool = True,
         schema: Schema | None = None,
+        repeated: Mapping[int, IRNode] | None = None,
     ) -> None:
         """
         Initialize evaluator with arrays.
@@ -1100,7 +1103,12 @@ class ArrayEvaluator:
             missing-value semantics of the declared dtype, and eager
             fallbacks see the columns as eager holds them. Without it, a
             ``large_string`` column is taken to be ``str``.
+        repeated : mapping of int to IRNode, optional
+            By their ids the nodes that the expressions to evaluate have in
+            several places (``repeated_parts``): each is computed once.
         """
+        self._repeated = repeated or {}
+        self._kept: dict[int, object] = {}  # the values of these
         self._arrays = arrays
         self._schema = schema
         # set on the evaluator of a coded test's values, which must not
@@ -1135,6 +1143,15 @@ class ArrayEvaluator:
         ArrayLike or scalar
             The result of the evaluation.
         """
+        if self._repeated.get(id(node)) is node:
+            if id(node) not in self._kept:
+                self._kept[id(node)] = self._evaluate(node)
+            value: Any = self._kept[id(node)]
+        else:
+            value = self._evaluate(node)
+        return value
+
+    def _evaluate(self, node: IRNode) -> object:
         from pandas.lazy.ir import Literal
 
         if isinstance(node, FieldRef):
@@ -2411,25 +2428,26 @@ class ArrayEvaluator:
         }
     )
 
-    @staticmethod
-    def _is_ephemeral(node: IRNode) -> bool:
+    def _is_ephemeral(self, node: IRNode) -> bool:
         """Whether evaluating ``node`` yields a freshly-owned array.
 
         A ``Call``/``Cast`` produces a single-use intermediate that is safe to
         overwrite in place; a ``FieldRef`` returns a shared source column that
         must never be mutated. ``Alias`` is transparent. Anything else (e.g.
-        ``Literal``) is treated as non-ephemeral (conservative = safe).
+        ``Literal``, and a repeated node) is treated as non-ephemeral
+        (conservative = safe).
         """
 
         node = unaliased(node)
-        return isinstance(node, (Call, Cast))
+        return isinstance(node, (Call, Cast)) and id(node) not in self._kept
 
     def _is_of_column(self, arr: np.ndarray) -> bool:
-        """Whether ``arr`` is a column, or a view of one: a call that has
-        nothing to change (a forward fill of integers) returns its input."""
+        """Whether ``arr`` is a column or the value of a repeated node, or a view of
+        one: a call that has nothing to change (a forward fill of integers) returns
+        its input."""
         return any(
             isinstance(column, np.ndarray) and np.may_share_memory(arr, column)
-            for column in dict.values(self._arrays)
+            for column in chain(dict.values(self._arrays), self._kept.values())
         )
 
     def _try_ufunc(

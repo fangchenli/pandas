@@ -8,7 +8,10 @@ note records what is built, how it works, and what it measured.
 **Budget** (`pandas/lazy/backends/budget.py`). `collect(memory_budget=...)`
 or the option `compute.lazy.memory_budget` take bytes or a size such as
 `"2GB"`. The default is 60% of the memory free when the query starts
-(`MemAvailable`). The budget lives on `ExecutionContext.memory_budget`.
+(`MemAvailable`; in a container with a limit what that leaves, where all cached
+files count as free: until December 29 those read more than once did not, and a
+repeated query had half the budget, TPC-H q21 at SF-10 2,150 ms and not 1,300). The
+budget lives on `ExecutionContext.memory_budget`.
 Operators that keep state reserve bytes from it (`reserve` / `release`) and
 spill when it says no. It owns the query's spill folder, which is removed
 when the query ends, also on errors. Arrays are counted by their buffers.

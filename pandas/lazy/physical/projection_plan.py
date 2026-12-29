@@ -28,10 +28,12 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.fused import projected_schema
+from pandas.lazy.repeated_parts import repeated_parts
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.expr import Expr
+    from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.types import Schema
 
@@ -46,16 +48,16 @@ class ProjectionPlan:
     # the input columns the computed outputs read
     inputs: list[str]
     # per level: (expressions to evaluate as (name, ir), the level's input
-    # schema)
-    steps: list[tuple[list[Any], Any]]
+    # schema, the parts that they have more than once)
+    steps: list[tuple[list[tuple[str, Expr]], Schema | None, dict[int, IRNode]]]
     computed: list[str]
 
     def evaluate(self, local: ArrayDict, n: int) -> ArrayDict:
         """The computed outputs for ``n`` rows whose input columns are
         ``local``."""
 
-        for exprs, schema in self.steps:
-            evaluator = ArrayEvaluator(local, schema=schema)
+        for exprs, schema, repeated in self.steps:
+            evaluator = ArrayEvaluator(local, schema=schema, repeated=repeated)
             out: ArrayDict = {}
             out_schema = None
             for name, expr in exprs:
@@ -142,7 +144,9 @@ def plan_projection(
             if not is_row_wise(e._ir):
                 return None
             refs |= get_referenced_columns(e)
-        steps.append((named, schemas[k]))
+        merged, repeated = repeated_parts(e for _, e in named)
+        named = [(n, e) for (n, _), e in zip(named, merged, strict=True)]
+        steps.append((named, schemas[k], repeated))
         need = sorted(refs)
         if k and not refs <= set(maps[k - 1]):
             return None

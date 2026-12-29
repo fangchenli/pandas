@@ -309,3 +309,42 @@ def run_tests(
         PyMem_Free(room)
         PyMem_Free(test_of)
         PyMem_Free(step_of)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def choose(
+    const cnp.uint8_t[::1] condition,
+    const cnp.int64_t[::1] value,
+    const cnp.int64_t[::1] other,
+    cnp.int64_t[::1] out,
+):
+    """``out`` is ``value`` where ``condition`` is true and ``other`` elsewhere: values
+    of eight bytes, whatever they are. Either may be one value for all rows."""
+    cdef Py_ssize_t i, n = out.shape[0]
+    cdef cnp.int64_t one, two, mask
+    if condition.shape[0] != n or not (
+        value.shape[0] in (1, n) and other.shape[0] in (1, n)
+    ):
+        raise ValueError("columns of different lengths")
+    if n == 0:
+        return
+    with nogil:
+        if value.shape[0] == n and other.shape[0] == n:
+            for i in range(n):
+                mask = -<cnp.int64_t>(condition[i] != 0)
+                out[i] = other[i] ^ (mask & (value[i] ^ other[i]))
+        elif value.shape[0] == n:
+            two = other[0]
+            for i in range(n):
+                mask = -<cnp.int64_t>(condition[i] != 0)
+                out[i] = two ^ (mask & (value[i] ^ two))
+        elif other.shape[0] == n:
+            one = value[0]
+            for i in range(n):
+                mask = -<cnp.int64_t>(condition[i] != 0)
+                out[i] = other[i] ^ (mask & (one ^ other[i]))
+        else:
+            one, two = value[0] ^ other[0], other[0]
+            for i in range(n):
+                out[i] = two ^ (-<cnp.int64_t>(condition[i] != 0) & one)

@@ -216,7 +216,7 @@ def _inputs_of(
     plan = plan_projection(levels, schema, available)
     if plan is None:
         return set(passed_through(levels, available).values())
-    for exprs, types in plan.steps:
+    for exprs, types, _ in plan.steps:
         if not all(runs_on_dropped_rows(e._ir, types) for _, e in exprs):
             return set()
     return set(plan.inputs) | set(plan.passthrough.values())
@@ -235,7 +235,7 @@ def evaluated(
         passed = passed_through(levels, set(columns))
         return with_late({name: raw(columns, src) for name, src in passed.items()})
     arrays = columns
-    for named, types in plan.steps:
+    for named, types, _ in plan.steps:
         exprs = tuple(expr for _, expr in named)
         node = PhysicalProject(
             PrecomputedInput(arrays, schema=types),

@@ -1375,7 +1375,7 @@ class TestReduceSums:
         assert reduce_sums([k * 1_000_000], [v], n) is None  # keys spread out
         assert reduce_sums([k.astype("u8")], [v], n) is None
         assert reduce_sums([k.astype("f8")], [v], n) is None
-        assert reduce_sums([k], [np.arange(n)], n) is None  # exact ints stay
+        assert reduce_sums([k], [np.arange(n, dtype="i4")], n) is None
         assert reduce_sums([k[:1]], [v[:1]], 1) is None
         nat = np.full(n, np.datetime64("2020-01-01", "ns"))
         nat[3] = np.datetime64("NaT", "ns")

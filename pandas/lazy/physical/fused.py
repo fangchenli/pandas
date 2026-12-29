@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+import functools
 import math
 from typing import (
     TYPE_CHECKING,
@@ -113,6 +114,7 @@ from pandas.lazy.physical.range_mask import (
     range_rows,
 )
 from pandas.lazy.physical.string_keys import gathered_string_codes
+from pandas.lazy.repeated_parts import repeated_parts
 from pandas.lazy.threads import thread_count
 from pandas.lazy.type_inference import is_value_dependent
 from pandas.lazy.types import Schema
@@ -225,6 +227,11 @@ class FusedOperation:
         """The expressions of a project operation."""
         assert self.exprs is not None
         return self.exprs
+
+    @functools.cached_property
+    def merged_projection(self) -> tuple[tuple[Expr, ...], dict[int, IRNode]]:
+        """``projection`` for an evaluator (``repeated_parts``)."""
+        return repeated_parts(self.projection)
 
     @property
     def is_row_wise(self) -> bool:
@@ -1087,9 +1094,10 @@ class PhysicalFusedPipeline(PhysicalUnary):
             current_arrays = partitions_as_numbers(
                 [e for e in op.projection if id(e) not in passed], current_arrays
             )
-        evaluator = ArrayEvaluator(current_arrays, schema=schema)
+        merged, repeated = op.merged_projection
+        evaluator = ArrayEvaluator(current_arrays, schema=schema, repeated=repeated)
         blanking = current_mask is not None and bool(self.blanked_text)
-        for expr in op.projection:
+        for expr, one in zip(op.projection, merged, strict=True):
             name = extract_output_name(expr)
             if id(expr) in passed:
                 result[name] = passed[id(expr)][1]
@@ -1099,7 +1107,7 @@ class PhysicalFusedPipeline(PhysicalUnary):
                 if blanked is not None:
                     result[name] = blanked
                     continue
-            value = evaluator.evaluate(expr._ir)
+            value = evaluator.evaluate(one._ir)
             if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 value = broadcast_scalar(
                     value,

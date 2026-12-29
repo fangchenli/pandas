@@ -138,12 +138,18 @@ def _number_in(group: Path, *names: str) -> int:
 
 
 def _cached_files(group: Path) -> int:
+    """Bytes of the group that are cached files. The system gives up those that were
+    read again (active) as well, as ``MemAvailable`` counts them: else a query that
+    is repeated would find less memory than at first."""
     try:
         stat = (group / "memory.stat").read_text(encoding="ascii")
     except (OSError, ValueError):
         return 0
     sizes = dict(line.split() for line in stat.splitlines())
-    return int(sizes.get("total_inactive_file", sizes.get("inactive_file", 0)))
+    return sum(
+        int(sizes.get(f"total_{kind}_file", sizes.get(f"{kind}_file", 0)))
+        for kind in ("inactive", "active")
+    )
 
 
 def _machine_memory() -> int | None:
