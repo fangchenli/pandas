@@ -1,0 +1,495 @@
+"""
+Template for each `dtype` Swiss table: declarations, class and functions
+
+WARNING: DO NOT edit .pxi FILE directly, .pxi is generated from .pxi.in
+"""
+
+{{py:
+
+# name, dtype, c_type
+dtypes = [('Int64', 'int64', 'int64_t'),
+          ('Int32', 'int32', 'int32_t'),
+          ('Int16', 'int16', 'int16_t'),
+          ('Int8', 'int8', 'int8_t'),
+          ('UInt64', 'uint64', 'uint64_t'),
+          ('UInt32', 'uint32', 'uint32_t'),
+          ('UInt16', 'uint16', 'uint16_t'),
+          ('UInt8', 'uint8', 'uint8_t'),
+          ('Float64', 'float64', 'double'),
+          ('Float32', 'float32', 'float'),
+          ('Complex128', 'complex128', 'double complex'),
+          ('Complex64', 'complex64', 'float complex')]
+
+
+def get_dispatch(dtypes):
+    for name, dtype, c_type in dtypes:
+        if dtype.startswith('complex'):
+            # C functions take a struct, see swisstable_types.h
+            key_t, to_key = f'swiss_{dtype}_t', f'to_swiss_{dtype}'
+            isna = '(isnan(val.real) or isnan(val.imag))'
+        else:
+            key_t, to_key = c_type, ''
+            isna = 'isnan(val)' if dtype.startswith('float') else ''
+        yield name, dtype, c_type, key_t, to_key, isna
+}}
+
+{{for name, dtype, c_type, key_t, to_key, isna in get_dispatch(dtypes)}}
+
+# ----------------------------------------------------------------------
+# {{dtype}}
+# ----------------------------------------------------------------------
+
+cdef extern from "swisstable/swisstable_types.h" nogil:
+    {{if to_key}}
+    ctypedef struct {{key_t}}:
+        {{c_type.split()[0]}} real
+        {{c_type.split()[0]}} imag
+
+    {{endif}}
+    ctypedef struct SwissTable_{{dtype}}:
+        size_t capacity
+        size_t size
+
+    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_capacity(size_t capacity)
+    void swiss_{{dtype}}_destroy(SwissTable_{{dtype}} *table)
+    void swiss_{{dtype}}_clear(SwissTable_{{dtype}} *table)
+    int swiss_{{dtype}}_insert(SwissTable_{{dtype}} *table, {{key_t}} key, size_t val)
+    int swiss_{{dtype}}_insert_key_only(SwissTable_{{dtype}} *table, {{key_t}} key)
+    int swiss_{{dtype}}_insert_if_absent(
+        SwissTable_{{dtype}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
+    bint swiss_{{dtype}}_get(
+        const SwissTable_{{dtype}} *table, {{key_t}} key, size_t *val_out)
+    bint swiss_{{dtype}}_contains(const SwissTable_{{dtype}} *table, {{key_t}} key)
+    bint swiss_{{dtype}}_delete(SwissTable_{{dtype}} *table, {{key_t}} key)
+    size_t swiss_{{dtype}}_iter_next(const SwissTable_{{dtype}} *table, size_t index)
+    {{key_t}} swiss_{{dtype}}_key_at(const SwissTable_{{dtype}} *table, size_t index)
+    size_t swiss_{{dtype}}_val_at(const SwissTable_{{dtype}} *table, size_t index)
+
+{{if to_key}}
+
+cdef inline {{key_t}} {{to_key}}({{c_type}} val) noexcept nogil:
+    cdef {{key_t}} key
+    key.real = val.real
+    key.imag = val.imag
+    return key
+
+{{endif}}
+
+cdef class Swiss{{name}}Map:
+    """
+    Swiss table hash map: {{dtype}} -> size_t
+    """
+    cdef SwissTable_{{dtype}} *table
+
+    def __cinit__(self, size_t size_hint=0):
+        self.table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(size_hint))
+        if self.table == NULL:
+            raise MemoryError()
+
+    def __dealloc__(self):
+        swiss_{{dtype}}_destroy(self.table)
+
+    def insert(self, {{c_type}} key, size_t value) -> bool:
+        """
+        Set the value of a key; returns whether the key is new.
+        """
+        cdef int ret = swiss_{{dtype}}_insert(self.table, {{to_key}}(key), value)
+        if ret < 0:
+            raise MemoryError()
+        return ret == 1
+
+    def get(self, {{c_type}} key, default=None):
+        cdef size_t val
+        if swiss_{{dtype}}_get(self.table, {{to_key}}(key), &val):
+            return val
+        return default
+
+    def delete(self, {{c_type}} key) -> bool:
+        return swiss_{{dtype}}_delete(self.table, {{to_key}}(key))
+
+    def clear(self) -> None:
+        swiss_{{dtype}}_clear(self.table)
+
+    # `object item`: Cython converts a C integer argument here through
+    # Py_ssize_t, which overflows for large uint64 keys
+    def __getitem__(self, object item):
+        cdef:
+            {{c_type}} key = item
+            size_t val
+        if swiss_{{dtype}}_get(self.table, {{to_key}}(key), &val):
+            return val
+        raise KeyError(item)
+
+    def __setitem__(self, object item, size_t value):
+        self.insert(item, value)
+
+    def __delitem__(self, object item):
+        if not self.delete(item):
+            raise KeyError(item)
+
+    def __contains__(self, object item) -> bool:
+        cdef {{c_type}} key = item
+        return swiss_{{dtype}}_contains(self.table, {{to_key}}(key))
+
+    def __len__(self) -> int:
+        return self.table.size
+
+    def __iter__(self):
+        for key, _ in self.items():
+            yield key
+
+    def items(self):
+        cdef:
+            size_t index = swiss_{{dtype}}_iter_next(self.table, 0)
+            {{key_t}} key
+        while index < self.table.capacity:
+            key = swiss_{{dtype}}_key_at(self.table, index)
+            {{if to_key}}
+            yield complex(key.real, key.imag), swiss_{{dtype}}_val_at(self.table, index)
+            {{else}}
+            yield key, swiss_{{dtype}}_val_at(self.table, index)
+            {{endif}}
+            index = swiss_{{dtype}}_iter_next(self.table, index + 1)
+
+    @property
+    def size(self) -> int:
+        return self.table.size
+
+    @property
+    def capacity(self) -> int:
+        return self.table.capacity
+
+    @property
+    def load_factor(self) -> float:
+        if self.table.capacity == 0:
+            return 0.0
+        return <double>self.table.size / <double>self.table.capacity
+
+    def __repr__(self) -> str:
+        return f"Swiss{{name}}Map(size={self.size}, capacity={self.capacity})"
+
+    def map_locations(self, const {{c_type}}[:] values) -> None:
+        """
+        Map each value to its position; the last position wins for duplicates.
+        """
+        cdef Py_ssize_t i, n = len(values)
+
+        with nogil:
+            for i in range(n):
+                if swiss_{{dtype}}_insert(self.table, {{to_key}}(values[i]), i) < 0:
+                    raise MemoryError()
+
+    def lookup(self, const {{c_type}}[:] values) -> ndarray:
+        """
+        Look up the value stored for each key, -1 where the key is missing.
+        """
+        cdef:
+            Py_ssize_t i, n = len(values)
+            size_t val
+            intp_t[::1] locs = np.empty(n, dtype=np.intp)
+
+        with nogil:
+            for i in range(n):
+                if swiss_{{dtype}}_get(self.table, {{to_key}}(values[i]), &val):
+                    locs[i] = val
+                else:
+                    locs[i] = -1
+
+        return locs.base
+
+    def unique(
+        self,
+        const {{c_type}}[:] values,
+        bint return_inverse=False,
+        object mask=None,
+    ):
+        """
+        Calculate unique values in order of appearance, NaNs being equal.
+
+        Parameters
+        ----------
+        values : ndarray[{{dtype}}]
+        return_inverse : bool, default False
+            Whether to return the position in the uniques of each value.
+        mask : ndarray[bool or uint8], optional
+            True where a value is missing. All missing values are one unique.
+
+        Returns
+        -------
+        uniques : ndarray[{{dtype}}]
+        labels : ndarray[intp], if return_inverse
+        result_mask : ndarray[uint8], if mask is given
+            True for the missing value in the uniques.
+        """
+        cdef:
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
+            size_t idx = 0
+            int ret
+            bint uses_mask = mask is not None
+            const uint8_t[:] mask_values
+            {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
+            intp_t[::1] labels
+
+        if uses_mask:
+            mask_values = mask.view(np.uint8)
+        if return_inverse:
+            labels = np.empty(n, dtype=np.intp)
+
+        with nogil:
+            for i in range(n):
+                if uses_mask and mask_values[i]:
+                    ret = na_idx < 0
+                    if ret:
+                        na_idx = count
+                    idx = na_idx
+                elif return_inverse:
+                    ret = swiss_{{dtype}}_insert_if_absent(
+                        self.table, {{to_key}}(values[i]), count, &idx)
+                else:
+                    ret = swiss_{{dtype}}_insert_key_only(
+                        self.table, {{to_key}}(values[i]))
+
+                if ret < 0:
+                    raise MemoryError()
+                if ret:
+                    uniques[count] = values[i]
+                    idx = count
+                    count += 1
+                if return_inverse:
+                    labels[i] = idx
+
+        result = [uniques.base[:count].copy()]
+        if return_inverse:
+            result.append(labels.base)
+        if uses_mask:
+            result_mask = np.zeros(count, dtype=np.uint8)
+            if na_idx >= 0:
+                result_mask[na_idx] = 1
+            result.append(result_mask)
+        return tuple(result) if len(result) > 1 else result[0]
+
+    def factorize(
+        self,
+        const {{c_type}}[:] values,
+        Py_ssize_t na_sentinel=-1,
+        object na_value=None,
+        object mask=None,
+        bint ignore_na=True,
+    ) -> tuple[ndarray, ndarray]:
+        """
+        Calculate unique values in order of appearance, and labels.
+
+        Parameters
+        ----------
+        values : ndarray[{{dtype}}]
+        na_sentinel : int, default -1
+            Label of missing values if ignore_na.
+        na_value : object, optional
+            Value that is missing, in addition to NaN. Not used with a mask.
+        mask : ndarray[bool or uint8], optional
+            True where a value is missing. NaNs are then ordinary values.
+        ignore_na : bool, default True
+            If False, missing values are a unique value.
+
+        Returns
+        -------
+        uniques : ndarray[{{dtype}}]
+        labels : ndarray[intp]
+        """
+        cdef:
+            Py_ssize_t i, n = len(values), count = 0, na_idx = -1
+            size_t idx = 0
+            int ret
+            {{c_type}} val, na_value2 = 0
+            bint uses_mask = mask is not None
+            bint uses_na_value = na_value is not None and ignore_na and not uses_mask
+            const uint8_t[:] mask_values
+            {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
+            intp_t[::1] labels = np.empty(n, dtype=np.intp)
+
+        if uses_mask:
+            mask_values = mask.view(np.uint8)
+        if uses_na_value:
+            na_value2 = na_value
+
+        with nogil:
+            for i in range(n):
+                val = values[i]
+                if uses_mask:
+                    if mask_values[i]:
+                        if ignore_na:
+                            labels[i] = na_sentinel
+                            continue
+                        if na_idx < 0:
+                            na_idx = count
+                            uniques[count] = val
+                            count += 1
+                        labels[i] = na_idx
+                        continue
+                {{if isna}}
+                elif ignore_na and {{isna}}:
+                    labels[i] = na_sentinel
+                    continue
+                {{endif}}
+                elif uses_na_value and val == na_value2:
+                    labels[i] = na_sentinel
+                    continue
+
+                ret = swiss_{{dtype}}_insert_if_absent(
+                    self.table, {{to_key}}(val), count, &idx)
+                if ret < 0:
+                    raise MemoryError()
+                if ret:
+                    uniques[count] = val
+                    labels[i] = count
+                    count += 1
+                else:
+                    labels[i] = idx
+
+        return uniques.base[:count].copy(), labels.base
+
+
+def ismember_{{dtype}}(
+    const {{c_type}}[:] arr, const {{c_type}}[:] values
+) -> ndarray:
+    """
+    Return whether each element of arr is in values, NaNs being equal.
+    """
+    cdef:
+        Py_ssize_t i, n = len(values)
+        SwissTable_{{dtype}} *table
+        uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
+
+    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_for(n))
+    if table == NULL:
+        raise MemoryError()
+
+    try:
+        with nogil:
+            for i in range(n):
+                if swiss_{{dtype}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
+                    raise MemoryError()
+
+            for i in range(len(arr)):
+                result[i] = swiss_{{dtype}}_contains(table, {{to_key}}(arr[i]))
+    finally:
+        swiss_{{dtype}}_destroy(table)
+
+    return result.base.view(np.bool_)
+
+
+def value_count_{{dtype}}(
+    const {{c_type}}[:] values, bint dropna=True
+) -> tuple[ndarray, ndarray]:
+    """
+    Count each unique value, in order of appearance with NaN last.
+    """
+    cdef:
+        Py_ssize_t i, n = len(values), count = 0
+        size_t idx = 0
+        int ret
+        {{if isna}}
+        Py_ssize_t na_count = 0
+        {{endif}}
+        {{c_type}} val
+        SwissTable_{{dtype}} *table
+        {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
+        int64_t[::1] counts = np.empty(n, dtype=np.int64)
+
+    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(n))
+    if table == NULL:
+        raise MemoryError()
+
+    try:
+        with nogil:
+            for i in range(n):
+                val = values[i]
+                {{if isna}}
+                if {{isna}}:
+                    na_count += 1
+                    continue
+                {{endif}}
+                ret = swiss_{{dtype}}_insert_if_absent(
+                    table, {{to_key}}(val), count, &idx)
+                if ret < 0:
+                    raise MemoryError()
+                if ret:
+                    keys[count] = val
+                    counts[count] = 1
+                    count += 1
+                else:
+                    counts[idx] += 1
+    finally:
+        swiss_{{dtype}}_destroy(table)
+
+    {{if isna}}
+    if na_count and not dropna:
+        # the NaN was not put in keys, so there is room for it
+        keys.base[count] = np.nan
+        counts[count] = na_count
+        count += 1
+
+    {{endif}}
+    return keys.base[:count].copy(), counts.base[:count].copy()
+
+
+def duplicated_{{dtype}}(
+    const {{c_type}}[:] values, object keep="first", const uint8_t[:] mask=None
+) -> ndarray:
+    """
+    Return whether each value is a duplicate, NaNs being equal.
+
+    Parameters
+    ----------
+    values : ndarray[{{dtype}}]
+    keep : {'first', 'last', False}, default 'first'
+        Which occurrence is not marked as a duplicate, False for none.
+    mask : ndarray[uint8], optional
+        True where a value is missing. Missing values are equal.
+
+    Returns
+    -------
+    ndarray[bool]
+    """
+    cdef:
+        Py_ssize_t i, j, n = len(values), first_na = -1
+        size_t idx = 0
+        int ret
+        bint keep_last = keep == "last", mark_first = keep is False
+        bint uses_mask = mask is not None
+        SwissTable_{{dtype}} *table
+        uint8_t[::1] result = np.empty(n, dtype=np.uint8)
+
+    if keep not in ("first", "last", False):
+        raise ValueError('keep must be either "first", "last" or False')
+
+    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(n))
+    if table == NULL:
+        raise MemoryError()
+
+    try:
+        with nogil:
+            for j in range(n):
+                i = n - 1 - j if keep_last else j
+                if uses_mask and mask[i]:
+                    ret = first_na < 0
+                    if ret:
+                        first_na = i
+                    idx = first_na
+                elif mark_first:
+                    ret = swiss_{{dtype}}_insert_if_absent(
+                        table, {{to_key}}(values[i]), i, &idx)
+                else:
+                    ret = swiss_{{dtype}}_insert_key_only(table, {{to_key}}(values[i]))
+
+                if ret < 0:
+                    raise MemoryError()
+                result[i] = not ret
+                if mark_first and not ret:
+                    result[idx] = 1
+    finally:
+        swiss_{{dtype}}_destroy(table)
+
+    return result.base.view(np.bool_)
+
+{{endfor}}

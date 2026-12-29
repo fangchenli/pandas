@@ -8,6 +8,7 @@ foreach name : [
     'intervaltree',
     'khash_for_primitive_helper',
     'sparse_op_helper',
+    'swisstable_helper',
 ]
     pxi += {
         name: custom_target(
@@ -155,7 +156,9 @@ libs_sources = {
     'tslib': {'sources': ['tslib.pyx']},
     'testing': {'sources': ['testing.pyx']},
     'writers': {'sources': ['writers.pyx']},
-    'swisstable': {'sources': ['swisstable.pyx']},
+    'swisstable': {
+        'sources': ['swisstable.pyx', pxi['swisstable_helper']],
+    },
 }
 
 cython_args = ['--include-dir', meson.current_build_dir()]
