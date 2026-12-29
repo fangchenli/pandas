@@ -9,6 +9,8 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from pandas._config import get_option
+
 from pandas.lazy import engine_entry
 from pandas.lazy.engine.batches import (
     note_batches,
@@ -214,49 +216,25 @@ class PipelineExecutor:
                 run_subtree(f, ctx.clone_for_subplan())
 
         def run_side_by_side(feeders: list[Pipeline], ctx: ExecutionContext) -> None:
-            errors: list[BaseException] = []
-
-            def side(f: Pipeline) -> None:
-                try:
-                    run_subtree(f, ctx.clone_for_subplan())
-                except BaseException as exc:  # re-raised on the caller
-                    errors.append(exc)
-
             # Only inputs with real work over many rows are worth a thread:
             # a bare scan or a small filter is Python glue, and two threads
             # of that only hand the GIL back and forth (q11, q14, q12 and
             # q13 were ~10% slower with every input on its own thread).
             counted: set[int] = set()
-            heavy = [
-                f
-                for f in feeders
-                if _subtree_rows(f, producers, counted) >= _CONCURRENT_INPUT_MIN_ROWS
-            ]
+            heavy: list[Pipeline] = []
+            light: list[Pipeline] = []
+            for f in feeders:
+                rows = _subtree_rows(f, producers, counted)
+                (heavy if rows >= _CONCURRENT_INPUT_MIN_ROWS else light).append(f)
+
+            def run(f: Pipeline) -> None:
+                run_subtree(f, ctx.clone_for_subplan())
+
             if len(heavy) < 2:
                 for f in feeders:
-                    side(f)
-                    if errors:
-                        raise errors[0]
-                return
-            # the first heavy input and the light ones run here, the other
-            # heavy ones on a kept pool (starting a thread per input cost
-            # ~0.2 ms each). An input the pool has not started by the time
-            # this thread is free is taken back and run here, so a thread
-            # never waits on a pool it occupies.
-            pool = _inputs_pool()
-            futures = [(f, pool.submit(side, f)) for f in heavy[1:]]
-            side(heavy[0])
-            for f in feeders:
-                if not any(f is h for h in heavy):
-                    side(f)
-            for f, fut in reversed(futures):
-                if fut.cancel():
-                    side(f)
-            for _, fut in futures:
-                if not fut.cancelled():
-                    fut.result()
-            if errors:
-                raise errors[0]
+                    run(f)
+            else:
+                _run_inputs(heavy, light, run)
 
         terminal = [p for p in graph.pipelines if p.sink is graph.collect_sink]
         for p in terminal:
@@ -268,18 +246,44 @@ class PipelineExecutor:
                 run_pipeline(p, context)
 
 
+def _run_inputs(
+    heavy: list[Pipeline], light: list[Pipeline], run: Callable[[Pipeline], None]
+) -> None:
+    """Run the inputs of a sink, the ``heavy`` ones beside each other. The first error
+    is raised when all have ended."""
+    errors: list[BaseException] = []
+
+    def side(f: Pipeline) -> None:
+        try:
+            run(f)
+        except BaseException as exc:  # re-raised on the caller
+            errors.append(exc)
+
+    # The first heavy input and the light ones run here, the others on a kept
+    # pool (starting a thread per input cost ~0.2 ms each). An input that the
+    # pool has not started by the time this thread is free is taken back and run
+    # here, so a thread never waits on a pool it occupies.
+    pool = _inputs_pool()
+    futures = [(f, pool.submit(side, f)) for f in heavy[1:]]
+    for f in [heavy[0], *light]:
+        side(f)
+    for f, future in reversed(futures):
+        if future.cancel():
+            side(f)
+    for _, future in futures:
+        if not future.cancelled():
+            future.result()
+    if errors:
+        raise errors[0]
+
+
 def _concurrent_pipelines_enabled(
     graph: PipelineGraph, context: ExecutionContext
 ) -> bool:
     """Run independent pipeline subtrees concurrently? Off for index
     preservation (index metadata flows through the shared context)."""
-    try:
-        import pandas as pd
-
-        enabled = pd.get_option("compute.lazy.concurrent_pipelines")
-    except (ImportError, KeyError, OSError):
-        enabled = True
-    return bool(enabled) and len(graph.pipelines) > 2 and not context.preserve_index
+    enabled = get_option("compute.lazy.concurrent_pipelines")
+    return enabled and len(graph.pipelines) > 2 and not context.preserve_index
 
 
 def write_as_pipelines(

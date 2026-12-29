@@ -16,6 +16,8 @@ modules during registry construction), so it is cycle-free by design.
 
 from __future__ import annotations
 
+from pandas._config import get_option
+
 # ---------------------------------------------------------------------------
 # Morsels (engine/morsel/table_pipeline.py)
 # ---------------------------------------------------------------------------
@@ -32,15 +34,8 @@ MAX_WORKERS = 8
 def get_morsel_size() -> int:
     """Morsel size: the ``compute.lazy.morsel_size`` option when set,
     else ``MORSEL_SIZE`` (which tests may monkeypatch on this module)."""
-    try:
-        import pandas as pd
-
-        value = pd.get_option("compute.lazy.morsel_size")
-    except (ImportError, KeyError, OSError):
-        value = None
-    if value is None:
-        return MORSEL_SIZE
-    return int(value)
+    value = get_option("compute.lazy.morsel_size")
+    return MORSEL_SIZE if value is None else int(value)
 
 
 # ---------------------------------------------------------------------------
