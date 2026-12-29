@@ -35,6 +35,8 @@ def translate(
 ) -> LazyDataFrame:
     for name, table in tables.items():
         check_table(table, name)
+    if not isinstance(query, str):
+        raise TypeError(f"the query must be a str, got {type(query).__name__}")
     try:
         statements = [s for s in sqlglot.parse(query, read=dialect) if s is not None]
         # (a comment after the last semicolon)
@@ -51,4 +53,6 @@ def translate(
     (node,) = statements
     if not isinstance(node, (exp.Query, exp.Values)):
         raise unsupported(node, "only queries (SELECT) can be run")
+    for part in node.find_all(exp.Placeholder, exp.Parameter):
+        raise unsupported(part, "a query takes no parameters; write the value")
     return labelled(run_query(Statement(tables, Names(), node), node, {}))

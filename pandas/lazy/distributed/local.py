@@ -126,6 +126,7 @@ class LocalWorkers:
         self.stage_runs: list[StageRun] = []
         self.bytes_written = 0
         self.last_plan: DistributedPlan | None = None
+        self._closed = False
         self._pool = ProcessPoolExecutor(
             n_workers,
             mp_context=_process_context(),
@@ -145,6 +146,7 @@ class LocalWorkers:
         self.close()
 
     def close(self) -> None:
+        self._closed = True
         self._pool.shutdown(cancel_futures=True)
 
     def steady(self) -> LocalWorkers:
@@ -184,6 +186,10 @@ class LocalWorkers:
         n_partitions: int | None,
         finish: Callable[[Run], T],
     ) -> T:
+        if self._closed:
+            raise RuntimeError(
+                "These workers are closed; start new ones with LocalWorkers(...)"
+            )
         n = self.n_partitions if n_partitions is None else n_partitions
         with (
             tempfile.TemporaryDirectory(prefix="pandas-lazy-", dir=self.directory) as d,

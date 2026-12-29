@@ -724,3 +724,17 @@ def test_rows_that_tie_run_once(query, limit, monkeypatch):
         assert set(result) <= set(expected)
     else:
         assert sorted(result) == expected
+
+
+@pytest.mark.parametrize(
+    "query", ["SELECT i FROM t WHERE i > ?", "SELECT i FROM t WHERE i > $1"]
+)
+def test_parameters_are_refused(query):
+    with pytest.raises(UnsupportedSQLError, match="takes no parameters"):
+        sql(query, t=pd.DataFrame({"i": [1, 2]}))
+
+
+@pytest.mark.parametrize("query", [None, 5, b"SELECT 1", ["SELECT 1"]])
+def test_query_must_be_text(query):
+    with pytest.raises(TypeError, match="the query must be a str"):
+        sql(query, t=pd.DataFrame({"i": [1, 2]}))

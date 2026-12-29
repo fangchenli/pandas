@@ -728,6 +728,18 @@ def _parquet_statistics(
     return result
 
 
+def _no_name_twice(schema: pa.Schema, path: str, reader: str) -> None:
+    """Raise if the file at ``path`` has two columns of one name."""
+    names = schema.names
+    if len(set(names)) < len(names):
+        twice = sorted({name for name in names if names.count(name) > 1})
+        raise ValueError(
+            f"{path} has more than one column named {twice}; lazy pandas does "
+            "not support duplicate column names. Rename them in the file, or "
+            f"read it with pandas.{reader}"
+        )
+
+
 @dataclass
 class ParquetSource(LogicalPlan):
     """
@@ -867,6 +879,7 @@ class ParquetSource(LogicalPlan):
         else:
             arrow_schema = arrow_schema_of(path)
 
+        _no_name_twice(arrow_schema, path, "read_parquet")
         null_columns: frozenset[str] = frozenset()
         if self.dtype_backend is None:
             null_columns, self._unknown = kept(
@@ -1131,6 +1144,8 @@ class CSVSource(LogicalPlan):
             )
             # Get schema from reader
             arrow_schema = reader.schema
+            # (one of two columns of a name was dropped)
+            _no_name_twice(arrow_schema, path, "read_csv")
             # an integer column with a missing value in the first block is
             # read as float64 (as read_csv reads it)
             try:

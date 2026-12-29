@@ -97,6 +97,14 @@ def test_other_errors_are_not_hidden(workers, ldf, tmp_path):
         query.collect(workers=workers)
 
 
+def test_closed_workers_say_so(ldf):
+    with LocalWorkers(1, threads=1) as closed:
+        pass
+    closed.close()  # a second time changes nothing
+    with pytest.raises(RuntimeError, match="These workers are closed"):
+        ldf.group_by("k").agg(col("x").sum().alias("s")).collect(workers=closed)
+
+
 def test_frames_in_memory_stay_here(ldf):
     class NotUsed:
         def run(self, plan):
