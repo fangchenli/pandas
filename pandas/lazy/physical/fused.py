@@ -1077,9 +1077,8 @@ class PhysicalFusedPipeline(PhysicalUnary):
             current_mask = None  # Mask is now applied
 
         # Keep index columns
-        result: ArrayDict = {
-            name: arr for name, arr in raw_items(current_arrays) if is_index_col(name)
-        }
+        index = {n: a for n, a in raw_items(current_arrays) if is_index_col(n)}
+        result: ArrayDict = dict(with_late(index).items())
         arr_len = row_count(current_arrays)
         out_schema = projected_schema(op.projection, schema)
         passed = {}

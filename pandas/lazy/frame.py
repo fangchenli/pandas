@@ -89,7 +89,7 @@ from pandas.lazy.files import (
     files_at,
     is_url,
 )
-from pandas.lazy.index_keys import group_keys_placed
+from pandas.lazy.index_keys import with_group_keys_as_index
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -241,6 +241,16 @@ class LazyDataFrame:
             self._plan.refresh_schema_cache()
             self._optimized_plan = Optimizer().optimize(self._plan)
         return self._optimized_plan
+
+    def _plan_with_index(self, optimize: bool) -> LogicalPlan:
+        """The plan for a collect that preserves the index."""
+        plan = with_group_keys_as_index(self._plan)
+        if not optimize:
+            return plan
+        if plan is self._plan:
+            return self._get_optimized_plan()
+        plan.refresh_schema_cache()
+        return Optimizer().optimize(plan)
 
     @classmethod
     def _from_dataframe(
@@ -1988,11 +1998,11 @@ class LazyDataFrame:
             If True, preserve the original DataFrame index.
         """
 
-        plan = self._get_optimized_plan() if optimize else self._plan
-        keep: frozenset[int] = frozenset()
         if preserve_index:
-            plan, keep = group_keys_placed(plan)
-        return evaluate_plan(plan, preserve_index=preserve_index, keys_as_columns=keep)
+            plan = self._plan_with_index(optimize)
+        else:
+            plan = self._get_optimized_plan() if optimize else self._plan
+        return evaluate_plan(plan, preserve_index=preserve_index)
 
     def _collect_physical(
         self,
@@ -2033,17 +2043,14 @@ class LazyDataFrame:
         """
 
         # Apply optimization if requested
-        plan = self._get_optimized_plan() if optimize else self._plan
-
-        keep: frozenset[int] = frozenset()
+        plan = self._plan
         types: dict[str, LazyDtype] = {}
         if preserve_index:
-            plan, keep = group_keys_placed(plan)
+            plan = self._plan_with_index(optimize)
         elif optimize:
-            plan, types = with_arrow_dates(plan)
+            plan, types = with_arrow_dates(self._get_optimized_plan())
         # Convert logical plan to physical plan
         planner = PhysicalPlanner(
-            keys_as_columns=keep,
             memory_budget=memory_budget,
             preserve_index=preserve_index,
         )
@@ -2292,16 +2299,14 @@ class LazyDataFrame:
         """
 
         # Apply optimization if requested
-        plan = self._get_optimized_plan() if optimize else self._plan
-
-        keep: frozenset[int] = frozenset()
+        plan = self._plan
         types: dict[str, LazyDtype] = {}
         if preserve_index:
-            plan, keep = group_keys_placed(plan)
+            plan = self._plan_with_index(optimize)
         elif optimize:
-            plan, types = with_arrow_dates(plan)
+            plan, types = with_arrow_dates(self._get_optimized_plan())
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(keys_as_columns=keep, preserve_index=preserve_index)
+        planner = PhysicalPlanner(preserve_index=preserve_index)
         physical_plan = planner.plan(plan)
 
         # Create execution context with streaming configuration

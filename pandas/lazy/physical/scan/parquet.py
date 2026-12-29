@@ -47,11 +47,11 @@ from pandas.lazy.expr_props import (
     child_nodes,
     split_conjuncts,
 )
+from pandas.lazy.files import files_at
 from pandas.lazy.ir import (
     Call,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.files import files_at
 from pandas.lazy.parquet_pieces import has_view_types
 from pandas.lazy.physical.late import (
     raw_items,
@@ -67,6 +67,10 @@ from pandas.lazy.physical.scan.arrays import (
     put_values,
     scanned_arrays,
     through_operators,
+)
+from pandas.lazy.physical.scan.first_rows import (
+    FirstRows,
+    with_first_rows,
 )
 from pandas.lazy.physical.scan.key_filter import takes_key_filters
 from pandas.lazy.physical.scan.parquet_filter import (
@@ -86,6 +90,7 @@ from pandas.lazy.physical.scan.tasks import (
 from pandas.lazy.threads import (
     arrow_use_threads,
     in_parts,
+    on_threads,
     thread_count,
 )
 
@@ -195,6 +200,8 @@ class PhysicalParquetScan(ParquetInfo):
     # Set by the planner when a top-k above keeps few of the scanned rows:
     # the columns the predicate does not read may then be read late
     top_k_above: bool = False
+    # Only the first rows by a column are wanted (set by the planner for a top-k)
+    first_rows: FirstRows | None = None
     # Rows per batch when a group-by takes the batches as they are read
     # (set by the pipeline engine, physical/groupby/stream.py): such a scan
     # is never read in one piece. None reads context.batch_size rows.
@@ -253,11 +260,13 @@ class PhysicalParquetScan(ParquetInfo):
         if self.predicate is not None:
             tested = get_referenced_columns(self.predicate)
         read = [*names, *sorted(tested - set(names))]
-        parts: list[pa.Table] = []
-        n_read = 0
-        for fragment, group, _ in groups:
-            if not fragment.physical_schema.equals(schema):
-                return None
+        if not all(f.physical_schema.equals(schema) for f, _, _ in groups):
+            return None
+
+        def first_of(
+            place: tuple[ds.ParquetFileFragment, int, int],
+        ) -> tuple[pa.Table, int]:
+            fragment, group, _ = place
             file = pq.ParquetFile(
                 fragment.path,
                 filesystem=fragment.filesystem,
@@ -266,13 +275,17 @@ class PhysicalParquetScan(ParquetInfo):
             # (the first batch only: its pages, not the whole row group)
             batches = file.iter_batches(rows, [group], read, use_threads=False)
             table = pa.Table.from_batches([next(batches)]).select(read)
-            n_read += table.num_rows
+            n_read = table.num_rows
             if self.predicate is not None:
                 kept = self._test_table(table, self.predicate, None)
                 if kept.dtype == np.bool_:
                     kept = np.flatnonzero(kept)
                 table = table.take(pa.array(kept))
-            parts.append(table.select(names))
+            return table.select(names), n_read
+
+        found = on_threads(first_of, groups)
+        parts = [table for table, _ in found]
+        n_read = sum(n for _, n in found)
         sample = pa.concat_tables(parts) if parts else None
         if sample is None or not sample.num_rows:
             return None
@@ -795,6 +808,9 @@ class PhysicalParquetScan(ParquetInfo):
             self.ahead = None
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
+        if self.first_rows is not None:
+            scan = with_first_rows(self, self.first_rows, context)
+            return scan._read_whole(context)
         dataset = self.dataset()
         context.number_rows()
         first = self._read_filtered_first(dataset)

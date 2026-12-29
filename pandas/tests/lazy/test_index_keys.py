@@ -2,13 +2,16 @@
 (as eager ``groupby(...).agg(...)``), and operations above the aggregate can
 still read them by name (pandas/lazy/index_keys.py)."""
 
+import contextlib
+
 import pytest
 
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
-from pandas.lazy.index_keys import group_keys_placed
+from pandas.lazy.index_keys import with_group_keys_as_index
 from pandas.lazy.plan import SetIndex
+from pandas.tests.lazy.test_differential import CONFIGS
 
 MODES = [
     {"use_physical_planner": False},
@@ -71,6 +74,11 @@ CASES = {
         lambda e: e.assign(gx=e.index + "x"),
     ),
     "select_values": (lambda a: a.select("v"), lambda e: e[["v"]]),
+    "sort_then_select_all": (
+        lambda a: a.sort("g").select("g", (col("v") * 2).alias("v")),
+        lambda e: e.sort_index() * 2,
+    ),
+    "distinct": (lambda a: a.sort("g").distinct(), lambda e: e.sort_index()),
     "head": (lambda a: a.head(2), lambda e: e.head(2)),
     "reset": (lambda a: a.reset_index(), lambda e: e.reset_index()),
 }
@@ -122,14 +130,13 @@ def test_regroup_reads_the_keys(frame, mode):
 class TestPlacement:
     def test_nothing_reads_the_keys(self, frame):
         plan = _agg(frame).select("v")._plan
-        placed, keep = group_keys_placed(plan)
-        assert placed is plan
-        assert not keep
+        placed = with_group_keys_as_index(plan)
+        # select <- set_index(g) <- aggregate
+        assert isinstance(placed.children()[0], SetIndex)
 
     def test_index_set_after_the_last_reader(self, frame):
         plan = _agg(frame).sort("g").select("v")._plan
-        placed, keep = group_keys_placed(plan)
-        assert len(keep) == 1
+        placed = with_group_keys_as_index(plan)
         # select <- set_index(g) <- sort <- aggregate
         assert isinstance(placed.children()[0], SetIndex)
         assert placed.children()[0].keys == ("g",)
@@ -147,3 +154,35 @@ class TestPlacement:
         eager = _eager(frame).assign(gx=lambda e: e.index + "x")[["gx", "v"]]
         expected = eager[eager["gx"] != "ax"]
         tm.assert_frame_equal(result, expected, check_dtype=False)
+
+
+def test_keys_below_a_join_stay_columns(frame, mode):
+    names = pd.DataFrame({"total": [10, 7], "name": ["x", "y"]})
+    query = _agg(frame).join(names.lazy(), left_on="v", right_on="total", how="left")
+    result = query.collect(preserve_index=True, **mode)
+    assert result["g"].tolist() == ["b", "a", "c"]
+
+
+def test_keys_that_are_texts_looked_up_late(mode):
+    df = pd.DataFrame({"s": ["a", "b", "a"], "t": ["x", "y", "x"], "v": [1, 2, 3]})
+    with pytest.MonkeyPatch.context() as mp, contextlib.ExitStack() as stack:
+        CONFIGS["all_low"](mp, stack)
+        query = df.lazy().group_by("s", "t").agg(col("v").sum().alias("v"))
+        query = query.select((col("v") * 2).alias("w"))
+        result = query.collect(preserve_index=True, **mode)
+    assert result.index.tolist() == [("a", "x"), ("b", "y")]
+    assert result["w"].tolist() == [8, 4]
+
+
+def test_keys_of_a_group_by_that_is_made_in_two(mode):
+    # the optimizer groups by ``k`` below the join, and makes the mean above it
+    n = 400_000
+    sales = pd.DataFrame({"k": range(n), "v": 1.0})
+    sales["k"] %= 100
+    names = pd.DataFrame({"k": range(100), "g": [f"g{i % 7}" for i in range(100)]})
+    query = sales.lazy().join(names.lazy(), on="k").group_by("g")
+    result = query.agg(col("v").mean().alias("m"), col("v").sum().alias("s"))
+    result = result.collect(preserve_index=True, **mode)
+    expected = sales.merge(names, on="k").groupby("g", sort=False)["v"]
+    expected = expected.agg(m="mean", s="sum")
+    tm.assert_frame_equal(result, expected, check_dtype=False)

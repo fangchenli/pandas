@@ -65,6 +65,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
 | AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
+| AG32 | Arrow: reading a Parquet column as a dictionary hashes every text of it (472 ms, about 140 is enough) | speed |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
 | AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |

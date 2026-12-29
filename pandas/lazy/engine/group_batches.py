@@ -63,6 +63,8 @@ def few_groups(
         keys = [extract_output_name(e) for e in node.group_by]
     if not keys:
         return True
+    if _mostly_skipped(scan):
+        return False
     many = scan.file_rows() >= _SOME_GROUPS_MIN_ROWS
     if many and len(keys) == 1 and isinstance(node, PhysicalHashAggregate):
         ends = scan.key_range(keys[0])
@@ -106,6 +108,7 @@ def few_computed_groups(
         or set(keys) <= set(scan.output_schema.names)
         or scan.file_rows() < _COMPUTED_GROUPS_MIN_ROWS
         or not all(map(cheap, pipeline.operators))
+        or _mostly_skipped(scan)
     ):
         return False
     found = _sampled(pipeline, scan, scan.matching_groups()[:1], ctx)
@@ -118,6 +121,17 @@ def few_computed_groups(
     except (KeyError, TypeError, pa.ArrowException):
         return False
     return groups.num_rows <= _FEW_GROUPS * table.num_rows
+
+
+def _mostly_skipped(scan: PhysicalParquetScan) -> bool:
+    """Whether the predicate leaves few row groups of the file: those are read whole
+    sooner than a sample of them is judged."""
+    left = sum(rows for _, _, rows in scan.matching_groups())
+    return left < min(scan.file_rows() * _FEW_LEFT, _FEW_LEFT_ROWS)
+
+
+_FEW_LEFT = 0.25
+_FEW_LEFT_ROWS = 1 << 22
 
 
 # A group-by or distinct takes the batches of a Parquet scan too big to read

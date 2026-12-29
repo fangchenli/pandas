@@ -115,7 +115,7 @@ def _taken(table: pa.Table, rows: pa.Array) -> pa.Table:
         return table.slice(0, 0)
     first, last = rows[0].as_py(), rows[-1].as_py()
     if last - first + 1 - n > min(_FEW_GAPS, n // _ROWS_PER_GAP):
-        return table.take(rows)
+        return _gathered(table, rows)
     positions = rows.to_numpy()
     ends = np.append(np.flatnonzero(np.diff(positions) != 1) + 1, n)
     starts = np.append(0, ends[:-1])
@@ -123,6 +123,51 @@ def _taken(table: pa.Table, rows: pa.Array) -> pa.Table:
         table.slice(positions[start].item(), end - start)
         for start, end in zip(starts.tolist(), ends.tolist(), strict=True)
     )
+
+
+def _gathered(table: pa.Table, rows: pa.Array) -> pa.Table:
+    """``table.take(rows)``. Texts of which only empty ones are dropped, as by
+    ``URL != ""``, are not copied."""
+    columns = [_without_empty(column, rows.to_numpy()) for column in table.columns]
+    names = [n for n, c in zip(table.column_names, columns, strict=True) if c is None]
+    others = table.select(names).take(rows) if names else None
+    return pa.table(
+        [
+            others.column(name) if c is None and others is not None else c
+            for name, c in zip(table.column_names, columns, strict=True)
+        ],
+        schema=table.schema,
+    )
+
+
+# So many rows tell first whether other texts than empty ones are dropped
+_SHARED_TEXT_MIN_ROWS = 1000
+
+
+def _without_empty(column: pa.ChunkedArray, rows: np.ndarray) -> pa.Array | None:
+    """The texts at ``rows``, which increase, in the memory of ``column``; None if these
+    are no texts or texts between them are not empty."""
+    kind = column.type
+    is_large = pa.types.is_large_string(kind)
+    if (
+        not (is_large or pa.types.is_string(kind))
+        or column.num_chunks != 1
+        or column.null_count
+        or len(rows) < _SHARED_TEXT_MIN_ROWS
+    ):
+        return None
+    texts = column.chunk(0)
+    _, offsets, data = texts.buffers()
+    width = np.int64 if is_large else np.int32
+    ends = np.frombuffer(offsets, width)[texts.offset : texts.offset + len(texts) + 1]
+    for n in (_SHARED_TEXT_MIN_ROWS, len(rows)):
+        # (each starts where the one before it ends)
+        found = np.empty(n + 1, dtype=width)
+        ends.take(rows[:n], out=found[:-1], mode="clip")
+        found[-1] = ends[rows[n - 1] + 1]
+        if not np.array_equal(ends[1:].take(rows[:n]), found[1:]):
+            return None
+    return pa.Array.from_buffers(kind, len(rows), [None, pa.py_buffer(found), data])
 
 
 # Conditions on several text columns are tested on each combination of their values
