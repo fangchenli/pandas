@@ -88,6 +88,8 @@ it, so the remaining direct calls were audited by hand (see below).
     aggregation, the group codes below are computed in Arrow; `nunique` comes
     from (group, value-code) pairs and the other aggregations run in acero
     keyed by the group id.
+  - acero gets `large_string` keys as `string` (new offsets, the same text), which its
+    fast way to find groups needs, and gives them back as `large_string`.
   - All NumPy: the direct-address kernel for a dense single-int key.
   - NumPy values, with keys in either format: the **coded group-by** for
     sum/count/mean/nunique.
