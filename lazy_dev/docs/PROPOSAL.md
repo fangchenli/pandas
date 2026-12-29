@@ -1,446 +1,206 @@
-# Lazy Execution for pandas — Design Proposal
+# Lazy execution for pandas: a design proposal
 
 | | |
 |---|---|
-| **Status** | Experimental prototype, seeking maintainer feedback |
+| **Status** | Working prototype, looking for feedback on the direction |
 | **Branch** | [`fangchenli/pandas@lazy-pandas`](https://github.com/fangchenli/pandas/tree/lazy-pandas) |
 | **Author** | Fangchen Li |
-| **Discussion** | (not yet opened — this document is the starting point) |
 
-## Abstract
+## In short
 
-This branch prototypes an opt-in lazy execution mode for pandas: queries are
-built as logical plans, optimized (predicate pushdown, projection pruning,
-filter fusion, TopK, …), and executed through either pandas itself or an
-array-native physical engine with Arrow/NumPy kernels, streaming, and
-spill-to-disk. It is a pure addition — no existing pandas behavior changes —
-with a single integration point (`DataFrame.lazy()`) and everything else
-isolated under a new `pandas.lazy` module.
-
-The prototype is complete enough to evaluate the design: ~30k lines of
-implementation, ~1,650 tests (including an eager↔physical equivalence
-suite), and an honest benchmark story — 2–10x wins over eager pandas on
-pipelines, ahead of Polars in three categories (string transforms 2.1×,
-aggregation 1.2×, glob scans 1.6×) and within 0.2–0.9x elsewhere, with
-the remaining gaps measured and attributed
-(see [Status](#status-and-performance)).
-
-pandas 3.0 already introduced deferred column expressions (`pd.col`,
-returning `pandas.api.typing.Expression`); this project supplies the
-optimizing, out-of-core **execution layer** those expressions imply —
-continuing pandas's own trajectory rather than competing beside it.
-
-**This document is a request for direction, not a merge request.** See
-[Positioning and open questions](#positioning-and-open-questions) — in
-particular the positioning question, which the author considers the real
-one, and the [relationship to `pd.col`](#3-relationship-to-pdcol-pandas-30).
-
-## Motivation
-
-A growing share of the "pandas is slow / pandas can't handle my data" exodus
-to Polars and DuckDB is not about per-operation speed — pandas' Cython and
-Arrow paths are competitive — but about what eager evaluation structurally
-cannot do:
-
-1. **No query optimization.** `df[df.a > 0][["a"]]` materializes the full
-   filtered frame before dropping columns. Users hand-optimize operation
-   order; a planner should do it.
-2. **No multi-step fusion.** Each operation allocates an intermediate result.
-   Chained filters, filter→compute→filter pipelines, and `sort().head(n)`
-   all do redundant work.
-3. **No deferred I/O.** `read_parquet` reads everything before the first
-   filter runs. Predicate/projection pushdown into file scans requires
-   knowing the query before reading.
-4. **No out-of-core story.** Larger-than-memory workloads leave the library
-   entirely (Dask, DuckDB, Polars streaming).
-
-pandas already has the substrate these engines are built on — Arrow-backed
-columns, nullable dtypes, Copy-on-Write, a mature type system. What is
-missing is the layer between the API and execution: a logical plan. This
-prototype builds that layer to answer, with working code and measured
-numbers, whether it belongs in pandas.
-
-### Why not "just use Polars"?
-
-Users with existing pandas codebases, the pandas API muscle memory, and the
-pandas ecosystem (sklearn, statsmodels, matplotlib, …) pay a real migration
-cost. An opt-in lazy mode lets them keep pandas interoperability and adopt
-deferred execution only where it pays — one pipeline at a time, with
-`collect()` returning an ordinary `DataFrame`.
-
-A caveat this document should not gloss over: the prototype keeps pandas
-*values and interoperability*, not full pandas semantics — several defaults
-deliberately follow Polars/Arrow conventions instead (see
-[Semantics](#semantics-what-is-kept-and-what-deviates)). How far "pandas
-semantics" should be a hard requirement is part of the positioning question.
-
-## Goals and non-goals
-
-**Goals**
-
-- Opt-in, zero impact on eager pandas (additive API only)
-- Value-compatible results with eager pandas (including NaN-as-missing
-  semantics), enforced by an equivalence test suite — see
-  [Semantics](#semantics-what-is-kept-and-what-deviates)
-- Real optimizer wins: pushdown, pruning, fusion, TopK, early termination
-- Out-of-core capability: streaming batches + disk spill
-- Lazy file scans (Parquet, CSV) with predicate/projection pushdown
-
-**Non-goals (for this prototype)**
-
-- Distributed execution
-- Replacing eager pandas or changing any default
-- API stability — naming and shape are exactly what this review is for
-
-## Proposed API
-
-Two entry points produce a `LazyDataFrame`:
+`df.lazy()` and `scan(path)` start a query that does not run until `collect()`. By then
+the whole query is known, so it can be made cheaper before it runs: columns that nobody
+reads are not loaded, filters move into the Parquet reader, several steps run in one pass
+over the rows, on all cores, and data larger than memory goes through in batches.
 
 ```python
-import pandas as pd
-from pandas.lazy import col, lit, when, scan
+from pandas.lazy import col, scan
 
-ldf = df.lazy()                  # from an in-memory DataFrame
-ldf = scan("events/*.parquet")     # from files, reads nothing yet
-```
-
-Queries chain Polars-style verbs over an expression API:
-
-```python
 result = (
     scan("events/*.parquet")
     .filter((col("status") == "ok") & (col("value") > 100))
-    .with_columns((col("value") * 0.01).alias("value_pct"))
     .group_by("region")
-    .agg(col("value_pct").sum().alias("total"), col("value").count().alias("n"))
+    .agg(col("value").sum().alias("total"))
     .sort("total", descending=True)
-    .head(10)
-    .collect()                     # returns an ordinary pd.DataFrame
+    .collect()  # an ordinary DataFrame
 )
 ```
 
-Public surface: `LazyDataFrame`, `col`, `lit`, `when`, `coalesce`, `scan`,
-`concat`; verbs `select / filter / with_columns / group_by / agg / join /
-sort / head / tail / limit / distinct / set_index / reset_index /
-with_row_index`; plus `explain()` and `collect()`.
+The same engine runs three other ways of writing a query:
 
-`collect()` exposes the execution knobs:
+- **SQL:** `sql("SELECT region, sum(value) FROM events GROUP BY region", events=df)`.
+- **Eager pandas code as it is.** `capture` runs an ordinary function on stand-ins for its
+  frames and turns what it did into a query ([EAGER_CAPTURE.md](EAGER_CAPTURE.md)).
+- **On several workers,** which each take a part of the rows
+  ([DISTRIBUTED.md](DISTRIBUTED.md)).
 
-```python
-ldf.collect()                                  # eager pandas evaluation
-ldf.collect(use_physical_planner=True)         # array-native engine
-ldf.collect(streaming=True, batch_size=65536)  # iterator of batches
-ldf.collect(spill_config=SpillConfig(...))     # out-of-core
-ldf.collect(preserve_index=True)               # keep source index labels
-ldf.collect(optimize=False)                    # debugging reference path
-```
+A query can also leave: `to_query()` writes it as SQL for a database
+([SQL_EXPORT.md](SQL_EXPORT.md)).
 
-`explain()` shows the plan before paying for it:
+Nothing changes for eager pandas. Outside `pandas/lazy` and its Cython kernels
+(`pandas/_libs/lazy_*`) the branch adds one method (`DataFrame.lazy`), the options under
+`compute.lazy` and build files.
 
-```python
-print(ldf.explain())                # optimized logical plan (text|tree|json)
-print(ldf.explain(physical=True))   # physical plan, marks [BREAKER] nodes
-```
+**This is a request for direction, not for a merge.** The question is at the end:
+[what it could become](#what-it-could-become).
 
-## Design overview
+## Why
 
-```
-Expr API → Logical Plan → Optimizer (11 passes) → Physical Planner → Execution
-                                                        │
-                                  ┌─────────────────────┤
-                                  ▼                     ▼
-                          pandas evaluator      array-native engine
-                          (default, fallback)   (ArrayDict, Arrow/NumPy
-                                                 kernels, streaming, spill)
-```
+Eager pandas runs each line as it is written. That has a price which no faster kernel
+removes:
 
-Two execution paths share one plan: a pandas-based evaluator (always
-available, used as the fallback when a kernel is missing) and a physical
-engine that operates on raw arrays with per-operation backend routing
-(string/null ops → Arrow; numeric ops follow data; thresholds decide
-crossovers). The two engines are held to identical results by an
-equivalence suite, including NaN-as-missing aggregation semantics.
+1. **Work nobody needs.** `df[df.a > 0][["a"]]` filters every column and then drops all
+   but one.
+2. **A copy after each step.** A filter, a computed column and a group-by could be one
+   pass over the rows.
+3. **Files read whole.** `read_parquet` cannot know which rows the next line keeps.
+4. **Memory as the limit.** Data that does not fit goes to another library.
 
-The deeper documents, in reading order for a design review:
+pandas already has what an engine stands on: Arrow and NumPy columns, a type system,
+fast Cython code. What is missing is a plan between the call and the execution.
 
-1. [ARCHITECTURE.md](ARCHITECTURE.md) — plan/IR/type system, array
-   execution, joins (grace hash + sort-merge fallback), streaming, spilling
-2. [PLANNING.md](PLANNING.md) — logical plan construction and the physical
-   planner: node mapping, materialization boundaries, operator fusion,
-   plan-time vs run-time decisions
-3. [OPTIMIZER.md](OPTIMIZER.md) — the 11 passes, ordering rationale, and the
-   safety rules (lineage tracking, dependency DAGs, required-columns)
-4. [KERNELS.md](KERNELS.md) — which op runs on which backend, with
-   performance notes
-5. [ROADMAP.md](ROADMAP.md) — known gaps and what we'd build next
+pandas 3.0 took the first step with `pd.col`, an expression that is evaluated later. It is
+a function to call on one frame, so there is nothing in it to optimize. Here `col` builds
+a tree that a planner can read and rewrite. One of the two should become the other.
 
-A runnable tour lives in [`examples.py`](examples.py) (stdlib + pandas +
-pyarrow only):
+## What works
 
-```bash
-python lazy_dev/docs/examples.py
-```
-
-## Compatibility and dependencies
-
-- **No behavior changes** to eager pandas. The only touch outside
-  `pandas/lazy/` is the added `DataFrame.lazy()` method, pandas option
-  registration (`compute.lazy.*`), and build config.
-- **pyarrow is not required to import** `pandas.lazy` — all pyarrow imports
-  are deferred. The NumPy backend covers arithmetic, comparisons, groupby,
-  joins, rolling/fill (Bottleneck-accelerated when present). Arrow is
-  required for Parquet scans and is strongly preferred for string/null ops.
-- Nullable dtypes with `pd.NA` semantics throughout; physical-engine output
-  prefers Arrow-backed dtypes (near zero-copy). Making output dtypes fully
-  consistent across operators is a known gap (see
-  [Semantics](#semantics-what-is-kept-and-what-deviates)).
-
-## Status and performance
-
-What works today (each backed by tests):
-
-| Area | State |
+| | |
 |---|---|
-| Logical plan + optimizer | 11 passes, iterated to fixpoint, plan caching, `explain()` in 3 formats |
-| Physical engine | Filter/Project/Aggregate/Sort/TopK/Distinct/Join/Limit/Concat, operator fusion, parallel expressions & join sides |
-| Joins | Hash join w/ build-side selection, semi/anti, grace hash (spill), sort-merge fallback on pathological skew |
-| Streaming | Batch iterator, early termination for `head()`, pipeline-breaker marking |
-| Out-of-core | `SpillConfig` — Arrow IPC spill files, external sort, grace hash join |
-| File scans | Parquet (predicate incl. row-group stats + projection pushdown), CSV; glob + fsspec URLs |
-| Index contract | Default RangeIndex / `preserve_index=True`, identical between engines |
-| Tests | ~1,650 in `pandas/tests/lazy`, incl. eager↔physical equivalence suite (12 query shapes × index modes) and NaN-semantics regression coverage |
+| Verbs | select, filter, with_columns, group_by, join (all kinds, as-of), sort, distinct, top_k, windows, rolling and dynamic time windows, unpivot, concat |
+| Files | Parquet and CSV, globs and URLs; `sink_parquet` writes in batches |
+| SQL | all 22 queries of TPC-H, 43 of ClickBench and 99 of TPC-DS |
+| Larger than memory | one `memory_budget` for a query; group-bys, joins, sorts, distincts and windows write to disk when it is used up |
+| Streaming | `collect(streaming=True)` gives the result in batches |
+| Types | NumPy, nullable and Arrow columns, categoricals, times in zones; each comes back in its own type |
 
-Honest numbers (Apple Silicon; details in
-[`../benchmarks/`](../benchmarks/README.md)):
+Not there: `pivot`, `explode`, `interpolate`, functions of the user inside an expression,
+JSON files, windows of calendar months, duplicate column labels. See
+[ROADMAP.md](ROADMAP.md).
 
-- **vs eager pandas**: chained filters 1.5–2×, filter+`head(N)` 2–10×
-  (10×+ on multi-file globs), Arrow string pipelines 2–10×, parallel sorts
-  1.2–2× on numeric data, plus streaming/spill enabling workloads eager
-  pandas cannot run. `head()` on in-memory data is ~200 µs at any size
-  (trivial-plan fast path). Small single operations still favor eager
-  (planning overhead) — lazy is for pipelines.
-- **vs Polars** (June 2026, physical engine, mixed-dtype data; measured
-  after a methodology fix — pre-June reports had measured the eager path):
-  **wins three categories**: strings (2.07× avg — `str.lower` 4.38×,
-  `contains` 1.71×), aggregation (1.17× avg — multi-agg 3.47×,
-  string-key groupby-sum 1.02× at 10M via the dictionary-encoding
-  cache, warm from the second query), and glob `head()` (1.55×).
-  Parquet scans average 0.86×; elsewhere 0.2–0.6×: join→groupby
-  composite 0.58×, sort 0.39–0.47×, joins (order-preserving — the
-  documented price of eager `pd.merge` row-order semantics) 0.22×,
-  filter+project 0.23×. In-memory `head()` remains Polars' best case
-  (µs vs our ~300 µs of plan construction).
-  - **Update (the figures above are the older custom microbenchmark; the
-    authoritative cross-engine standing is now the H2O db-benchmark,
-    `../benchmarks/H2O_BENCHMARK.md`):** all 10 H2O group-by and all 5 join
-    queries run; lazy pandas beats Polars on **6 of 10 group-by** queries
-    (string-key sums up to ~7×, `corr` ~3×, agg-arithmetic ~2×). The
-    "joins 0.22×" figure is superseded — joins now route to `pd.merge` and
-    int-key joins are ~parity; string-key/left joins remain the genuine loss.
+## How it works
 
-These numbers are the product of two distinct development phases, both
-fully documented:
+```
+ expressions   SQL   eager code          pandas/lazy: expr, sql_frontend, capture
+       └────────┼────────┘
+          logical plan                   plan.py, ir.py, types.py
+                │  rewritten by rules, joins put in order
+                ▼
+           optimizer                     optimize/
+                │  operators chosen, fused, joined to pipelines
+                ▼
+            planner                      planning/, physical/
+                │  morsels of rows on all cores, batches of files, spill to disk
+                ▼
+            engine                       engine/, backends/, _libs/lazy_*
+```
 
-1. **The conversion fix cycle** (joins 0.06×→0.31×, aggregation
-   0.07×→0.53×, strings 0.27×→1.1×): the kernels were never the
-   bottleneck — the data movement between them was. Every gain came
-   from eliminating conversions or routing mistakes on columns no
-   operation touched.
-2. **The designed engine** ([ENGINE_DESIGN.md](ENGINE_DESIGN.md), six
-   milestones, each gated on the full suite and benchmark baselines):
-   plans compile to explicit pipeline graphs; a decision layer owns
-   backend/algorithm routing visible in `explain()`; parallelism is
-   measurement-gated — morsel threads only where kernels are
-   compute-bound (string ops: hence the `contains` flip to a win),
-   k-way merge sorts (3.6× on the kernel), and order-free joins routed
-   to acero's parallel hash join when the plan proves row order
-   unobservable. Three of six milestones were *rewritten by
-   measurement before code* — the design doc records the disproven
-   hypotheses alongside the wins.
+Two rules shape most of it:
 
-The strategy that emerged, stated plainly for reviewers:
-**route work to internally-parallel C++ kernels (Arrow, pandas' own
-Cython) via plan-time decisions; reserve Python-side threading for
-compute-bound kernels where it measurably wins**. pandas-as-substrate
-is a performance strategy, not just a compatibility one.
+- **The storage decides.** A NumPy column runs on NumPy and Cython kernels, an Arrow
+  column on Arrow's. Data is not converted to get to a faster kernel
+  ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
+- **There is a second way to every answer.** `collect(use_physical_planner=False)` runs a
+  plan with ordinary eager calls. The tests hold the engine against it, against DuckDB,
+  and against the same query with other plans.
 
-The prototype's claim is not "faster than Polars across the board" — it is
-that the architecture is sound, results are value-compatible with eager
-pandas, the optimizer wins are real, and the remaining gaps are measured
-with named causes rather than open-ended.
+[ARCHITECTURE.md](ARCHITECTURE.md) goes on from here.
 
-## Semantics: what is kept and what deviates
+## How fast
 
-"Keeps pandas semantics" would overstate the current prototype. The honest
-breakdown, verified empirically:
+All on one day on one machine: 4 cores in a cloud container, 29 December 2026, commit
+`ee7721be89`, Polars 2.2.0, DuckDB 2.0.1, least of 2 to 5 runs, total of all queries.
 
-**Kept**: values (including NaN-as-missing skipna/dropna semantics in
-aggregations), NA presence, column order and naming (including pandas'
-`_x`/`_y` join suffixes), `collect()` returning an ordinary `DataFrame`
-that the whole ecosystem accepts.
+Parquet files, in seconds:
 
-**Deliberately Polars/Arrow-style instead of pandas-style:**
+| | lazy pandas | Polars | DuckDB |
+|---|---:|---:|---:|
+| TPC-H, scale 10 | 19.9 | 19.1 | **14.8** |
+| TPC-DS, scale 10 | 51.1 | 50.8 | **43.5** |
+| ClickBench, 10 million rows | 13.2 | **10.1** | 11.9 |
 
-| Behavior | Eager pandas | Lazy default |
+Tables in memory, in milliseconds:
+
+| | eager pandas | lazy pandas | Polars | DuckDB |
+|---|---:|---:|---:|---:|
+| TPC-H, scale 1 | 11,497 | **523** | 1,062 | 826 |
+| ClickBench, 2 million rows | 12,334 | **1,004** | 1,104 | 1,343 |
+| TPC-DS, scale 1 | | 6,137 | 5,365 | **3,527** |
+
+- From files most of the time is Arrow's Parquet reader, which stays the only one.
+- TPC-DS has 99 queries of many small steps, and the steps that run on one thread add up.
+- The eager times are of hand-written pandas code. The same code, unchanged but captured,
+  took 794 ms on TPC-H and 1,808 ms on ClickBench.
+
+Quixote, a new engine, is faster than all three on TPC-H and ClickBench. All tables are in
+[THREE_ENGINES.md](../benchmarks/THREE_ENGINES.md).
+
+## What differs from eager pandas
+
+Values, missing values, column names and types are those of eager pandas. These are
+different on purpose:
+
+| | Eager | Lazy |
 |---|---|---|
-| Index after ops | label-preserving | positional `RangeIndex` (`preserve_index=True` opts back in) |
-| GroupBy result | keys as sorted index | keys as columns, first-appearance order |
-| Nulls from `lag`/window ops | `NaN` + float64 upcast | `pd.NA` + nullable dtype (no upcast) |
-| Output dtypes (physical engine) | NumPy dtypes | may be Arrow-backed |
+| Index | kept through each step | a new `RangeIndex`; `preserve_index=True` keeps it |
+| Group-by | keys in the index, sorted | keys as columns, in the order they first appear |
+| Order of an outer join | sorted by key | sorted by key, all missing keys last |
 
-**Known gaps / divergences (bugs, not choices):**
+Where eager pandas is not consistent, the engine does the consistent thing. Each such case
+is in [EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md) with its reason.
 
-- Physical-engine output dtypes are not stable across operators and data
-  sizes (NumPy-backed for some paths, Arrow-backed for others).
-- Duplicate column labels are unsupported and fail with an unhelpful error.
-- The optimizer can change observable results for position-dependent
-  expressions (`with_row_index` before a pushed-down filter).
-- No UDFs (`apply`/`map`) — only the implemented expression vocabulary.
+## How it is tested
 
-Whether the deliberate deviations are features (modern defaults) or bugs
-(breaking the "no migration" promise of position (a)) is part of the
-positioning question — if "pandas semantics" is the differentiator, the
-defaults above arguably have it backwards.
+About 49,000 tests in `pandas/tests/lazy`, run on Linux, macOS and Windows, with the newest
+and the oldest supported versions of Python, NumPy and pyarrow, and without pyarrow. Four
+kinds matter most:
 
-## Code size and maintenance
+- **Differential tests:** random queries on random data, the engine against the reference,
+  with all size limits lowered so that small tables take the paths of large ones.
+- **SQL against DuckDB,** also with random queries.
+- **Both evaluators, every operation, every storage:** a matrix of functions by types.
+- **Known answers:** TPC-H, TPC-DS and ClickBench.
 
-| Component | Lines |
-|---|---|
-| `pandas/lazy/` implementation | ~30k |
-| `pandas/tests/lazy/` | ~19k |
-| `lazy_dev/benchmarks/` (not shipped) | ~13k |
+The Cython kernels were also run with checks of every address and index
+(AddressSanitizer), without an error.
 
-All isolated under `pandas/lazy/`; benchmarks and these docs are excluded
-from wheels. Note that the layers (IR, logical plan, optimizer, physical
-engine) were designed as one system and do not split into independently
-useful PRs — how something this size could land is itself one of the open
-questions below.
+## Size
 
-## How to try it
+| | Lines |
+|---|---:|
+| `pandas/lazy`: Python | 126,000 |
+| `pandas/_libs/lazy_*`: Cython and C++ | 16,000 |
+| `pandas/tests/lazy` | 86,000 |
+
+By part: operators 34,000, capture of eager code 19,000, kernels 17,000, optimizer 12,000,
+SQL in and out 12,000, pipelines 7,000, workers 5,000, planner 4,000.
+
+This is far too much to review as one change, and it was written with much help from AI.
+Both belong in any discussion of what to do with it.
+
+## Try it
 
 ```bash
 git clone https://github.com/fangchenli/pandas.git --branch lazy-pandas
 cd pandas
-# standard pandas dev setup:
 mamba env create --file environment.yml && mamba activate pandas-dev
 python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true
 
-python lazy_dev/docs/examples.py        # runnable tour
-python -m pytest pandas/tests/lazy -q      # ~1,500 tests, ~2s
+python lazy_dev/docs/examples.py       # a tour, a few seconds
+python -m pytest pandas/tests/lazy -n 4  # all tests, about 10 minutes
 ```
 
-## Positioning and open questions
+## What it could become
 
-### 1. What is lazy pandas *for*? — the real question
+1. **A faster way to run pandas.** Users keep their code, `capture` or an option runs it
+   lazily where that pays. Then eager semantics are the measure, and the defaults in the
+   table above should follow eager pandas.
+2. **An API of its own inside pandas,** `df.lazy()`, for pipelines and files. Then it needs
+   one expression type together with `pd.col`, and a promise about what is stable.
+3. **A package beside pandas.** It can move faster and be judged by its use. It needs a few
+   hooks in pandas and a build of its own.
+4. **A place to take parts from.** Several kernels are faster than the ones pandas has and
+   are useful alone: joins on several keys, distinct counts, radix sorts.
 
-An honest self-assessment first: judged as a Polars competitor, the current
-prototype is "Polars, but worse" — a similar API over a slower engine (see
-[Status](#status-and-performance)). That framing would not justify the
-maintenance cost, so the positioning question has to be answered before any
-technical one. The candidate positions, with very different bars:
-
-- **(a) A native optimization layer for pandas users.** The comparison
-  target is *eager pandas*, not Polars: existing pandas users get pushdown,
-  fusion, streaming, and out-of-core for their pipelines while keeping
-  pandas values, objects, and the ecosystem, with no migration. The
-  prototype clears the performance bar in several categories, but note
-  that this position makes *pandas semantics* the differentiator — and the
-  current defaults deviate from them (see
-  [Semantics](#semantics-what-is-kept-and-what-deviates)); committing to
-  (a) likely means flipping those defaults back toward pandas.
-- **(b) A genuine competitor to Polars/DuckDB for data pipelines.** This
-  requires a real breakthrough, not parity-chasing — something engines that
-  require a rewrite structurally cannot offer. A research pass over prior
-  art ([COMPETITIVE_RESEARCH.md](COMPETITIVE_RESEARCH.md)) identifies the
-  core candidate: **transparent lazy capture of existing eager pandas
-  code** (validated piecewise by cudf.pandas, LaFP, Dias, Modin) — the
-  incumbent-API moat Polars/DuckDB structurally cannot take. How the
-  execution gap underneath gets closed is contested: the research favors
-  pluggable engine backends via IR (engine kernels are commoditizing per
-  the composable-data-systems thesis), but delegating execution to
-  competing projects is itself a strategic question — see
-  [ADOPTION.md](ADOPTION.md). Absent committing to capture, (b) is not
-  worth pursuing.
-- **(c) Incubation outside the main tree** (a `pandas-lazy` package or
-  long-lived experimental branch) until (a)-vs-(b) is settled by usage.
-
-The author's current read: (a) is defensible today; (b) should be treated
-as a research question to answer deliberately — not an assumption; the
-in-tree vs (c) choice is process, not design. Maintainer views on this
-framing are the most valuable feedback this document can get.
-
-### 2. Entry point and API shape
-
-The entry point was originally `df.select()`, which drew significant
-pushback (it reads as relational "select columns" while actually switching
-evaluation modes and return type) and later collided outright with the
-eager `DataFrame.select` that pandas added (GH#66785). It is now
-`df.lazy()` (2026-12-18). Alternatives that were weighed:
-
-- `df.lazy()` — Polars precedent, unambiguous about what it does (chosen)
-- top-level constructors only — `pd.lazy.from_dataframe(df)`,
-  `pd.lazy.scan(...)`
-- `scan()` as the *only* entry point — arguably honest, since lazy
-  execution pays off on I/O-rooted pipelines
-
-The expression API itself (`col`/`lit`/`when` + chained verbs) has been
-less controversial — and pandas 3.0 has since settled part of it: see the
-next section.
-
-### 3. Relationship to `pd.col` (pandas 3.0)
-
-pandas 3.0 introduced **deferred column expressions** into core: `pd.col`
-returns a `pandas.api.typing.Expression`, usable anywhere a
-`lambda df: df[...]` is accepted (`assign`, `loc`, `mask`). This matters
-for two reasons.
-
-**It validates the direction.** The largest open risk over this prototype
-was whether pandas would accept deferred execution at all; core has now
-shipped the user-facing primitive and exposed it as public API. This work
-is no longer proposing a new concept — it supplies the **optimizing,
-out-of-core execution layer** that the deferred-expression primitive
-implies but core deliberately left out.
-
-**The representations differ, and that is the design conversation.** Core's
-`Expression` is *closure-based*: each operation wraps a
-`Callable[[DataFrame], Any]`, evaluated by running it against one
-DataFrame. It is intentionally opaque — there is no plan to optimize, no
-cross-operation view, no laziness or spill. Lazy pandas' `Expr` is
-*structured IR* that the optimizer rewrites and the planner compiles. The
-surface syntax is nearly identical (`col("x") > 5`); the substance is a
-lambda you can only run vs. an AST you can analyze.
-
-Convergence — not two parallel `col`s — is the goal. Options span core
-growing an inspectable expression form, the lazy layer recognizing and
-translating core `Expression`s, or a shared IR underneath both. This is a
-collaboration surface with maintainers, and it reframes the entry-point
-question above: the natural framing is *the engine behind pandas's own
-expression API*, which is more pandas-native (and less "Polars in pandas")
-than any bespoke entry point. Whether the lazy layer should ship its own
-`col` at all, given `pd.col` exists, is itself an open question for the
-PDEP.
-
-### 4. Namespace and process — positions, not questions
-
-- **Namespace**: `pandas.lazy`, not `pandas.api.lazy`.
-- **Process**: if this moves forward in any form, it will be a PDEP. This
-  document is the pre-PDEP draft, circulated with the working prototype
-  because concrete code makes a better discussion anchor than an abstract
-  proposal.
-
-### 5. How could something this size land?
-
-Merging piece-by-piece is not realistic: the IR, logical plan, optimizer,
-and physical engine were designed together, and the early pieces are not
-independently useful (a plan/IR layer with no engine helps nobody).
-Realistic options:
-
-- one large, explicitly **experimental** merge — module marked unstable,
-  API exempt from the deprecation policy until graduation
-- incubate out-of-tree (`pandas-lazy`) with pandas reserving the namespace,
-  absorbing it only after the positioning question is settled
-- keep it a fork/branch as a design probe, harvesting individual ideas
-  (e.g. kernel dispatch, threshold calibration) into pandas piecemeal
-
-Feedback is welcome directly to the author; a discussion thread will be
-linked from the header once opened.
+None excludes the last one. Opinions on which of the first three is worth a PDEP are what
+this document asks for.

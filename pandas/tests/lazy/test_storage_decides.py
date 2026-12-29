@@ -661,8 +661,8 @@ class TestShiftAndArithmeticDtypes:
             ("UInt16", "Int8", col("x") - col("y"), False),
             # masked columns are stored in Arrow: with a NumPy one, eager
             ("UInt16", "int8", col("x") - col("y"), True),
-            # Arrow has no bool - int kernel
-            ("boolean", "Int16", col("x") - col("y"), True),
+            # (Arrow has no bool - int kernel: pandas' masked arrays compute it)
+            ("boolean", "Int16", col("x") - col("y"), False),
             ("int32[pyarrow]", None, col("x") // 2, False),
             ("int16[pyarrow]", None, col("x") + True, False),
             ("Int64", None, col("x") + True, False),

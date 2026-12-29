@@ -8,6 +8,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.lazy.backends.arrow import groupby as arrow_groupby
 from pandas.lazy.physical.groupby import (
     acero,
     aggregate,
@@ -248,3 +249,27 @@ class TestFloatKeysInArrow:
             {"x": None, "i": 1},
             {"x": 0.0, "i": 2},
         ]
+
+
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+@pytest.mark.parametrize("func", ["min", "count"])
+def test_text_keys_come_back(kind, func):
+    texts = pa.array([f"t{i % 700}" for i in range(4_000)], kind)
+    table = pa.table({"k": texts, "v": pa.array(range(4_000))})[5:]
+    specs = [("low", "v", "min"), ("of key", "k", func)]
+    result = arrow_groupby.arrow_group_by(table, ["k"], specs)
+    assert result.schema.field("k").type == kind
+    assert func == "count" or result.schema.field("of key").type == kind
+    result = result.to_pandas().sort_values("low", ignore_index=True)
+    assert result["k"].tolist() == [f"t{i % 700}" for i in range(5, 705)]
+    assert arrow_groupby.distinct_rows(table.select(["k"])).schema.field("k").type == (
+        kind
+    )
+
+
+def test_long_texts_keep_their_offsets(monkeypatch):
+    table = pa.table({"k": pa.array(["a", "b"], pa.large_string())})
+    short = arrow_groupby.with_short_offsets(table, ["k"])
+    assert short.schema.field("k").type == pa.string()
+    monkeypatch.setattr(arrow_groupby, "_MAX_SHORT_TEXT_BYTES", 1)
+    assert arrow_groupby.with_short_offsets(table, ["k"]) is table

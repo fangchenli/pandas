@@ -56,6 +56,10 @@ def sql(
         If the query is valid and has a part that is not supported. Nothing is
         passed over silently.
 
+    See Also
+    --------
+    pandas.lazy.SQLContext : Tables by name, for any number of queries.
+
     Notes
     -----
     Needs the ``sqlglot`` package, which reads the query.

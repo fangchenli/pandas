@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
+        PyArrowArray,
     )
     from pandas.lazy.physical.groupby.places import Ends
 
@@ -477,101 +478,109 @@ def _value_columns(
                 cols.ddof[(in_col, func)] = ddof
         v = input_arrays.get(in_col)
         if is_arrow(v) and _category_on_codes(v, func):
-            if in_col not in cols.categories:
-                coded = _category_codes(v)
-                if coded is None:
-                    return None
-                codes, dictionary = coded
-                cols.categories[in_col] = (v.type, dictionary)
-                cols.category_codes[in_col] = codes
-            codes = cols.category_codes[in_col]
-            if func in _CODED_DISTINCT_AGGS:
-                cols.distinct[in_col] = np.where(codes < 0, np.nan, codes)
-            else:
-                cols.on_codes.add((in_col, func))
+            if not _add_category(cols, in_col, v, func):
+                return None
             continue
         if is_arrow(v):
-            if func in _CODED_MINMAX_AGGS and is_text(v):
-                cols.text_extremes[(in_col, func)] = v
+            v = _add_arrow(cols, in_col, v, func)
+            if v is None:
                 continue
-            if func in _CODED_DISTINCT_AGGS and is_text(v):
-                if in_col in cols.distinct:
-                    continue
-                numbers = _text_as_numbers(v)
-                if numbers is not None:
-                    cols.distinct[in_col] = numbers
-                    continue
-            plain = (
-                _arrow_number_for_sum(v)
-                if func in ("sum", "mean")
-                else _arrow_number_as_numpy(v)
-                if func == "count"
-                else None
-            )
-            if plain is not None:
-                if func in ("sum", "mean"):
-                    # summed in NumPy, handed back in Arrow (the plan's
-                    # storage: a NumPy column would turn a later
-                    # ``otherwise(None)`` into object)
-                    cols.arrow_typed[in_col] = v.type
-                v = plain
-            elif func == "count":
-                # only whether a row has a value counts
-                if in_col not in cols.values:
-                    cols.values[in_col] = _validity_as_float(v)
-                continue
-            elif func in _ARROW_NUMBER_AGGS:
-                numbers = _arrow_numbers(v, func)
-                if numbers is not None:
-                    if func not in _CODED_DISTINCT_AGGS:
-                        cols.arrow_numbers[in_col] = v.type
-                    v = numbers
-                elif func in _CODED_POSITION_AGGS and in_col not in cols.placed:
-                    cols.arrow_placed[in_col] = v
-                    cols.placed[in_col] = _row_numbers(v)
-                    continue
         if _aggregates_in_arrow(v, func):
             cols.in_arrow[in_col] = v
             cols.arrow_specs.append(spec)
-            continue
-        if not isinstance(v, np.ndarray):
+        elif not isinstance(v, np.ndarray) or not _add_numpy(cols, in_col, v, func):
             return None
-        if func in _CODED_MINMAX_AGGS:
-            if v.dtype.kind not in "iufmM":
-                return None
-            cols.extremes[in_col] = v
-        elif func in _CODED_POSITION_AGGS:
-            if v.dtype.kind not in "iubfmM":
-                return None
-            cols.placed[in_col] = v
-        elif func in _CODED_ORDER_AGGS:
-            if v.dtype.kind not in "iu" and v.dtype != np.float64:
-                return None
-            cols.ordered[in_col] = v
-        elif func in _CODED_TRUTH_AGGS:
-            if v.dtype.kind not in "biuf":
-                return None
-            cols.truths[in_col] = v
-        elif func in _CODED_SPREAD_AGGS:
-            # (float32: eager's type rules for it differ between std and var)
-            if v.dtype.kind not in "iub" and v.dtype != np.float64:
-                return None
-            cols.extremes[in_col] = v
-        elif func in _CODED_DISTINCT_AGGS:
-            if v.dtype.kind not in "iubfOUSMm":
-                return None
-            cols.distinct[in_col] = v
-        else:
-            if func == "count" and v.dtype.kind in "mM":
-                # only whether a row has a time counts: its ticks when
-                # none is NaT (an int column is counted, not read)
-                ticks = v.view(np.int64)
-                nat = ticks == np.iinfo(np.int64).min
-                v = np.where(nat, np.nan, 0.0) if nat.any() else ticks
-            if v.dtype.kind not in "iubf":
-                return None
-            cols.values[in_col] = v
     return cols
+
+
+def _add_category(cols: _ValueColumns, in_col: str, v: PyArrowArray, func: str) -> bool:
+    """Add a categorical, aggregated on its codes; False when it has none."""
+    if in_col not in cols.categories:
+        coded = _category_codes(v)
+        if coded is None:
+            return False
+        codes, dictionary = coded
+        cols.categories[in_col] = (v.type, dictionary)
+        cols.category_codes[in_col] = codes
+    codes = cols.category_codes[in_col]
+    if func in _CODED_DISTINCT_AGGS:
+        cols.distinct[in_col] = np.where(codes < 0, np.nan, codes)
+    else:
+        cols.on_codes.add((in_col, func))
+    return True
+
+
+def _add_arrow(
+    cols: _ValueColumns, in_col: str, v: PyArrowArray, func: str
+) -> PyArrowArray | np.ndarray | None:
+    """Add an Arrow column, None then; or its values in NumPy, or the column as it is,
+    for the caller to add."""
+    if func in _CODED_MINMAX_AGGS and is_text(v):
+        cols.text_extremes[(in_col, func)] = v
+        return None
+    if func in _CODED_DISTINCT_AGGS and is_text(v):
+        if in_col in cols.distinct:
+            return None
+        numbers = _text_as_numbers(v)
+        if numbers is not None:
+            cols.distinct[in_col] = numbers
+            return None
+    if func in ("sum", "mean"):
+        plain = _arrow_number_for_sum(v)
+        if plain is not None:
+            # summed in NumPy, handed back in Arrow (the plan's storage: a NumPy
+            # column would turn a later ``otherwise(None)`` into object)
+            cols.arrow_typed[in_col] = v.type
+            return plain
+    elif func == "count":
+        plain = _arrow_number_as_numpy(v)
+        if plain is not None:
+            return plain
+        # only whether a row has a value counts
+        if in_col not in cols.values:
+            cols.values[in_col] = _validity_as_float(v)
+        return None
+    elif func in _ARROW_NUMBER_AGGS:
+        numbers = _arrow_numbers(v, func)
+        if numbers is not None:
+            if func not in _CODED_DISTINCT_AGGS:
+                cols.arrow_numbers[in_col] = v.type
+            return numbers
+        if func in _CODED_POSITION_AGGS:
+            if in_col not in cols.arrow_placed:
+                cols.arrow_placed[in_col] = v
+                cols.placed[in_col] = _row_numbers(v)
+            return None
+    return v
+
+
+def _add_numpy(cols: _ValueColumns, in_col: str, v: np.ndarray, func: str) -> bool:
+    """Add a NumPy column; False for a type that ``func`` does not take."""
+    kind, double = v.dtype.kind, v.dtype == np.float64
+    if func in _CODED_MINMAX_AGGS:
+        taken, to = kind in "iufmM", cols.extremes
+    elif func in _CODED_POSITION_AGGS:
+        taken, to = kind in "iubfmM", cols.placed
+    elif func in _CODED_ORDER_AGGS:
+        taken, to = kind in "iu" or double, cols.ordered
+    elif func in _CODED_TRUTH_AGGS:
+        taken, to = kind in "biuf", cols.truths
+    elif func in _CODED_SPREAD_AGGS:
+        # (float32: eager's type rules for it differ between std and var)
+        taken, to = kind in "iub" or double, cols.extremes
+    elif func in _CODED_DISTINCT_AGGS:
+        taken, to = kind in "iubfOUSMm", cols.distinct
+    else:
+        if func == "count" and kind in "mM":
+            # only whether a row has a time counts: its ticks when none is
+            # NaT (an int column is counted, not read)
+            ticks = v.view(np.int64)
+            nat = ticks == np.iinfo(np.int64).min
+            v = np.where(nat, np.nan, 0.0) if nat.any() else ticks
+        taken, to = v.dtype.kind in "iubf", cols.values
+    if taken:
+        to[in_col] = v
+    return taken
 
 
 class _GroupIds(NamedTuple):
@@ -1422,11 +1431,11 @@ def _arrow_numbers(v: pa.Array | pa.ChunkedArray, func: str) -> np.ndarray | Non
 
 
 def _row_numbers(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
-    """Each row's number as float64, NaN where ``v`` is missing: a first /
-    last of them is the row to take ``v`` at."""
+    """Each row's number as float64, NaN where ``v`` is missing (NaN is missing too):
+    a first / last of them is the row to take ``v`` at."""
     rows = np.arange(len(v), dtype=np.float64)
-    if v.null_count:
-        rows[selection_to_numpy(v.is_null())] = np.nan
+    if v.null_count or pa.types.is_floating(v.type):
+        rows[selection_to_numpy(v.is_null(nan_is_null=True))] = np.nan
     return rows
 
 

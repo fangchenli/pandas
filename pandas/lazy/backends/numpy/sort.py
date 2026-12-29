@@ -369,7 +369,6 @@ def numpy_dense_rank(arr: np.ndarray) -> np.ndarray:
 _HEAP_SELECT_MAX_K = 1024
 
 
-@register_kernel("top_k", "numpy")
 def numpy_top_k(arr: np.ndarray, k: int, descending: bool = False) -> np.ndarray:
     """The first ``k`` rows of ``numpy_sort_indices``: tied rows keep their input order,
     and a tie at the k-th place keeps the earliest rows."""

@@ -1,6 +1,9 @@
 """``compute.lazy.threads`` sets how many threads every parallel stage of
 the lazy engine uses."""
 
+import os
+import signal
+import sys
 import threading
 import time
 
@@ -9,7 +12,11 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import threads
+from pandas.lazy import (
+    col,
+    scan,
+    threads,
+)
 from pandas.lazy.cost import MAX_WORKERS
 
 
@@ -63,7 +70,6 @@ def test_queries_agree_at_any_thread_count(n):
         }
     )
     dim = pd.DataFrame({"j": np.arange(2_000), "w": np.arange(2_000) % 7})
-    from pandas.lazy import col
 
     def run():
         return (
@@ -249,3 +255,32 @@ def test_input_threads_fan_out():
     assert pool.submit(threads.on_engine_thread).result() is False
     other = threads.shared_pool("lazy-other", workers=2)
     assert other.submit(threads.on_engine_thread).result() is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="processes are forked on Linux")
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_a_fork_after_a_query_runs_queries(tmp_path):
+    # It waited forever for the threads of the parent, which it does not have
+    pytest.importorskip("pyarrow")
+    path = tmp_path / "rows.parquet"
+    df = pd.DataFrame({"k": np.arange(40_000) % 7, "v": np.arange(40_000.0)})
+    df.to_parquet(path, row_group_size=4_000)
+    want = df[df["v"] > 9].groupby("k", as_index=False)["v"].sum()
+
+    def query():
+        rows = scan(path).filter(col("v") > 9)
+        return rows.group_by("k").agg(col("v").sum().alias("v")).sort("k").collect()
+
+    tm.assert_frame_equal(query(), want)
+    child = os.fork()
+    if child == 0:
+        os._exit(0 if query().equals(want) else 1)
+    for _ in range(600):
+        ended, status = os.waitpid(child, os.WNOHANG)
+        if ended:
+            assert status == 0
+            return
+        time.sleep(0.05)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    pytest.fail("the query of the forked process did not end")

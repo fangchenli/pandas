@@ -40,6 +40,12 @@ before a test passes.
 | join `on=` categoricals with different categories, or one beside a plain column | typed from the data: `int64`, `float64`, `str` or object; an outer join of integer categories raises `AssertionError` (P47) | one plain column, as for `concat` | A type cannot depend on the values |
 | right / outer join `on=` numbers or booleans of two types | the left's type if it can take the values (`int32` beside `int64`, `Int64` beside `float64`), object for a masked beside an Arrow column or a boolean beside a number | the type that holds the values of both, masked or Arrow if one of them is | A type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
+| `when` / `otherwise` with a number in one branch and a bool in the other | object for NumPy; masked and Arrow follow the first branch's type or raise | the number's type, True as 1 (nullable or Arrow if one of the branches is) | A type cannot depend on which branch comes first |
+| whole numbers of an ArrowDtype column that outgrow the column (`int8 * int8`) | raises `ArrowInvalid` | wraps around, as a NumPy and a masked column do | One rule for every storage; no kernel looks at each value |
+| arithmetic with the constant `None` beside a masked column | raises `TypeError` | missing, as with `pd.NA`, and as eager does for an Arrow column | One rule for every storage |
+| a narrow integer column and its own aggregate (`int8 + sum`) | wraps around in the column's type | 64-bit integers | An aggregate has a type of its own |
+| cast of an infinite or too large masked or Arrow float to a NumPy integer | whatever the processor gives (`-2**63`, 0) | raises, as for a NumPy column | A made-up number is a wrong answer |
+| a window (`over`) of a categorical: `sum`, or `min` / `max` without an order | raises `TypeError` when it runs | raises `TypeError` when the query is built | |
 | `diff` of a 64-bit integer column | subtracts in the column's type, so it wraps: `[2**63 - 1, -2**63]` gives 1.0, a uint64 `[5, 2]` gives 1.8e19 | the exact difference as float64: int64 subtraction where it does not overflow, float subtraction where it does, uint64 in the direction that does not wrap | A difference is a value, not an overflow accident (record P22) |
 | a NumPy column of the other byte order (`>i8`) | kept; `df[mask]` and `take` of the frame raise `ValueError` | read in the machine's byte order (`int64`), same values | Every operation then works (record P23) |
 | NaN in a `double[pyarrow]` / `float[pyarrow]` column, aggregated in a group-by | a number: `count` counts it, `sum`, `mean`, `min` and `median` of its group are missing | a missing value, as in NumPy and masked floats | NaN is a missing value everywhere in the engine; the reference evaluator still gives eager's answer |
@@ -155,5 +161,14 @@ decision.
   column).
 - `~`, `&` and `|` work on string tests of an object column with missing rows. A missing
   test is false, or missing beside a nullable column (eager raises for `~`).
+- A wrong argument (a window of 2.5 rows, an unknown `how`, a column that is not there)
+  raises when the query is written, not at `collect()`. Wrong types of operands, such as
+  a number added to text, still raise at `collect()`, with eager's message.
+- A CSV or Parquet file with one column name twice is refused (`read_csv` names the
+  second `a.1`).
+- `collect(preserve_index=True)` after a join gives the row labels of the left frame
+  (`pd.merge` numbers the rows anew).
+- A constant time in a zone compared with a column of times in none raises for `==` too
+  when the rows come from a Parquet file (eager, and a frame: no row is equal).
 - `var` and `std` of a group with `inf` are missing in a large table. In a small one
   eager's function runs, which gives `inf` for some orders of the rows.

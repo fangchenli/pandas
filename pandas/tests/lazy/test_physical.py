@@ -31,6 +31,7 @@ from pandas.lazy.physical import (
     PhysicalScan,
     PhysicalSort,
 )
+from pandas.lazy.physical.groupby import aggregate
 from pandas.lazy.planning import (
     PhysicalPlanner,
     execute_physical_plan,
@@ -1161,8 +1162,8 @@ class TestParallelExecutionPaths:
         # Regression: the groupby backend was chosen from the *first* input
         # column. Storage decides over the group keys and aggregated values
         # only: a leading NumPy column never matters; an Arrow key with an
-        # Arrow value takes the Arrow path, with a NumPy value it is mixed
-        # (pandas groupby, no conversion).
+        # Arrow value takes the Arrow path if a value is missing (others are
+        # read in place), with a NumPy value it is mixed.
         from pandas.lazy.physical.groupby import acero
 
         calls = []
@@ -1183,6 +1184,7 @@ class TestParallelExecutionPaths:
                 "group": pd.array(rng.choice(["A", "B", "C"], n)),  # Arrow key
             }
         )
+        df.loc[7, "value1"] = None
         result = (
             df.lazy()
             .group_by("group")
@@ -2268,6 +2270,39 @@ class TestDependentGroupKeys:
             .rename("rev")
             .reset_index()
         )
+
+    @pytest.mark.parametrize("dup_key", [False, True])
+    def test_arrow_columns(self, monkeypatch, dup_key):
+        pa = pytest.importorskip("pyarrow")
+        # (TPC-H q10) the same for Arrow columns, where NaN is a missing key too
+        cust, nat, orders = self._frames(np.random.default_rng(9), dup_key)
+        cust["c_bal"] = cust["c_bal"].mask(cust["c_bal"] < 0.1)
+        cust, nat, orders = (
+            pa.Table.from_pandas(df).to_pandas(types_mapper=pd.ArrowDtype)
+            for df in (cust, nat, orders)
+        )
+        balances = pa.array(cust["c_bal"].to_numpy(dtype="float64", na_value=np.nan))
+        cust["c_bal"] = pd.array(balances, dtype="double[pyarrow]")
+        done = []
+        whole = aggregate.PhysicalHashAggregate._execute_dependent_keys
+
+        def noted(self, *args):
+            done.append(whole(self, *args))
+            return done[-1]
+
+        monkeypatch.setattr(
+            aggregate.PhysicalHashAggregate, "_execute_dependent_keys", noted
+        )
+        query = self._query(cust, nat, orders)
+        result = query.collect()
+        assert [found is None for found in done] == [dup_key]
+        expected = query.collect(optimize=False, use_physical_planner=False)
+        keys = ["c_key", "c_name", "n_name", "c_bal"]
+        tm.assert_frame_equal(
+            result.sort_values(keys).reset_index(drop=True),
+            expected.sort_values(keys).reset_index(drop=True),
+        )
+        assert result["c_bal"].notna().all()
 
     @pytest.mark.parametrize("dup_key", [False, True])
     def test_matches_eager(self, dup_key):

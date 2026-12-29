@@ -348,11 +348,17 @@ def _is_floating(dtype: LazyDtype) -> bool:
 def never_missing(plan: LogicalPlan, name: str) -> bool:
     """Whether a column has no missing value: integers and booleans of NumPy, columns
     whose frame or file says that it has none, or what a filter ``is_not_null`` kept."""
-    while isinstance(plan, (Project, Filter, Join)):
+    while isinstance(plan, (Project, Filter, Join, Distinct, Sort, Aggregate)):
         if isinstance(plan, Filter):
             if _keeps_present(plan.predicate, name):
                 return True
             plan = plan.input
+        elif isinstance(plan, (Distinct, Sort)):
+            plan = plan.input
+        elif isinstance(plan, Aggregate):
+            if name in map(_output, plan.group_by):
+                return True  # (a group with a missing key is dropped)
+            break
         elif isinstance(plan, Project):
             node = next(e._ir for e in plan.exprs if _output(e) == name)
             node = node.arg if isinstance(node, Alias) else node
@@ -386,6 +392,24 @@ def never_missing(plan: LogicalPlan, name: str) -> bool:
             return True
     whole = dtype.numpy_dtype is not None and dtype.numpy_dtype.kind in "iub"
     return whole and not dtype.nullable and not plan.may_hide_missing()
+
+
+def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
+    """Whether column ``name`` of ``plan`` holds integers and no missing value, in NumPy
+    or in Arrow: a key that the integer kernels of joins and group-bys take as it is."""
+    dtype = plan.resolve_schema().fields.get(name)
+    if dtype is None:
+        return False
+    if dtype.arrow_type is not None:
+        kind = dtype.arrow_type
+        whole = pa.types.is_integer(kind) and not pa.types.is_uint64(kind)
+        return dtype.na_semantics != "na" and whole and never_missing(plan, name)
+    return (
+        not dtype.nullable
+        and dtype.numpy_dtype is not None
+        and dtype.numpy_dtype.kind in "iu"
+        and not plan.may_hide_missing()
+    )
 
 
 def _always_there(node: IRNode, plan: LogicalPlan) -> bool:

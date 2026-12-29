@@ -46,9 +46,6 @@ for _name, _kernel in {
     "is_year_end": lambda arr: pc.equal(
         pc.day_of_year(arr), pc.if_else(pc.is_leap_year(arr), 366, 365)
     ),
-    "floor": pc.floor_temporal,
-    "ceil": pc.ceil_temporal,
-    "round": pc.round_temporal,
     "normalize": lambda arr: pc.floor_temporal(arr, unit="day"),
     "date": lambda arr: pc.cast(arr, pa.date32()),
     "time": _time,

@@ -1,4 +1,44 @@
-# Hand-off: AG4 — Acero string-key hash-aggregate is 3.5–10× slower than dict-encoded
+# AG4: Arrow's group-by is slow on `large_string`, not on text as such
+
+**Cause found on 2026-12-29. The draft below is wrong where it says "text": its benchmark
+used `large_string` only. Do not send it.** Nothing was posted.
+
+`Grouper::Make` (`cpp/src/arrow/compute/row/grouper.cc`) takes `GrouperFastImpl`, a
+SwissTable over whole rows, unless a key is `large_string`, `large_binary` or a view
+(`CanUse`). Those go to `GrouperImpl`: a `std::unordered_map<std::string, uint32_t>` with a
+new `std::string` for each row. pandas gives Arrow its texts as `large_string`. The fast one
+refuses it because its columns have 32-bit offsets.
+
+pyarrow 27.0.0, 4 threads, 2M rows of ClickBench, ms (`large_string.py` in
+`upstream-fixes/arrow-group-by` of the project folder):
+
+| | `string` | `large_string` |
+|---|---|---|
+| q15's group-by, 200,913 rows, 105,634 groups | 25 | 82 |
+| the same, cast to `string` and back (the casts take 0.2) | | 27 |
+| all rows by phrase | 42 | 176 |
+| distinct phrases by region | 57 | 240 |
+| join of 200,913 rows to 100,664 phrases | 17 | 61 |
+
+**Fix in Arrow (not tried):** in `GrouperFastImpl`, turn the offsets of each batch of 1,024
+rows into 32-bit ones, relative to the first, and widen them again in `GetUniques`. About 100
+lines in one file, and tests. To settle: a batch whose text is over 4 GB, and more than 4 GB
+of distinct text; both work today (`BatchOver2GB`, `UniqueKeysOver2GB` in `grouper_test.cc`
+test 2 GB). Joins refuse `large_string` in a place of their own (`HasLargeBinary` in
+`hash_join_node.cc`) and are separate work.
+
+**Threads (AG5'):** each thread fills a table of its own, and `GroupByNode::Merge` puts them
+together on one thread. With mostly distinct keys that costs as much as it saves: 2M rows by
+`UserID` take 53 ms on one thread and 46 on four. A fix means splitting the keys between the
+threads, a redesign; arrow #27873 (closed), "not planned", was the preparation for it.
+
+Searched on 2026-12-29: no issue about `large_string`. arrow #50224 (merged, ours) sends views to the
+slow one on purpose. arrow #53816 (open) grows the SwissTable in one step; `grow_double` is
+5 to 10% of the time here. arrow #38372 (open) is about another table (`MemoTable`).
+
+---
+
+## Old hand-off: AG4 — Acero string-key hash-aggregate is 3.5–10× slower than dict-encoded
 
 **For:** a fresh agent. Read `README.md` (playbook) first. **Priority 1** — the
 most ready upstream item. **Status:** verified + non-duplicate; one gate left

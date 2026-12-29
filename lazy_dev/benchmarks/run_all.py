@@ -27,7 +27,6 @@ BENCHMARKS = [
     # Planning overhead analysis (diagnostic)
     "bench_planning_phases.py",
     "bench_optimizer_quality.py",
-    "bench_cache_effects.py",
     "bench_selectivity.py",
     "bench_join_edge_cases.py",
     "bench_user_stories.py",
@@ -51,9 +50,7 @@ BENCHMARKS = [
 
 # Benchmarks that require external data or dependencies
 OPTIONAL_BENCHMARKS = [
-    "bench_vs_polars.py",  # Requires polars
     "bench_nyc_taxi.py",  # Requires NYC taxi data
-    "bench_1tb_transactions.py",  # Requires S3 access or generated data
 ]
 
 # Benchmarks that support the baseline/regression flags
@@ -100,7 +97,7 @@ def main():
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Include optional benchmarks (polars comparison, NYC taxi)",
+        help="Include optional benchmarks (NYC taxi)",
     )
     parser.add_argument(
         "--quick",

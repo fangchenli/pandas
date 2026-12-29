@@ -37,6 +37,7 @@ from pandas.lazy.files import (
     is_url,
 )
 from pandas.lazy.parquet_pieces import (
+    check_kinds_agree,
     has_view_types,
     open_dataset,
     without_view_types,
@@ -151,6 +152,7 @@ class ParquetInfo(PhysicalPlan):
 
         def opened() -> ds.Dataset:
             dataset = open_dataset(self.path)
+            check_kinds_agree(dataset, self.path)
             if has_view_types(dataset.schema):
                 # read view columns as plain large strings (see without_view_types)
                 schema = without_view_types(dataset.schema)

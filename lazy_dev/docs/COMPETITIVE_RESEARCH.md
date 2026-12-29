@@ -2,7 +2,7 @@
 
 A deep-research pass (29 sources, 137 extracted claims, 25 adversarially
 verified) on the positioning question in
-[PROPOSAL.md](PROPOSAL.md#positioning-and-open-questions): what direction, if
+[PROPOSAL.md](PROPOSAL.md#what-it-could-become): what direction, if
 any, would justify competing with Polars/DuckDB rather than settling for
 "optimization layer for pandas users". Conducted 2026-06-04.
 

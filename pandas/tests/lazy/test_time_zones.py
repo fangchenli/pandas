@@ -118,3 +118,28 @@ def test_filter_and_group(storage):
     expected = days[days > pd.Timestamp("2021-03-13")].value_counts().sort_index()
     assert result["n"].tolist() == expected.tolist()
     assert result["day"].tolist() == expected.index.tolist()
+
+
+@pytest.mark.parametrize("dtype", ["datetime64[us]", "timestamp[us][pyarrow]"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda rows, moment: rows.filter(col("t") < moment),
+        lambda rows, moment: rows.filter((col("t") >= moment) & (col("r") > 1)),
+        lambda rows, moment: rows.select((col("t") < moment).alias("x")),
+        lambda rows, moment: rows.agg((col("t") > moment).sum().alias("x")),
+        lambda rows, moment: rows.group_by("r").agg(
+            (col("t") < moment).sum().alias("x")
+        ),
+        lambda rows, moment: rows.select((col("t") - moment).alias("x")),
+    ],
+)
+def test_times_in_no_zone_beside_a_moment(dtype, query):
+    # they were taken for times in UTC
+    pa = pytest.importorskip("pyarrow")
+    times = pd.date_range("2020-01-01", periods=6, freq="12h")
+    df = pd.DataFrame({"t": pd.array(times, dtype=dtype), "r": range(6)})
+    moment = pd.Timestamp("2020-01-02", tz="America/New_York")
+    with pytest.raises((TypeError, pa.ArrowInvalid)):
+        query(df.lazy(), moment).collect()
+    assert not len(df.lazy().filter(col("t") == moment).collect())

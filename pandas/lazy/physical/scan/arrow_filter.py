@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import (
     dataclass,
 )
+from datetime import (
+    datetime,
+    timedelta,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,11 +21,18 @@ import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
 
-from pandas.lazy.backends.arrow.core import with_both_zeros
+from pandas.core.dtypes.dtypes import DatetimeTZDtype
+
+from pandas.lazy.backends.arrow.core import (
+    time_set,
+    time_test,
+    with_both_zeros,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal as IRLiteral,
+    unaliased,
 )
 from pandas.lazy.physical.scan.arrays import (
     masked_arrow_type,
@@ -81,33 +92,7 @@ class ArrowFilter:
 
         func = ir.function
         if func in _ARROW_COMPARISONS and len(ir.args) == 2:
-            left = self._converted(ir.args[0])
-            right = self._converted(ir.args[1])
-            if left is None or right is None:
-                return None
-            if not isinstance(left, pc.Expression) and not isinstance(
-                right, pc.Expression
-            ):
-                return None
-            if not isinstance(left, pc.Expression):
-                left = pc.scalar(left)  # (Arrow looks at the first one only)
-            expr = _ARROW_COMPARISONS[func](left, right)
-            nan_fields = self._nan_fields(ir)
-            if nan_fields and func == "not_equal":
-                for name in nan_fields:
-                    expr = pc.or_kleene(
-                        expr, pc.is_null(pc.field(name), nan_is_null=True)
-                    )
-                return expr
-            if negated or func == "not_equal":
-                # a NaN in a masked float column is a missing value: the
-                # comparison is null there, not True
-                for name in self._masked_float_fields(ir):
-                    expr = pc.if_else(
-                        pc.is_nan(pc.field(name)), pa.scalar(None, pa.bool_()), expr
-                    )
-            return self._two_valued(expr, ir, negated)
-
+            return self._compared(ir, negated)
         if func in ("and_", "or_") and len(ir.args) == 2:
             left = self._converted(ir.args[0], negated)
             right = self._converted(ir.args[1], negated)
@@ -115,84 +100,168 @@ class ArrowFilter:
                 return None
             combine = pc.and_kleene if func == "and_" else pc.or_kleene
             return combine(left, right)
-
         if func == "invert" and len(ir.args) == 1:
             arg = self._converted(ir.args[0], not negated)
             return None if arg is None else pc.invert(arg)
-
         if func in ("is_null", "is_not_null") and len(ir.args) == 1:
-            arg = self._converted(ir.args[0])
-            if arg is None:
-                return None
-            target = ir.args[0]
-            # eager's isna counts a float NaN as missing; Arrow keeps NaN valid
-            nan_is_null = (
-                isinstance(target, FieldRef)
-                and self._nan_semantics(target.name)
-                and self._is_float(target.name)
-            ) or bool(self._masked_float_fields(ir))
-            expr = pc.is_null(arg, nan_is_null=nan_is_null)
-            return pc.invert(expr) if func == "is_not_null" else expr
-
+            return self._null_test(ir)
         if func == "isin" and len(ir.args) >= 1:
-            col = self._converted(ir.args[0])
-            # Values can be in args[1] or kwargs["values"]
-            values: Any = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
-            if col is None or values is None:
+            return self._membership(ir, negated)
+        if func in ("str_startswith", "str_endswith", "str_contains") and ir.args:
+            return self._text_test(ir, negated)
+        return None
+
+    def _compared(self, ir: Call, negated: bool) -> pc.Expression | None:
+        """A comparison, with the answer that eager gives for a missing value."""
+        func = ir.function
+        sides = [unaliased(arg) for arg in ir.args]
+        if any(map(_is_time, sides)):
+            expr = self._time_test(ir, sides[0], sides[1])
+        elif len({kind for kind in map(self._time_type, sides) if kind}) > 1:
+            return None  # (Arrow may not hold one in the unit of the other)
+        else:
+            expr = self._comparison(func, *ir.args)
+        if expr is None:
+            return None
+        nan_fields = self._nan_fields(ir)
+        if nan_fields and func == "not_equal":
+            for name in nan_fields:
+                expr = pc.or_kleene(expr, pc.is_null(pc.field(name), nan_is_null=True))
+            return expr
+        if negated or func == "not_equal":
+            # a NaN in a masked float column is a missing value: the
+            # comparison is null there, not True
+            for name in self._masked_float_fields(ir):
+                expr = pc.if_else(
+                    pc.is_nan(pc.field(name)), pa.scalar(None, pa.bool_()), expr
+                )
+        return self._two_valued(expr, ir, negated)
+
+    def _null_test(self, ir: Call) -> pc.Expression | None:
+        arg = self._converted(ir.args[0])
+        if arg is None:
+            return None
+        target = ir.args[0]
+        # eager's isna counts a float NaN as missing; Arrow keeps NaN valid
+        nan_is_null = (
+            isinstance(target, FieldRef)
+            and self._nan_semantics(target.name)
+            and self._is_float(target.name)
+        ) or bool(self._masked_float_fields(ir))
+        expr = pc.is_null(arg, nan_is_null=nan_is_null)
+        return pc.invert(expr) if ir.function == "is_not_null" else expr
+
+    def _membership(self, ir: Call, negated: bool) -> pc.Expression | None:
+        col = self._converted(ir.args[0])
+        # Values can be in args[1] or kwargs["values"]
+        values: Any = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
+        if col is None or values is None:
+            return None
+        target = ir.args[0]
+        stored = self._time_type(target)
+        value_set = None if stored is None else time_set(list(values), stored)
+        if value_set is None:
+            if any(map(_has_nanoseconds, values)):
                 return None
             try:
-                if isinstance(values, (list, tuple)):
-                    value_set = pa.array(values)
-                else:
-                    value_set = pa.array(list(values))
-            except (TypeError, pa.ArrowInvalid):
+                value_set = pa.array(list(values))
+            except (TypeError, ValueError):
                 # Cannot convert values to Arrow, fall back
                 return None
-            target = ir.args[0]
-            if not isinstance(target, FieldRef):
-                if any(value == 0 for value in value_set.to_pylist()):
-                    return None  # (0.0 and -0.0, see with_both_zeros)
-            elif self._is_float(target.name):
-                kind = self.schema.fields[target.name].numpy_dtype
-                value_set = with_both_zeros(value_set, pa.from_numpy_dtype(kind))
-            return self._two_valued(pc.is_in(col, value_set=value_set), ir, negated)
+        if not isinstance(target, FieldRef):
+            if any(value == 0 for value in value_set.to_pylist()):
+                return None  # (0.0 and -0.0, see with_both_zeros)
+        elif self._is_float(target.name):
+            kind = self.schema.fields[target.name].numpy_dtype
+            value_set = with_both_zeros(value_set, pa.from_numpy_dtype(kind))
+        return self._two_valued(pc.is_in(col, value_set=value_set), ir, negated)
 
-        if func in ("str_startswith", "str_endswith", "str_contains"):
-            if not ir.args:
+    def _text_test(self, ir: Call, negated: bool) -> pc.Expression | None:
+        func = ir.function
+        col = self._converted(ir.args[0])
+        key = {
+            "str_startswith": "prefix",
+            "str_endswith": "suffix",
+            "str_contains": "pattern",
+        }[func]
+        arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get(key)
+        # Extract value if it's a Literal
+        value = arg.value if isinstance(arg, IRLiteral) else arg
+        if col is None or not isinstance(value, str):
+            return None
+        if self._is_categorical(ir.args[0]):
+            return None  # Arrow has no text kernel for a dictionary
+        if func == "str_startswith":
+            expr = pc.starts_with(col, value)
+        elif func == "str_endswith":
+            expr = pc.ends_with(col, value)
+        else:
+            # Expr.str.contains defaults to REGEX semantics (pandas
+            # str.contains), but pc.match_substring is LITERAL — a
+            # regex pattern pushed as a literal silently filters
+            # everything out (TPC-H q16's 'Customer.*Complaints'
+            # matched 0 rows through a scan). Push down only when
+            # the match is literal-safe; otherwise leave the filter
+            # in-engine where the regex kernel evaluates it.
+            regex = ir.kwargs.get("regex", True)
+            if regex and set(".^$*+?{}[]\\|()") & set(value):
                 return None
-            col = self._converted(ir.args[0])
-            key = {
-                "str_startswith": "prefix",
-                "str_endswith": "suffix",
-                "str_contains": "pattern",
-            }[func]
-            arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get(key)
-            # Extract value if it's a Literal
-            value = arg.value if isinstance(arg, IRLiteral) else arg
-            if col is None or not isinstance(value, str):
-                return None
-            if self._is_categorical(ir.args[0]):
-                return None  # Arrow has no text kernel for a dictionary
-            if func == "str_startswith":
-                expr = pc.starts_with(col, value)
-            elif func == "str_endswith":
-                expr = pc.ends_with(col, value)
-            else:
-                # Expr.str.contains defaults to REGEX semantics (pandas
-                # str.contains), but pc.match_substring is LITERAL — a
-                # regex pattern pushed as a literal silently filters
-                # everything out (TPC-H q16's 'Customer.*Complaints'
-                # matched 0 rows through a scan). Push down only when
-                # the match is literal-safe; otherwise leave the filter
-                # in-engine where the regex kernel evaluates it.
-                regex = ir.kwargs.get("regex", True)
-                if regex and set(".^$*+?{}[]\\|()") & set(value):
-                    return None
-                expr = pc.match_substring(col, value)
-            return self._two_valued(expr, ir, negated)
+            expr = pc.match_substring(col, value)
+        return self._two_valued(expr, ir, negated)
 
-        # Cannot convert this expression
-        return None
+    def _comparison(self, func: str, *args: IRNode) -> pc.Expression | None:
+        left, right = map(self._converted, args)
+        if left is None or right is None:
+            return None
+        if any(map(self._is_masked_single, args)):
+            # a Python float beside a ``Float32`` column is one of single precision
+            left, right = (
+                pa.scalar(side, pa.float32()) if type(side) is float else side
+                for side in (left, right)
+            )
+        if not isinstance(left, pc.Expression):
+            if not isinstance(right, pc.Expression):
+                return None
+            left = pc.scalar(left)  # (Arrow looks at the first one only)
+        return _ARROW_COMPARISONS[func](left, right)
+
+    def _is_masked_single(self, ir: IRNode) -> bool:
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        kind = None if dt is None else masked_arrow_type(dt)
+        return kind is not None and pa.types.is_float32(kind)
+
+    def _time_test(self, ir: Call, left: IRNode, right: IRNode) -> pc.Expression | None:
+        """The comparison ``ir`` with a constant time, exact in a column of any
+        unit."""
+        first = isinstance(right, IRLiteral)
+        column, time = (left, right) if first else (right, left)
+        assert isinstance(time, IRLiteral)
+        stored = self._time_type(column)
+        found = None
+        if stored is not None:
+            found = time_test(ir.function, stored, time.value, first)
+        if found is not None:
+            return _ARROW_COMPARISONS[found[0]](self._converted(column), found[1])
+        # (Arrow takes a Timestamp by its microseconds)
+        if _has_nanoseconds(time.value):
+            return None
+        return self._comparison(ir.function, left, right)
+
+    def _time_type(self, ir: IRNode) -> pa.DataType | None:
+        """The Arrow type of a column of times or of spans of time."""
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        if dt is None:
+            return None
+        if dt.arrow_type is not None:
+            kind = dt.arrow_type
+        elif isinstance(dt.pandas_dtype, DatetimeTZDtype):
+            return pa.timestamp(dt.pandas_dtype.unit, "UTC")
+        elif dt.numpy_dtype is not None and dt.numpy_dtype.kind in "mM":
+            kind = pa.from_numpy_dtype(dt.numpy_dtype)
+        else:
+            return None
+        is_time = pa.types.is_timestamp(kind) or pa.types.is_duration(kind)
+        return kind if is_time else None
 
     def _two_valued(self, expr: Any, ir: Call, negated: bool) -> Any:
         """``expr`` with a missing value as False where eager has no null.
@@ -257,3 +326,13 @@ class ArrowFilter:
             and dt.numpy_dtype is not None
             and np.dtype(dt.numpy_dtype).kind == "f"
         )
+
+
+def _is_time(ir: IRNode) -> bool:
+    return isinstance(ir, IRLiteral) and isinstance(
+        ir.value, (datetime, timedelta, np.datetime64, np.timedelta64)
+    )
+
+
+def _has_nanoseconds(value: object) -> bool:
+    return bool(getattr(value, "nanosecond", 0) or getattr(value, "nanoseconds", 0))

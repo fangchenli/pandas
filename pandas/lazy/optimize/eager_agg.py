@@ -31,7 +31,7 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
-from pandas.lazy.optimize.utils import is_plain_int_key
+from pandas.lazy.optimize.key_sets import is_plain_int_key
 from pandas.lazy.plan import (
     Aggregate,
     Join,

@@ -11,7 +11,10 @@ import os
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pandas.lazy.files import is_url
+from pandas.lazy.files import (
+    files_in,
+    is_url,
+)
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import (
     CSVSource,
@@ -129,6 +132,11 @@ def scan(
             "'pyarrow' and None are allowed"
         )
 
+    if isinstance(path, (list, tuple)):
+        raise TypeError(
+            "scan takes one file, folder or pattern; read several with "
+            "concat([scan(path) for path in paths])"
+        )
     # Infer format from path only when the caller did not specify one.
     path = os.fspath(path)
     if format is None:
@@ -162,6 +170,10 @@ def _infer_format(path: str) -> Literal["parquet", "csv", "json"] | None:
     """Infer file format from path."""
     # (options after the "?" of a URL say nothing about the format)
     path_lower = (urlsplit(path).path if is_url(path) else path).lower()
+    if not is_url(path) and os.path.isdir(path):
+        # a folder: what its files are, when they are of one format
+        formats = {_infer_format(name) for name in files_in(path)}
+        return formats.pop() if len(formats) == 1 else None
 
     # Handle glob patterns - use the pattern itself
     # e.g., "*.parquet" -> ".parquet"

@@ -359,8 +359,9 @@ def _masked_bool() -> LazyDtype:
 
 def _unified_value_dtype(dtypes: list[LazyDtype]) -> LazyDtype | None:
     """The common dtype of numeric/boolean values that eager would combine
-    (``where``/``fillna``): NumPy promotion, ArrowDtype when any value is
-    Arrow. None when the values are not all NumPy-typed numerics/booleans."""
+    (``where``/``fillna``): NumPy promotion, ArrowDtype when any value is Arrow, a
+    nullable type when any is one. None when the values are not all NumPy-typed
+    numerics/booleans."""
     if not dtypes or any(
         d.category not in ("numeric", "boolean") or d.numpy_dtype is None
         for d in dtypes
@@ -377,6 +378,7 @@ def _unified_value_dtype(dtypes: list[LazyDtype]) -> LazyDtype | None:
         np_dtype,
         pa.from_numpy_dtype(np_dtype) if arrow else None,
         True,
+        "na" if not arrow and any(d.na_semantics == "na" for d in dtypes) else None,
     )
 
 
@@ -640,8 +642,23 @@ def _dtype_of_operand_or_float(node: Call, schema: Schema) -> LazyDtype:
     return _first_arg(node, schema) or _NULLABLE_FLOAT
 
 
+def _beside_a_value(node: Call, schema: Schema) -> Call:
+    """``node`` with a missing constant beside a nullable, Arrow or text column
+    replaced by the column: the result is missing, in the type of one with values."""
+    from pandas import NA
+
+    for i, arg in enumerate(node.args):
+        if isinstance(arg, Literal) and (arg.value is None or arg.value is NA):
+            other = node.args[1 - i] if len(node.args) == 2 else arg
+            dtype = infer_expr_dtype(other, schema)
+            if dtype.na_semantics in ("na", "arrow") or dtype.is_string():
+                return replace(node, args=(other, other))
+    return node
+
+
 def _dtype_divide(node: Call, schema: Schema) -> LazyDtype:
     """Division always returns float."""
+    node = _beside_a_value(node, schema)
     if _arrow_operand(node, schema):
         return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
     # float32 / 2 stays float32 (NEP 50); ints divide to float64
@@ -658,6 +675,7 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
     """Arithmetic operators that keep the wider operand type."""
     if not node.args:
         return None
+    node = _beside_a_value(node, schema)
     left_dtype = infer_expr_dtype(node.args[0], schema)
     right_dtype = (
         infer_expr_dtype(node.args[1], schema) if len(node.args) > 1 else left_dtype
@@ -734,6 +752,17 @@ def _dtype_string_to_string(node: Call, schema: Schema) -> LazyDtype:
     if inner.arrow_type is None and inner.numpy_dtype == np.dtype("object"):
         return _OBJECT
     return LazyDtype("string", None, None, True)
+
+
+def _dtype_part_of_text(node: Call, schema: Schema) -> LazyDtype | None:
+    """``str.get`` of a text or categorical column (not one of lists)."""
+    inner = _first_arg(node, schema)
+    if inner is None or not (
+        inner.is_string()
+        or (inner.arrow_type is not None and pa.types.is_dictionary(inner.arrow_type))
+    ):
+        return None
+    return _dtype_string_to_string(node, schema)
 
 
 # String functions that return non-strings. An ArrowDtype string gives
@@ -901,8 +930,32 @@ def _dtype_window(node: Call, schema: Schema) -> LazyDtype:
         )
     if isinstance(inner_node, Call) and inner_node.function in _RANK_FUNCS:
         return infer_expr_dtype(inner_node, schema)
+    if isinstance(inner_node, Call) and inner_node.args:
+        _refuse_category(
+            inner_node.function, infer_expr_dtype(inner_node.args[0], schema)
+        )
     with grouped_aggregates():
         return infer_expr_dtype(inner_node, schema)
+
+
+_OF_NUMBERS = frozenset(
+    {
+        *("sum", "mean", "std", "var", "median", "quantile", "product"),
+        *("cum_sum", "cum_mean", "cum_prod"),
+    }
+)
+
+
+def _refuse_category(function: str, dtype: LazyDtype) -> None:
+    """Raise for a window function that a categorical column has no answer for, as
+    eager does: a sum, or the least of values without an order."""
+    kind = dtype.categorical
+    if kind is None:
+        return
+    if function in _OF_NUMBERS:
+        raise TypeError(f"{function}: a categorical column has no such value")
+    if function in ("min", "max", "cum_min", "cum_max") and not kind.ordered:
+        raise TypeError(f"{function}: the categories have no order")
 
 
 def _dtype_rank(node: Call, schema: Schema) -> LazyDtype | None:
@@ -1147,6 +1200,11 @@ def _dtype_time(node: Call, schema: Schema) -> LazyDtype:
     return _OBJECT
 
 
+def _is_nan(node: IRNode) -> bool:
+    value = node.value if isinstance(node, Literal) else None
+    return isinstance(value, float) and value != value
+
+
 def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     cases = node.kwargs.get("cases", ())
     otherwise_node = node.kwargs.get("otherwise")
@@ -1168,6 +1226,9 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     # numeric values are promoted together (int and float give float,
     # ArrowDtype if any value is Arrow); otherwise the first value's type
     result_dtype = _unified_value_dtype(value_types) or value_types[0]
+    if result_dtype.na_semantics == "na" and any(map(_is_nan, known)):
+        # (a nullable number beside the constant NaN is a float that may be NaN)
+        result_dtype = LazyDtype("numeric", result_dtype.numpy_dtype, None, True)
     if all(_temporal_kind(d) or _is_zoned(d) for d in value_types):
         # (a constant takes the storage and the zone of a column)
         constant = [isinstance(node, Literal) for node in known]
@@ -1422,7 +1483,19 @@ _CALL_DTYPE_RULES = {
         "str_rstrip",
         "str_replace",
         "str_slice",
+        "str_capitalize",
+        "str_swapcase",
+        "str_title",
+        "str_normalize",
+        "str_reverse",
+        "str_repeat",
+        "str_center",
+        "str_ljust",
+        "str_rjust",
+        "str_pad",
+        "str_zfill",
     ),
+    "str_get": _dtype_part_of_text,
     **_by_function(_dtype_string_to_int, *_NUMBERS_OF_TEXT),
     **_by_function(
         _dtype_string_to_bool,

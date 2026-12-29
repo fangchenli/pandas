@@ -91,3 +91,39 @@ def test_eager_adds_in_float32():
     eager = frame.groupby("k")["x"].sum()
     exact = frame.groupby("k")["x"].apply(_rounded_once, "sum")
     assert (eager.to_numpy() != exact.to_numpy()).any()
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("func", ["sum", "mean", "std", "var"])
+@pytest.mark.parametrize("rows", [300, 40_000])
+def test_spread_and_windows_are_added_up_in_float64(storage, func, rows):
+    # std and var were added up in float32, and so were the sums of a
+    # window: off in the last digits from a few hundred rows on, and not
+    # alike in the evaluators
+    rng = np.random.default_rng(5)
+    values = (rng.normal(size=rows) * 10.0 ** rng.integers(-3, 4, rows)).astype(
+        "float32"
+    )
+    frame = pd.DataFrame({"k": rng.integers(0, 4, rows), "x": values})
+    frame["x"] = frame["x"].astype(STORAGES[storage])
+    wide = pd.Series(values, dtype="float64")
+    whole = np.float32(getattr(wide, func)())
+    grouped = getattr(wide.groupby(frame["k"]), func)().to_numpy().astype("float32")
+    measure = getattr(col("x"), func)()
+    lazy = frame.lazy()
+    one_row = {
+        "agg": lazy.agg(measure.alias("o")),
+        "over": lazy.select(measure.over().alias("o")).head(1),
+    }
+    by_group = {
+        "group_by": lazy.group_by("k").agg(measure.alias("o")),
+        "over": lazy.select("k", measure.over("k").alias("o")).distinct("k"),
+    }
+    for mode, kwargs in MODES.items():
+        for shape, query in one_row.items():
+            got = query.collect(**kwargs)["o"].iloc[0]
+            assert np.float32(got) == whole, (mode, shape)
+        for shape, query in by_group.items():
+            got = query.sort("k").collect(**kwargs)["o"]
+            result = got.to_numpy(dtype="float32", na_value=np.nan)
+            tm.assert_numpy_array_equal(result, grouped, obj=f"{mode} {shape}")

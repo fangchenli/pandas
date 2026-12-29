@@ -3,6 +3,10 @@
 Two sets of runs: Parquet files on 4 threads (2026-12-29, with Quixote and fair
 settings for DuckDB), then all threads and tables in memory (2026-12-27).
 
+> **Newer totals are in [PROPOSAL.md](../docs/PROPOSAL.md#how-fast).** The lazy
+> column for files below is too slow: until `f9639c4b09` repeated queries in a container had
+> half the memory budget they should have (TPC-H 19.2 s here, 13.8 s after).
+
 ## Parquet files, 4 threads (2026-12-29)
 
 After Wes McKinney's post on [Quixote 0.6.0](https://kenn.io/blog/quixote-0-6-0/),

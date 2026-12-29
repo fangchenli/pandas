@@ -121,11 +121,52 @@ def integers_as_floats(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return table
 
 
+# Arrow finds the groups of texts whose offsets take 32 bits only
+_MAX_SHORT_TEXT_BYTES = 1_500_000_000
+
+
+def with_short_offsets(table: pa.Table, names: list[str]) -> pa.Table:
+    """``table`` with ``string`` for the ``large_string`` of the columns ``names``.
+
+    Arrow's group-by has two ways to find a group. The fast one takes no
+    ``large_string``; the other copies the key of every row, and takes three times as
+    long for 2M texts. The cast writes new offsets and shares the text. Texts too long
+    for 32 bits stay as they are."""
+    large = [n for n in names if pa.types.is_large_string(table.schema.field(n).type)]
+    if sum(table.column(n).nbytes for n in large) >= _MAX_SHORT_TEXT_BYTES:
+        return table
+    for name in large:
+        try:
+            column = table.column(name).cast(pa.string())
+        except pa.ArrowInvalid:
+            # (a slice of a longer text: its offsets do not start at 0)
+            continue
+        table = table.set_column(table.schema.get_field_index(name), name, column)
+    return table
+
+
+def with_given_offsets(
+    table: pa.Table, schema: pa.Schema, sources: list[str]
+) -> pa.Table:
+    """The texts of ``table`` as ``large_string`` where the column of ``schema`` that
+    they come from (``sources``, one for each column) is, after
+    ``with_short_offsets``."""
+    for i, source in enumerate(sources):
+        if pa.types.is_string(table.schema.field(i).type) and pa.types.is_large_string(
+            schema.field(source).type
+        ):
+            texts = table.column(i).cast(pa.large_string())
+            table = table.set_column(i, table.column_names[i], texts)
+    return table
+
+
 def distinct_rows(table: pa.Table) -> pa.Table:
     """The distinct rows of ``table``."""
     names = table.column_names
-    found = floats_as_integers(table, names).group_by(names).aggregate([])
-    return integers_as_floats(found, table.schema)
+    keys = with_short_offsets(floats_as_integers(table, names), names)
+    found = keys.group_by(names).aggregate([])
+    found = integers_as_floats(found, table.schema)
+    return with_given_offsets(found, table.schema, found.column_names)
 
 
 @register_kernel("group_by", "arrow")
@@ -162,6 +203,7 @@ def arrow_group_by(
                 table.schema.get_field_index(key_name), key_name, encoded
             )
             encoded_keys.append(key_name)
+    grouped = with_short_offsets(table, group_keys)
 
     specs = [
         _acero_aggregate(table.schema.field(col).type, col, function)
@@ -169,8 +211,11 @@ def arrow_group_by(
     ]
     in_order = any(function in ("first", "last") for _, _, function in aggregations)
     threaded = not in_order and arrow_use_threads()
-    result = table.group_by(group_keys, use_threads=threaded).aggregate(specs)
+    result = grouped.group_by(group_keys, use_threads=threaded).aggregate(specs)
     result = result.rename_columns([*group_keys, *(out for out, _, _ in aggregations)])
+
+    sources = [*group_keys, *(col for _, col, _ in aggregations)]
+    result = with_given_offsets(result, table.schema, sources)
 
     keys = integers_as_floats(result.select(range(len(group_keys))), given)
     for idx, name in enumerate(group_keys):

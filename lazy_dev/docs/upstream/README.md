@@ -5,6 +5,9 @@ This folder is the home for upstream contributions surfaced by the lazy-pandas
 `../ARROW_GAPS.md`). Each actionable feature has a **self-contained hand-off
 doc** below that a fresh agent can execute end-to-end without prior context.
 
+> Notes and scripts named here that are no longer in the repository, such as
+> `PROBE_CHARTER.md`: see "Removed notes" in `../README.md`.
+
 **Where each item stands today is in `TRACKER.md`**, one line each; `check_tracker.py`
 looks its numbers up. The table below has the longer history.
 

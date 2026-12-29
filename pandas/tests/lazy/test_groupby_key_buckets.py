@@ -38,7 +38,8 @@ def test_keys_with_missing_values_and_bools(monkeypatch, missing, keys):
         }
     ).convert_dtypes(dtype_backend="pyarrow")
     frame[keys] = frame[keys].mask(rng.random((n, len(keys))) < missing)
-    # (the first value of Arrow columns is still found by Arrow)
+    # (the first value of Arrow columns is still found by Arrow if one is missing)
+    frame.loc[0, "value"] = pd.NA
     query = (
         frame.lazy()
         .group_by(*keys)

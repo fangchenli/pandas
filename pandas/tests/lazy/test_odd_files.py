@@ -1,0 +1,193 @@
+"""Files that are empty, differ from one another or are not well formed."""
+
+import glob
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import (
+    col,
+    scan,
+)
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+MODES = [{}, {"use_physical_planner": False}, {"memory_budget": 200_000}]
+QUERIES = {
+    "all": (lambda lf: lf, lambda df: df),
+    "filter": (lambda lf: lf.filter(col("i") > 1), lambda df: df[df["i"] > 1]),
+    "aggregate": (
+        lambda lf: lf.agg(col("i").sum().alias("t"), col("s").count().alias("n")),
+        lambda df: pd.DataFrame({"t": [df["i"].sum()], "n": [df["s"].count()]}),
+    ),
+    "group": (
+        lambda lf: lf.group_by("s").agg(col("i").sum().alias("t")).sort("s"),
+        lambda df: df.groupby("s", as_index=False).agg(t=("i", "sum")),
+    ),
+    "head": (lambda lf: lf.head(2), lambda df: df.head(2)),
+}
+
+
+def _frame():
+    return pd.DataFrame(
+        {
+            "i": [1, 2, 3, 4],
+            "f": [1.5, None, 3.5, 4.5],
+            "s": ["a", "b", None, "d"],
+        }
+    )
+
+
+def _table(frame):
+    return pa.Table.from_pandas(frame, preserve_index=False)
+
+
+def _no_rows(path):
+    _frame().iloc[:0].to_parquet(path)
+
+
+def _no_row_groups(path):
+    pq.ParquetWriter(path, _table(_frame()).schema).close()
+
+
+def _row_groups_without_rows(path):
+    with pq.ParquetWriter(path, _table(_frame()).schema) as writer:
+        writer.write_table(_table(_frame().iloc[:0]))
+        writer.write_table(_table(_frame()))
+        writer.write_table(_table(_frame().iloc[:0]))
+
+
+def _a_row_a_group(path):
+    _frame().to_parquet(path, row_group_size=1)
+
+
+def _one_row(path):
+    _frame().iloc[:1].to_parquet(path)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [_no_rows, _no_row_groups, _row_groups_without_rows, _a_row_a_group, _one_row],
+)
+@pytest.mark.parametrize("query", list(QUERIES))
+def test_parquet_files_with_few_rows(tmp_path, write, query):
+    path = str(tmp_path / "x.parquet")
+    write(path)
+    lazy, eager = QUERIES[query]
+    expected = eager(pd.read_parquet(path)).reset_index(drop=True)
+    for mode in MODES:
+        got = lazy(scan(path)).collect(**mode)
+        tm.assert_frame_equal(got, expected, check_dtype=len(expected) > 0)
+
+
+class TestFilesThatDiffer:
+    @pytest.mark.parametrize(
+        "second",
+        [
+            lambda df: df.assign(i=df["i"] + 0.5),
+            lambda df: df.assign(i=df["i"].astype(str)),
+            lambda df: df.assign(i=df["i"] > 2),
+            lambda df: df.assign(i=pd.to_datetime("2024-01-01")),
+        ],
+    )
+    def test_other_kind_of_type_is_refused(self, tmp_path, second):
+        # the readers of one file took the file's own type: a sum, a filter
+        # and a plain read of such files gave values of different types, and
+        # times were read as whole numbers
+        _frame().to_parquet(tmp_path / "1.parquet")
+        second(_frame()).to_parquet(tmp_path / "2.parquet")
+        lazy = scan(str(tmp_path / "*.parquet"))
+        for query in (
+            lazy,
+            lazy.agg(col("i").sum().alias("t")),
+            lazy.filter(col("i") > 2),
+        ):
+            with pytest.raises(ValueError, match="types that do not go together"):
+                query.collect()
+
+    def test_other_width_is_read(self, tmp_path):
+        first = _frame()
+        second = first.assign(
+            i=first["i"].astype("int32") + 10, f=first["f"].astype("float32")
+        )
+        first.to_parquet(tmp_path / "1.parquet")
+        second.to_parquet(tmp_path / "2.parquet")
+        both = pd.concat([first, second], ignore_index=True)
+        lazy = scan(str(tmp_path / "*.parquet"))
+        for mode in MODES:
+            tm.assert_frame_equal(lazy.collect(**mode), both, check_dtype=False)
+            got = lazy.agg(col("i").sum().alias("t"), col("f").sum().alias("u"))
+            assert got.collect(**mode).iloc[0].tolist() == [60, 19.0]
+
+    @pytest.mark.parametrize("listed", [sorted, lambda files: sorted(files)[::-1]])
+    def test_a_column_a_later_file_lacks_is_missing(
+        self, tmp_path, listed, monkeypatch
+    ):
+        # as read_parquet reads the folder, in whatever order the folder is listed
+        found = glob.glob
+        monkeypatch.setattr(
+            glob, "glob", lambda *args, **kw: listed(found(*args, **kw))
+        )
+        _frame().to_parquet(tmp_path / "1.parquet")
+        _frame()[["i", "f"]].to_parquet(tmp_path / "2.parquet")
+        expected = pd.read_parquet(tmp_path)
+        lazy = scan(str(tmp_path / "*.parquet"))
+        for mode in MODES:
+            tm.assert_frame_equal(lazy.collect(**mode), expected)
+            got = lazy.filter(col("s").is_null()).agg(col("i").sum().alias("t"))
+            assert got.collect(**mode)["t"].tolist() == [13]
+
+
+class TestWhatScanTakes:
+    def test_folder(self, tmp_path):
+        _frame().to_parquet(tmp_path / "1.parquet")
+        _frame().to_parquet(tmp_path / "2.parquet")
+        got = scan(str(tmp_path)).collect()
+        tm.assert_frame_equal(got, pd.read_parquet(tmp_path))
+
+    def test_folder_of_csv_files(self, tmp_path):
+        _frame().to_csv(tmp_path / "1.csv", index=False)
+        _frame().to_csv(tmp_path / "2.csv", index=False)
+        got = scan(str(tmp_path)).collect()
+        assert got["i"].tolist() == [1, 2, 3, 4, 1, 2, 3, 4]
+
+    def test_folder_of_several_formats(self, tmp_path):
+        _frame().to_parquet(tmp_path / "1.parquet")
+        _frame().to_csv(tmp_path / "2.csv", index=False)
+        with pytest.raises(ValueError, match="Cannot infer file format"):
+            scan(str(tmp_path))
+
+    def test_list_of_paths(self, tmp_path):
+        with pytest.raises(TypeError, match=r"concat\(\[scan\(path\)"):
+            scan([str(tmp_path / "1.parquet"), str(tmp_path / "2.parquet")])
+
+    def test_csv_header_with_a_name_twice(self, tmp_path):
+        # the second of the two columns was dropped
+        path = tmp_path / "x.csv"
+        path.write_text("a,a,b\n1,2,3\n")
+        with pytest.raises(ValueError, match=r"more than one column named \['a'\]"):
+            scan(str(path))
+
+    def test_parquet_file_with_a_name_twice(self, tmp_path):
+        path = str(tmp_path / "x.parquet")
+        table = pa.Table.from_arrays([pa.array([1]), pa.array([2])], names=["a", "a"])
+        pq.write_table(table, path)
+        with pytest.raises(ValueError, match=r"more than one column named \['a'\]"):
+            scan(path)
+
+    @pytest.mark.parametrize(
+        "text",
+        ["a,b\n1,2\n3,4", "a,b\r\n1,2\r\n3,4\r\n", "a,b\n1,2\n\n3,4\n\n", "a,b\n"],
+        ids=["no newline at the end", "crlf", "blank lines", "header only"],
+    )
+    def test_csv_layouts(self, tmp_path, text):
+        path = tmp_path / "x.csv"
+        path.write_bytes(text.encode())
+        expected = pd.read_csv(path)
+        for mode in MODES[:2]:
+            got = scan(str(path)).collect(**mode)
+            tm.assert_frame_equal(got, expected, check_dtype=len(expected) > 0)
+            assert np.array_equal(got.columns, ["a", "b"])

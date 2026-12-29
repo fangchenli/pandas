@@ -163,7 +163,7 @@ cdef class Pieces:
         Py_buffer* held
         Py_ssize_t n_pieces, n_held
         int64_t n
-        double per_row  # pieces for a row
+        double per_row  # pieces for a row, about
         Py_ssize_t width
         bint any_missing, texts
 
@@ -201,7 +201,12 @@ cdef class Pieces:
                 )
             self.n += length
         self.pieces[self.n_pieces].start = self.n
-        self.per_row = self.n_pieces / <double>self.n if self.n else 0
+        # (a piece of a file is a group of rows, all as long as each other but for the
+        # last: the length of the first tells more than the average)
+        if self.n_pieces > 1:
+            self.per_row = 1 / <double>self.pieces[1].start
+        else:
+            self.per_row = 0
 
     cdef const char* _hold(self, object data, Py_ssize_t size) except NULL:
         cdef Py_buffer* view = &self.held[self.n_held]
@@ -379,6 +384,88 @@ cdef inline Py_ssize_t _piece_of(Pieces column, int64_t row) noexcept nogil:
     return low
 
 
+# Rows whose places are found, and read soon, before the first of them is read
+cdef enum:
+    BLOCK = 64
+
+cdef uint8_t THERE = 255
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _take_scattered(
+    Pieces column, const int64_t[::1] rows, word_t* out, uint8_t* out_valid
+) noexcept:
+    """``_take`` of rows in no order from several pieces: where the next ones are is
+    found before they are read, so that the processor waits for many at a time."""
+    cdef:
+        const Piece* piece
+        const word_t* at[BLOCK]
+        const uint8_t* bits_at[BLOCK]
+        uint8_t shift[BLOCK]
+        Py_ssize_t i = 0, j, m, bit, n = rows.shape[0], missing = 0
+        int64_t row, n_rows = column.n
+        uint8_t bits, there
+        word_t nothing = 0
+        uint8_t none = 0
+
+    with nogil:
+        while i < n:
+            m = min(n - i, BLOCK)
+            for j in range(m):
+                row = rows[i + j]
+                if row < 0 or row >= n_rows:
+                    if row != -1:
+                        return -1
+                    at[j] = &nothing
+                    bits_at[j] = &none
+                    shift[j] = 0
+                    continue
+                piece = &column.pieces[_piece_of(column, row)]
+                row -= piece.start
+                at[j] = <const word_t*>piece.values + row
+                READ_SOON(at[j])
+                shift[j] = 0
+                if piece.valid is NULL:
+                    bits_at[j] = &THERE
+                else:
+                    bit = piece.offset + row
+                    bits_at[j] = &piece.valid[bit >> 3]
+                    shift[j] = bit & 7
+                    READ_SOON(bits_at[j])
+            bits = 0
+            for j in range(m):
+                out[i + j] = at[j][0]
+                there = (bits_at[j][0] >> shift[j]) & 1
+                missing += not there
+                bits |= <uint8_t>(there << (j & 7))
+                if j & 7 == 7:
+                    out_valid[(i + j) >> 3] = bits
+                    bits = 0
+            if m & 7:
+                out_valid[(i + m) >> 3] = bits
+            i += BLOCK
+    return missing
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef bint _scattered(Pieces column, const int64_t[::1] rows) noexcept nogil:
+    """Whether many rows are in another piece than the row before, by a sample."""
+    cdef:
+        Py_ssize_t i, step, n = rows.shape[0], changes = 0
+        int64_t a, b
+
+    if column.n_pieces < 2 or n < 1024:
+        return False
+    step = n // 64
+    for i in range(1, 65):
+        a, b = rows[i * step - 2], rows[i * step - 1]
+        if 0 <= a < column.n and 0 <= b < column.n:
+            changes += _piece_of(column, a) != _piece_of(column, b)
+    return changes > 8
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 cdef Py_ssize_t _take(
@@ -394,6 +481,8 @@ cdef Py_ssize_t _take(
         uint8_t bits = 0
         bint there
 
+    if _scattered(column, rows):
+        return _take_scattered[word_t](column, rows, out, out_valid)
     with nogil:
         for i in range(n):
             row = rows[i]

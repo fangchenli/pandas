@@ -259,3 +259,54 @@ def test_fill_missing(dtype, missing):
             tm.assert_numpy_array_equal(values, expected)
     with pytest.raises(ValueError, match="shorter than the values"):
         fill_missing(np.zeros(2, dtype="uint8"), 1, np.zeros(16), 0.0)
+
+
+@pytest.mark.parametrize("kind", ["int8", "int16", "float", "double"])
+@pytest.mark.parametrize(
+    "sizes", [[700, 700, 700, 90], [40, 900, 3, 3000], [2000]], ids=str
+)
+@pytest.mark.parametrize("n", [1023, 1024, 5000, 5003])
+def test_rows_in_no_order(kind, sizes, n):
+    rng = np.random.default_rng(n)
+    column = _column(rng, _type(kind), sizes)
+    rows = rng.integers(0, len(column), n)
+    expected = pc.take(column.combine_chunks(), pa.array(rows))
+    assert take_numbers(column, rows).combine_chunks().equals(expected)
+    missing = rng.random(n) < 0.1
+    rows[missing] = -1
+    expected = pc.take(column.combine_chunks(), pa.array(rows, mask=missing))
+    found = take_numbers(column, rows).combine_chunks()
+    found.validate(full=True)
+    assert found.equals(expected)
+    for wrong in (-2, len(column)):
+        rows[n // 2] = wrong
+        assert take_numbers(column, rows) is None
+
+
+@pytest.mark.parametrize("sizes", [[60_000], [25_000, 25_000, 10_000]], ids=str)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_column_larger_than_the_cache(sizes, chunked, monkeypatch):
+    # (as if it were), so that threads share few rows
+    monkeypatch.setattr(chunks, "_BIG_SOURCE", 1000)
+    rng = np.random.default_rng(0)
+    column = _column(rng, pa.int64(), sizes)
+    rows = rng.integers(0, 60_000, 50_001)
+    expected = pc.take(column.combine_chunks(), pa.array(rows))
+    if not chunked:
+        column = column.combine_chunks()
+    assert chunks.worth_taking(column, len(rows))
+    found = arrow_take(column, rows)
+    assert isinstance(found, pa.ChunkedArray) == chunked
+    assert found.equals(pa.chunked_array([expected]) if chunked else expected)
+    with pytest.raises((pa.ArrowIndexError, IndexError)):
+        arrow_take(column.combine_chunks() if chunked else column, rows - 1)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_no_rows_of_a_column_larger_than_the_cache(chunked, monkeypatch):
+    monkeypatch.setattr(chunks, "_BIG_SOURCE", 1000)
+    column = _column(np.random.default_rng(0), pa.int64(), [5000, 5000])
+    column = column if chunked else column.combine_chunks()
+    found = take_numbers(column, np.array([], dtype="int64"))
+    assert len(found) == 0
+    assert found.type == pa.int64()

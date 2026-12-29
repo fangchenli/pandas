@@ -126,6 +126,76 @@ def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
     return ds.dataset(source, format="parquet", schema=schema)
 
 
+def check_kinds_agree(dataset: ds.Dataset, path: str) -> None:
+    """Raise if a file of ``dataset`` holds a column as another kind of type
+    than the first file, whose types are the source's.
+
+    Arrow casts such a file's column when it reads through the dataset, and
+    the readers of one file do not, so a number in one file and a text or a
+    time in the next gave answers that depended on the kind of query.
+    """
+    whole = dataset.schema
+    first: ds.Fragment | None = None
+    for fragment in dataset.get_fragments():
+        if first is None:
+            first = fragment
+            continue
+        schema = fragment.physical_schema
+        if schema.equals(first.physical_schema):
+            continue
+        for field in schema:
+            at = whole.get_field_index(field.name)
+            if at < 0:
+                continue
+            ours, theirs = _kind(whole.field(at).type), _kind(field.type)
+            if ours != theirs and "null" not in (ours, theirs):
+                raise ValueError(
+                    f"The files at {path} hold the column {field.name!r} in types "
+                    f"that do not go together: {whole.field(at).type} in "
+                    f"{first.path} and {field.type} in {fragment.path}. Read the "
+                    "files one by one and cast the column, for example "
+                    f"concat([scan(file).cast({{{field.name!r}: ...}}) "
+                    "for file in files])"
+                )
+
+
+def _kind(kind: pa.DataType) -> str:
+    """What sort of values a type holds, whatever their width or encoding."""
+    types = pa.types
+    if types.is_dictionary(kind):
+        return _kind(kind.value_type)
+    if types.is_integer(kind):
+        return "whole number"
+    if types.is_floating(kind):
+        return "fraction"
+    if (
+        types.is_string(kind)
+        or types.is_large_string(kind)
+        or types.is_string_view(kind)
+    ):
+        return "text"
+    if types.is_timestamp(kind):
+        return "time" if kind.tz is None else "time in a zone"
+    if types.is_date(kind):
+        return "date"
+    if types.is_time(kind):
+        return "time of day"
+    if types.is_duration(kind):
+        return "duration"
+    if types.is_decimal(kind):
+        return "decimal"
+    if (
+        types.is_binary(kind)
+        or types.is_large_binary(kind)
+        or types.is_fixed_size_binary(kind)
+        or types.is_binary_view(kind)
+    ):
+        return "binary"
+    if types.is_null(kind):
+        return "null"
+    return str(kind)
+
+
 def _read_footers(dataset: ds.Dataset) -> None:
     """Read the footers of files in a store side by side, as whoever needs them
     asks for one after the other. The dataset keeps them."""

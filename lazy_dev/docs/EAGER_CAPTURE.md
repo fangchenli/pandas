@@ -26,7 +26,7 @@ the queries over it on several workers: see "Code written for eager pandas" in
 
 This file says what holds now. The study that led here, the approaches that were
 compared and the numbers of each round are in its git history (until
-2026-12-22); [ADOPTION.md](ADOPTION.md) has the wider argument.
+2026-12-22).
 
 ## The contract
 
@@ -83,6 +83,10 @@ a small table, and hands over to those of a plan for a method not in its list.
 
 A write to a small table changes the eager object in place, so that a group-by made
 before sees it, as in eager pandas. Plans have their own copy.
+
+A captured function gets stand-ins, so a write to an argument (`df["z"] = ...`,
+`inplace=True`) stays inside the function: the caller's frame is as it was, where eager
+pandas would have changed it. Return the frame to get the change.
 
 ## Where things are
 

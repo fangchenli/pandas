@@ -30,6 +30,8 @@ from pandas.lazy.backends.arrow.codes import (
     selection_table,
 )
 from pandas.lazy.backends.arrow.string import string_literals_mask
+from pandas.lazy.backends.arrow.conditions import filtered_in_place
+from pandas.lazy.backends.arrow.views import number_view
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
     selection_to_numpy,
@@ -835,20 +837,21 @@ class PhysicalFusedPipeline(PhysicalUnary):
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
             if member is None and len(filters) == 1:
-                rows = range_rows(input_arrays, filters[0].filter_ir)
+                ir = filters[0].filter_ir
+                read, _ = filtered_in_place(input_arrays, ir, schema)
+                rows = range_rows(read, ir)
                 if rows is None:
-                    rows = compare_rows(input_arrays, filters[0].filter_ir)
+                    rows = compare_rows(read, ir)
                 if rows is not None:
                     return rows
             for op in filters:
                 ir = op.filter_ir
+                read, types = filtered_in_place(input_arrays, ir, schema)
                 new_mask = _conjunctive_mask(
-                    input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
+                    read, ir, types, initial=mask, rows_ok=op is filters[-1]
                 )
                 if new_mask is None:
-                    new_mask = filter_mask(
-                        input_arrays, ir, schema, row_count(input_arrays)
-                    )
+                    new_mask = filter_mask(read, ir, types, row_count(read))
                     if mask is not None:
                         new_mask = mask & new_mask
                 mask = new_mask
@@ -1011,6 +1014,7 @@ class PhysicalFusedPipeline(PhysicalUnary):
                 if found.dtype == bool:
                     return found & of_texts
                 return found[of_texts[found]]
+        arrays, schema = filtered_in_place(arrays, op.filter_ir, schema)
         new_mask = None
         if rows_ok:
             # a lone range predicate. A pipeline that may hand its
@@ -1181,9 +1185,8 @@ class PhysicalFusedPipeline(PhysicalUnary):
 # and gather ONLY the columns the aggregate touches (group keys + agg values)
 # straight into the group's Arrow table. Safe because a group is order-
 # insensitive (it reorders rows anyway), so this dodges the eager row-order
-# contract entirely. Probed in lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: 0.43x->~1.0x vs
-# Polars on the agg-terminated shape, scoped to the low-cardinality final group
-# (high-card falls through to the existing parallel groupby path unchanged).
+# contract entirely. For a group-by with few groups; one with many takes the parallel
+# group-by unchanged.
 # Built only for the shapes where the plain plan loses (a semi/anti join
 # between the join and the group, or string group keys carried as codes;
 # planner ``_fuse_join_aggregates``).
@@ -1345,8 +1348,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         agg_c: list[np.ndarray | None],
         n: int,
         n_workers: int,
-        context: ExecutionContext,
-    ) -> ArrayDict:
+    ) -> ArrayDict | None:
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
         codes, cards, key_decode, total_card, key_bytes = group_info
@@ -1391,7 +1393,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
         idx = np.flatnonzero(counts > 0)
         if len(idx) == 0:
-            return self.fallback.execute(context)
+            return None
         # groups in order of first appearance among the kept rows, as every
         # other group-by path gives them (the ids are in key order)
         idx = idx[np.argsort(first[idx], kind="stable")]
@@ -1399,7 +1401,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # the kernel skips no NaN: a NaN sum means a NaN (or inf - inf)
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
-                return self.fallback.execute(context)
+                return None
         built = _decoded_group_keys(spec.group_names, idx, cards, key_decode)
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
             if oname in spec.mean_outs or oname.startswith("__fused_"):
@@ -1412,8 +1414,21 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return {name: built[name] for name in self.schema.names}
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        arrays = self.scan.execute(context)
+        result = self._in_one_pass(context)
+        if result is None:
+            return self.fallback.execute(context)
+        for name, values in result.items():
+            kind = self.schema[name].arrow_type
+            if kind is not None and isinstance(values, np.ndarray):
+                result[name] = pa.array(values, type=kind, from_pandas=True)
+        return result
+
+    def _in_one_pass(self, context: ExecutionContext) -> ArrayDict | None:
+        """The aggregates in NumPy, or None if the kernels cannot make them."""
         spec = self.spec
+        scanned = self.scan.execute(context)
+        n = row_count(scanned)
+        arrays = _viewed(scanned, spec)
 
         # Grouped: derive group codes FIRST — the cardinality cap is the
         # common bail (q20's 600k x 30k key space), and bailing after the
@@ -1422,12 +1437,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         if spec.group_cols:
             group_info = self._derive_group_codes(arrays, spec)
             if group_info is None:
-                return self.fallback.execute(context)
+                return None
 
         inputs = _kernel_inputs(arrays, spec)
-        n = row_count(arrays)
         if inputs is None or n == 0:
-            return self.fallback.execute(context)
+            return None
         n_workers = thread_count()
 
         if group_info is not None:
@@ -1447,12 +1461,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 inputs.agg_c,
                 n,
                 n_workers,
-                context,
             )
 
         totals = _ungrouped_fused_aggs(inputs, n, n_workers)
         if totals is None:
-            return self.fallback.execute(context)
+            return None
         out, kept = totals
         length = int(kept) if self.broadcast else 1
         result: ArrayDict = {}
@@ -1476,6 +1489,19 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return {name: result[name] for name in self.schema.names if name in result}
 
 
+def _viewed(arrays: ArrayDict, spec: FusedAggSpec) -> ArrayDict:
+    """The columns that ``spec`` reads, Arrow ones as views where they have one."""
+    names = [pred[0] for pred in (*spec.i64_preds, *spec.f64_preds)]
+    names += [name for _out, _kind, *read in spec.aggs for name in read if name]
+    found = {}
+    for name in dict.fromkeys([*spec.group_cols, *names]):
+        if name in arrays:
+            values = arrays[name]
+            view = number_view(values)
+            found[name] = values if view is None else view
+    return found
+
+
 def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     """The column as the fused kernel reads it (a datetime as its int64
     values), or None."""
@@ -1483,8 +1509,7 @@ def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     if arr is None:
         return None
     if is_arrow(arr):
-        # the fused kernel reads NumPy buffers; an Arrow column keeps
-        # its storage and runs on the regular (fallback) path
+        # (``_viewed`` found no view: missing values, or several chunks)
         return None
     arr = np.asarray(arr)
     if arr.dtype.kind == "M":
@@ -1696,11 +1721,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     The aggregate sees the join's row order: groups come where their first row
     is, and ``first``/``last`` read it. A join built on its smaller left side
     has its row indices put back in the left's order, unless ``order_free``
-    (set by the decision layer) says that nothing sees either. Probed in
-    lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: ~0.43x->1.0x vs Polars on the agg-terminated
-    shape; scoped to a low-cardinality final group (high-card falls through to
-    the same parallel-groupby kernel the plain path uses, since the group runs
-    through the identical ``_execute_grouped_aggregation``).
+    (set by the decision layer) says that nothing sees either.
 
     ``join`` and ``agg`` are the original nodes, kept only for their parameter
     helpers (key resolution, group execution); ``left``/``right`` are the join

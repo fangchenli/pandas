@@ -23,6 +23,25 @@ totals.filter(col("total") > 100).collect()  # the result is a lazy frame
 orders.lazy().sql("SELECT count(*) AS n FROM self")
 ```
 
+`SQLContext` keeps the tables for any number of queries:
+
+```python
+from pandas.lazy import SQLContext, scan
+
+ctx = SQLContext(orders=scan("orders.parquet"), customers=customers)
+ctx.sql("SELECT count(*) AS n FROM orders").collect()
+
+ctx.register("large", ctx.sql("SELECT * FROM orders WHERE price > 100"))
+ctx.tables()  # ['customers', 'large', 'orders']
+ctx.unregister("customers")
+```
+
+It keeps references to the frames and files, not data. A query registered as a
+table is a view: it runs again in each query that reads it. A query takes the
+tables as they are when `ctx.sql()` is called, so `large` still reads the old file if
+`orders` is replaced later. `SQLContext(dialect="postgres")` sets the dialect of
+all its queries. There is no `CREATE TABLE` or `CREATE VIEW`.
+
 `sqlglot` (30.41.0 or newer) parses the text. It is an optional dependency, and
 it is imported on the first call. Older versions give some functions another
 meaning without an error, so they are refused. `pip install "sqlglot[c]"` gives
@@ -151,6 +170,7 @@ The package is `pandas/lazy/sql_frontend/`:
 | Module | Contents |
 |---|---|
 | `api.py`, `parse.py` | the function, and the call of `sqlglot` |
+| `context.py` | `SQLContext` |
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |
@@ -191,7 +211,7 @@ knowledge of SQL.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
 - `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.
-  All give its answer. At scale 1 they take about seven times as long.
+  All give its answer. Times are in [THREE_ENGINES.md](../benchmarks/THREE_ENGINES.md).
 - `lazy_dev/benchmarks/sql_suites.py`: public SQL test suites (SQLite's, DuckDB's
   and DataFusion's), each query against DuckDB on the same tables. Its text says
   where to get them; they are not part of the repository.

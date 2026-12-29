@@ -65,7 +65,7 @@ _AGGREGATES = {
     *_CODED_DISTINCT_AGGS,
 }
 
-# Parallel partitioned grouped-aggregate (lazy_dev/docs/PARALLEL_GROUPBY_SCOPE.md).
+# Parallel partitioned grouped-aggregate.
 # Arrow's Table.group_by is single-threaded but has the best serial hash-agg
 # kernel measured (2.4x Polars' serial). Polars wins high-cardinality group-bys
 # purely by parallelism. So: hash-partition rows by the group key so every group
@@ -75,8 +75,8 @@ _AGGREGATES = {
 # Arrow group_by. Module toggle for controlled A/B.
 _PARALLEL_GROUPBY = True
 
-# Parallel string-key group-by via the lazy_groupby factorize kernel
-# (lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string
+# Parallel string-key group-by via the lazy_groupby factorize kernel. Arrow's
+# group_by on raw string
 # keys is single-threaded and ~2x Polars on high-cardinality string groups; dictionary-
 # encoding doesn't pay when keys are near-unique. So factorize the mixed
 # (string + numeric/temporal) key into dense int64 codes IN PARALLEL, aggregate

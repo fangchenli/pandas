@@ -16,11 +16,12 @@ if TYPE_CHECKING:
         Callable,
     )
 
+    from pandas._typing import DtypeObj
+
     from pandas import (
         DataFrame,
         Series,
     )
-    from pandas._typing import DtypeObj
     from pandas.lazy.ir import Call
 
 # output name -> (column, pandas aggregation by name or as a function)
@@ -116,7 +117,8 @@ def one_zero(ser: Series) -> Series:
 
     arrow = getattr(ser.dtype, "pyarrow_dtype", None)
     if arrow is not None and pa.types.is_floating(arrow):
-        return ser + 0.0  # -0.0 + 0.0 is 0.0; NaN and nulls stay
+        # -0.0 + 0.0 is 0.0; NaN and nulls stay (the sum of a float32 is wider)
+        return (ser + 0.0).astype(ser.dtype)
     return ser
 
 

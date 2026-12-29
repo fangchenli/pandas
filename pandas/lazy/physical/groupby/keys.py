@@ -339,7 +339,7 @@ def _factorize_from_classified(
     Returns (codes int64[n], reps int64[n_groups], sizes int64[n_groups]).
     ``reps[c]`` is the first row whose key equals group ``c`` (to recover the real
     key values), ``sizes[c]`` its number of rows. Groups are exact
-    (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md),
+    (128-bit key hash),
     numbered by first appearance if ``ordered``.
     With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
     and ``reps`` are positions in ``rows``.

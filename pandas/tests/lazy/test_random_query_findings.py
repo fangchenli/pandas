@@ -1076,7 +1076,8 @@ def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
 @pytest.mark.parametrize("filtered", [False, True])
 def test_grouped_spread_on_group_codes(function, column, filtered):
     # grouped std / var went to eager pandas (4x a grouped mean); they run
-    # in the engine now, with eager's values exactly
+    # in the engine now, with eager's values (but for the last digit where the
+    # compiler fuses a product and a sum, as on ARM)
     rng = np.random.default_rng(3)
     n = 20_000
     k = rng.integers(0, 1500, n).astype(float)
@@ -1100,7 +1101,7 @@ def test_grouped_spread_on_group_codes(function, column, filtered):
     source = df[df["i"] > 0] if filtered else df
     expected = getattr(source.groupby("k", sort=False)[column], function)()
     tm.assert_series_equal(
-        result.set_index("k")["x"], expected, check_names=False, check_exact=True
+        result.set_index("k")["x"], expected, check_names=False, rtol=1e-13
     )
     tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
 
@@ -1458,12 +1459,37 @@ def test_error_of_a_query_can_be_pickled():
     assert str(loaded) == str(raised.value)
 
 
-def test_first_category_of_a_group_read_in_batches():
-    from pandas.lazy.physical.groupby.acero_batches import takes_batches
-    from pandas.lazy.planning import PhysicalPlanner
-
+def test_first_category_of_a_group():
     df = pd.DataFrame({"g": [1, 1, 2], "s": pd.Categorical(["b", "a", "a"])})
     query = df.lazy().group_by("g").agg(col("s").first().alias("f"))
     assert _all_modes(query)["f"].astype(str).tolist() == ["b", "a"]
-    node = PhysicalPlanner().plan(query._plan)
-    assert not takes_batches(node, ["g"], [("f", "s", "first")])
+
+
+@pytest.mark.parametrize(
+    "dtype", ["Int64", "Float64", "int64[pyarrow]", "double[pyarrow]"]
+)
+@pytest.mark.parametrize("mode", MODES)
+def test_median_of_no_values_is_missing(dtype, mode):
+    # the Arrow kernel gave NaN, which is a value in these columns
+    frame = pd.DataFrame({"v": pd.array([None, None, None], dtype=dtype)})
+    measure = col("v").median().alias("m")
+    for query in (frame.lazy().agg(measure), frame.lazy().select(measure)):
+        got = query.collect(**mode)
+        assert got["m"].iloc[0] is pd.NA
+        assert not got["m"].notna().any()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("keys", [["k"], ["k", "j"]])
+def test_float32_key_keeps_its_type(keys, mode):
+    # the evaluator of expressions made an Arrow float32 key a float64 one
+    frame = pd.DataFrame(
+        {
+            "k": pd.array([0.5, -0.0, 0.5, 0.0, None], dtype="float[pyarrow]"),
+            "j": [1, 1, 1, 1, 1],
+            "v": [1, 2, 3, 4, 5],
+        }
+    )
+    got = frame.lazy().group_by(*keys).agg(col("v").sum().alias("v")).collect(**mode)
+    assert got["k"].dtype == frame["k"].dtype
+    assert sorted(got["v"]) == [4, 6]  # (the two zeros are one group)

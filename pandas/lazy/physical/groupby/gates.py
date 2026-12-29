@@ -4,8 +4,7 @@ lower them here: ``monkeypatch.setattr(gates, ...)``)."""
 from __future__ import annotations
 
 # Buckets of the partitioned (parallel) group-by and factorize: every group
-# lands wholly in one bucket, each bucket runs on its own thread
-# (lazy_dev/docs/PARALLEL_GROUPBY_SCOPE.md).
+# lands wholly in one bucket, each bucket runs on its own thread.
 PARALLEL_GROUPBY_BUCKETS = 16
 # rows from which a parallel factorize splits the keys into all
 # ``PARALLEL_GROUPBY_BUCKETS`` buckets (fewer: one a thread), and more for this many
@@ -26,6 +25,6 @@ PARALLEL_FACTORIZE_MIN_ROWS = 100_000
 # ... and from which keys of very many groups are moved to small buckets first
 SMALL_KEYS_MIN_ROWS = 700_000
 # Direct-address group-by (one bounded int key, totals accumulated in a dense
-# array indexed by ``key - min`` with np.bincount, lazy_dev/docs/Q18_DECOMP.md):
+# array indexed by ``key - min`` with np.bincount):
 # the largest span of key values (span * 8 bytes ~ 1 GB at 128M).
 DIRECT_ADDRESS_MAX_SPAN = 128_000_000

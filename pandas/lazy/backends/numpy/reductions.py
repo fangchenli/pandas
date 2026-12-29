@@ -209,9 +209,33 @@ def numpy_count(arr: np.ndarray) -> int:
         return len(arr)
 
 
+# Rows of float32 that are converted at a time: they stay in the processor's cache
+_SINGLE_BLOCK = 1 << 16
+
+
+def _single_var(arr: np.ndarray, ddof: int) -> float:
+    """The variance of float32 values, added up in float64 as the sum and the mean
+    are: in float32 the last digits of a few hundred values are already off."""
+    blocks = [arr[at : at + _SINGLE_BLOCK] for at in range(0, len(arr), _SINGLE_BLOCK)]
+    if _has_nan(arr):
+        blocks = [block[~np.isnan(block)] for block in blocks]
+    count = sum(map(len, blocks))
+    if count <= ddof:
+        return np.nan
+    mean = sum(block.sum(dtype=np.float64) for block in blocks) / count
+    squares = 0.0
+    for block in blocks:
+        off = block.astype(np.float64)
+        off -= mean
+        squares += float(off @ off)
+    return squares / (count - ddof)
+
+
 @register_kernel("std", "numpy")
 def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Standard deviation (ignoring NaN)."""
+    if arr.dtype == np.float32:
+        return np.float32(np.sqrt(_single_var(arr, ddof)))
     if use_bottleneck() and arr.dtype.kind == "f":
         if len(arr) <= ddof:
             return arr.dtype.type(np.nan)
@@ -224,6 +248,8 @@ def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
 @register_kernel("var", "numpy")
 def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Variance (ignoring NaN)."""
+    if arr.dtype == np.float32:
+        return np.float32(_single_var(arr, ddof))
     if use_bottleneck() and arr.dtype.kind == "f":
         if len(arr) <= ddof:
             return arr.dtype.type(np.nan)
@@ -287,58 +313,6 @@ def _parted_n_unique(arr: np.ndarray) -> int | None:
             lambda part: values_nunique_raw_part(vals, None, part, nt), range(nt)
         )
     )
-
-
-@register_kernel("median", "numpy")
-def numpy_median(arr: np.ndarray) -> Any:
-    """Median of array elements (ignoring NaN)."""
-    if use_bottleneck() and arr.dtype.kind == "f":
-        return bn.nanmedian(arr) if _has_nan(arr) else np.median(arr)
-    return np.nanmedian(arr)
-
-
-@register_kernel("any", "numpy")
-def numpy_any(arr: np.ndarray) -> bool:
-    """Check if any element is True/truthy; NaN is skipped, as in eager
-    (``np.any`` counts it true)."""
-    if arr.dtype.kind == "f":
-        return bool(np.any((arr != 0) & ~np.isnan(arr)))
-    return bool(np.any(arr))
-
-
-@register_kernel("all", "numpy")
-def numpy_all(arr: np.ndarray) -> bool:
-    """Check if all elements are True/truthy."""
-    return bool(np.all(arr))
-
-
-@register_kernel("quantile", "numpy")
-def numpy_quantile(
-    arr: np.ndarray, q: float = 0.5, interpolation: str = "linear"
-) -> Any:
-    """Compute quantile of array elements."""
-    if arr.dtype.kind in "mM":
-        return _temporal_quantile(arr, q, interpolation)
-    return np.nanquantile(arr, q, method=interpolation)  # type: ignore[call-overload]
-
-
-def _temporal_quantile(arr: np.ndarray, q: float, interpolation: str) -> np.generic:
-    """The quantile of a datetime / timedelta column by eager's own code
-    (exact on the ticks; NumPy's quantile of datetimes rounds through
-    float64); NaT, in the column's unit, when no value is there."""
-    from pandas.core.array_algos.quantile import quantile_with_mask
-
-    nat = np.array(["NaT"], dtype=arr.dtype)[0]  # (in the column's unit)
-    found = quantile_with_mask(
-        arr, np.isnat(arr), nat, np.array([q], dtype=np.float64), interpolation
-    )
-    return found[0]
-
-
-@register_kernel("product", "numpy")
-def numpy_product(arr: np.ndarray) -> Any:
-    """Product of array elements (ignoring NaN)."""
-    return np.nanprod(arr)
 
 
 def _first_value(arr: np.ndarray) -> object:

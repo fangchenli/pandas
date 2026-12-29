@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import numpy as np
@@ -112,7 +111,7 @@ class ExpressionSimplification(ExpressionPass):
                 return comparisons
 
             # Try algebraic simplification
-            simplified = self._simplify_call(node.function, new_args, node.kwargs)
+            simplified = self._simplify_call(node.function, new_args)
             # The unary rewrites (double negation, De Morgan) keep the dtype by
             # construction; a binary identity can change it.
             if simplified is not None and (
@@ -201,102 +200,63 @@ class ExpressionSimplification(ExpressionPass):
             "iuf"
         )
 
-    def _simplify_call(
-        self, function: str, args: tuple[IRNode, ...], kwargs: dict[Any, Any]
-    ) -> IRNode | None:
-        """Try to simplify a function call algebraically."""
+    # The number that leaves the other operand as it is, and whether it does so on
+    # the left too. (Not ``x * 0`` as 0: NaN * 0 is NaN.)
+    _NEUTRAL = {
+        "add": (0, True),
+        "subtract": (0, False),
+        "multiply": (1, True),
+        "divide": (1, False),
+        "power": (1, False),
+    }
+
+    def _simplify_call(self, function: str, args: tuple[IRNode, ...]) -> IRNode | None:
+        """An equal, simpler expression for a call, or None."""
+        if len(args) == 1:
+            return self._simplify_unary(function, args[0])
         if len(args) != 2:
-            # Also handle unary simplifications
-            if len(args) == 1:
-                return self._simplify_unary(function, args[0])
             return None
-
         left, right = args
-
-        # Check for self-referential patterns (x op x)
-        # Only safe for non-nullable, non-floating-point types
         if self._ir_equal(left, right):
             result = self._simplify_self_op(function, left)
             if result is not None:
                 return result
+        for constant, other, on_left in ((right, left, False), (left, right, True)):
+            if not isinstance(constant, Literal):
+                continue
+            result = None
+            if function in self._NEUTRAL:
+                neutral, both_sides = self._NEUTRAL[function]
+                if both_sides or not on_left:
+                    result = self._without_number(constant.value, neutral, other)
+            elif function in ("and_", "or_"):
+                result = self._without_truth(function, constant.value, other)
+            if result is not None:
+                return result
+        return None
 
-        # Check for identity patterns with literals
-        left_is_lit = isinstance(left, Literal)
-        right_is_lit = isinstance(right, Literal)
+    def _without_number(
+        self, value: object, neutral: int, other: IRNode
+    ) -> IRNode | None:
+        """``other`` when ``value`` is the ``neutral`` number: of a number only, as
+        eager refuses a datetime times 1, and ``True`` is not 1 to a timedelta."""
+        if (
+            isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.timedelta64))
+            and value == neutral
+            and (isinstance(other, Literal) or self._is_plain_number(other))
+        ):
+            return other
+        return None
 
-        if not (left_is_lit or right_is_lit):
-            return None
-
-        if function in ("multiply", "divide", "add", "subtract", "power"):
-            # ``x * 1`` is ``x`` for a number only: eager refuses a datetime
-            # times 1, and ``True`` is not the number 1 to a timedelta
-            literal, other = (left, right) if left_is_lit else (right, left)
-            value = literal.value if isinstance(literal, Literal) else None
-            if isinstance(value, (bool, np.bool_)) or not (
-                isinstance(other, Literal) or self._is_plain_number(other)
-            ):
-                return None
-
-        # Multiplication simplifications. Note: x * 0 -> 0 is intentionally NOT
-        # applied — it is unsafe for floating/nullable columns, where
-        # NaN * 0 == NaN and inf * 0 == NaN (and NA * 0 == NA), not 0.
-        if function == "multiply":
-            if isinstance(right, Literal):
-                if right.value == 1:
-                    return left  # x * 1 -> x
-            if isinstance(left, Literal):
-                if left.value == 1:
-                    return right  # 1 * x -> x
-
-        # Division simplifications
-        elif function == "divide":
-            if isinstance(right, Literal) and right.value == 1:
-                return left  # x / 1 -> x
-
-        # Addition simplifications
-        elif function == "add":
-            if isinstance(right, Literal) and right.value == 0:
-                return left  # x + 0 -> x
-            if isinstance(left, Literal) and left.value == 0:
-                return right  # 0 + x -> x
-
-        # Subtraction simplifications
-        elif function == "subtract":
-            if isinstance(right, Literal) and right.value == 0:
-                return left  # x - 0 -> x
-
-        # Power simplifications
-        elif function == "power":
-            if isinstance(right, Literal):
-                if right.value == 1:
-                    return left  # x ** 1 -> x
-
-        # Logical AND simplifications
-        elif function == "and_":
-            if isinstance(right, Literal):
-                if right.value is True:
-                    return left  # x & True -> x
-                if right.value is False:
-                    return Literal(False)  # x & False -> False
-            if isinstance(left, Literal):
-                if left.value is True:
-                    return right  # True & x -> x
-                if left.value is False:
-                    return Literal(False)  # False & x -> False
-
-        # Logical OR simplifications
-        elif function == "or_":
-            if isinstance(right, Literal):
-                if right.value is False:
-                    return left  # x | False -> x
-                if right.value is True:
-                    return Literal(True)  # x | True -> True
-            if isinstance(left, Literal):
-                if left.value is False:
-                    return right  # False | x -> x
-                if left.value is True:
-                    return Literal(True)  # True | x -> True
-
+    @staticmethod
+    def _without_truth(function: str, value: object, other: IRNode) -> IRNode | None:
+        """``x & True`` as ``x`` and ``x & False`` as False; the other way round for
+        ``|``."""
+        if value is (function == "and_"):
+            return other
+        if value is (function == "or_"):
+            return Literal(value)
         return None
 
     def _simplify_unary(self, function: str, arg: IRNode) -> IRNode | None:

@@ -27,6 +27,12 @@ Entry Points
     >>> from pandas.lazy import sql
     >>> ldf = sql("SELECT a, sum(b) AS b FROM t GROUP BY a", t=df)
 
+    SQLContext() keeps the tables for any number of queries:
+
+    >>> from pandas.lazy import SQLContext
+    >>> ctx = SQLContext(t=df)
+    >>> ldf = ctx.sql("SELECT max(b) AS b FROM t")
+
 Expression Building
 -------------------
 col(name)
@@ -78,6 +84,7 @@ from pandas.lazy.frame import (
 )
 from pandas.lazy.scan import scan
 from pandas.lazy.sql_frontend.api import sql
+from pandas.lazy.sql_frontend.context import SQLContext
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
     UnsupportedSQLError,
@@ -86,6 +93,7 @@ from pandas.lazy.sql_writer.errors import SQLWriteError
 
 __all__ = [
     "LazyDataFrame",
+    "SQLContext",
     "SQLError",
     "SQLWriteError",
     "UnsupportedSQLError",

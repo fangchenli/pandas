@@ -420,7 +420,11 @@ def idle_bytes():
     return _idle_bytes
 
 
+def before_fork():
+    """Let no other thread change the lists while the process is copied."""
+    with nogil:
+        PyThread_acquire_lock(_lock, WAIT_LOCK)
+
+
 def after_fork():
-    """A child process: another thread may have held the lock."""
-    global _lock
-    _lock = PyThread_allocate_lock()
+    PyThread_release_lock(_lock)

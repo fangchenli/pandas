@@ -24,6 +24,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._config import is_nan_na
+
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -33,9 +35,17 @@ from pandas.lazy.backends.arrow.chunks import (
     take_numbers,
     take_texts,
     takes_texts,
+    worth_taking,
     worth_threads,
 )
 from pandas.lazy.backends.numpy.slices import are_rows_of
+from pandas.lazy.backends.times import (
+    as_time,
+    comparison_in_unit,
+    in_utc,
+    is_missing_or_zoned,
+    members_in_unit,
+)
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -121,6 +131,20 @@ _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
 _PARALLEL_TEXTS_MIN_ROWS = 50_000
 
 
+def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
+    """Make a float NaN in an Arrow arithmetic result null.
+
+    With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
+    replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
+    """
+    if not is_arrow(result) or not pa.types.is_floating(result.type) or not is_nan_na():
+        return result
+    nan = pc.is_nan(result)
+    if not pc.any(nan).as_py():
+        return result
+    return pc.if_else(nan, pa.scalar(None, type=result.type), result)
+
+
 def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArray:
     """``func(*operands)`` for an elementwise Arrow kernel, split by rows
     across threads when the array operands are large. Scalars and
@@ -160,16 +184,20 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     return whole
 
 
-def _to_the_nanosecond(
-    values: Sequence[object], stored: pa.DataType, inferred: pa.Array
-) -> pa.Array:
-    """The times that a column of type ``stored`` can hold. (Arrow infers
-    microseconds and drops the rest of a ``Timestamp``.)"""
-    if (stored.tz is None) != (inferred.type.tz is None):
-        return inferred
-    if stored.unit != "ns":
-        values = [value for value in values if not getattr(value, "nanosecond", 0)]
-    return pa.array(values, type=pa.timestamp("ns", stored.tz)).cast(stored)
+def time_set(values: Sequence[object], stored: pa.DataType) -> pa.Array | None:
+    """The times among ``values`` that a column of type ``stored`` can hold, for
+    ``is_in``; None if that is no type of times. (Arrow would infer microseconds
+    and drop the rest of a ``Timestamp``.)"""
+    if pa.types.is_timestamp(stored) and stored.tz is not None:
+        values = [in_utc(value) for value in values if is_missing_or_zoned(value)]
+        kind = "M"
+    else:
+        found = time_kind(stored)
+        if found is None:
+            return None
+        kind = found
+    ticks = members_in_unit(values, kind, stored.unit)
+    return pa.array(ticks, pa.int64()).cast(stored)
 
 
 def with_both_zeros(value_set: pa.Array, column: pa.DataType) -> pa.Array:
@@ -197,10 +225,9 @@ def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     # Convert values list to Arrow array for is_in
     # an empty list has no type of its own (Arrow infers null, which is_in
     # refuses against a typed column)
-    value_set = pa.array(values) if len(values) else pa.nulls(0, arr.type)
-    if pa.types.is_timestamp(value_set.type) and pa.types.is_timestamp(arr.type):
-        if any(getattr(value, "nanosecond", 0) for value in values):
-            value_set = _to_the_nanosecond(values, arr.type, value_set)
+    value_set = time_set(values, arr.type)
+    if value_set is None:
+        value_set = pa.array(values) if len(values) else pa.nulls(0, arr.type)
     value_set = with_both_zeros(value_set, arr.type)
     return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 
@@ -414,7 +441,6 @@ for _name, _kernel in {
     "or_": pc.or_kleene,
     "invert": pc.invert,
     "coalesce": pc.coalesce,
-    "unique": pc.unique,
 }.items():
     register_kernel(_name, "arrow")(_kernel)
 
@@ -463,12 +489,54 @@ def _compare(
     missing: bool = False,
     two_valued: bool | None = None,
 ) -> PyArrowArray:
-    result = parallel_elementwise(func, left, right)
+    result = parallel_elementwise(*_with_time_in_unit(func, left, right))
     if two_valued is None:
         two_valued = _two_valued_operand(left, right)
     if two_valued and result.null_count:
         result = pc.fill_null(result, missing)
     return result
+
+
+_REFLECTED = {"less": "greater", "less_equal": "greater_equal"}
+_REFLECTED |= {name: reflected for reflected, name in _REFLECTED.items()}
+
+
+def _with_time_in_unit(
+    func: Callable[..., PyArrowArray], left: object, right: object
+) -> tuple[Callable[..., PyArrowArray], object, object]:
+    """A comparison, with a constant time in the unit of the column beside it."""
+    found = None
+    if is_arrow(left) and not is_arrow(right):
+        column, found = left, time_test(func.__name__, left.type, right)
+    elif is_arrow(right) and not is_arrow(left):
+        column, found = right, time_test(func.__name__, right.type, left, False)
+    if found is None:
+        return func, left, right
+    return getattr(pc, found[0]), column, found[1]
+
+
+def time_test(
+    name: str, stored: pa.DataType, value: object, column_first: bool = True
+) -> tuple[str, pa.Scalar] | None:
+    """The comparison ``name`` of a column of type ``stored`` with ``value``, as one
+    with a scalar of that type; None if they are no times that compare."""
+    kind = time_kind(stored)
+    if pa.types.is_timestamp(stored) and stored.tz is not None:
+        kind, value = "M", in_utc(value) if is_missing_or_zoned(value) else None
+    time = None if kind is None else as_time(value, kind)
+    if time is None:
+        return None
+    if not column_first:
+        name = _REFLECTED.get(name, name)
+    found = comparison_in_unit(name, time, stored.unit)
+    return None if found is None else (found[0], pa.scalar(found[1], stored))
+
+
+def time_kind(type_: pa.DataType) -> str | None:
+    """NumPy's kind of a type of times without a zone, or of spans of time."""
+    if pa.types.is_timestamp(type_) and type_.tz is None:
+        return "M"
+    return "m" if pa.types.is_duration(type_) else None
 
 
 def _order_compare(
@@ -573,6 +641,13 @@ def arrow_take(
         texts = None if rows is None else take_texts(arr, rows)
         if texts is not None:
             return texts if isinstance(arr, pa.Array) else pa.chunked_array([texts])
+    elif worth_taking(arr, len(indices)):
+        rows = _row_numbers(indices)
+        # (a row before the first is an error, not a missing value)
+        if rows is not None and are_rows_of(rows, len(arr)):
+            taken = take_numbers(arr, rows)
+            if taken is not None:
+                return taken
     if isinstance(indices, np.ndarray):
         indices = pa.array(indices)
     return pc.take(arr, indices)
@@ -656,4 +731,7 @@ def arrow_between(
 ) -> PyArrowArray:
     above = pc.greater_equal if inclusive in ("both", "left") else pc.greater
     below = pc.less_equal if inclusive in ("both", "right") else pc.less
-    return pc.and_(above(arr, left), below(arr, right))
+    return pc.and_(
+        _compare(above, arr, left, two_valued=False),
+        _compare(below, arr, right, two_valued=False),
+    )

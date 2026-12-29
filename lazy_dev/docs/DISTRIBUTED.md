@@ -160,8 +160,8 @@ worker with every row, and `explain` says so.
 Rules an executor has to keep:
 
 - All hash exchanges of a query make the same number of partitions, and hash a
-  canonical value, so that keys that compare equal across dtypes meet. The
-  spilling join has such a hash (`backends/spill.py`).
+  canonical value, so that keys that compare equal across dtypes meet. `key_hashes`
+  in `physical/partitions.py` is such a hash.
 - An exchange marked "with row positions" has to restore the engine's row
   order. See the next section.
 - An input whose unmatched rows are in the result is never broadcast.

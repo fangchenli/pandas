@@ -840,7 +840,7 @@ class TestManipulationVerbs:
         assert list(out.columns) == ["A", "b", "S"]
 
     def test_rename_unknown_raises(self):
-        with pytest.raises(ValueError, match="unknown columns"):
+        with pytest.raises(KeyError, match="Column 'zzz' not found"):
             self._df().lazy().rename({"zzz": "x"})
 
     def test_drop(self):

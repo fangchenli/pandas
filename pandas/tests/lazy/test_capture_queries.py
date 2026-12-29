@@ -595,7 +595,7 @@ def test_results_numbered_anew(kind):
         return {
             "rows": some,
             "column": some["w"],
-            "sorted": [df.sort_values("w", ascending=False).head(3)],
+            "sorted": [df.sort_values("w", ascending=False, kind="stable").head(3)],
             "numbered": df.head(3),
             "alone": (some[["k"]].tail(2), len(some)),
             # labels that are data stay

@@ -15,7 +15,9 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.views import number_view
 from pandas.lazy.backends.convert import mask_nan_to_null
+from pandas.lazy.backends.numpy.reductions import numpy_n_unique
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -32,10 +34,6 @@ _TOTALS = {
     "count": pc.count,
     "std": partial(pc.stddev, ddof=1),
     "var": partial(pc.variance, ddof=1),
-    "product": pc.product,
-    # (eager's answers without a value: False and True)
-    "any": partial(pc.any, min_count=0),
-    "all": partial(pc.all, min_count=0),
 }
 
 
@@ -57,6 +55,9 @@ for _name, _total in _TOTALS.items():
 @register_kernel("n_unique", "arrow")
 def arrow_n_unique(arr: PyArrowArray) -> int:
     """Count unique values, excluding nulls (pandas nunique dropna=True)."""
+    values = number_view(arr)
+    if values is not None:
+        return numpy_n_unique(values)
     # len(pc.unique(arr)) counts null (and NaN) as a distinct value, which is
     # an off-by-one vs pandas nunique.
     if pa.types.is_floating(arr.type):
@@ -71,22 +72,15 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
 
 
 @register_kernel("median", "arrow")
-def arrow_median(arr: PyArrowArray) -> float:
-    """Median of array elements (exact, skipping nulls/NaN)."""
+def arrow_median(arr: PyArrowArray) -> float | None:
+    """Median of array elements (exact, skipping nulls/NaN); None if there are none."""
     # pc.approximate_median is a t-digest approximation; pandas median is
     # exact. pc.quantile is exact and skips nulls and NaN, so the column stays
     # in Arrow.
     result = pc.quantile(arr, q=0.5, interpolation="linear").to_pylist()
     if not result or result[0] is None:
-        return float("nan")
+        return None
     return float(result[0])
-
-
-@register_kernel("quantile", "arrow")
-def arrow_quantile(
-    arr: PyArrowArray, q: float = 0.5, interpolation: str = "linear"
-) -> Any:
-    return pc.quantile(arr, q=q, interpolation=interpolation)[0].as_py()
 
 
 @register_kernel("first", "arrow")

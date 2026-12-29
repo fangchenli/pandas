@@ -20,6 +20,7 @@ from pandas._libs.lazy_rows import add_at_keys
 
 from pandas.lazy import threads
 from pandas.lazy.backends.arrow.codes import index_codes
+from pandas.lazy.backends.arrow.views import whole_numbers
 from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.join import strictly_increasing
@@ -1304,13 +1305,13 @@ def _bincount_many(
 
 
 def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
-    """Whether NumPy int column ``name`` of source frame ``df`` is known to
+    """Whether integer column ``name`` of source frame ``df`` is known to
     hold no duplicate (checked at execution, as the frame may have changed
     since planning). An increasing column takes one pass and a dense range
     one bincount; a small column of scattered ids hashes, and a large one
     is not checked (False)."""
-    arr = df[name].to_numpy() if name in df.columns else None
-    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or len(arr) < 1:
+    arr = whole_numbers(df[name].array) if name in df.columns else None
+    if arr is None or len(arr) < 1:
         return False
     if len(arr) < 2 or strictly_increasing(arr):
         return True  # the usual primary-key layout

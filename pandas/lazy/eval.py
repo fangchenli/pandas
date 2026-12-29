@@ -36,6 +36,7 @@ from pandas.lazy.backends.grouped import (
     float32_as_float64,
     one_zero,
 )
+from pandas.lazy.backends.times import as_time
 from pandas.lazy.equivalents import (
     filled_in_common_type,
     shifted_in_groups,
@@ -192,7 +193,14 @@ def _convert_series_to_nullable(
 
 
 # Window functions (the inner call of ``.over()``) by how they are computed.
-_WINDOW_AGGREGATES = frozenset({"sum", "mean", "min", "max", "count", "std", "var"})
+_WINDOW_AGGREGATES = {
+    **{name: name for name in ("sum", "mean", "min", "max", "count", "std", "var")},
+    "product": "prod",
+    "any": "any",
+    "all": "all",
+}
+# the aggregates that add values up (those of float32 values in float64)
+_ADDED_UP = frozenset({"sum", "mean", "std", "var"})
 # summaries of a partition broadcast to its rows, as the aggregate without
 # ``over()`` computes them (first / last skip missing values, n_unique counts
 # -0.0 and 0.0 once)
@@ -277,6 +285,16 @@ _WINDOW_ROLLING = {
     "rolling_count": "count",
     "rolling_median": "median",
 }
+
+
+def _not_a_window(function: str) -> str:
+    return (
+        f"Window function not supported: {function}. over() takes an aggregate, "
+        "a ranking, a running or a shifted value; put other steps outside it, "
+        "as in col('a').sum().over('g') + 1"
+    )
+
+
 _WINDOW_CUMULATIVE = {
     "cum_sum": "cumsum",
     "cum_min": "cummin",
@@ -364,6 +382,9 @@ class Evaluator:
         """Evaluate a Call node."""
         if node.function in ("fill_null", "coalesce"):
             node = filled_in_common_type(node, self._columns())
+        if node.function == "window":
+            # (the function inside is computed for each partition, not on all rows)
+            return self._evaluate_window(node)
         args = [self.evaluate(arg) for arg in node.args]
         if node.function in _WIDENED_ARITHMETIC:
             args = self._integers_widened_to_plan(node, args)
@@ -603,8 +624,12 @@ class Evaluator:
         from pandas import Series
 
         func_name = inner_node.function
+        if func_name in _ADDED_UP:
+            agg_value = _accumulated(col_series, func_name, **_ddof_of(inner_node))
+            return self._repeated(node, agg_value)
         if func_name in _WINDOW_AGGREGATES:
-            agg_value = getattr(col_series, func_name)(**_ddof_of(inner_node))
+            aggregate = getattr(col_series, _WINDOW_AGGREGATES[func_name])
+            agg_value = aggregate(**_ddof_of(inner_node))
             return self._repeated(node, agg_value)
         if func_name in _WINDOW_SUMMARIES:
             # one partition of every row: the types of the partitioned form
@@ -625,7 +650,7 @@ class Evaluator:
             return getattr(_arrow_bool_as_int(col_series), method)()
         if func_name == "cum_mean":
             return _cumulative_mean(col_series)
-        raise NotImplementedError(f"Window function not supported: {func_name}")
+        raise NotImplementedError(_not_a_window(func_name))
 
     def _grouped_rolling(
         self,
@@ -735,7 +760,19 @@ class Evaluator:
 
         if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
-            return column_groups().transform(func_name, **_ddof_of(inner_node))
+            result = column_groups().transform(
+                _WINDOW_AGGREGATES[func_name], **_ddof_of(inner_node)
+            )
+            wide = float32_as_float64(col_series)
+            if func_name in _ADDED_UP and wide is not col_series:
+                # (added up in float64 and rounded once, as without over())
+                keys = [
+                    self._df[c] if isinstance(c, str) else c for c in partition_cols
+                ]
+                wide_groups: Any = wide.groupby(keys, sort=False)
+                exact = wide_groups.transform(func_name, **_ddof_of(inner_node))
+                return exact.astype(result.dtype)
+            return result
         if func_name in _WINDOW_SUMMARIES:
             return self._partition_summary(inner_node, col_series, partition_cols)
         if func_name in _WINDOW_RANKS:
@@ -782,7 +819,7 @@ class Evaluator:
             return getattr(column_groups(), func_name)(
                 limit=inner_node.kwargs.get("limit")
             )
-        raise NotImplementedError(f"Window function not supported: {func_name}")
+        raise NotImplementedError(_not_a_window(func_name))
 
     def _evaluate_fill_null(self, series: pd.Series, fill_value: Any) -> pd.Series:
         """Evaluate fill_null operation."""
@@ -881,22 +918,12 @@ def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
 
 
 def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    import pandas as pd
 
     values = node.kwargs.get("values", [])
     dtype = getattr(args[0], "dtype", None)
-    if (
-        isinstance(dtype, pd.ArrowDtype)
-        and dtype.kind == "M"
-        and all(isinstance(value, pd.Timestamp) for value in values)
-    ):
-        # (eager drops the nanoseconds of a Timestamp)
-        from pandas.lazy.backends.arrow.core import arrow_isin
-
-        found = arrow_isin(args[0].array._pa_array, values=list(values))
-        return pd.Series(
-            pd.array(found, dtype="bool[pyarrow]"), args[0].index, name=args[0].name
-        )
+    found = _of_times("isin", args[0], values=list(values))
+    if found is not None:
+        return found
     result = args[0].isin(values)
     if getattr(dtype, "kind", None) == "f" and any(
         isinstance(value, (int, float, np.number)) and value == 0 for value in values
@@ -925,7 +952,40 @@ def _text_truth(function: str) -> Callable[..., Any]:
     return call
 
 
+def _of_times(name: str, column: pd.Series, **kwargs: object) -> pd.Series | None:
+    """The kernel ``name`` on a column of times or of spans of time; None for other
+    types. (Eager drops the nanoseconds of a constant beside an Arrow column, and
+    raises for one that the column's unit cannot hold.)"""
+    import pandas as pd
+
+    dtype = column.dtype
+    if getattr(dtype, "kind", None) not in ("M", "m"):
+        return None
+    if isinstance(dtype, pd.ArrowDtype):
+        from pandas.lazy.backends.arrow import core as arrow_core
+
+        found = getattr(arrow_core, f"arrow_{name}")(
+            column.array._pa_array,  # type: ignore[attr-defined]
+            **kwargs,
+        )
+        return pd.Series(
+            pd.array(found, dtype="bool[pyarrow]"), column.index, name=column.name
+        )
+    if not isinstance(dtype, np.dtype):
+        return None
+    from pandas.lazy.backends.numpy import core as numpy_core
+
+    found = getattr(numpy_core, f"numpy_{name}")(column.to_numpy(), **kwargs)
+    return pd.Series(found, column.index, name=column.name)
+
+
 def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    kind = getattr(args[0].dtype, "kind", None)
+    bounds = (node.kwargs["left"], node.kwargs["right"])
+    if kind in ("M", "m") and all(as_time(bound, kind) is not None for bound in bounds):
+        found = _of_times("between", args[0], **node.kwargs)
+        if found is not None:
+            return found
     return args[0].between(
         node.kwargs["left"],
         node.kwargs["right"],
@@ -1067,7 +1127,7 @@ def _arrow_bool_extreme(values: pd.Series, func: str) -> pd.Series:
 
 def _call_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return _arrow_bool_as_int(args[0]).std(ddof=ddof)
+    return _accumulated(_arrow_bool_as_int(args[0]), "std", ddof=ddof)
 
 
 def _call_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -1076,7 +1136,7 @@ def _call_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 def _call_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return _arrow_bool_as_int(args[0]).var(ddof=ddof)
+    return _accumulated(_arrow_bool_as_int(args[0]), "var", ddof=ddof)
 
 
 def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
@@ -1191,13 +1251,15 @@ def _first_valid(values: pd.Series, last: bool = False) -> Any:
     return valid.iloc[-1 if last else 0]
 
 
-def _accumulated(values: pd.Series, func: str) -> float | np.floating | NAType:
-    """The sum or mean of a column; of a float32 one, added up in float64
-    and rounded once (see ``float32_as_float64``)."""
+def _accumulated(
+    values: pd.Series, func: str, **options: int
+) -> float | np.floating | NAType:
+    """The sum, mean, std or var of a column; of a float32 one, added up in
+    float64 and rounded once (see ``float32_as_float64``)."""
     import pandas as pd
 
     wide = float32_as_float64(values)
-    result = getattr(wide, func)()
+    result = getattr(wide, func)(**options)
     if wide is not values and str(values.dtype) != "float[pyarrow]":
         return result if result is pd.NA else np.float32(result)
     return result
@@ -1422,7 +1484,6 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "bfill": _call_ffill,
     "interpolate_linear": lambda ev, node, args: args[0].interpolate(method="linear"),
     # Window functions
-    "window": lambda ev, node, args: ev._evaluate_window(node),
     "rank": lambda ev, node, args: args[0].rank(
         method=node.kwargs.get("method", "min"),
         ascending=node.kwargs.get("ascending", True),

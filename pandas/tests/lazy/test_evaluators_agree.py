@@ -970,6 +970,10 @@ def _same_refusal(got, expected):
     )
 
 
+# a wrong argument that is refused before the column is looked at
+_REFUSED_WHEN_WRITTEN = {"str_zfill-float", "str_pad-side", "str_center-fill"}
+
+
 class TestOperandKinds:
     """A call on operands its kernel is not written for (a timedelta
     compared with a number, a string function on integers, a rolling
@@ -985,6 +989,10 @@ class TestOperandKinds:
         for column in INVALID_COLUMNS:
             if (name, storage, column) in _UNCHECKED:
                 continue
+            if name in _REFUSED_WHEN_WRITTEN:
+                with pytest.raises((TypeError, ValueError)):
+                    lazy_expr(column)
+                continue
             if name.startswith("fill_null-") and name != "fill_null-list":
                 expected = _fill_reference(name, df[column], eager)
             elif _bool_arrow_reference(name, df[column], eager) is not None:
@@ -996,9 +1004,13 @@ class TestOperandKinds:
                     lambda c=column: eager(df[c]).rename("o").to_frame()
                 )
             expected = _as_lazy_types(name, df[column].dtype, expected)
-            lf = df.lazy().select(lazy_expr(column).alias("o"))
             for mode, kw in MODES.items():
-                got = _outcome(lambda kw=kw: lf.collect(**kw))
+                # (a wrong argument is refused when the expression is written)
+                got = _outcome(
+                    lambda kw=kw, c=column: (
+                        df.lazy().select(lazy_expr(c).alias("o")).collect(**kw)
+                    )
+                )
                 if isinstance(expected, Exception):
                     assert _same_refusal(got, expected), (column, mode, got)
                 else:
@@ -1019,9 +1031,15 @@ class TestOperandKinds:
 
         for column in INVALID_COLUMNS:
             expected = _outcome(lambda c=column: kept(c))
-            lf = df.lazy().filter(lazy_expr(column) & (col("g") > 0)).select("g")
             for mode, kw in MODES.items():
-                got = _outcome(lambda kw=kw: lf.collect(**kw))
+                got = _outcome(
+                    lambda kw=kw, c=column: (
+                        df.lazy()
+                        .filter(lazy_expr(c) & (col("g") > 0))
+                        .select("g")
+                        .collect(**kw)
+                    )
+                )
                 if isinstance(expected, Exception):
                     assert _same_refusal(got, expected), (column, mode, got)
                 else:

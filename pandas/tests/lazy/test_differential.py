@@ -2,7 +2,7 @@
 Differential tests across execution configurations.
 
 Every query runs under several engine configurations that must not
-change the answer: sequential vs morsel-parallel, tiny morsels with
+change the answer: pipelines one after the other, tiny morsels with
 ragged tails, deferred vs gathered filters, streaming aggregation in
 small blocks, size gates lowered so the large-data paths (conjunct
 ordering, semi-join reduction, count-before-join, join reordering,
@@ -97,23 +97,7 @@ def _tables() -> tuple[pd.DataFrame, pd.DataFrame]:
 # ---------------------------------------------------------------------------
 
 
-def _sequential(mp):
-    import pandas.lazy.engine.parallel as par
-
-    mp.setattr(par, "pipeline_is_morsel_parallel", lambda p: False)
-
-
-def _tiny_morsels(mp, stack):
-    """Force every row-wise pipeline morsel-parallel in 97-row morsels and
-    stream aggregation inputs in small ragged blocks."""
-    from pandas.lazy.engine.graph import PrecomputedBatches
-    import pandas.lazy.engine.parallel as par
-    from pandas.lazy.physical.groupby import acero_batches
-
-    mp.setattr(par, "MIN_PARALLEL_ROWS", 64)
-    mp.setattr(par, "_chain_has_compute_bound", lambda p: True)
-    mp.setattr(PrecomputedBatches, "COALESCE_ROWS", 150)
-    mp.setattr(acero_batches, "_BLOCK_ROWS", 113)
+def _tiny_morsels(stack):
     stack.enter_context(pd.option_context("compute.lazy.morsel_size", 97))
 
 
@@ -133,7 +117,10 @@ def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
     from pandas.lazy import threads
     from pandas.lazy.backends import zones
-    from pandas.lazy.backends.arrow import codes
+    from pandas.lazy.backends.arrow import (
+        chunks,
+        codes,
+    )
     import pandas.lazy.backends.arrow.core as acore
     from pandas.lazy.backends.numpy import (
         core as ncore,
@@ -156,6 +143,9 @@ def _low_gates(mp):
         reduce as gb_reduce,
     )
 
+    mp.setattr(chunks, "_TAKE_MIN_ROWS", 0)
+    mp.setattr(chunks, "_BIG_SOURCE", 0)
+    mp.setattr(chunks, "_TAKE_ROWS_OF_BIG", 7)
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(project_filter, "_PARALLEL_PROJECT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
@@ -369,15 +359,14 @@ def _serial_pipelines(stack):
 
 
 CONFIGS = {
-    "sequential": lambda mp, st: (_sequential(mp), _serial_pipelines(st)),
     "serial_pipelines": lambda mp, st: _serial_pipelines(st),
-    "tiny_morsels": _tiny_morsels,
+    "tiny_morsels": lambda mp, st: _tiny_morsels(st),
     "no_deferral": lambda mp, st: _no_deferral(mp),
     "always_defer": lambda mp, st: _always_defer(mp),
     "low_gates": lambda mp, st: _low_gates(mp),
     "low_optimizer_gates": lambda mp, st: _low_optimizer_gates(mp),
     "all_low": lambda mp, st: (
-        _tiny_morsels(mp, st),
+        _tiny_morsels(st),
         _always_defer(mp),
         _low_gates(mp),
         _low_optimizer_gates(mp),
@@ -727,7 +716,7 @@ def test_coercions_do_not_depend_on_config(name):
     # column's storage either: the conftest ledger fails any test that does.)
     q = Q[name]
     expected = _coercions(lambda: _collect(q))
-    for config in ("sequential", "tiny_morsels", "always_defer"):
+    for config in ("serial_pipelines", "tiny_morsels", "always_defer"):
         got = _coercions(lambda c=config: _run_config(q, c))
         assert got == expected, f"{name} under {config}: {got} != {expected}"
 
@@ -850,7 +839,6 @@ def _random_query(seed):
 # LAZY_DIFF_SEEDS=2000 runs a longer bug hunt locally
 _RANDOM_SEEDS = list(range(int(os.environ.get("LAZY_DIFF_SEEDS", "60"))))
 _RANDOM_CONFIGS = [
-    "sequential",
     "serial_pipelines",
     "tiny_morsels",
     "no_deferral",

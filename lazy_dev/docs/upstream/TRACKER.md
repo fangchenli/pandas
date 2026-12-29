@@ -38,6 +38,7 @@ Rule: nothing is posted, filed or opened upstream without the user's word.
 | AG20 | DataFusion: Substrait aggregates have no phase | datafusion #25100 (open) |
 | AG26 | NumPy: `np.unique` of integers is slow | numpy #31969 (open), numpy #32873 (open) |
 | P53 | Arrow, and through it pandas: `is_in` (`isin`) tells `-0.0` from `0.0`, `equal` does not | arrow #46183 (open); a fix, arrow #54915 (closed), was not merged |
+| - | Arrow: `pa.array([Timestamp])` and `pa.scalar` take microseconds and drop the nanoseconds without an error; right with a type given | arrow #36035 (open); arrow #26492 (closed), "not planned" |
 | P5 | pandas: types of `diff` for small integers | pandas #45562 (open) |
 | P11 | pandas: rolling statistics lose the Arrow type | pandas #61144 (open) |
 | P15 to P19 | pandas: regular expressions, RE2 against Python | pandas #63683 (open) |
@@ -61,19 +62,22 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | P37 | pandas: `groupby(level=[...])` takes a position for a name | wrong values |
 | P38 | pandas: `groupby().resample(on=)` takes labels for positions | wrong values or error |
 | P40 | pandas: `int64[pyarrow]` with a missing value to `Int64` rounds above 2**53 | wrong values |
-| P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops nanoseconds | wrong values |
+| P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops the nanoseconds of a `Timestamp` (durations are right), as `pa.array` does (arrow #36035 (open)) | wrong values |
+| P56 | pandas: an Arrow time or duration in ns against a constant beyond the range of ns: **wrong answer** with NumPy before 2.5, `OverflowError` since | wrong values or error |
+| P54 | pandas (3.1.2 and `main`): an outer merge puts a missing time or duration (`NaT`) first; missing floats, `Int64`, text and Arrow times go last | wrong order |
+| P59 | pandas: `isin` and `==` disagree on 32-bit floats: `[0.1]` is in `Float32` and `float32` by `==` only, in `float32[pyarrow]` by `isin` only | wrong values |
 | P24 | pandas: `fillna` of `timestamp[s][pyarrow]` drops the fraction | wrong values |
 | P45 | Arrow, through pandas: no clock changes after 2037 | wrong values |
 | AG2 | Arrow: a group-by with more than 2 GB of text keys aborts the process (no small reproducer yet) | crash |
 | AG28 | Arrow: a group-by with float keys of few digits takes time by the square of the rows (50,000 rows: 1.5 s, as integers 3 ms) | speed |
-| AG4 | Arrow: a group-by with text keys is 3.5 to 10x slower than with their codes; draft ready | speed |
+| AG4 | Arrow: group-bys, distinct counts and joins of `large_string` (the text type of pandas) are 3 to 4x slower than of `string`, because the fast hash table refuses it; a cast to `string` first takes 0.2 ms. The old draft blamed all text and must not be sent | speed |
 | AG33 | Arrow (27.0.0 and `main` of 2026-12-28): `read_dictionary` raises "Not yet implemented" for text in `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` pages, which DuckDB writes in V2 files; without it they read, and the engine does that since 5f72687fab (searched 2026-12-28) | missing |
 | A23 | Arrow: a regex replace costs twice as much with `max_replacements=1` | speed |
-| AG5' | Arrow: distinct counts are 4 to 5x slower than Polars; of text in groups 9x slower than of its codes (2M rows, 1,000 groups: 2.7 s, 0.3) | speed |
+| AG5' | Arrow: distinct counts and group-bys with many groups gain almost nothing from threads, as the tables of the threads are merged on one (2M rows: 56 ms, Polars 18); of `large_string` see AG4 | speed |
 | AG12, A22, AG19 | Arrow: rounding in `cast` of times; cumulative functions of booleans and times; `substring` in Substrait | missing |
 | AG15 | NumPy: `StringDType` has no rule for missing values | inconsistency |
-| P1, P23, P29, P41, P42, P43, P46 | pandas: errors where another type or order works | errors |
-| P4, P6 to P10, P12, P13, P30, P35, P39, P44 | pandas: types that depend on the storage or the data | inconsistency |
+| P1, P23, P29, P41, P42, P43, P46, P55, P57, P58 | pandas: errors where another type or order works | errors |
+| P4, P6 to P10, P12, P13, P30, P35, P39, P44, P60 | pandas: types that depend on the storage or the data | inconsistency |
 | P14, P50, P31 to P33, P51 | pandas: float32 sums; float sums and means of sorted groups are less exact (since pandas #65103 (merged)); speed of `corr`, text to dates, `strftime`, `str` columns from NumPy text | precision, speed |
 | FT1 | CPython without the GIL: `utcoffset` of a `ZoneInfo` and shared `re.Pattern` objects get slower with threads (0.4x and 0.5x with 4) | speed |
 
@@ -90,6 +94,13 @@ P20 is by design. P34 no longer shows on pandas 3.1.2 with the example in the no
 | AG13 | datafusion-python: an empty table panics | ours, in 54.1.0 |
 | AG16 | NumPy: `nansum` of durations | numpy #33212 (merged), in 2.6 |
 | AG27 | NumPy: a cast of dates that overflows crashes | 2.5.3 and 2.5.4 crash, 2.5.5 raises; most likely numpy #33224 (merged), "acquire the GIL in nditer and ufunc error paths" |
+| - | Arrow up to 25: `replace_with_mask` reads a sliced boolean replacement from the start of its buffer: wrong values | arrow #51223 (closed), arrow #51240 (merged), right in 26.0.1 |
+| - | Arrow up to 25, and `cummax`, `cummin` of pandas on Arrow floats: a column of only `-inf` (`inf` for the minimum) gives the smallest normal (largest) number | arrow #51194 (closed), arrow #51203 (merged), right in 26.0.1; pandas #66257 (closed) |
+| - | NumPy 2.0 to 2.3.2: a missing duration cast to another unit becomes a number, as in `pd.Series(None, index=range(3), dtype="m8[us]")` | numpy #29556 (merged), right in 2.3.3 |
+| - | NumPy before 2.5: comparing `datetime64` or `timedelta64` of two units wraps if a value does not fit the finer unit, which gives a wrong answer | numpy #31085 (merged): raises `OverflowError` since 2.5 |
+| - | Arrow up to 19: `pa.array` of a NumPy text array as `large_string` or `string_view` is not implemented | arrow #35289 (closed), right in 20.0.0 |
+| - | pandas with bottleneck installed: `max` and `min` of whole numbers are a Python `int`, `sum` and all of them without bottleneck an `np.int64` | pandas #55566 (closed), still so in 3.1.2 |
+| - | pandas with pyarrow up to 25: grouped `max` and `min` of Arrow times with a zone give a `Pandas4Warning` about `Series.values`. Python hides it by default; `-W error` and pytest do not | pandas #68426 (closed), arrow #51302 (closed), gone with 26 |
 | AG17, AG19, AG12 | DataFusion and Arrow: Substrait types and functions, rounding of durations | by others, see `README.md` |
 | - | chronon-profiler (0.17.1, 0.18.0) on Python 3.13: a function can get the name of one that was freed before it at the same address (200 functions made and freed in turn: all 200 have the name of the first) | a known limit, in its `docs/internals/profiling-fast.md`: only 3.14 counts freed code objects. All 200 are right on 3.14.6; `--no-cache` does not help. Checked 2026-12-28 |
 | - | NumExpr (2.14.2): with more than one thread of its own, one expression at a time in a process, so parallel callers wait | by design; the engine's own threads use NumPy |

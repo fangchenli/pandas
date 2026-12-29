@@ -5,6 +5,9 @@
 > already uses AG20 (DataFusion Substrait) and A21. Upstream status of every
 > item as of 2026-12-21 is in `upstream/README.md` ("Status check").
 
+> Notes and scripts named here that are no longer in the repository, such as
+> `PROBE_CHARTER.md`: see "Removed notes" in `README.md`.
+
 Canonical list of Arrow/Acero gaps the probe (`PROBE_CHARTER.md`) surfaced,
 gathered from the docs where they were found. This is the **Arrow contribution
 backlog**: each gap has a claim, the measured evidence + source doc, an honest
