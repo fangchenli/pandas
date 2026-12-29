@@ -6,6 +6,7 @@ intended for public consumption
 from __future__ import annotations
 
 import decimal
+import functools
 import operator
 from typing import (
     TYPE_CHECKING,
@@ -330,7 +331,12 @@ def _get_swisstable_func(name: str, dtype: np.dtype):
     Returns None if there is none, e.g. for object dtype, or if the option
     compute.use_swisstable is off.
     """
-    if not _USE_SWISSTABLE or not dtype.isnative:
+    return _find_swisstable_func(name, dtype) if _USE_SWISSTABLE else None
+
+
+@functools.lru_cache
+def _find_swisstable_func(name: str, dtype: np.dtype):
+    if not dtype.isnative:
         return None
     return getattr(swisstable, f"{name}_{dtype.name}", None)
 

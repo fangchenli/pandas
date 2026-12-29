@@ -1015,6 +1015,47 @@ class TestGrowth:
         # tombstones are dropped on rehash instead of growing the table
         assert table.capacity <= 256
 
+    @pytest.mark.parametrize("dtype", ["int64", "uint32", "float64", "complex128"])
+    @pytest.mark.parametrize("n", [32_768, 32_769, 60_000])
+    def test_spreads_out_when_many_distinct(self, dtype, n):
+        # a table with room for many values only uses a part of it at first
+        values = np.tile(np.arange(n), 3).astype(dtype)
+        table = _map_class(dtype)(len(values))
+        capacity = table.capacity
+        uniques, codes = table.factorize(values)
+        assert (table.capacity > capacity) == (n > 32_768)
+        tm.assert_numpy_array_equal(uniques, values[:n])
+        tm.assert_numpy_array_equal(codes, np.tile(np.arange(n), 3))
+
+        duplicated = getattr(swisstable, f"duplicated_{dtype}")
+        result = duplicated(values)
+        tm.assert_numpy_array_equal(result, np.arange(3 * n) >= n)
+        result = duplicated(values, keep="last")
+        tm.assert_numpy_array_equal(result, np.arange(3 * n) < 2 * n)
+        assert duplicated(values, keep=False).all()
+
+    def test_spreads_out_after_deletes(self):
+        table = swisstable.SwissInt64Map(200_000)
+        for i in range(40_000):
+            table[i] = i
+            if i % 2:
+                del table[i]
+        assert dict(table.items()) == {i: i for i in range(0, 40_000, 2)}
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16"])
+def test_every_small_integer(dtype):
+    info = np.iinfo(dtype)
+    values = np.arange(info.min, info.max + 1).astype(dtype)[::-1]
+    table = _map_class(dtype)()
+    table.map_locations(values)
+    assert len(table) == len(values)
+    tm.assert_numpy_array_equal(table.lookup(values), np.arange(len(values)))
+    assert dict(table.items()) == {v: i for i, v in enumerate(values.tolist())}
+
+    result = getattr(swisstable, f"ismember_{dtype}")(values, values[::3])
+    tm.assert_numpy_array_equal(result, np.arange(len(values)) % 3 == 0)
+
 
 @pytest.mark.parametrize("dtype", [*DTYPES, "M8[ns]", "m8[ns]"])
 class TestMatchesKhash:

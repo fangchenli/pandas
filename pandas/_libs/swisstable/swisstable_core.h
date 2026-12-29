@@ -207,6 +207,12 @@ static inline size_t swiss_capacity_hint(size_t n) {
     return capacity < limit ? capacity : limit;
 }
 
+// Largest part of a table that is used at first if there may be many
+// duplicates, and the number of keys it is used for. Half full: the first keys
+// of mostly distinct data then rarely collide.
+#define SWISS_START_CAPACITY ((size_t)1 << 16)
+#define SWISS_START_GROWTH (SWISS_START_CAPACITY / 2)
+
 // Capacity to rehash to when no slot is left: the same one if tombstones
 // used up at least half of the slots, else double
 static inline size_t swiss_grown_capacity(size_t capacity, size_t size) {

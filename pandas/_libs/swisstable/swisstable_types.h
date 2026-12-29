@@ -41,7 +41,7 @@
  * - H1 (index) uses low bits of hash
  * - H2 (control byte) uses top 7 bits of hash
  *
- * Used by: All integer types (int8 through int64, uint8 through uint64)
+ * Used by: int32, int64, uint32, uint64 (smaller integers are not hashed)
  * ============================================================================ */
 static inline uint64_t swiss_mix64(uint64_t x) {
     x ^= x >> 32;                /* Keys may differ only in their high bits */
@@ -64,22 +64,6 @@ static inline uint64_t swiss_hash_int32(int32_t key) {
 }
 
 static inline uint64_t swiss_hash_uint32(uint32_t key) {
-    return swiss_mix64((uint64_t)key);
-}
-
-static inline uint64_t swiss_hash_int16(int16_t key) {
-    return swiss_mix64((uint64_t)(uint16_t)key);
-}
-
-static inline uint64_t swiss_hash_uint16(uint16_t key) {
-    return swiss_mix64((uint64_t)key);
-}
-
-static inline uint64_t swiss_hash_int8(int8_t key) {
-    return swiss_mix64((uint64_t)(uint8_t)key);
-}
-
-static inline uint64_t swiss_hash_uint8(uint8_t key) {
     return swiss_mix64((uint64_t)key);
 }
 
@@ -189,10 +173,6 @@ static inline bool swiss_equal_int64(int64_t a, int64_t b) { return a == b; }
 static inline bool swiss_equal_uint64(uint64_t a, uint64_t b) { return a == b; }
 static inline bool swiss_equal_int32(int32_t a, int32_t b) { return a == b; }
 static inline bool swiss_equal_uint32(uint32_t a, uint32_t b) { return a == b; }
-static inline bool swiss_equal_int16(int16_t a, int16_t b) { return a == b; }
-static inline bool swiss_equal_uint16(uint16_t a, uint16_t b) { return a == b; }
-static inline bool swiss_equal_int8(int8_t a, int8_t b) { return a == b; }
-static inline bool swiss_equal_uint8(uint8_t a, uint8_t b) { return a == b; }
 
 /* ============================================================================
  * Float Equality Functions (NaN == NaN semantics)
@@ -221,15 +201,15 @@ static inline bool swiss_equal_complex128(swiss_complex128_t a, swiss_complex128
  * All tables map keys to size_t values (for factorize/indexing operations)
  * ============================================================================ */
 
-/* Integer types */
+/* Integer types, see DIRECT_TABLE_INIT for the small ones */
 SWISSTABLE_INIT(int64, int64_t, size_t, swiss_hash_int64, swiss_equal_int64)
 SWISSTABLE_INIT(uint64, uint64_t, size_t, swiss_hash_uint64, swiss_equal_uint64)
 SWISSTABLE_INIT(int32, int32_t, size_t, swiss_hash_int32, swiss_equal_int32)
 SWISSTABLE_INIT(uint32, uint32_t, size_t, swiss_hash_uint32, swiss_equal_uint32)
-SWISSTABLE_INIT(int16, int16_t, size_t, swiss_hash_int16, swiss_equal_int16)
-SWISSTABLE_INIT(uint16, uint16_t, size_t, swiss_hash_uint16, swiss_equal_uint16)
-SWISSTABLE_INIT(int8, int8_t, size_t, swiss_hash_int8, swiss_equal_int8)
-SWISSTABLE_INIT(uint8, uint8_t, size_t, swiss_hash_uint8, swiss_equal_uint8)
+DIRECT_TABLE_INIT(int16, int16_t, uint16_t, size_t)
+DIRECT_TABLE_INIT(uint16, uint16_t, uint16_t, size_t)
+DIRECT_TABLE_INIT(int8, int8_t, uint8_t, size_t)
+DIRECT_TABLE_INIT(uint8, uint8_t, uint8_t, size_t)
 
 /* Floating point types */
 SWISSTABLE_INIT(float64, double, size_t, swiss_hash_float64, swiss_equal_float64)

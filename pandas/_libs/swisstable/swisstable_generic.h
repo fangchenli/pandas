@@ -59,9 +59,11 @@ typedef struct { \
     size_t mask;         /* capacity - 1 */ \
     size_t size;         /* Number of keys */ \
     size_t growth_left;  /* EMPTY slots that can be used before a rehash */ \
+    size_t allocated;    /* Number of slots that the arrays have room for */ \
     int8_t *ctrl; \
     key_t *keys; \
     val_t *vals; \
+    bool uses_vals;      /* If not, vals is NULL */ \
 } SwissTable_##name; \
  \
 static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
@@ -72,34 +74,57 @@ static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
     SWISSTABLE_FREE(table); \
 } \
  \
+/* Empty the table and use the first capacity slots of its arrays */ \
+static inline void swiss_##name##_reset(SwissTable_##name *table, size_t capacity) { \
+    memset(table->ctrl, CTRL_EMPTY, capacity + GROUP_WIDTH); \
+    table->capacity = capacity; \
+    table->mask = capacity - 1; \
+    table->size = 0; \
+    table->growth_left = capacity_to_growth(capacity); \
+} \
+ \
 /* Create an empty table with a capacity of 0 or a power of 2 >= 16. */ \
+/* Without uses_vals, only insert_key_only, contains and delete work. */ \
 /* Returns NULL if out of memory. */ \
-static inline SwissTable_##name* swiss_##name##_init_with_capacity(size_t capacity) { \
+static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
+        size_t capacity, bool uses_vals) { \
     SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_MALLOC(sizeof(SwissTable_##name)); \
     if (!table) return NULL; \
     memset(table, 0, sizeof(*table)); \
+    table->uses_vals = uses_vals; \
     if (capacity > 0) { \
         table->ctrl = (int8_t*)SWISSTABLE_MALLOC(capacity + GROUP_WIDTH); \
         table->keys = (key_t*)SWISSTABLE_MALLOC(capacity * sizeof(key_t)); \
-        table->vals = (val_t*)SWISSTABLE_MALLOC(capacity * sizeof(val_t)); \
-        if (!table->ctrl || !table->keys || !table->vals) { \
+        if (uses_vals) { \
+            table->vals = (val_t*)SWISSTABLE_MALLOC(capacity * sizeof(val_t)); \
+        } \
+        if (!table->ctrl || !table->keys || (uses_vals && !table->vals)) { \
             swiss_##name##_destroy(table); \
             return NULL; \
         } \
-        memset(table->ctrl, CTRL_EMPTY, capacity + GROUP_WIDTH); \
-        table->capacity = capacity; \
-        table->mask = capacity - 1; \
-        table->growth_left = capacity_to_growth(capacity); \
+        table->allocated = capacity; \
+        swiss_##name##_reset(table, capacity); \
     } \
     return table; \
 } \
  \
+/* Create an empty table that is offered n keys, maybe with many duplicates. */ \
+/* The arrays have room for n keys, but only a part is used until it is full: */ \
+/* few distinct keys spread over a large table would miss the cache. */ \
+/* Returns NULL if out of memory. */ \
+static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool uses_vals) { \
+    SwissTable_##name *table = swiss_##name##_init_with_capacity( \
+        swiss_capacity_hint(n), uses_vals); \
+    if (table && table->capacity > SWISS_START_CAPACITY) { \
+        swiss_##name##_reset(table, SWISS_START_CAPACITY); \
+        table->growth_left = SWISS_START_GROWTH; \
+    } \
+    return table; \
+} \
 /* Remove all keys but keep the capacity */ \
 static inline void swiss_##name##_clear(SwissTable_##name *table) { \
     if (table->capacity == 0) return; \
-    memset(table->ctrl, CTRL_EMPTY, table->capacity + GROUP_WIDTH); \
-    table->size = 0; \
-    table->growth_left = capacity_to_growth(table->capacity); \
+    swiss_##name##_reset(table, table->capacity); \
 } \
  \
 /* The first GROUP_WIDTH control bytes are mirrored at the end, so that a */ \
@@ -152,36 +177,46 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
 /* Make room for more keys; drops the slots of deleted keys. */ \
 /* Returns false if out of memory, leaving the table as it was. */ \
 static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
-    SwissTable_##name *grown = swiss_##name##_init_with_capacity( \
-        swiss_grown_capacity(table->capacity, table->size)); \
-    if (!grown) return false; \
-    for (size_t i = 0; i < table->capacity; i++) { \
-        if (is_full(table->ctrl[i])) { \
-            uint64_t hash = hash_fn(table->keys[i]); \
-            size_t slot = hash & grown->mask; \
+    size_t capacity = swiss_grown_capacity(table->capacity, table->size); \
+    bool in_place = capacity <= table->allocated; \
+    /* Either a copy of this table, or the arrays that it gets */ \
+    SwissTable_##name *other = swiss_##name##_init_with_capacity( \
+        in_place ? table->capacity : capacity, table->uses_vals); \
+    if (!other) return false; \
+    if (in_place) { \
+        memcpy(other->ctrl, table->ctrl, table->capacity); \
+        memcpy(other->keys, table->keys, table->capacity * sizeof(key_t)); \
+        if (table->uses_vals) memcpy(other->vals, table->vals, table->capacity * sizeof(val_t)); \
+        other->size = table->size; \
+        swiss_##name##_reset(table, table->allocated); \
+    } else { \
+        SwissTable_##name grown = *other; \
+        *other = *table; \
+        *table = grown; \
+    } \
+    for (size_t i = 0; i < other->capacity; i++) { \
+        if (is_full(other->ctrl[i])) { \
+            uint64_t hash = hash_fn(other->keys[i]); \
+            size_t slot = hash & table->mask; \
             /* The keys are distinct, so any EMPTY slot of the probe will do */ \
             for (size_t step = GROUP_WIDTH;; step += GROUP_WIDTH) { \
-                uint32_t empty = group_match(group_load(&grown->ctrl[slot]), CTRL_EMPTY); \
+                uint32_t empty = group_match(group_load(&table->ctrl[slot]), CTRL_EMPTY); \
                 if (empty != 0) { \
-                    slot = (slot + countr_zero(empty)) & grown->mask; \
+                    slot = (slot + countr_zero(empty)) & table->mask; \
                     break; \
                 } \
-                slot = (slot + step) & grown->mask; \
+                slot = (slot + step) & table->mask; \
             } \
-            swiss_##name##_set_ctrl(grown, slot, swiss_h2(hash)); \
-            grown->keys[slot] = table->keys[i]; \
-            grown->vals[slot] = table->vals[i]; \
+            swiss_##name##_set_ctrl(table, slot, swiss_h2(hash)); \
+            table->keys[slot] = other->keys[i]; \
+            if (table->uses_vals) table->vals[slot] = other->vals[i]; \
         } \
     } \
-    grown->size = table->size; \
-    grown->growth_left -= table->size; \
-    SwissTable_##name old = *table; \
-    *table = *grown; \
-    *grown = old; \
-    swiss_##name##_destroy(grown); \
+    table->size = other->size; \
+    table->growth_left -= other->size; \
+    swiss_##name##_destroy(other); \
     return true; \
 } \
- \
 /* Find the slot of a key, inserting the key if it is absent. */ \
 /* Returns 1 if inserted, 0 if the key was there, -1 if out of memory. */ \
 /* The caller sets the value of an inserted key. */ \
@@ -268,6 +303,115 @@ static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, si
  \
 static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t slot) { \
     return table->keys[slot]; \
+} \
+ \
+static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t slot) { \
+    return table->vals[slot]; \
+}
+
+/*
+ * DIRECT_TABLE_INIT - The same functions for 8 and 16-bit integers
+ *
+ * There are so few possible keys that each has its own slot: no hash, no
+ * probe, no growth. ukey_t is the unsigned type of the same size as key_t.
+ */
+#define DIRECT_TABLE_INIT(name, key_t, ukey_t, val_t) \
+/* Table structure: a slot for every possible key, so keys are not stored */ \
+typedef struct { \
+    size_t capacity;  /* Number of possible keys */ \
+    size_t size;      /* Number of keys */ \
+    uint8_t *used; \
+    val_t *vals;      /* NULL if only the keys are used */ \
+} SwissTable_##name; \
+ \
+static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
+    if (!table) return; \
+    SWISSTABLE_FREE(table->used); \
+    SWISSTABLE_FREE(table->vals); \
+    SWISSTABLE_FREE(table); \
+} \
+ \
+static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
+        size_t capacity, bool uses_vals) { \
+    SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_MALLOC(sizeof(SwissTable_##name)); \
+    if (!table) return NULL; \
+    (void)capacity; \
+    table->capacity = (size_t)1 << (8 * sizeof(key_t)); \
+    table->size = 0; \
+    table->used = (uint8_t*)SWISSTABLE_MALLOC(table->capacity); \
+    table->vals = uses_vals ? (val_t*)SWISSTABLE_MALLOC(table->capacity * sizeof(val_t)) : NULL; \
+    if (!table->used || (uses_vals && !table->vals)) { \
+        swiss_##name##_destroy(table); \
+        return NULL; \
+    } \
+    memset(table->used, 0, table->capacity); \
+    return table; \
+} \
+ \
+static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool uses_vals) { \
+    return swiss_##name##_init_with_capacity(n, uses_vals); \
+} \
+ \
+static inline void swiss_##name##_clear(SwissTable_##name *table) { \
+    memset(table->used, 0, table->capacity); \
+    table->size = 0; \
+} \
+ \
+static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
+    size_t slot = (ukey_t)key; \
+    int is_new = !table->used[slot]; \
+    table->used[slot] = 1; \
+    table->size += is_new; \
+    table->vals[slot] = val; \
+    return is_new; \
+} \
+ \
+static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
+    size_t slot = (ukey_t)key; \
+    /* Not writing for a known key avoids waiting for the last write */ \
+    if (table->used[slot]) return 0; \
+    table->used[slot] = 1; \
+    table->size++; \
+    return 1; \
+} \
+ \
+static inline int swiss_##name##_insert_if_absent( \
+        SwissTable_##name *table, key_t key, val_t new_val, val_t *val_out) { \
+    size_t slot = (ukey_t)key; \
+    if (table->used[slot]) { \
+        *val_out = table->vals[slot]; \
+        return 0; \
+    } \
+    return swiss_##name##_insert(table, key, new_val); \
+} \
+ \
+static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t key) { \
+    return table->used[(ukey_t)key]; \
+} \
+ \
+static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key, val_t *val_out) { \
+    if (!table->used[(ukey_t)key]) return false; \
+    *val_out = table->vals[(ukey_t)key]; \
+    return true; \
+} \
+ \
+static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
+    bool found = table->used[(ukey_t)key]; \
+    table->used[(ukey_t)key] = 0; \
+    table->size -= found; \
+    return found; \
+} \
+ \
+static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, size_t slot) { \
+    while (slot < table->capacity && !table->used[slot]) { \
+        slot++; \
+    } \
+    return slot; \
+} \
+ \
+static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t slot) { \
+    (void)table; \
+    return (key_t)(ukey_t)slot; \
 } \
  \
 static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t slot) { \

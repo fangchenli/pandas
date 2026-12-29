@@ -50,7 +50,9 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
         size_t capacity
         size_t size
 
-    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_capacity(size_t capacity)
+    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_capacity(
+        size_t capacity, bint uses_vals)
+    SwissTable_{{dtype}}* swiss_{{dtype}}_init_with_hint(size_t n, bint uses_vals)
     void swiss_{{dtype}}_destroy(SwissTable_{{dtype}} *table)
     void swiss_{{dtype}}_clear(SwissTable_{{dtype}} *table)
     int swiss_{{dtype}}_insert(SwissTable_{{dtype}} *table, {{key_t}} key, size_t val)
@@ -82,7 +84,7 @@ cdef class Swiss{{name}}Map:
     cdef SwissTable_{{dtype}} *table
 
     def __cinit__(self, size_t size_hint=0):
-        self.table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(size_hint))
+        self.table = swiss_{{dtype}}_init_with_hint(size_hint, True)
         if self.table == NULL:
             raise MemoryError()
 
@@ -331,7 +333,9 @@ cdef class Swiss{{name}}Map:
                     labels[i] = na_sentinel
                     continue
                 {{endif}}
-                elif uses_na_value and val == na_value2:
+                # & instead of `and`: else the compiler may test val == 0 first,
+                # which is hard to predict for booleans
+                elif uses_na_value & (val == na_value2):
                     labels[i] = na_sentinel
                     continue
 
@@ -360,7 +364,7 @@ def ismember_{{dtype}}(
         SwissTable_{{dtype}} *table
         uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
 
-    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_for(n))
+    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_for(n), False)
     if table == NULL:
         raise MemoryError()
 
@@ -396,7 +400,7 @@ def value_count_{{dtype}}(
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
         int64_t[::1] counts = np.empty(n, dtype=np.int64)
 
-    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(n))
+    table = swiss_{{dtype}}_init_with_hint(n, True)
     if table == NULL:
         raise MemoryError()
 
@@ -463,7 +467,7 @@ def duplicated_{{dtype}}(
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
-    table = swiss_{{dtype}}_init_with_capacity(swiss_capacity_hint(n))
+    table = swiss_{{dtype}}_init_with_hint(n, mark_first)
     if table == NULL:
         raise MemoryError()
 
