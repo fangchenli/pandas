@@ -9,7 +9,6 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from pandas.lazy.engine import parallel
 from pandas.lazy.engine.batch_ops import (
     CUTS_ROWS,
     batch_taker,
@@ -40,7 +39,6 @@ from pandas.lazy.engine.graph import (
     NodeSink,
     Pipeline,
 )
-from pandas.lazy.engine.parallel import concat_morsel_results
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
@@ -56,7 +54,6 @@ from pandas.lazy.physical.base import (
     OnEachBatch,
     PrecomputedInput,
     concat_batches,
-    empty_schema_arrays,
     take_finished,
 )
 from pandas.lazy.physical.batching import (
@@ -70,7 +67,6 @@ from pandas.lazy.physical.fused import (
     projected_schema,
     runs_on_dropped_rows,
 )
-from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.join import (
     memory as join_memory,
     stream as join_stream,
@@ -323,11 +319,9 @@ def _joined_batches_of_scan(
         node = scan
         for op in ops:
             node = with_inputs(op, [node])
-    batches = list(node.execute_batches(ctx))
-    if batches:
-        return Morsel(concat_morsel_results(batches))
-    # an empty result keeps its columns (a scan filtered to nothing, or a limit of 0)
-    return Morsel(empty_schema_arrays([scan, *ops][-1].output_schema))
+    # (an empty result keeps its columns: a scan filtered to nothing, a limit of 0)
+    schema = [scan, *ops][-1].output_schema
+    return Morsel(concat_batches(list(node.execute_batches(ctx)), schema))
 
 
 def _scan_with_operators(
@@ -361,8 +355,7 @@ def _source_rows(pipeline: Pipeline, ctx: ExecutionContext) -> ArrayDict:
 def _through_operators(
     pipeline: Pipeline, arrays: ArrayDict, ctx: ExecutionContext
 ) -> Morsel:
-    """``arrays`` run through the operators of ``pipeline``: in slices side by side
-    where that is faster, else as they are."""
+    """``arrays`` run through the operators of ``pipeline``."""
     operators = pipeline.operators
     if operators:
         # the source may hand over its consumer's finished output
@@ -370,26 +363,6 @@ def _through_operators(
         if finished is not None:
             arrays = finished
             operators = operators[1:]
-    # (``dict.values``: a late column is not gathered for its length)
-    n_rows = len(next(iter(dict.values(arrays)))) if arrays else 0
-    if (
-        operators is pipeline.operators
-        and n_rows >= parallel.MIN_PARALLEL_ROWS
-        and parallel.pipeline_is_morsel_parallel(pipeline)
-    ):
-        sink = pipeline.sink
-        if (
-            isinstance(sink, NodeSink)
-            and sink.n_slots == 1
-            and isinstance(sink.node, PhysicalHashAggregate)
-            and takes_morsels(sink.node)
-        ):
-            # the group-by takes the slices as they are, without joining them
-            batches = parallel.run_morsel_parallel(
-                pipeline, arrays, ctx, n_rows, return_batches=True
-            )
-            return Morsel({}, batches=batches)
-        return Morsel(parallel.run_morsel_parallel(pipeline, arrays, ctx, n_rows))
     for op in operators:
         child = op.children()[0]
         source = PrecomputedInput(arrays=arrays, schema=child.output_schema)

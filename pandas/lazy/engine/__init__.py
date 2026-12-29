@@ -1,9 +1,14 @@
 """
 Pipeline execution engine (lazy_dev/docs/ENGINE_DESIGN.md).
 
-M1: every physical plan compiles to an explicit PipelineGraph —
-streaming operator chains between breaker Sinks — executed single-morsel
-with behavior identical to the recursive executor.
+- ``graph`` -- a plan as pipelines: chains of operators between sinks.
+- ``pipeline`` -- runs them, those that do not wait for each other side by side.
+- ``run`` -- runs one of them.
+- ``batches``, ``group_batches``, ``batch_ops`` -- which take their rows in batches.
+- ``decisions`` -- which operators may give their rows in another order.
+- ``key_filters`` -- files read at the keys that a join leaves.
+- ``small_reads`` -- small files read side by side.
+- ``morsel`` -- join chains, run in morsels by all threads.
 """
 
 from pandas.lazy.engine.graph import (

@@ -1,6 +1,6 @@
 """Lower a lazy-pandas LogicalPlan -> a DataFusion DataFrame, and execute it.
 
-This is the "6a" frontend fork from EXECUTION_RESEARCH_SURVEY.md: lazy-pandas
+Lazy-pandas
 stays the frontend + optimizer; DataFusion (on our exact arrow-rs substrate)
 becomes the execution backend. Mirrors translate.py (which lowers to our hand-
 rolled Rust engine's JSON plan), but targets DataFusion's Python DataFrame API.

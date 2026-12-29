@@ -114,3 +114,16 @@ def test_grouped_sum_outgrows_a_masked_type(dtype):
     result = df.lazy().group_by("g").agg(col("v").sum().alias("s")).sort("g").collect()
     assert result["s"].tolist() == [88_000, 0]
     assert result["s"].dtype == ("UInt64" if dtype == "UInt8" else "Int64")
+
+
+@pytest.mark.parametrize("keys", [["k"], ["s"], ["k", "s"]])
+@pytest.mark.parametrize("func", ["first", "last"])
+def test_first_value_beside_nan_and_missing_in_arrow(keys, func):
+    # (NaN is missing too, also in a column that has missing values besides)
+    df = pd.DataFrame({"k": [1, 1, 2, 2], "s": ["a", "a", "b", "b"]})
+    values = pa.array([np.nan, 1.0, 2.0, np.nan, None], from_pandas=False)
+    df["x"] = pd.arrays.ArrowExtensionArray(values[:4])
+    df = pd.concat([df, df.assign(x=pd.arrays.ArrowExtensionArray(values[1:]))])
+    result = df.lazy().group_by(*keys).agg(getattr(col("x"), func)().alias("r"))
+    expected = [1.0, 2.0] if func == "first" else [2.0, 2.0]
+    assert result.collect()["r"].tolist() == expected

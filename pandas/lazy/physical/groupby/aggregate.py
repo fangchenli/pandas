@@ -75,7 +75,6 @@ from pandas.lazy.physical.gather import (
 )
 from pandas.lazy.physical.groupby import (
     acero,
-    acero_batches,
     gates,
 )
 from pandas.lazy.physical.groupby.coded import (
@@ -316,16 +315,6 @@ class PhysicalHashAggregate(PhysicalUnary):
     ) -> list[str]:
         return list(dict.fromkeys(list(group_cols) + [c for _, c, _ in agg_specs]))
 
-    def _schema_storage(self, group_cols: list[str], agg_specs: list[AggSpec]) -> str:
-        """Storage of the relevant columns, from the input schema."""
-        schema = self.input.output_schema
-        if schema is None:
-            return "mixed"
-        names = [
-            c for c in self._relevant_columns(group_cols, agg_specs) if c in schema
-        ]
-        return relevant_storage({schema[c].storage_backend for c in names})
-
     def execute(self, context: ExecutionContext) -> ArrayDict:
         texts: dict[str, pa.Array] = {}
         result = self._execute(context, texts)
@@ -459,14 +448,6 @@ class PhysicalHashAggregate(PhysicalUnary):
             return execute_streamed(self, group_cols, agg_specs, context)
         if self.sorted_by:
             return self._execute_sorted(context)
-        if (
-            self.input.supports_streaming
-            and not self.deferred_keys
-            and not self.coded_keys
-            and not self.table_keys
-            and acero_batches.takes_batches(self, group_cols, agg_specs)
-        ):
-            return acero_batches.group_batches(self, group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
         if self.totals is not None and self.totals.made(input_arrays):
@@ -1067,7 +1048,7 @@ class PhysicalHashAggregate(PhysicalUnary):
             if fast is not None:
                 return self._sorted_key_result(input_arrays, group_cols, fast, context)
             # Dense single-int-key sum/count/mean over high-card groups:
-            # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
+            # np.bincount on the NumPy columns, NumPy out.
             da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             if da is not None:
                 return da

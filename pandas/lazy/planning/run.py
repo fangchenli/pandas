@@ -251,11 +251,6 @@ def _execute_in(
     types: dict[str, LazyDtype],
 ) -> DataFrame:
 
-    # Execute through the pipeline engine (lazy_dev/docs/ENGINE_DESIGN.md, M1):
-    # the plan compiles to an explicit pipeline graph; every node still
-    # runs its own execute(), so behavior is identical to the previous
-    # direct recursion.
-
     arrays = execute_as_pipelines(plan, context)
 
     # Convert ArrayDict back to DataFrame with proper index

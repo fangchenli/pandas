@@ -1,5 +1,5 @@
 """
-The engine cost model (M2, lazy_dev/docs/ENGINE_DESIGN.md).
+The engine cost model.
 
 One home for every execution-decision constant, each with its measured
 provenance. Two tiers:
@@ -17,19 +17,15 @@ modules during registry construction), so it is cycle-free by design.
 from __future__ import annotations
 
 # ---------------------------------------------------------------------------
-# Morsel execution (engine/parallel.py)
+# Morsels (engine/morsel/table_pipeline.py)
 # ---------------------------------------------------------------------------
 # Canonical range per Leis et al. 2014 (~100K) and DuckDB (122,880);
 # measured flat above ~10K rows. Tunable via the
 # ``compute.lazy.morsel_size`` option (None = use this default).
 MORSEL_SIZE = 131_072
 
-# Below this, partitioning overhead beats any parallel gain (measured
-# June 2026: a 1M-row/score-3 numeric chain regressed 2x when allowed).
-MIN_PARALLEL_ROWS = 2 * MORSEL_SIZE
-
 # 4P+4E Apple Silicon measured ~5.5x at 8 threads on compute-bound
-# kernels (spike_morsel_scaling.py); more threads add nothing.
+# kernels; more threads add nothing.
 MAX_WORKERS = 8
 
 

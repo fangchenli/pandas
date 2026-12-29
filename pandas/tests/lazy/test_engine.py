@@ -1,5 +1,5 @@
 """
-Tests for the pipeline execution engine (M1, lazy_dev/docs/ENGINE_DESIGN.md).
+Tests for the pipeline execution engine (lazy_dev/docs/ENGINE_DESIGN.md).
 
 The full lazy suite already exercises execution end-to-end through the
 pipeline engine (execute_physical_plan routes through it); these tests
@@ -202,7 +202,7 @@ class TestPipelineExecutorEquivalence:
 
 
 class TestDecisionLayer:
-    """M2: plan-time decisions annotated on the pipeline graph."""
+    """Plan-time decisions annotated on the pipeline graph."""
 
     @pytest.mark.parametrize(
         "frame, storage",
@@ -308,173 +308,9 @@ class TestDecisionLayer:
         assert "sink: sort[numpy]" in text
 
 
-class TestMorselParallelism:
-    """M3: morsel-parallel execution of stateless pipelines."""
-
-    def _wide_query(self, n=2_000):
-        rng = np.random.default_rng(9)
-        df = pd.DataFrame(
-            {
-                "id": np.arange(n),
-                "v1": rng.standard_normal(n),
-                "v2": rng.standard_normal(n),
-                "text": pd.array([f"t{i % 50}" for i in range(n)]),
-            }
-        )
-        return (
-            df.lazy()
-            .filter(col("v1") > -3)
-            .with_columns(
-                (col("v1") * 2 + col("v2") * col("v2")).alias("d"),
-                col("text").str.upper().alias("T"),
-            )
-        )
-
-    def test_parallel_matches_sequential_exactly(self, monkeypatch):
-        import pandas.lazy.engine.parallel as par
-
-        q = self._wide_query()
-        # shrink morsels so the parallel path runs on test-sized data
-        monkeypatch.setattr(cost, "MORSEL_SIZE", 256)
-        monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 512)
-
-        result_par = q.collect(use_physical_planner=True)
-
-        monkeypatch.setattr(par, "pipeline_is_morsel_parallel", lambda p: False)
-        result_seq = q.collect(use_physical_planner=True)
-
-        # exact equality including row order: the stable-order contract
-        tm.assert_frame_equal(result_par, result_seq, check_dtype=False)
-
-    def test_low_compute_chains_stay_sequential(self):
-        from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.engine.parallel import (
-            pipeline_is_morsel_parallel,
-        )
-
-        df = pd.DataFrame({"a": np.arange(1000), "b": np.arange(1000)})
-        ldf = df.lazy().filter(col("a") > 1).select("a")
-        graph = annotate_decisions(compile_graph(ldf))
-        assert not any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
-
-    def test_string_chains_are_parallel_eligible(self, monkeypatch):
-        # eligible once their kernel class is routed to morsels (none is by
-        # default: the Arrow string kernels split their own rows)
-        import pandas.lazy.engine.parallel as par
-        from pandas.lazy.engine.parallel import (
-            pipeline_is_morsel_parallel,
-        )
-
-        df = pd.DataFrame(
-            {"v": np.arange(1000, dtype="float64"), "s": pd.array(["x"] * 1000)}
-        )
-        ldf = (
-            df.lazy().filter(col("v") > 0).with_columns(col("s").str.upper().alias("S"))
-        )
-        graph = compile_graph(ldf)
-        assert not any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
-        monkeypatch.setattr(par, "_COMPUTE_BOUND_PREFIXES", ("str_",))
-        assert any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
-
-    def test_trailing_materialize_is_morsel_transparent(self, monkeypatch):
-        # A compute-bound (str_) chain that feeds a breaker (here a join
-        # build side) carries a trailing PhysicalMaterialize. That op is not
-        # itself morsel-safe, but it only concatenates the batches — exactly
-        # what concat_morsel_results already does — so it must not force the
-        # whole chain single-threaded. Regression for TPC-H q13's regex
-        # filter feeding the left-join build (445 -> ~165 ms at SF-3).
-        from pandas.lazy.engine.parallel import (
-            _chain_has_compute_bound,
-            _morsel_operators,
-            _op_is_morsel_safe,
-            pipeline_is_morsel_parallel,
-        )
-        from pandas.lazy.physical import PhysicalMaterialize
-
-        monkeypatch.setattr(
-            "pandas.lazy.engine.parallel._COMPUTE_BOUND_PREFIXES", ("str_",)
-        )
-        left = pd.DataFrame({"id": np.arange(1000), "v": np.arange(1000)})
-        right = pd.DataFrame({"id": np.arange(1000), "s": pd.array(["special"] * 1000)})
-        ldf = left.lazy().join(
-            right.lazy().filter(~col("s").str.contains("x.*y")), on="id"
-        )
-        graph = compile_graph(ldf)
-
-        # locate the str-filter build-side pipeline: a compute-bound chain
-        # ending in a Materialize (the join build side). The other build side
-        # (left) has no str op, so select by compute-bound content.
-        target = None
-        for p in graph.pipelines:
-            if (
-                p.operators
-                and isinstance(p.operators[-1], PhysicalMaterialize)
-                and _chain_has_compute_bound(p)
-            ):
-                target = p
-                break
-        assert target is not None, "expected a str-filter pipeline with Materialize"
-
-        mat = target.operators[-1]
-        # the Materialize itself is NOT morsel-safe -> without stripping, the
-        # old gate would reject the whole chain
-        assert not _op_is_morsel_safe(mat)
-        # the fix strips the trailing Materialize for morsel purposes ...
-        assert _morsel_operators(target) == list(target.operators[:-1])
-        # ... so the compute-bound chain now parallelizes
-        assert pipeline_is_morsel_parallel(target)
-
-        # and the executed result still matches eager (dtype check relaxed: the
-        # physical/eager string na_value nuance is orthogonal to routing)
-        result = ldf.collect(use_physical_planner=True)
-        expected = ldf.collect(use_physical_planner=False)
-        tm.assert_frame_equal(
-            result.sort_values("id").reset_index(drop=True),
-            expected.sort_values("id").reset_index(drop=True),
-            check_dtype=False,
-        )
-
-    def test_aggregate_and_window_exprs_excluded(self):
-        from pandas.lazy.engine.parallel import (
-            pipeline_is_morsel_parallel,
-        )
-
-        df = pd.DataFrame({"v": np.arange(1000, dtype="float64")})
-        # scalar aggregate broadcast in a projection: not morsel-safe
-        ldf1 = df.lazy().with_columns(col("v").sum().alias("total"))
-        graph1 = compile_graph(ldf1)
-        assert not any(pipeline_is_morsel_parallel(p) for p in graph1.pipelines)
-        # cumulative: order-dependent, not morsel-safe
-        ldf2 = df.lazy().with_columns(col("v").cum_sum().alias("c"))
-        graph2 = compile_graph(ldf2)
-        assert not any(pipeline_is_morsel_parallel(p) for p in graph2.pipelines)
-
-    def test_tail_morsel_backend_normalized(self, monkeypatch):
-        # uneven tail morsel + mixed result backends must concat cleanly
-        import pandas.lazy.engine.parallel as par
-
-        monkeypatch.setattr(cost, "MORSEL_SIZE", 300)  # 1000 rows -> 4 morsels
-        monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 600)
-        df = pd.DataFrame(
-            {
-                "v": np.arange(1000, dtype="float64"),
-                "s": pd.array([f"x{i}" for i in range(1000)]),
-            }
-        )
-        q = (
-            df.lazy()
-            .filter(col("v") >= 0)
-            .with_columns(col("s").str.upper().alias("S"))
-        )
-        result = q.collect(use_physical_planner=True)
-        assert len(result) == 1000
-        assert result["S"].iloc[299] == "X299"
-        assert result["S"].iloc[999] == "X999"
-
-
 class TestDirectAddressGroupBy:
     """The numpy-native direct-address (bincount) group-by for a single bounded
-    int key (lazy_dev/docs/Q18_DECOMP.md). Unit + gate + end-to-end equivalence."""
+    int key. Unit + gate + end-to-end equivalence."""
 
     def _oracle(self, keys, vals, funcs):
         import pyarrow as pa
@@ -651,7 +487,7 @@ class TestDirectAddressGroupBy:
 
 
 class TestCategoricalDictionaryRouting:
-    """M4 part 2: Categorical columns flow as Arrow dictionaries.
+    """Categorical columns flow as Arrow dictionaries.
 
     extract_array wraps Categorical zero-copy (codes -> indices), the
     schema reports arrow storage so the decision layer routes groupby
@@ -784,10 +620,10 @@ class TestOrderFreeJoins:
 
 
 class TestScanStreamingThroughPipelines:
-    """M6: file-scan-sourced pipelines execute via the nodes' native
+    """File-scan-sourced pipelines execute via the nodes' native
     execute_batches protocol - scan batches are the natural morsels and
-    embedded limits terminate the read early. M1's original executor
-    materialized scans fully before applying limits (a multi-file glob
+    embedded limits terminate the read early. An earlier
+    executor materialized scans fully before applying limits (a multi-file glob
     head(1000) read every file: 2,788 ms vs 137 ms)."""
 
     def test_scan_head_never_fully_materializes(self, tmp_path, monkeypatch):
@@ -1121,7 +957,7 @@ class TestScanLimitPushdown:
 
 
 class TestCostModel:
-    """M2: one home for engine decision constants (pandas/lazy/cost.py)."""
+    """One home for engine decision constants (pandas/lazy/cost.py)."""
 
     def test_morsel_size_option(self):
         from pandas.lazy.cost import get_morsel_size
@@ -1135,26 +971,19 @@ class TestCostModel:
         assert get_morsel_size() == 131_072
 
     def test_scattered_constants_come_from_cost(self):
-        from pandas.lazy import cost
         from pandas.lazy.backends import keycache
         from pandas.lazy.backends.numpy import sort
-        from pandas.lazy.engine import parallel
 
-        assert parallel.MAX_WORKERS is cost.MAX_WORKERS
         assert sort.RADIX_MIN_ROWS is cost.RADIX_MIN_ROWS
         assert keycache.MIN_ENCODE_ROWS is cost.MIN_ENCODE_ROWS
 
 
-class TestPreAggregatedMorsels:
-    """G4: a morsel-parallel pipeline feeding an eligible aggregate hands
-    its batches over unconcatenated; the aggregate's streaming map/reduce
-    partial-aggregates them. Results must equal the eager path exactly,
-    including mean (sum/count decomposition) and the high-cardinality bail.
-    """
+class TestGroupByAboveFilter:
+    """A group-by right above a filter, of few groups and of many."""
 
     def test_filter_groupby_parity_with_mean(self):
         rng = np.random.default_rng(7)
-        n = 600_000  # above MIN_PARALLEL_ROWS -> morsel path
+        n = 600_000
         df = pd.DataFrame(
             {
                 "g": rng.integers(0, 50, n),
@@ -1183,12 +1012,12 @@ class TestPreAggregatedMorsels:
             )
         assert (phys["c"].to_numpy() == eager["c"].to_numpy()).all()
 
-    def test_high_cardinality_bail_is_exact(self):
+    def test_many_groups(self):
         rng = np.random.default_rng(8)
         n = 600_000
         df = pd.DataFrame(
             {
-                "g": rng.integers(0, n, n),  # ~unique keys -> bail path
+                "g": rng.integers(0, n, n),
                 "v": rng.standard_normal(n),
             }
         )
@@ -1207,11 +1036,7 @@ class TestPreAggregatedMorsels:
 class TestBatch1Regressions:
     """Regressions for the crash/validation fixes."""
 
-    def test_large_parallel_string_pipeline_into_aggregate(self):
-        # A compute-bound string projection over enough rows to run
-        # morsel-parallel, feeding an aggregate, must not raise (the
-        # PrecomputedBatches adapter previously referenced a nonexistent
-        # Morsel.preaggregated field).
+    def test_string_projection_into_aggregate(self):
         n = 400_000
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"s": rng.choice(list("abcde"), n), "v": np.arange(n)})

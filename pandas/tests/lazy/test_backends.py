@@ -278,15 +278,6 @@ class TestIndexColumnNaming:
         assert not is_index_col("my_column")
         assert not is_index_col("index")
 
-    def test_parse_index_level(self):
-        """Test parsing index level from column name."""
-        from pandas.lazy.backends.types import parse_index_level
-
-        assert parse_index_level("__index__") is None
-        assert parse_index_level("__index_0__") == 0
-        assert parse_index_level("__index_2__") == 2
-        assert parse_index_level("my_column") is None
-
 
 class TestArraysToDataFrame:
     """Tests for converting ArrayDict to DataFrame."""

@@ -1182,9 +1182,8 @@ class PhysicalFusedPipeline(PhysicalUnary):
 # and gather ONLY the columns the aggregate touches (group keys + agg values)
 # straight into the group's Arrow table. Safe because a group is order-
 # insensitive (it reorders rows anyway), so this dodges the eager row-order
-# contract entirely. Probed in lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: 0.43x->~1.0x vs
-# Polars on the agg-terminated shape, scoped to the low-cardinality final group
-# (high-card falls through to the existing parallel groupby path unchanged).
+# contract entirely. For a group-by with few groups; one with many takes the parallel
+# group-by unchanged.
 # Built only for the shapes where the plain plan loses (a semi/anti join
 # between the join and the group, or string group keys carried as codes;
 # planner ``_fuse_join_aggregates``).
@@ -1719,11 +1718,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     The aggregate sees the join's row order: groups come where their first row
     is, and ``first``/``last`` read it. A join built on its smaller left side
     has its row indices put back in the left's order, unless ``order_free``
-    (set by the decision layer) says that nothing sees either. Probed in
-    lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: ~0.43x->1.0x vs Polars on the agg-terminated
-    shape; scoped to a low-cardinality final group (high-card falls through to
-    the same parallel-groupby kernel the plain path uses, since the group runs
-    through the identical ``_execute_grouped_aggregation``).
+    (set by the decision layer) says that nothing sees either.
 
     ``join`` and ``agg`` are the original nodes, kept only for their parameter
     helpers (key resolution, group execution); ``left``/``right`` are the join

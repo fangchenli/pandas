@@ -256,7 +256,7 @@ def _share_kept(kept: dict[str, tuple[float, KeyFilter]]) -> float:
 def _rows_of(sink: NodeSink, slot: int) -> int | None:
     """The rows of an input that ``sink`` has whole, else None."""
     morsel = sink.taken(slot)
-    if morsel is None or morsel.stream is not None or morsel.batches is not None:
+    if morsel is None or morsel.stream is not None:
         return None
     rows = selected_rows(morsel.arrays)
     return n_rows(morsel.arrays) if rows is None else len(rows)
@@ -299,7 +299,7 @@ def _keys(
     """The keys in the column ``name`` of the input ``slot``, without those of rows that
     have no match in the inputs behind it; None if it has not run."""
     morsel = sink.taken(slot)
-    if morsel is None or morsel.stream is not None or morsel.batches is not None:
+    if morsel is None or morsel.stream is not None:
         return None
     arrays = morsel.arrays
     if name not in arrays:

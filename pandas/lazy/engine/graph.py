@@ -12,7 +12,6 @@ from abc import (
     abstractmethod,
 )
 from collections.abc import Generator
-import dataclasses
 from dataclasses import (
     dataclass,
     field,
@@ -22,7 +21,6 @@ from typing import (
     Any,
 )
 
-from pandas.lazy.engine.parallel import concat_morsel_results
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
@@ -55,7 +53,6 @@ if TYPE_CHECKING:
     from pandas.lazy.engine.decisions import PipelineDecisions
     from pandas.lazy.physical.join.memory import SplitTable
     from pandas.lazy.physical.range_parts import KeySample
-    from pandas.lazy.types import Schema
 
 
 # Nodes that are pipeline sources (no plan inputs).
@@ -80,20 +77,13 @@ STREAMING_TYPES = (
 
 @dataclass
 class Morsel:
-    """A unit of data flowing through a pipeline.
+    """What a pipeline hands to its sink: all its rows, or a ``stream`` of batches.
 
-    M1 uses a single morsel per pipeline (the whole input); ``seq``
-    exists for the order-preserving merges of M3+. Index metadata rides
-    along when the producing pipeline ran in an isolated sub-context
-    (multi-input sinks), mirroring how join/concat capture each side's
-    metadata from their per-side cloned contexts.
+    The names of the index come along where the pipeline ran in a context of its own
+    (an input of a join or a concat).
     """
 
     arrays: ArrayDict
-    seq: int = 0
-    # G4: when set, the producing pipeline skipped concatenation and the
-    # consuming (aggregate) sink streams these batches instead.
-    batches: list[Any] | None = None
     # a file scan's batches, read as the consuming group-by asks for them
     stream: Iterator[ArrayDict] | None = None
     # how the join it goes to splits this table
@@ -111,49 +101,6 @@ class Morsel:
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
-
-
-@dataclasses.dataclass
-class PrecomputedBatches:
-    """Adapter: a plan input whose result is a list of ready batches.
-
-    ``supports_streaming`` is True, so PhysicalHashAggregate's existing
-    streaming (map/reduce) path consumes the batches via
-    ``execute_batches`` — partial-aggregating each instead of requiring
-    one materialized input (the G4 win: no full-width concatenation of a
-    filtered 17M-row intermediate). Batches are coalesced to ~2M rows per
-    yield to amortize per-batch aggregation overhead.
-    """
-
-    batches: list[Any]
-    schema: Schema | None = None
-    COALESCE_ROWS = 2_000_000
-
-    supports_streaming = True
-
-    def execute(self, context: ExecutionContext) -> ArrayDict:
-
-        return concat_morsel_results(self.batches) if self.batches else {}
-
-    def execute_batches(self, context: ExecutionContext) -> Iterator[Any]:
-
-        group: list[ArrayDict] = []
-        rows = 0
-        for b in self.batches:
-            group.append(b)
-            rows += len(next(iter(b.values()))) if b else 0
-            if rows >= self.COALESCE_ROWS:
-                yield concat_morsel_results(group)
-                group, rows = [], 0
-        if group:
-            yield concat_morsel_results(group)
-
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema  # type: ignore[return-value]
 
 
 class Sink(ABC):
@@ -203,9 +150,6 @@ class BatchSink(CollectSink):
                 # (an error of ``write`` keeps it alive in its traceback)
                 if isinstance(stream, Generator):
                     stream.close()
-        elif morsel.batches is not None:
-            for batch in morsel.batches:
-                self._write(batch)
         else:
             self._write(morsel.arrays)
 
@@ -216,10 +160,8 @@ class BatchSink(CollectSink):
 class NodeSink(Sink):
     """A pipeline breaker, wrapping the node's existing execution logic.
 
-    M1 form: collect each input pipeline's (single) morsel into its
-    slot, then run the node with PrecomputedInput inputs. M4/M5 replace
-    specific NodeSinks with truly parallel accumulate/merge sinks
-    behind this same interface.
+    Takes what each input pipeline gives into its slot, then runs the node over
+    these inputs.
     """
 
     def __init__(self, node: PhysicalPlan, n_slots: int) -> None:
@@ -269,8 +211,7 @@ class NodeSink(Sink):
     def bound(self) -> PhysicalPlan:
         """The node over its inputs as they came."""
         children = self.node.children()
-        # PrecomputedBatches stands in for a plan without being one
-        inputs: list[Any] = [
+        inputs: list[PhysicalPlan] = [
             (
                 StreamedBatches(
                     batches=m.stream,  # type: ignore[union-attr]
@@ -283,11 +224,6 @@ class NodeSink(Sink):
                     on_each=m.on_each,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
-                else PrecomputedBatches(
-                    batches=m.batches,  # type: ignore[union-attr]
-                    schema=child.output_schema,
-                )
-                if m.batches is not None  # type: ignore[union-attr]
                 else PrecomputedInput(
                     arrays=m.arrays,  # type: ignore[union-attr]
                     schema=child.output_schema,

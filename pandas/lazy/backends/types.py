@@ -143,39 +143,3 @@ def is_index_col(name: str) -> bool:
     False
     """
     return name.startswith(INDEX_COL_PREFIX)
-
-
-def parse_index_level(name: str) -> int | None:
-    """
-    Parse index level from column name.
-
-    Parameters
-    ----------
-    name : str
-        Index column name.
-
-    Returns
-    -------
-    int or None
-        The level number for MultiIndex, None for single index.
-        Returns None if not an index column.
-
-    Examples
-    --------
-    >>> parse_index_level("__index__")
-    None
-    >>> parse_index_level("__index_0__")
-    0
-    >>> parse_index_level("__index_2__")
-    2
-    >>> parse_index_level("my_column")
-    None
-    """
-    if name == INDEX_COL_NAME:
-        return None
-    if name.startswith("__index_") and name.endswith("__"):
-        try:
-            return int(name[8:-2])
-        except ValueError:
-            return None
-    return None

@@ -53,7 +53,7 @@ name, or the one given).
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated expressions of a projection (folding/simplification first maximize exact matches). What several of them have as a part, such as the difference that each `CASE` of TPC-DS q99 tests, is not a column of the plan: the evaluator computes it once (`repeated_parts.py`) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind), `Distinct` over rows that are known to differ (`unique_on`). A second distinct above joins of rows made distinct early goes: on the right of a semi or anti join altogether, on the left it runs after the join (TPC-DS q38 at scale 10: 430 to 297 ms, q87 475 to 373) |
 | 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics. A CSV source gets the types that an earlier read found (`WithTypes` gives them to a query that starts again) |
-All 11 are in the default pipeline (`Optimizer._default_passes`). The former
+All are in the default order (`Optimizer._default_passes`). The former
 `EngineSelection` / `ConversionElimination` passes and `Convert` nodes were
 removed: storage decides, so the optimizer makes no backend decisions (see
 [STORAGE_DECIDES.md](STORAGE_DECIDES.md)).

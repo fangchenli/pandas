@@ -1,368 +1,44 @@
-# Lazy Pandas Kernel Reference
-
-## Overview
-
-This document describes which operations use which backend (Arrow, NumPy, or pandas Cython fallback) in the lazy pandas physical planner.
-
-## Physical Plan Operators
-
-| Operator | Primary Backend | Fallback | Notes |
-|----------|----------------|----------|-------|
-| `PhysicalScan` | Direct extraction | N/A | Extracts arrays from DataFrame |
-| `PhysicalParquetScan` | PyArrow Parquet | N/A | Lazy Parquet with pushdown |
-| `PhysicalFilter` | Arrow/NumPy kernel | pandas DataFrame | Uses `filter` kernel |
-| `PhysicalProject` | Arrow/NumPy kernel | pandas Evaluator | Expression evaluation |
-| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby/aggregate.py` and the other modules of `physical/groupby/`; the Arrow path uses the `group_by` kernel |
-| `PhysicalSort` | Cython radix argsort / radix lexsort | `np.lexsort` | Numeric keys via `pandas._libs.lazy_radix` (single-key parallel radix, multi-key + factorized-string lexsort); Arrow/`np.lexsort` fallback |
-| `PhysicalTopK` | Arrow/NumPy kernel | Full sort | Uses `select_k_unstable` kernel |
-| `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
-| `PhysicalDistinct` | `lazy_rows` hash table over all key columns, on all threads | columns that are not held as 64-bit integers are given equality codes first | Split by key on disk when the rows do not fit the budget |
-| `PhysicalGroupByHead` | pandas `groupby().head(n)` | — | Group-wise head; with a preceding sort gives top-k rows per group |
-| `PhysicalHashJoin` | Cython indexers (integer or text keys) | `pd.merge` (other keys), Grace (size-triggered) | All in `pd.merge`'s row order where it is seen |
-| `PhysicalConvert` | Direct conversion | N/A | Backend conversion |
-
-## Kernel Categories
-
-### Arithmetic Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `add` | `np.add` | `pc.add` | Equivalent |
-| `subtract` | `np.subtract` | `pc.subtract` | Equivalent |
-| `multiply` | `np.multiply` | `pc.multiply` | Equivalent |
-| `divide` | `np.divide` | `pc.divide` | Equivalent |
-| `floor_divide` | `np.floor_divide` | `pc.divide` + `pc.floor` | NumPy faster |
-| `modulo` | `np.mod` | `pc.call_function` | NumPy faster |
-| `power` | `np.power` | `pc.power` | Equivalent |
-| `negate` | `np.negative` | `pc.negate` | Equivalent |
-| `abs` | `np.abs` | `pc.abs` | Equivalent |
-
-### Comparison Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `equal` | `np.equal` | `pc.equal` | Equivalent |
-| `not_equal` | `np.not_equal` | `pc.not_equal` | Equivalent |
-| `less` | `np.less` | `pc.less` | Equivalent |
-| `less_equal` | `np.less_equal` | `pc.less_equal` | Equivalent |
-| `greater` | `np.greater` | `pc.greater` | Equivalent |
-| `greater_equal` | `np.greater_equal` | `pc.greater_equal` | Equivalent |
-
-### Logical Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `and_` | `np.logical_and` | `pc.and_` | Equivalent |
-| `or_` | `np.logical_or` | `pc.or_` | Equivalent |
-| `invert` | `np.logical_not` | `pc.invert` | Equivalent |
-
-### String Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `str_lower` | pandas StringMethods | `pc.utf8_lower` | **Arrow 2-10x faster** |
-| `str_upper` | pandas StringMethods | `pc.utf8_upper` | **Arrow 2-10x faster** |
-| `str_len` | pandas StringMethods | `pc.utf8_length` | **Arrow 2-10x faster** |
-| `str_len_bytes` | pandas `encode` and `len` | `pc.binary_length` | **Arrow only reads the offsets** |
-| `str_strip` | pandas StringMethods | `pc.utf8_trim_whitespace` | **Arrow 2-10x faster** |
-| `str_contains` | pandas StringMethods | `pc.match_substring_regex` | **Arrow only** |
-| `str_startswith` | pandas StringMethods | `pc.starts_with` | **Arrow only** |
-| `str_endswith` | pandas StringMethods | `pc.ends_with` | **Arrow only** |
-| `str_replace` | pandas StringMethods | `pc.replace_substring_regex` | **Arrow only** |
-| `str_slice` | pandas StringMethods | `pc.utf8_slice_codeunits` | **Arrow only** |
-| `str_lstrip` | pandas StringMethods | `pc.utf8_ltrim_whitespace` | **Arrow only** |
-| `str_rstrip` | pandas StringMethods | `pc.utf8_rtrim_whitespace` | **Arrow only** |
-
-### Null Handling
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `is_null` | `np.isnan` | `pc.is_null` | Arrow handles all nullables |
-| `is_not_null` | `~np.isnan` | `pc.is_valid` | Arrow handles all nullables |
-| `fill_null` | `np.where` | `pc.fill_null` | Equivalent |
-| `coalesce` | N/A | `pc.coalesce` | **Arrow only** |
-
-### Aggregation Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `sum` | `np.nansum` | `pc.sum` | Equivalent |
-| `mean` | `np.nanmean` | `pc.mean` | Equivalent |
-| `min` | `np.nanmin` | `pc.min` | Equivalent |
-| `max` | `np.nanmax` | `pc.max` | Equivalent |
-| `count` | `np.count_nonzero` | `pc.count` | Equivalent |
-| `std` | `np.nanstd` | `pc.stddev` | Equivalent |
-| `var` | `np.nanvar` | `pc.variance` | Equivalent |
-| `first` | `arr[0]` | `pc.first` | Equivalent |
-| `last` | `arr[-1]` | `pc.last` | Equivalent |
-| `n_unique` | `len(np.unique)` | `pc.count_distinct` | Equivalent |
-
-### GroupBy Aggregations
-
-Grouped aggregation has no per-function kernels: `PhysicalHashAggregate`
-(`physical/groupby/aggregate.py`, with key coding in `groupby/keys.py`, reductions in
-`groupby/reduce.py`, sorted keys in `groupby/sorted_keys.py` and the coded group-by
-in `groupby/coded.py`) picks a coded, direct-address, sorted-key or fused
-Cython path, or the Arrow `group_by` kernel. The `groupby_*` and
-`hash_aggregate` kernels of earlier versions were unreachable and are gone.
-
-### Rolling Window Operations
-
-| Kernel | NumPy (fallback) | Bottleneck (fast path) | Performance Notes |
-|--------|------------------|------------------------|-------------------|
-| `rolling_sum` | O(n) cumsum | `bn.move_sum` | **Bottleneck ~100% of pandas** |
-| `rolling_mean` | O(n) cumsum | `bn.move_mean` | **Bottleneck ~100% of pandas** |
-| `rolling_min` | sliding_window_view | `bn.move_min` | **Bottleneck ~100% of pandas** |
-| `rolling_max` | sliding_window_view | `bn.move_max` | **Bottleneck ~100% of pandas** |
-| `rolling_std` | O(n) cumsum variance | `bn.move_std` | **Bottleneck ~100% of pandas** |
-| `rolling_var` | O(n) cumsum variance | `bn.move_var` | **Bottleneck ~100% of pandas** |
-| `rolling_median` | sliding_window_view + nanmedian | `bn.move_median` | **Bottleneck only efficient** |
-| `rolling_argmin` | sliding_window_view | `bn.move_argmin` | Index of min in window |
-| `rolling_argmax` | sliding_window_view | `bn.move_argmax` | Index of max in window |
-| `rolling_rank` | N/A | `bn.move_rank` | **Bottleneck required** |
-
-**Note:** When Bottleneck is installed and `pd.set_option("compute.use_bottleneck", True)`, rolling operations use the C-optimized Bottleneck functions for ~100% of pandas Cython performance. Without Bottleneck, the pure NumPy fallback achieves 54-96% of pandas performance.
-
-### Cumulative Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `cumulative_sum` | `np.nancumsum` | `pc.cumulative_sum` | NumPy slightly faster |
-| `cumulative_min` | `np.minimum.accumulate` | `pc.cumulative_min` | Equivalent |
-| `cumulative_max` | `np.maximum.accumulate` | `pc.cumulative_max` | Equivalent |
-| `cumulative_prod` | `np.nancumprod` | `pc.cumulative_prod` | NumPy slightly faster |
-
-### Fill Operations
-
-| Kernel | NumPy (fallback) | Bottleneck (fast path) | Arrow | Performance Notes |
-|--------|------------------|------------------------|-------|-------------------|
-| `ffill` | `np.maximum.accumulate` trick | `bn.push` | `pc.fill_null_forward` | **Bottleneck faster** |
-| `bfill` | reverse + accumulate | `bn.push` (reversed) | `pc.fill_null_backward` | **Bottleneck faster** |
-| `interpolate_linear` | `np.interp` | N/A | N/A | NumPy only |
-
-**Note:** With Bottleneck, ffill/bfill operations are significantly faster than the pure NumPy fallback.
-
-### Join Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `semi_join` | `hashtable.ismember` | `pa.Table.join` | Which left rows have a match; for keys that are neither integers nor text. An anti join negates it |
-
-The other joins are not kernels: see `physical/join/`.
-
-### Datetime Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `dt_year` | View cast | `pc.year` | Arrow slightly faster |
-| `dt_month` | View cast | `pc.month` | Arrow slightly faster |
-| `dt_day` | View cast | `pc.day` | Arrow slightly faster |
-| `dt_hour` | View cast | `pc.hour` | Arrow slightly faster |
-| `dt_minute` | View cast | `pc.minute` | Arrow slightly faster |
-| `dt_second` | View cast | `pc.second` | Arrow slightly faster |
-| `dt_day_of_week` | View cast | `pc.day_of_week` | Equivalent |
-| `dt_day_of_year` | Calculation | `pc.day_of_year` | Equivalent |
-| `dt_strftime` | `strftime` loop | `pc.strftime` | **Arrow faster** |
-
-### Sort/Selection Operations
-
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `sort_indices` | Cython LSD radix argsort (`lazy_radix`), thread-parallel ≥1M; k-way merge / `np.argsort` fallback | `pc.sort_indices` | Radix ~130 ms/10M float64, faster than Polars `arg_sort` |
-| `take` | `arr[indices]` | `pc.take` | Equivalent |
-| `select_k_unstable` | `np.argpartition` | `pc.select_k_unstable` | NumPy slightly faster |
-| `unique` | sortedness-aware first-occurrence kernel (diff-based when sorted, hash-based `duplicated()` otherwise — no argsort) | `pc.unique` | Equivalent |
-| `unique_indices` | sortedness-aware first-occurrence kernel (diff-based when sorted, hash-based `duplicated()` otherwise — no argsort) with return_index | N/A | **NumPy only** |
-
-## Backend Routing
-
-**Storage decides** (see [STORAGE_DECIDES.md](STORAGE_DECIDES.md)). Each
-operation runs on the kernels of the format its inputs are stored in. No column
-is converted to reach a kernel, and there are no Arrow-preferred operations.
-The router (`backends/router.py`) returns:
-
-- `arrow` when every array input is Arrow;
-- `numpy` when every input is NumPy, or every input is a scalar;
-- `eager` when inputs mix the two formats. Eager pandas then runs the
-  operation on the columns as stored, as a recorded `LazyFallbackWarning`.
-
-A kernel that cannot serve an input raises `KernelUnavailable` and the call
-goes to eager. Examples: Arrow `ffill`/`bfill` with `limit`, and `str_find`
-needing character offsets. Arrow `diff`, `pct_change` and
-`interpolate_linear` were removed, because they ran through `.to_numpy()`;
-on Arrow input they now run in eager.
-
-### Backend routing for group-by
-The path is decided by the storage of the group keys and aggregated values
-only:
-
-- **All Arrow:** sums, counts, means, minima and maxima by a place for each
-  combination of the keys (`places.py`) where there are few, or on numbered keys
-  where a sample shows a group for every second row or more; both read the buffers
-  of the columns and give Arrow columns (2.5M rows, against acero: 20,000 groups 16
-  and 104 ms, 2.1M groups 157 and 464 ms). Else acero, the hybrid nunique path, and the parallel string-hash
-  path.
-- **All NumPy:** the direct-address `np.bincount` kernel for a dense
-  single-int key.
-- **NumPy values, keys in either format:** the coded group-by. Each key is
-  factorized in its own storage into first-appearance codes; sum/count/mean
-  are taken with `np.bincount`, and nunique from (group, value-code) pairs.
-- **All Arrow with nunique:** the same group codes, computed in Arrow, with the
-  other aggregations in acero keyed by the group id.
-- **Anything else:** pandas' groupby on a zero-copy frame, a recorded
-  `LazyFallbackWarning` (e.g. min/max/median on NumPy values).
-
-### Bottleneck-Accelerated Operations
-When Bottleneck is installed (`pip install bottleneck`) and enabled:
-- Rolling window operations: `rolling_sum`, `rolling_mean`, `rolling_min`, `rolling_max`, `rolling_std`, `rolling_var`, `rolling_median`, `rolling_argmin`, `rolling_argmax`, `rolling_rank`
-- Fill operations: `ffill`, `bfill`
-
-## Performance Summary
-
-Standings below are vs **Polars** on the H2O db-benchmark
-(`benchmarks/H2O_BENCHMARK.md`) unless noted vs pandas.
-
-### Where Lazy Pandas Wins (vs Polars)
-1. **Sort (numeric)**: radix argsort, faster than Polars `arg_sort`
-2. **Group-by**: 6 of 10 H2O queries beat Polars (string-key sums up to ~7x,
-   `corr` ~3x, agg-arithmetic ~2x)
-3. **String operations on Arrow data**: faster than pandas
-4. **Filter pushdown / projection pruning**: reduces work before expensive ops
-5. **TopK optimization**: O(n log k) vs O(n log n) for small k. Of several keys the first
-   one leaves few rows to sort; where most rows have its first value, as SQL's `is null`
-   before a key, the next one does (`physical/sort/order.py`, `_candidates`)
-
-### Where Lazy Pandas is Competitive
-1. **Joins**: route to `pd.merge` (≈ pandas merge speed by construction);
-   vs Polars 0.14–1.30x on H2O depending on shape (Polars' parallel hash join
-   wins on string-key/left joins)
-2. **Rolling operations (with Bottleneck)**: ~100% of pandas Cython
-3. **Arithmetic/comparison**: equivalent to pandas
-4. **Fill operations (with Bottleneck)**: ~100% of pandas
-
-### Where Lazy Pandas is Slower (NumPy fallback only)
-Without Bottleneck installed:
-1. **ffill/bfill**: ~25% of pandas (Cython vs pure NumPy)
-2. **Rolling sum/mean**: 65-77% of pandas
-3. **Rolling std**: 54-64% of pandas
-
-**Recommendation**: Install Bottleneck for optimal performance: `pip install bottleneck`
-
-## Fallback Behavior
-
-When a kernel is unavailable:
-1. **Strict mode** (`strict=True`): Raises `NotImplementedError`
-2. **Normal mode**: Falls back to pandas DataFrame operations with warning
-
-## Parallelism
-
-The physical planner supports parallel execution at multiple levels:
-
-### Parallel Expression Evaluation
-
-When a projection has many expressions (≥8 by default), expressions are evaluated
-in parallel using `ThreadPoolExecutor`. Each thread gets its own `ArrayEvaluator`
-to avoid contention.
-
-**Configuration**: `ExecutionContext.parallel_threshold` (default: 8)
-
-### Parallel Join Sides
-
-Left and right sides of a hash join are executed in parallel, allowing independent
-subplans to overlap. This is particularly beneficial for complex joins where both
-sides involve significant computation.
-
-### Iterative Query Optimization
-
-The optimizer runs passes iteratively (up to 3 iterations by default) until a
-fixpoint is reached. This allows compound optimizations where one pass creates
-opportunities for another.
-
-### Scaling Behavior
-
-| Dataset Size | Physical Planner Improvement |
-|-------------|------------------------------|
-| ~3M rows | ~1.0x (overhead dominates) |
-| ~10M rows | ~1.4x |
-| ~20M rows | ~1.7x |
-
-**Note**: Parallelism benefits scale with data size. For small datasets (<3M rows),
-the overhead may exceed the benefit.
-
-## Lazy File Scanning
-
-The `scan()` function enables lazy reading of files with optimization pushdown.
-
-### Supported Formats
-
-| Format | Status | Pushdown Support |
-|--------|--------|------------------|
-| Parquet | ✅ Implemented | Predicate (incl. row-group statistics) + Projection |
-| CSV | ✅ Implemented | Projection, limit |
-| JSON | 🚧 Planned | Projection only |
-
-### Path Types
-
-| Path Type | Example | Notes |
-|-----------|---------|-------|
-| Local file | `scan("data.parquet")` | Single file |
-| Glob pattern | `scan("data/*.parquet")` | Multiple files |
-| S3 URL | `scan("s3://bucket/data.parquet")` | Requires fsspec |
-| GCS URL | `scan("gs://bucket/data.parquet")` | Requires gcsfs |
-| HTTPS URL | `scan("https://example.com/data.parquet")` | Direct download |
-
-### Predicate Pushdown
-
-Filters are converted to PyArrow compute expressions and pushed to the Parquet reader:
-
-```python
-from pandas.lazy import scan, col
-
-# Filter is pushed to Parquet reader
-ldf = scan("data.parquet").filter(col("value") > 100)
-result = ldf.collect(use_physical_planner=True)
-```
-
-Supported predicates:
-- Comparison: `>`, `>=`, `<`, `<=`, `==`, `!=`
-- Logical: `&` (and), `|` (or), `~` (not)
-
-### Projection Pushdown
-
-Only columns actually used in the query are read from the file:
-
-```python
-# Only reads columns "a" and "b" from Parquet
-ldf = scan("data.parquet").select("a", "b")
-result = ldf.collect(use_physical_planner=True)
-```
-
-## Files Reference
-
-| File | Description |
-|------|-------------|
-| `pandas/lazy/scan.py` | `scan()` function and format detection |
-| `pandas/lazy/physical/` | Physical operators (scan, groupby, join, sort, distinct, fused, ...) |
-| `pandas/lazy/backends/__init__.py` | Kernel registry and dispatch |
-| `pandas/lazy/backends/_bottleneck.py` | Bottleneck integration and configuration |
-| `pandas/lazy/backends/router.py` | Backend routing logic |
-| `pandas/lazy/backends/array_eval.py` | Expression evaluation |
-| `pandas/lazy/backends/numpy/core.py` | NumPy arithmetic/comparison kernels |
-| `pandas/lazy/backends/numpy/datetime.py` | NumPy datetime kernels |
-| `pandas/lazy/backends/numpy/join.py` | Matching rows of integer keys, semi join |
-| `pandas/lazy/backends/{numpy,arrow}/window.py` | Rolling and cumulative kernels |
-| `pandas/lazy/backends/{numpy,arrow}/neighbors.py` | Shifts and fills |
-| `pandas/lazy/backends/{numpy,arrow}/sort.py` | Sorts, ranks, top-k |
-| `pandas/lazy/backends/{numpy,arrow}/reductions.py` | Totals of a column |
-| `pandas/lazy/backends/arrow/core.py` | Arrow arithmetic/comparison kernels |
-| `pandas/lazy/backends/arrow/string.py` | Arrow string kernels |
-| `pandas/lazy/backends/arrow/datetime.py` | Arrow datetime kernels |
-| `pandas/lazy/backends/arrow/groupby.py` | Arrow groupby kernels |
-| `pandas/lazy/backends/arrow/join.py` | Arrow semi join |
-
-## Cython kernels (`pandas/_libs/`)
-
-| kernel | file | role |
+# Kernels
+
+A kernel computes one operation over whole columns of one storage. There are three kinds.
+
+## Registered kernels: one operation, one storage
+
+`@register_kernel("add", "numpy")` in `backends/numpy/` and `backends/arrow/` (131
+operations). `backends/array_eval.py` calls them for the steps of an expression. Most wrap
+one function of NumPy or `pyarrow.compute` and add what pandas does differently, such as NaN
+as a missing value or the type of an integer division.
+
+| Operations | NumPy | Arrow |
+|---|---|---|
+| arithmetic, comparisons, `and`, `or`, `not`, `isin`, `between`, `clip` | yes | yes |
+| missing values: `is_null`, `fill_null`, `coalesce`, `ffill`, `bfill` | yes | yes |
+| totals of a column: `sum`, `mean`, `min`, `max`, `count`, `std`, `var`, `first`, `last`, `n_unique` | yes | yes |
+| `median` | | yes |
+| running totals, `shift`, ranks, sorts | yes | yes |
+| `diff`, `pct_change`, rolling windows | yes | |
+| parts of a time | yes | yes |
+| rounding of times | yes | |
+| time zones | | yes |
+| text functions | | yes |
+
+Where a column has no kernel in its storage, eager pandas computes the step: see
+[PHYSICAL_DEFAULT.md](PHYSICAL_DEFAULT.md). NumPy columns of texts are always done this
+way; pandas 3 stores texts in Arrow, so they are rare.
+
+## Kernels of pandas
+
+Group-bys, joins and windows use the functions behind eager pandas where they are the
+fastest way to the same answer: `pd.merge` for keys that are neither numbers, times nor
+texts, `group_quantile`, the rolling windows, `factorize`, and the as-of join.
+
+## Our own, in Cython and C++
+
+`pandas/_libs/lazy_*.pyx` and `pandas/_libs/simd/`. They run without the interpreter lock,
+most on all threads, and read NumPy columns and the pieces of Arrow columns where they lie.
+The numbers are from a machine with 4 cores.
+
+| Kernel | File | What it does, and what it gained |
 |---|---|---|
 | single-pass hash join | `lazy_join.pyx` | CSR-grouped open-addressing build + nogil thread-parallel count/fill probe; selective int-key inner joins (single key, or two int keys packed into one int64); feeds `PhysicalHashJoin._try_cython_join` and `PhysicalJoinChain` steps |
 | text join keys, and integers too far apart to pack, as small integers | `lazy_text_join.pyx` | one open-addressing table entered by all threads (compare-and-swap), 32 hash bits and a row per slot, texts compared exactly, prefetched in blocks; `TextKeys` (`backends/arrow/text_keys.py`) feeds every integer join path |
@@ -388,4 +64,4 @@ result = ldf.collect(use_physical_planner=True)
 | `when` of values of eight bytes | `lazy_filter.pyx` | `choose`: a column or a constant on either side, 1.7 → 0.4 ns a row against `np.where`; partial sums of a morsel (`lazy_morsel.slot_sums`) take whole numbers too and all columns in one call: TPC-DS q99 at SF-10 165 → 143 ms |
 | sum and count of a float column | `lazy_fused_agg.pyx` | `float_total`: one pass, NaN and missing values left out |
 | `isin` with up to 64 whole numbers | `lazy_join.pyx` | `hashed_member_chunk`: a multiplier is looked for that gives each member a slot of its own among 4,096, so a row takes one multiplication and one comparison, on all threads (`backends/numpy/core._hashed_isin`, from 65,536 rows); 10M rows and 10 members: `np.isin` 60 ms, 7 here |
-| fused filter+aggregate | `lazy_fused_agg.pyx` | chunk-vectorized single pass: range predicates into an L1-resident 4096-row mask, accumulators consume the masked chunk (sum / sum-of-product / count / min / max, plus grouped variants with `sum(a*(1-b))` forms); ungrouped fusion is ON via `PhysicalFusedFilterAgg` (q6 0.29x controlled, beats Polars); grouped fusion is translation-gated OFF (measured losses — scatter cannot auto-vectorize, fetch copies beat selective baselines) |
+| fused filter+aggregate | `lazy_fused_agg.pyx` | chunk-vectorized single pass: range predicates into an L1-resident 4096-row mask, accumulators consume the masked chunk (sum / sum-of-product / count / min / max, plus grouped variants with `sum(a*(1-b))` forms); without keys via `PhysicalFusedFilterAgg` (`physical/fused.py`); with keys it runs where its keys and tests are read in place (`physical/fused_translate.py`) |

@@ -8,7 +8,7 @@ rows by a hash of the (combined) group key into ``n_buckets`` buckets, such that
 **every group lands wholly in one bucket**. The Python driver then runs Arrow's
 group_by on each bucket on its own thread (pyarrow releases the GIL) and simply
 concatenates the per-bucket results — no cross-bucket merge, because groups do
-not span buckets. See docs/PARALLEL_GROUPBY_SCOPE.md.
+not span buckets.
 
 The work is a counting sort by bucket (histogram + scatter), two nogil passes
 over the row indices — replacing the ``np.argsort``-based partition that
@@ -62,7 +62,7 @@ cnp.import_array()
 cdef uint64_t GOLDEN = <uint64_t>0x9E3779B97F4A7C15
 
 # ---------------------------------------------------------------------------
-# Parallel string-key factorize (docs/STRING_HASH_AGGREGATE_KERNEL.md).
+# Parallel string-key factorize.
 #
 # Arrow's group_by on raw string keys is single-threaded and ~2x Polars on
 # high-cardinality string groups; dict-encoding doesn't help when keys are

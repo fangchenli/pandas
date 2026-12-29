@@ -1498,8 +1498,7 @@ def _write_report(path, sf, conv_ms, rows, geo, totals):
         )
     lines += [
         "",
-        "Regenerate: `python lazy_dev/benchmarks/bench_tpch.py --sf 1 "
-        "--report lazy_dev/benchmarks/TPCH_BENCHMARK.md`",
+        "Regenerate: `python lazy_dev/benchmarks/bench_tpch.py --sf 1 --report FILE`",
         "",
     ]
     with open(path, "w") as f:

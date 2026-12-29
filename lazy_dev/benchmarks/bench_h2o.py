@@ -5,7 +5,7 @@ H2O.ai db-benchmark ("Database-like ops benchmark") for lazy pandas vs Polars.
 The de-facto cross-engine DataFrame benchmark (maintained by DuckDB Labs:
 https://github.com/duckdblabs/db-benchmark). It measures the two primitives a
 DataFrame engine lives or dies on - group-by and join - with no SQL parser
-needed, so it maps directly onto our lazy API. See docs/BENCHMARK_SUITES.md.
+needed, so it maps directly onto our lazy API.
 
 This is a faithful Python port of the h2oai data schema and the 10 group-by +
 5 join queries, run against both lazy pandas and Polars at a configurable

@@ -1422,11 +1422,11 @@ def _arrow_numbers(v: pa.Array | pa.ChunkedArray, func: str) -> np.ndarray | Non
 
 
 def _row_numbers(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
-    """Each row's number as float64, NaN where ``v`` is missing: a first /
-    last of them is the row to take ``v`` at."""
+    """Each row's number as float64, NaN where ``v`` is missing (NaN is missing too):
+    a first / last of them is the row to take ``v`` at."""
     rows = np.arange(len(v), dtype=np.float64)
-    if v.null_count:
-        rows[selection_to_numpy(v.is_null())] = np.nan
+    if v.null_count or pa.types.is_floating(v.type):
+        rows[selection_to_numpy(v.is_null(nan_is_null=True))] = np.nan
     return rows
 
 

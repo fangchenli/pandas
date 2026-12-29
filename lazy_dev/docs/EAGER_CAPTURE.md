@@ -26,7 +26,7 @@ the queries over it on several workers: see "Code written for eager pandas" in
 
 This file says what holds now. The study that led here, the approaches that were
 compared and the numbers of each round are in its git history (until
-2026-12-22); [ADOPTION.md](ADOPTION.md) has the wider argument.
+2026-12-22).
 
 ## The contract
 

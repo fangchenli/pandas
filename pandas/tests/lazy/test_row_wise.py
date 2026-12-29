@@ -1,21 +1,7 @@
 """
-Execution-path regression tests for morsel safety and deferred selection.
-
-From the morsel-driven execution review of e71dfca:
-
-- P0-1: order- or window-dependent expressions (diff, pct_change,
-  cum_mean, rolling_*, shift under a cast, aggregates under a cast) were
-  classified row-wise and ran per morsel, so every morsel restarted the
-  window. Classification now lives in ``pandas.lazy.expr_props`` and
-  fails closed.
-- P0-2: a deferred filter's selection mask (``SELECTION_COL``) was
-  dropped by the streaming aggregation path, so filtered-out rows were
-  aggregated. Deferral past non-row-wise projections was wrong too.
-
-Each end-to-end test pairs the expression under test with a string op
-(the compute-bound class that triggers morsel parallelism), uses small
-morsels with an uneven tail, and checks both the result and which
-execution path ran.
+Which expressions work row by row (``pandas.lazy.expr_props``), and queries where a
+wrong answer to that would show: windows beside texts, and group-bys above a filter
+whose rows are left out late.
 """
 
 import numpy as np
@@ -40,37 +26,7 @@ from pandas.lazy.ir import (
 
 pytest.importorskip("pyarrow")
 
-# 1000 rows in 300-row morsels: three full morsels and a 100-row tail
 N_ROWS = 1000
-MORSEL = 300
-
-
-@pytest.fixture
-def small_morsels(monkeypatch):
-    import pandas.lazy.engine.parallel as par
-
-    monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 2 * MORSEL)
-    # no kernel class takes the morsel path by default (string kernels split
-    # their own rows); route string chains there so the path stays tested
-    monkeypatch.setattr(par, "_COMPUTE_BOUND_PREFIXES", ("str_",))
-    with pd.option_context("compute.lazy.morsel_size", MORSEL):
-        yield
-
-
-@pytest.fixture
-def morsel_calls(monkeypatch):
-    """Record each run_morsel_parallel call (the parallel path ran)."""
-    import pandas.lazy.engine.parallel as par
-
-    calls = []
-    real = par.run_morsel_parallel
-
-    def spy(*args, **kwargs):
-        calls.append(args[0])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(par, "run_morsel_parallel", spy)
-    return calls
 
 
 def _frame():
@@ -84,7 +40,7 @@ def _frame():
 
 
 # ---------------------------------------------------------------------------
-# classifier unit tests
+# the rule itself
 # ---------------------------------------------------------------------------
 
 x = FieldRef("x")
@@ -156,7 +112,7 @@ def test_kwargs_ir_nodes_are_walked():
 
 
 # ---------------------------------------------------------------------------
-# P0-1 end to end: unsafe expressions next to a string op
+# expressions that are not row-wise beside a text function
 # ---------------------------------------------------------------------------
 
 UNSAFE = [
@@ -186,7 +142,7 @@ UNSAFE = [
 
 
 @pytest.mark.parametrize("name,make,ref", UNSAFE, ids=[u[0] for u in UNSAFE])
-def test_unsafe_expression_with_string_op(name, make, ref, small_morsels):
+def test_unsafe_expression_with_string_op(name, make, ref):
     df = _frame()
     result = (
         df.lazy()
@@ -200,35 +156,8 @@ def test_unsafe_expression_with_string_op(name, make, ref, small_morsels):
     assert result["S"].iloc[-1] == df["s"].iloc[-1].upper()
 
 
-@pytest.mark.parametrize("name,make,ref", UNSAFE, ids=[u[0] for u in UNSAFE])
-def test_unsafe_expression_is_not_morsel_parallel(
-    name, make, ref, small_morsels, morsel_calls
-):
-    df = _frame()
-    df.lazy().with_columns(col("s").str.upper().alias("S"), make().alias("d")).collect(
-        use_physical_planner=True
-    )
-    assert morsel_calls == []
-
-
-def test_safe_string_chain_still_runs_morsel_parallel(small_morsels, morsel_calls):
-    df = _frame()
-    result = (
-        df.lazy()
-        .with_columns(
-            col("s").str.upper().alias("S"),
-            (col("x") * 2).cast("float64").alias("d"),
-        )
-        .collect(use_physical_planner=True)
-    )
-    assert len(morsel_calls) == 1
-    tm.assert_numpy_array_equal(
-        result["d"].to_numpy(dtype="float64"), (df["x"] * 2).to_numpy()
-    )
-
-
 # ---------------------------------------------------------------------------
-# P0-2: deferred selection through grouped aggregation paths
+# rows of a filter left out late, below a group-by
 # ---------------------------------------------------------------------------
 
 
@@ -243,22 +172,7 @@ def _arrow_frame(n=4000, n_groups=10):
     )
 
 
-def _spy_streaming(monkeypatch):
-    from pandas.lazy.physical.groupby import acero_batches
-
-    calls = []
-    real = acero_batches.group_batches
-
-    def spy(*args):
-        calls.append(True)
-        return real(*args)
-
-    monkeypatch.setattr(acero_batches, "group_batches", spy)
-    return calls
-
-
-def test_deferred_selection_streaming_groupby(small_morsels, morsel_calls, monkeypatch):
-    streaming = _spy_streaming(monkeypatch)
+def test_filter_below_group_by():
     df = _arrow_frame()
     result = (
         df.lazy()
@@ -267,7 +181,6 @@ def test_deferred_selection_streaming_groupby(small_morsels, morsel_calls, monke
         .agg(col("v").sum().alias("total"))
         .collect(use_physical_planner=True)
     )
-    assert morsel_calls and streaming  # the path under test ran
     assert result["total"].sum() == 3000
     expected = df[df["s"] == "a"].groupby("g")["v"].sum()
     tm.assert_numpy_array_equal(
@@ -276,10 +189,7 @@ def test_deferred_selection_streaming_groupby(small_morsels, morsel_calls, monke
     )
 
 
-def test_streamed_sum_of_missing_values_is_zero(small_morsels, monkeypatch):
-    # each batch is grouped by itself: a group whose values are all missing
-    # sums to 0, as it does when the table is grouped at once
-    streaming = _spy_streaming(monkeypatch)
+def test_sum_of_missing_values_is_zero():
     df = _arrow_frame()
     df["v"] = df["v"].astype("float64[pyarrow]").mask(df["g"] == 3)
     df["v"] = df["v"].mask((df["g"] == 4) & (df.index < 2000))
@@ -294,16 +204,13 @@ def test_streamed_sum_of_missing_values_is_zero(small_morsels, monkeypatch):
         .collect(use_physical_planner=True)
         .set_index("g")
     )
-    assert streaming
     assert result.loc[3, "total"] == 0
     assert result.loc[3, "n"] == 0
     assert result.loc[4, "total"] == 200
     assert pd.isna(result.loc[5, "total"])
 
 
-def test_streamed_group_by_of_no_rows(small_morsels, monkeypatch):
-    # a filter leaves no row in any batch
-    streaming = _spy_streaming(monkeypatch)
+def test_group_by_of_no_rows():
     result = (
         _arrow_frame()
         .lazy()
@@ -312,18 +219,11 @@ def test_streamed_group_by_of_no_rows(small_morsels, monkeypatch):
         .agg(col("v").sum().alias("total"), col("v").mean().alias("m"))
         .collect(use_physical_planner=True)
     )
-    assert streaming
     assert list(result.columns) == ["g", "total", "m"]
     assert len(result) == 0
 
 
-def test_deferred_selection_streaming_high_cardinality_fallback(
-    small_morsels, monkeypatch
-):
-    # every group key is unique: the first partial barely reduces, so the
-    # streaming path bails to the one-shot aggregation, which must still
-    # honor the deferred selection
-    streaming = _spy_streaming(monkeypatch)
+def test_filter_below_group_by_of_many_groups():
     df = _arrow_frame(n_groups=4000)
     result = (
         df.lazy()
@@ -332,7 +232,6 @@ def test_deferred_selection_streaming_high_cardinality_fallback(
         .agg(col("v").sum().alias("total"), col("v").mean().alias("m"))
         .collect(use_physical_planner=True)
     )
-    assert streaming
     assert len(result) == 3000
     assert result["total"].sum() == 3000
 

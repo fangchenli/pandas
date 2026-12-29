@@ -289,19 +289,6 @@ def _parted_n_unique(arr: np.ndarray) -> int | None:
     )
 
 
-def _temporal_quantile(arr: np.ndarray, q: float, interpolation: str) -> np.generic:
-    """The quantile of a datetime / timedelta column by eager's own code
-    (exact on the ticks; NumPy's quantile of datetimes rounds through
-    float64); NaT, in the column's unit, when no value is there."""
-    from pandas.core.array_algos.quantile import quantile_with_mask
-
-    nat = np.array(["NaT"], dtype=arr.dtype)[0]  # (in the column's unit)
-    found = quantile_with_mask(
-        arr, np.isnat(arr), nat, np.array([q], dtype=np.float64), interpolation
-    )
-    return found[0]
-
-
 def _first_value(arr: np.ndarray) -> object:
     """The first value that is not missing."""
     import pandas as pd

@@ -1459,12 +1459,7 @@ def test_error_of_a_query_can_be_pickled():
     assert str(loaded) == str(raised.value)
 
 
-def test_first_category_of_a_group_read_in_batches():
-    from pandas.lazy.physical.groupby.acero_batches import takes_batches
-    from pandas.lazy.planning import PhysicalPlanner
-
+def test_first_category_of_a_group():
     df = pd.DataFrame({"g": [1, 1, 2], "s": pd.Categorical(["b", "a", "a"])})
     query = df.lazy().group_by("g").agg(col("s").first().alias("f"))
     assert _all_modes(query)["f"].astype(str).tolist() == ["b", "a"]
-    node = PhysicalPlanner().plan(query._plan)
-    assert not takes_batches(node, ["g"], [("f", "s", "first")])

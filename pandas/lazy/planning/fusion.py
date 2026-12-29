@@ -114,8 +114,7 @@ def fuse_filter_aggregates(plan: PhysicalPlan) -> PhysicalPlan:
     # An ungrouped `select(col.sum())` lowers to a reducing project at
     # the tail of the fused pipeline rather than a HashAggregate node, so
     # Shape A misses it and it falls to the row-compacting generic
-    # pipeline (measured 5x slower than the kernel — see
-    # lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md). Peel the terminal aggregate
+    # pipeline (measured 5x slower than the kernel). Peel the terminal aggregate
     # project off, reuse the same translator with a no-group shim.
     if isinstance(plan, PhysicalFusedPipeline) and isinstance(plan.input, PhysicalScan):
         ops = plan.operations
@@ -190,8 +189,7 @@ def fuse_join_aggregates(plan: PhysicalPlan) -> PhysicalPlan:
     Static gate: inner join with int keys feeding a non-empty group. The
     aggregate may be anything (re-run unchanged over the narrow input);
     runtime ``_build_narrow`` falls back if a referenced column cannot be
-    resolved off one side. See PhysicalFusedJoinAgg /
-    lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md.
+    resolved off one side. See PhysicalFusedJoinAgg.
     """
     plan = with_rewritten_children(plan, fuse_join_aggregates)
 
