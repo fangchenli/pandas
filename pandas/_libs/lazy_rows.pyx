@@ -29,7 +29,10 @@ from cpython.ref cimport (
     PyObject,
 )
 from cython cimport Py_ssize_t
-from libc.math cimport NAN
+from libc.math cimport (
+    NAN,
+    fabs,
+)
 from libc.stdint cimport (
     INT32_MAX,
     INT64_MAX,
@@ -880,6 +883,7 @@ def halved(const wide_t[::1] values, half_t[::1] out):
 cdef enum:
     # rows whose places are found before their values are added
     PLACE_BLOCK = 512
+    SUMS_AT_ONCE = 4  # (sums of floats, see ``_Steps.begin``)
     BLOCK_BYTES = 64  # (a bit for each)
     # ``add_at_keys``: what is done with the values of a key's rows
     SUM_FLOAT = 0
@@ -1294,61 +1298,82 @@ cdef inline void _add_spread(double* place, Py_ssize_t n_places, double x) noexc
     place[2 * n_places] = n
 
 
-cdef void _apply(
-    int kind, void* into, const int64_t* at, Stored* column, Py_ssize_t start,
-    const int32_t* chosen, Py_ssize_t m, Py_ssize_t n_places, double* f, bint loaded
+cdef const double* _floats_of(
+    Stored* column, Py_ssize_t start, const int32_t* chosen, Py_ssize_t m, double* room
 ) noexcept nogil:
-    """A step of ``aggregate_at_places`` for the ``m`` rows from ``start`` on, or those
-    ``chosen``. ``f`` has room for floats, or has them already (``loaded``)."""
+    """The ``m`` values of a column from ``start`` on, or those ``chosen``: where they
+    are stored or in ``room``, NaN for a missing one."""
+    cdef:
+        uint8_t present[PLACE_BLOCK]
+        bint gaps = column.valid != NULL
+        Py_ssize_t j
+    if chosen != NULL:
+        _load_rows[double](column, chosen, m, room)
+        for j in range(m if gaps else 0):
+            room[j] = room[j] if _has_value(column, chosen[j]) else NAN
+        return room
+    if gaps:
+        gaps = _have_values(column, start, m, present)
+    if column.kind == AS_DOUBLE and not gaps:
+        return <const double*>column.data + start
+    _load[double](column, start, m, room)
+    if gaps:
+        for j in range(m):
+            room[j] = room[j] if present[j] else NAN
+    return room
+
+
+cdef void _apply_whole(
+    int kind, int64_t* into, const int64_t* at, Stored* column, Py_ssize_t start,
+    const int32_t* chosen, Py_ssize_t m
+) noexcept nogil:
+    """A step of ``aggregate_at_places`` in whole numbers, for the ``m`` rows from
+    ``start`` on, or those ``chosen``."""
     cdef:
         int64_t v[PLACE_BLOCK]
-        int64_t* whole = <int64_t*>into
-        double* real = <double*>into
         int64_t neutral
         uint8_t present[PLACE_BLOCK]
         bint gaps = column.valid != NULL
         Py_ssize_t j
-    if loaded:
-        gaps = False
-    elif gaps and chosen == NULL:
-        gaps = _have_values(column, start, m, present)
-    elif gaps:
-        for j in range(m):
+    if chosen == NULL:
+        _load[int64_t](column, start, m, v)
+        gaps = gaps and _have_values(column, start, m, present)
+    else:
+        _load_rows[int64_t](column, chosen, m, v)
+        for j in range(m if gaps else 0):
             present[j] = _has_value(column, chosen[j])
-    # (a missing value becomes one that the step does not count)
-    if kind in (SUM_INT, MIN_INT, MAX_INT):
-        if chosen == NULL:
-            _load[int64_t](column, start, m, v)
-        else:
-            _load_rows[int64_t](column, chosen, m, v)
-        if gaps:
-            neutral = 0
-            if kind == MIN_INT:
-                neutral = INT64_MAX
-            elif kind == MAX_INT:
-                neutral = INT64_MIN
-            for j in range(m):
-                v[j] = v[j] if present[j] else neutral
-    elif not loaded:
-        if chosen == NULL:
-            _load[double](column, start, m, f)
-        else:
-            _load_rows[double](column, chosen, m, f)
-        if gaps:
-            for j in range(m):
-                f[j] = f[j] if present[j] else NAN
+    if gaps:
+        # (a missing value becomes one that the step does not count)
+        neutral = 0
+        if kind == MIN_INT:
+            neutral = INT64_MAX
+        elif kind == MAX_INT:
+            neutral = INT64_MIN
+        for j in range(m):
+            v[j] = v[j] if present[j] else neutral
     if kind == SUM_INT:
         for j in range(m):
-            whole[at[j]] = <int64_t>(<uint64_t>whole[at[j]] + <uint64_t>v[j])
+            into[at[j]] = <int64_t>(<uint64_t>into[at[j]] + <uint64_t>v[j])
     elif kind == MIN_INT:
         for j in range(m):
-            if v[j] < whole[at[j]]:
-                whole[at[j]] = v[j]
+            if v[j] < into[at[j]]:
+                into[at[j]] = v[j]
     elif kind == MAX_INT:
         for j in range(m):
-            if v[j] > whole[at[j]]:
-                whole[at[j]] = v[j]
-    elif kind == SUM_FLOAT:
+            if v[j] > into[at[j]]:
+                into[at[j]] = v[j]
+
+
+cdef void _apply_floats(
+    int kind, void* into, const int64_t* at, const double* f, Py_ssize_t m,
+    Py_ssize_t n_places
+) noexcept nogil:
+    """A step of ``aggregate_at_places`` for ``m`` floats, NaN for a missing one."""
+    cdef:
+        int64_t* whole = <int64_t*>into
+        double* real = <double*>into
+        Py_ssize_t j
+    if kind == SUM_FLOAT:
         for j in range(m):
             if f[j] == f[j]:
                 add_exactly(&real[at[j]], &real[n_places + at[j]], f[j])
@@ -1367,6 +1392,20 @@ cdef void _apply(
         for j in range(m):
             if f[j] == f[j] and not real[at[j]] >= f[j]:
                 real[at[j]] = f[j]
+
+
+cdef void _count_missing(
+    int64_t* into, const int64_t* at, const double* f, Py_ssize_t m
+) noexcept nogil:
+    """Take one from the place of each value that is missing."""
+    cdef:
+        int64_t missing = 0
+        Py_ssize_t j
+    for j in range(m):
+        missing += f[j] != f[j]
+    if missing:
+        for j in range(m):
+            into[at[j]] -= f[j] != f[j]
 
 
 def smallest_and_largest(
@@ -1413,6 +1452,33 @@ def smallest_and_largest(
             raise ValueError("not a whole number")
         return <int64_t>real_low, <int64_t>real_high
     return None if low > high else (low, high)
+
+
+cdef inline void _add_side_by_side(
+    const int64_t* at, const double* const* values, double* places, Py_ssize_t m,
+    int width
+) noexcept nogil:
+    """``add_exactly`` for ``width`` columns at once, in steps that the compiler makes
+    SIMD. A place has the totals of all, and then what rounding has added to them."""
+    cdef:
+        double x[SUMS_AT_ONCE]
+        double y, t, c
+        double* total
+        double* lost
+        Py_ssize_t i
+        int j
+    for i in range(m):
+        total = places + at[i] * 2 * width
+        lost = total + width
+        for j in range(width):
+            x[j] = values[j][i]
+        for j in range(width):
+            y = x[j] - lost[j]
+            t = total[j] + y
+            c = (t - total[j]) - y
+            c = c if fabs(c) < 1e308 else 0.0
+            lost[j] = c if x[j] == x[j] else lost[j]
+            total[j] = t if x[j] == x[j] else total[j]
 
 
 cdef class _Places:
@@ -1486,6 +1552,12 @@ cdef class _Steps:
         void** into
         Py_ssize_t n_steps, n_places
         object alive
+        # Of ``begin``: the sums of floats, whose places lie side by side here,
+        # and the rows of each place before those that are added
+        int* sums
+        Py_ssize_t n_sums
+        double* side_by_side
+        int64_t* rows_before
 
     def __cinit__(self, list steps, Py_ssize_t n_rows, Py_ssize_t n_places):
         cdef:
@@ -1523,6 +1595,96 @@ cdef class _Steps:
         free(self.columns)
         free(self.kinds)
         free(self.into)
+        free(self.sums)
+        free(self.side_by_side)
+        free(self.rows_before)
+
+    cdef Py_ssize_t _summed_at_once(self, Py_ssize_t first) noexcept nogil:
+        """How many places side by side the sums from ``first`` on have: one of them
+        may be of no column."""
+        return 2 if self.n_sums - first <= 2 else SUMS_AT_ONCE
+
+    cdef int begin(self, const int64_t[::1] rows) except -1:
+        """Before many rows for each place are added: sums of floats are added up side
+        by side, and of floats only the missing ones are counted. ``rows`` has the rows
+        of each place so far. (``end`` puts the results where they belong.)"""
+        cdef:
+            Py_ssize_t j, i, p, width
+            const double* places
+            double* own
+        self.sums = <int*>malloc(max(self.n_steps, 1) * sizeof(int))
+        self.rows_before = <int64_t*>malloc(self.n_places * sizeof(int64_t))
+        if self.sums == NULL or self.rows_before == NULL:
+            raise MemoryError()
+        memcpy(self.rows_before, &rows[0], self.n_places * sizeof(int64_t))
+        for j in range(self.n_steps):
+            if self.kinds[j] == SUM_FLOAT:
+                self.sums[self.n_sums] = <int>j
+                self.n_sums += 1
+        if self.n_sums == 0 or (self.n_sums == 1 and self.n_places > PLACE_BLOCK):
+            # (one alone, with many places, is as fast where it is)
+            self.n_sums = 0
+            return 0
+        self.side_by_side = <double*>calloc(
+            (self.n_sums + SUMS_AT_ONCE) * 2 * self.n_places, sizeof(double)
+        )
+        if self.side_by_side == NULL:
+            raise MemoryError()
+        for j in range(self.n_sums):
+            places = <const double*>self.into[self.sums[j]]
+            own = self._places_of(j, &width)
+            for p in range(self.n_places):
+                for i in range(2):
+                    own[(2 * p + i) * width] = places[i * self.n_places + p]
+        return 0
+
+    cdef double* _places_of(self, Py_ssize_t j, Py_ssize_t* width) noexcept nogil:
+        """The total of the ``j``-th sum at the first place; the next number of its is
+        ``width`` further."""
+        cdef Py_ssize_t first = j - j % SUMS_AT_ONCE
+        width[0] = self._summed_at_once(first)
+        return self.side_by_side + first * 2 * self.n_places + j - first
+
+    cdef void end(self, const int64_t[::1] rows) noexcept nogil:
+        cdef:
+            Py_ssize_t j, i, p, width
+            double* places
+            const double* own
+            int64_t* counts
+        for j in range(self.n_sums):
+            places = <double*>self.into[self.sums[j]]
+            own = self._places_of(j, &width)
+            for p in range(self.n_places):
+                for i in range(2):
+                    places[i * self.n_places + p] = own[(2 * p + i) * width]
+        for j in range(self.n_steps):
+            if self.kinds[j] == COUNT_FLOAT:
+                counts = <int64_t*>self.into[j]
+                for p in range(self.n_places):
+                    counts[p] += rows[p] - self.rows_before[p]
+
+    cdef void _add_sums(
+        self, const int64_t* at, Py_ssize_t start, Py_ssize_t m
+    ) noexcept nogil:
+        """The ``m`` rows from ``start`` on, to the sums side by side."""
+        cdef:
+            double floats[SUMS_AT_ONCE][PLACE_BLOCK]
+            const double* values[SUMS_AT_ONCE]
+            double* places
+            Py_ssize_t first, j, width
+        first = 0
+        while first < self.n_sums:
+            places = self._places_of(first, &width)
+            for j in range(width):
+                # (a place too many adds up the first column again)
+                values[j] = values[0] if first + j >= self.n_sums else _floats_of(
+                    &self.columns[self.sums[first + j]], start, NULL, m, floats[j]
+                )
+            if width == 2:
+                _add_side_by_side(at, values, places, m, 2)
+            else:
+                _add_side_by_side(at, values, places, m, SUMS_AT_ONCE)
+            first += SUMS_AT_ONCE
 
     cdef void add(
         self, const int64_t* at, Py_ssize_t start, const int32_t* chosen, Py_ssize_t m
@@ -1530,22 +1692,32 @@ cdef class _Steps:
         """The ``m`` rows from ``start`` on, or those ``chosen``, to the places ``at``."""
         cdef:
             double floats[PLACE_BLOCK]
+            const double* values = NULL
             Stored* loaded = NULL  # the column that they are of
             Stored* column
-            bint as_floats
+            int kind
             Py_ssize_t j
+        if self.n_sums:
+            self._add_sums(at, start, m)
         for j in range(self.n_steps):
             column = &self.columns[j]
-            as_floats = self.kinds[j] not in (SUM_INT, MIN_INT, MAX_INT)
-            _apply(
-                self.kinds[j], self.into[j], at, column, start, chosen, m,
-                self.n_places, floats,
-                as_floats and loaded != NULL and column.data == loaded.data
-                and column.kind == loaded.kind and column.valid == loaded.valid
-                and column.offset == loaded.offset,
-            )
-            if as_floats:
+            kind = self.kinds[j]
+            if kind in (SUM_INT, MIN_INT, MAX_INT):
+                _apply_whole(kind, <int64_t*>self.into[j], at, column, start, chosen, m)
+                continue
+            if kind == SUM_FLOAT and self.n_sums:
+                continue
+            if (
+                loaded == NULL or column.data != loaded.data
+                or column.kind != loaded.kind or column.valid != loaded.valid
+                or column.offset != loaded.offset
+            ):
+                values = _floats_of(column, start, chosen, m, floats)
                 loaded = column
+            if kind == COUNT_FLOAT and self.rows_before != NULL:
+                _count_missing(<int64_t*>self.into[j], at, values, m)
+            else:
+                _apply_floats(kind, self.into[j], at, values, m, self.n_places)
 
 
 @cython.boundscheck(False)
@@ -1583,6 +1755,8 @@ def aggregate_at_places(
         raise ValueError("no such rows")
     if rows.shape[0] != places.size + 1 or first.shape[0] != places.size + 1:
         raise ValueError("not as many places as the keys have")
+    if hi - lo >= SUMS_AT_ONCE * rows.shape[0]:
+        todo.begin(rows)
     with nogil:
         i = lo
         while i < hi:
@@ -1596,6 +1770,8 @@ def aggregate_at_places(
                 rows[at[j]] += 1
             todo.add(at, i, NULL, m)
             i += m
+        if todo.rows_before != NULL:
+            todo.end(rows)
     return bool(fits)
 
 

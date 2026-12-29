@@ -37,6 +37,7 @@ from pandas.lazy.physical import (
 )
 from pandas.lazy.physical.base import (
     Again,
+    OnEachBatch,
     PrecomputedInput,
     StreamedBatches,
 )
@@ -105,6 +106,8 @@ class Morsel:
     coded: dict[str, pa.DataType] | None = None
     # how ``stream`` is read once more
     again: Again | None = None
+    # what is done with each batch of ``stream`` where it is read
+    on_each: OnEachBatch | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -277,6 +280,7 @@ class NodeSink(Sink):
                     coded=m.coded,  # type: ignore[union-attr]
                     sample_key=m.sample_key,  # type: ignore[union-attr]
                     again=m.again,  # type: ignore[union-attr]
+                    on_each=m.on_each,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(

@@ -147,6 +147,13 @@ def text_numbers(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """The number in ``ids`` of each value of ``arr``, below 0 for a missing one
     (``TextIds.ids``), and which are missing."""
+    out = numbers_of_texts(arr, ids)
+    missing = (out < 0).view(np.uint8)
+    return out, missing if missing.any() else None
+
+
+def numbers_of_texts(arr: pa.Array | pa.ChunkedArray, ids: TextIds) -> np.ndarray:
+    """The first of ``text_numbers``."""
     out = np.empty(len(arr), dtype=np.int64)
     at = 0
     for chunk in _chunks(arr):
@@ -166,8 +173,7 @@ def text_numbers(
                 part[:] = of_value[indices.to_numpy(zero_copy_only=False)]
             else:
                 values_of_codes(indices.to_numpy(), of_value, part)
-    missing = (out < 0).view(np.uint8)
-    return out, missing if missing.any() else None
+    return out
 
 
 def _value_numbers(

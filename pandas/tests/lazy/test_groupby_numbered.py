@@ -120,6 +120,15 @@ QUERIES = {
     "text_filter": lambda t: (
         t.filter(col("many") > "some text of é 5").group_by("many").agg(*AGGS)
     ),
+    # (most rows are kept: they stay among the others)
+    "most": lambda t: t.filter(col("i") < 90).group_by("few").agg(*AGGS),
+    "most_many": lambda t: t.filter(col("i") < 90).group_by("few", "many").agg(*AGGS),
+    "most_first": lambda t: (
+        t.filter(col("few") != "a")
+        .with_columns((col("v") * 2 - col("i")).alias("w"))
+        .group_by("many", "few")
+        .agg(col("own").first().alias("f"), col("w").sum().alias("s"))
+    ),
     "nothing": lambda t: t.filter(col("i") > 1_000).group_by("many").agg(*AGGS),
     "missing": lambda t: t.group_by("none", "a").agg(*AGGS),
     "median": lambda t: t.group_by("many").agg(col("v").median().alias("m")),

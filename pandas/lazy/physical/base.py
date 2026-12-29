@@ -384,6 +384,15 @@ class Again:
 
 
 @dataclass
+class OnEachBatch:
+    """What the threads that read a scan's batches do with each, set by the group-by
+    that takes them once it knows (``run``). Batches read before that come as they
+    are."""
+
+    run: Callable[[ArrayDict], Any] | None = None
+
+
+@dataclass
 class StreamedBatches(PhysicalPlan):
     """Adapter: the batches of a file-scan pipeline, read as they are
     asked for (once). Stands in for the input of a group-by or a join
@@ -407,6 +416,8 @@ class StreamedBatches(PhysicalPlan):
     sample_key: Callable[[], list[KeySample]] | None = None
     # set where reading them once more is cheap (distinct/two_passes.py)
     again: Again | None = None
+    # for a group-by of a scan's batches (groupby/numbered.py)
+    on_each: OnEachBatch | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

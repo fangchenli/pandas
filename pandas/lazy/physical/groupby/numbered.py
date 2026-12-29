@@ -30,7 +30,7 @@ from pandas.lazy.backends.types import (
 )
 from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.by_parts import INPUT_ROW
-from pandas.lazy.physical.distinct.seen_keys import text_numbers
+from pandas.lazy.physical.distinct.seen_keys import numbers_of_texts
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import (
     LateColumn,
@@ -60,6 +60,10 @@ _REGION_BITS = 6
 _MISSING = -1
 _NO_NUMBER = -2
 
+# From this share of a batch's rows on, the codes of all are numbered: that is faster
+# than to gather those that count
+_MOST_ROWS = 0.5
+
 
 @dataclass
 class NumberedBatch:
@@ -70,6 +74,10 @@ class NumberedBatch:
     arrays: ArrayDict
     others: ArrayDict | None
     grouped: bool = False
+    # its rows, and whether they are counted from its first one so far
+    # (``NumberedKeys.where_read``)
+    n_input: int = 0
+    from_0: bool = False
 
 
 class NumberedKeys:
@@ -78,7 +86,8 @@ class NumberedKeys:
     bytes of the texts, ``most`` at most, and ``release`` gives them back; before
     there is no memory for them, ``make_room`` is to find some.
     ``apart`` gets the rows with a text that has no number, and their input rows
-    (``INPUT_ROW``), on the thread that numbers the batch."""
+    (``INPUT_ROW``), on the thread that numbers the batch. The columns
+    ``row_columns`` hold input rows."""
 
     def __init__(
         self,
@@ -89,6 +98,7 @@ class NumberedKeys:
         release: Callable[[int], None],
         make_room: Callable[[], None],
         apart: Callable[[ArrayDict], ArrayDict],
+        row_columns: set[str],
     ) -> None:
         self.kinds = kinds
         self.coded = coded
@@ -97,6 +107,7 @@ class NumberedKeys:
         self._release = release
         self._make_room = make_room
         self._apart = apart
+        self._row_columns = row_columns
         # makes the partial table of a batch, given its first input row, on the
         # thread that numbers it; None: the caller takes the rows
         self.partial: Callable[[ArrayDict, int], ArrayDict] | None = None
@@ -119,11 +130,31 @@ class NumberedKeys:
     ) -> Iterator[tuple[int, Callable[[], NumberedBatch]]]:
         for batch in batches:
             self._take_memory()
+            if isinstance(batch, NumberedBatch):
+                size = arrays_nbytes(batch.arrays)
+                yield size, functools.partial(self._counted_from, batch, self.n_input)
+                self.n_input += batch.n_input
+                continue
             # (once it is set, all batches to come are made partial tables)
             partial = self.partial
             task = functools.partial(self._numbered, batch, self.n_input, partial)
             self.n_input += n_rows(batch)
             yield arrays_nbytes(batch), task
+
+    def where_read(self, arrays: ArrayDict) -> NumberedBatch:
+        """The partial table of a batch, on the thread that read it: which row of
+        the input its first one is, is not known there."""
+        batch = self._numbered(arrays, 0, self.partial)
+        batch.n_input, batch.from_0 = n_rows(arrays), True
+        return batch
+
+    def _counted_from(self, batch: NumberedBatch, start: int) -> NumberedBatch:
+        """A batch of ``where_read`` whose first row is input row ``start``."""
+        for arrays in (batch.arrays, batch.others or {}):
+            for name in self._row_columns & arrays.keys():
+                arrays[name] = np.asarray(arrays[name]) + start
+        batch.from_0 = False
+        return batch
 
     def _take_memory(self) -> None:
         if self._closed:
@@ -149,10 +180,13 @@ class NumberedKeys:
         partial: Callable[[ArrayDict, int], ArrayDict] | None,
     ) -> NumberedBatch:
         n = n_rows(arrays)
-        rows = None  # (all count)
+        rows = chosen = None  # (all count)
         if SELECTION_COL in arrays:
             chosen = np.asarray(arrays[SELECTION_COL], dtype=bool)
-            if not chosen.all():
+            n_chosen = np.count_nonzero(chosen)
+            if n_chosen < n and (
+                n_chosen < _MOST_ROWS * n or not self._ids.keys() <= self.coded.keys()
+            ):
                 rows = np.flatnonzero(chosen)
         out = dict(arrays)
         numbers = []
@@ -163,7 +197,15 @@ class NumberedKeys:
             else:
                 out[name] = np.zeros(n, dtype=np.int64)
                 np.asarray(out[name])[rows] = numbers[-1]
+        if rows is None and n and min(x.min() for x in numbers) >= 0:
+            # (every text has a number)
+            out[SELECTION_COL] = np.ones(n, dtype=bool) if chosen is None else chosen
+            if partial is None:
+                return NumberedBatch(out, None)
+            return NumberedBatch(partial(out, start), None, grouped=True)
         least = functools.reduce(np.minimum, numbers)
+        if rows is None and chosen is not None:
+            least = np.where(chosen, least, _MISSING)
         counted = least >= 0
         if rows is not None:
             counted, of_rows = np.zeros(n, dtype=bool), counted
@@ -242,7 +284,7 @@ def _numbers_at(
     if rows is not None:
         # (no text that only other rows have)
         arr = _used(codes_at(arr, rows)) if coded else arr.take(pa.array(rows))
-    return text_numbers(arr, ids)[0]
+    return numbers_of_texts(arr, ids)
 
 
 def _used(arr: pa.ChunkedArray) -> pa.ChunkedArray:

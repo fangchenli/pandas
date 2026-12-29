@@ -298,6 +298,11 @@ class MemoryBudget:
             self._choices[key] = (node, value)
         return value
 
+    def choose(self, node: object, what: str, value: object) -> None:
+        """Let ``choice`` give ``value`` from now on."""
+        with self._lock:
+            self._choices[id(node), what] = (node, value)
+
     def use_spill_root(self, root: str | Path | None) -> None:
         """Put spill files under ``root`` (None: the system's temp folder)."""
         self._spill_root = root

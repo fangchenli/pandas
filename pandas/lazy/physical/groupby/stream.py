@@ -126,7 +126,10 @@ if TYPE_CHECKING:
         ArrayDict,
         ArrayLike,
     )
-    from pandas.lazy.physical.base import ExecutionContext
+    from pandas.lazy.physical.base import (
+        ExecutionContext,
+        OnEachBatch,
+    )
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
     from pandas.lazy.physical.groupby.partials import _Plan
     from pandas.lazy.physical.groupby.table import AddedRows
@@ -1249,7 +1252,10 @@ def _run(
     head = next((batch for batch in batches if n_rows(batch)), None)
     batches = with_first(head, batches)
     if head is not None:
-        state = _run_numbered(node, group_cols, specs, context, head, batches, coded)
+        on_each = getattr(node.input, "on_each", None)
+        state = _run_numbered(
+            node, group_cols, specs, context, head, batches, coded, on_each
+        )
         if state is not None:
             return state
     if coded:
@@ -1347,6 +1353,7 @@ def _run_numbered(
     first: ArrayDict,
     batches: Iterator[ArrayDict],
     coded: Mapping[str, pa.DataType],
+    on_each: OnEachBatch | None = None,
 ) -> _Streamed | None:
     """As ``_run``, by the numbers of the texts in the keys (groupby/numbered.py),
     of ``batches``, which begin with ``first``; None, with nothing read, where that
@@ -1381,6 +1388,7 @@ def _run_numbered(
         state.memory.release,
         state._make_room,
         functools.partial(_text_groups, others, kinds, coded),
+        {INPUT_ROW} | {p.first_row for p in (plan, text_plan) if p.first_row},
     )
     state.numbers = numbers
     limit = None if budget is None else budget.share(_PLACING_SHARE)
@@ -1414,6 +1422,8 @@ def _run_numbered(
                 add_held()
                 if numbers.partial is None and state.take_partials():
                     numbers.partial = functools.partial(_batch_groups, state, plan)
+                    if on_each is not None:
+                        on_each.run = numbers.where_read
         add_held()
         state.n_input = numbers.n_input
     except BaseException:

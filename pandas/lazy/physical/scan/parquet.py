@@ -53,6 +53,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.parquet_pieces import has_view_types
+from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.late import (
     raw_items,
     with_late,
@@ -106,6 +107,7 @@ if TYPE_CHECKING:
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import (
         ExecutionContext,
+        OnEachBatch,
         PhysicalPlan,
     )
     from pandas.lazy.physical.scan.key_filter import KeyFilter
@@ -209,6 +211,12 @@ class PhysicalParquetScan(ParquetInfo):
     # Row-wise operators run on each batch on the thread that read it, for
     # a scan whose batches a group-by takes (set by the pipeline engine)
     batch_ops: tuple[PhysicalPlan, ...] = field(default=(), compare=False, repr=False)
+    # Whether each batch of ``stream_rows`` says which of its rows count
+    # (``SELECTION_COL``): where most do, the others are not cut out. For a group-by,
+    # over ``batch_ops`` that may see the others too (set by the pipeline engine)
+    marks_rows: bool = False
+    # What else is done with each batch after ``batch_ops`` (set by the engine)
+    on_each: OnEachBatch | None = field(default=None, compare=False, repr=False)
     # Text columns that ``stream_rows`` batches hold as Arrow dictionaries,
     # with the type of their values (set by the pipeline engine for a sort
     # that carries them or a distinct, physical/text_codes.py)
@@ -368,7 +376,7 @@ class PhysicalParquetScan(ParquetInfo):
             yield from self._execute_small_limit_batches(context)
             return
 
-        if self.batch_ops:
+        if self.batch_ops or self.on_each is not None:
             yield from self._batches_through_ops(dataset, context)
             return
         if self.stream_rows is not None and self.limit is None:
@@ -513,10 +521,16 @@ class PhysicalParquetScan(ParquetInfo):
     ) -> ArrayDict | None:
         """The rows of the row groups that the predicate keeps, as engine
         arrays (as ``_read_rows``); its columns are read and tested first."""
-        found = first.read(file, groups, self._test_table, use_threads)
+        from pandas.lazy.physical.fused import DEFER_SELECTION_MIN_FRACTION
+
+        least = DEFER_SELECTION_MIN_FRACTION if self.marks_rows else None
+        found = first.read(file, groups, self._test_table, use_threads, least)
         if found is None:
             return None
         table, rows = found
+        if self.marks_rows:
+            chosen = rows if rows.dtype == bool else np.ones(len(rows), dtype=bool)
+            return {**self._engine_arrays(table, None), SELECTION_COL: chosen}
         return self._engine_arrays(table, None if numbers is None else numbers[rows])
 
     def _engine_arrays(self, table: pa.Table, numbers: np.ndarray | None) -> ArrayDict:
@@ -650,9 +664,14 @@ class PhysicalParquetScan(ParquetInfo):
         def through(arrays: ArrayDict | None) -> ArrayDict | None:
             if arrays is None:
                 return None
-            return through_operators(self.batch_ops, arrays, context)
+            chosen = arrays.pop(SELECTION_COL, None)
+            out = through_operators(self.batch_ops, arrays, context)
+            if chosen is not None:
+                out = {**out, SELECTION_COL: chosen}
+            run = None if self.on_each is None else self.on_each.run
+            return out if run is None else run(out)
 
-        plain = replace(self, batch_ops=())
+        plain = replace(self, batch_ops=(), on_each=None)
         if self.stream_rows is not None and self.limit is None:
             groups = plain._row_group_batches(dataset, self.stream_rows, then=through)
             if groups is not None:

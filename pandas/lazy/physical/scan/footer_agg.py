@@ -19,6 +19,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.parquet_files import group_rows
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -128,7 +129,7 @@ class PhysicalFooterAggregate(PhysicalPlan):
             metadata = fragment.metadata
             if metadata.num_columns != len(file_schema):
                 return None  # nested columns: leaves do not line up
-            groups = [group.id for group in fragment.row_groups]
+            groups = [group for group, _ in group_rows(fragment)]
             for column in columns:
                 index = file_schema.get_field_index(column)
                 for g in groups:

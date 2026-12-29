@@ -44,13 +44,16 @@ from pandas.lazy.engine.parallel import concat_morsel_results
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
+    PhysicalFusedPipeline,
     PhysicalHashAggregate,
     PhysicalMaterialize,
     PhysicalParquetScan,
     PhysicalPlan,
+    PhysicalProject,
     window_stream,
 )
 from pandas.lazy.physical.base import (
+    OnEachBatch,
     PrecomputedInput,
     concat_batches,
     empty_schema_arrays,
@@ -63,6 +66,10 @@ from pandas.lazy.physical.batching import (
 )
 from pandas.lazy.physical.by_row import works_by_row
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.fused import (
+    projected_schema,
+    runs_on_dropped_rows,
+)
 from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.join import (
     memory as join_memory,
@@ -75,6 +82,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.types import Schema
 
 
 # The rows of a batch whose text keys are to be numbered
@@ -257,6 +266,13 @@ def _batches_of_scan(
     # (the batches are taken as they are: there is nothing to join)
     ops = [op for op in pipeline.operators if not isinstance(op, PhysicalMaterialize)]
     node = _scan_with_operators(scan, ops, ctx)
+    on_each = None
+    if isinstance(node, PhysicalParquetScan) and not ctx.source_index_read:
+        if _may_mark_rows(node, taker):
+            node = dataclasses.replace(node, marks_rows=True)
+        if coded and isinstance(taker, PhysicalHashAggregate):
+            on_each = OnEachBatch()
+            node = dataclasses.replace(node, on_each=on_each)
     stream = node.execute_batches(ctx)
     if not (isinstance(scan, PhysicalParquetScan) and scan.starts_at_once()):
         stream = read_ahead(stream)
@@ -265,7 +281,32 @@ def _batches_of_scan(
         stream=stream,
         coded=coded,
         again=scanned_again(pipeline, node, ctx),
+        on_each=on_each,
     )
+
+
+def _may_mark_rows(scan: PhysicalParquetScan, taker: PhysicalPlan) -> bool:
+    """Whether ``taker`` is a group-by that may get the rows that ``scan`` drops too,
+    with a mask, and what runs on each batch as well."""
+    if not isinstance(taker, PhysicalHashAggregate) or not taker.group_by:
+        return False
+    schema: Schema | None = scan.output_schema
+    for op in scan.batch_ops:
+        steps: list[tuple[Expr, ...] | None]
+        if isinstance(op, PhysicalProject):
+            steps = [op.exprs]
+        elif isinstance(op, PhysicalFusedPipeline):
+            steps = [step.exprs for step in op.operations]
+        else:
+            return False
+        for exprs in steps:
+            # (None: a filter or a limit)
+            if exprs is None or not all(
+                runs_on_dropped_rows(e._ir, schema) for e in exprs
+            ):
+                return False
+            schema = projected_schema(exprs, schema)
+    return True
 
 
 def _joined_batches_of_scan(

@@ -259,9 +259,11 @@ class FilterFirst:
         groups: list[int],
         test: Tester,
         use_threads: bool,
+        as_mask_from: float | None = None,
     ) -> tuple[pa.Table, np.ndarray] | None:
         """The columns at the kept rows, as the file stores them, and those
-        rows' positions; None when no row is kept (see ``categorical``)."""
+        rows' positions; None when no row is kept (see ``categorical``). If at least
+        the share ``as_mask_from`` is kept: the columns of all rows, and a mask."""
 
         read = file.read_row_groups(
             groups,
@@ -282,14 +284,20 @@ class FilterFirst:
                 for name, column in zip(left, more.select(left).columns, strict=True):
                     read = read.append_column(name, column)
             rows = self._kept(read, test, rows)
-        if rows.dtype == bool:
-            # (gathering by position is faster than by a mask, dense or not)
-            rows = nonzero_rows(rows)
-        if len(rows) == 0 and not self.categorical:
+        n_kept = np.count_nonzero(rows) if rows.dtype == bool else len(rows)
+        if n_kept == 0 and not self.categorical:
             return None
         found: dict[str, pa.ChunkedArray] = {}
         # (dropped before the others are read: it may be the larger part)
-        take = None if len(rows) == n else pa.array(rows)
+        take = None
+        if as_mask_from is not None and n_kept >= as_mask_from * n:
+            rows = _as_mask(rows, n)
+        else:
+            if rows.dtype == bool:
+                # (gathering by position is faster than by a mask, dense or not)
+                rows = nonzero_rows(rows)
+            if n_kept < n:
+                take = pa.array(rows)
         read = read.select([c for c in self.columns if c in read.column_names])
         found.update(self._cut(read, take))
         del read

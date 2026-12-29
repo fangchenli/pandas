@@ -13,7 +13,10 @@ import pyarrow.dataset as ds
 from pyarrow.fs import LocalFileSystem
 import pyarrow.parquet as pq
 
-from pandas.lazy.backends.parquet_files import LocalFile
+from pandas.lazy.backends.parquet_files import (
+    LocalFile,
+    group_rows,
+)
 from pandas.lazy.physical.scan.row_groups import groups_left
 from pandas.lazy.threads import (
     READ_PREFIX,
@@ -62,13 +65,13 @@ def tasks_of(
     start = 0
     for fragment in fragments:
         pieces = [fragment] if test is None else fragment.split_by_row_group(test)
-        kept = {group.id for piece in pieces for group in piece.row_groups}
+        kept = {group for piece in pieces for group, _ in group_rows(piece)}
         kept = groups_left(fragment.metadata, kept, tests)
         groups = []
-        for group in fragment.row_groups:
-            if group.id in kept:
-                groups.append((group.id, group.num_rows, start))
-            start += group.num_rows
+        for group, size in group_rows(fragment):
+            if group in kept:
+                groups.append((group, size, start))
+            start += size
         found.append((fragment, groups))
     if sum(n for _, groups in found for _, n, _ in groups) < rows * thread_count():
         rows = 1
@@ -160,7 +163,7 @@ def read_in_order(
 def row_numbers(task: Task) -> np.ndarray:
     """The number in the whole scan of each row of a task's row groups."""
     fragment, groups, firsts = task
-    sizes = {g.id: g.num_rows for g in fragment.row_groups}
+    sizes = dict(group_rows(fragment))
     return np.concatenate(
         [
             np.arange(f, f + sizes[g], dtype=np.int64)
@@ -185,9 +188,9 @@ def placed_tasks(
     for fragment in fragments:
         groups: list[int] = []
         start = n
-        for group in fragment.row_groups:
-            groups.append(group.id)
-            n += group.num_rows
+        for group, rows in group_rows(fragment):
+            groups.append(group)
+            n += rows
             if n - start >= _PLACED_ROWS:
                 tasks.append((fragment, groups, [start]))
                 groups, start = [], n

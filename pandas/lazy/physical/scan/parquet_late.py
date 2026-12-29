@@ -30,6 +30,7 @@ import pyarrow.parquet as pq
 
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.distinct import sorted_distinct
+from pandas.lazy.backends.parquet_files import group_rows
 from pandas.lazy.backends.types import INDEX_COL_NAME
 from pandas.lazy.physical.late import (
     LateColumn,
@@ -97,10 +98,10 @@ class ParquetRows:
         starts = []
         at = 0
         for fragment in dataset.get_fragments():
-            for info in fragment.row_groups:
-                groups.append(_RowGroup(fragment, info.id, at))
+            for group, rows in group_rows(fragment):
+                groups.append(_RowGroup(fragment, group, at))
                 starts.append(at)
-                at += info.num_rows
+                at += rows
         starts.append(at)
         return cls(groups, np.asarray(starts, dtype=np.int64), convert)
 

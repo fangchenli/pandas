@@ -440,6 +440,10 @@ then dropped (December 27, 2026).
   to 50 ms.
 - **A table without rows** (December 29). The small files next to a shared one run first.
   If one has no rows left, nothing of the large file is read: q61 545 to 70 ms.
+- **A file read whole after all** (December 29). Whether a file is too big to read whole is
+  decided by all its rows. Where the keys of the other tables leave so few row groups
+  that these fit, the join takes it whole (`read_whole_after_all`): TPC-DS q22 740 to
+  575 ms, q39 290 to 160.
 - **A table that is read in batches** is cut too, unless another table is split by key.
   And the joins between the tables before it run once, not for every batch, where the
   morsels would not take them with it (`chain_batches`).
@@ -1275,6 +1279,15 @@ the time went into that. Now (December 25, 2026):
   the file, and keys of which two other row groups show no new values.
 - **Computed keys too** (`_few_computed_groups`), such as a date's year or `k % 5`, from
   2M rows of Parquet: when a sample of the first row group shows few groups.
+
+- **Marked rows, and grouped where they are read** (December 29). A filter that keeps
+  half of the rows or more no longer cuts out the others: the scan hands on all rows
+  and a mask (`marks_rows`, as the fused filters do in memory), where the
+  expressions above it may see them. The texts of a batch are numbered, and its
+  partial table made, on the thread that read it (`OnEachBatch`): which row of the
+  input it begins with is added later (`NumberedKeys.where_read`). With several sums
+  added up side by side (KERNELS.md), TPC-H q1 at SF-10 fell from 1,380 to 790 ms
+  (DuckDB 410). More than half of the rest is Arrow's decoding.
 
 A partial table and a table of all groups must not take the rows of one group each:
 no table is begun once batches come as partial tables.

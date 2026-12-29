@@ -214,6 +214,39 @@ def test_a_file_read_in_batches(files, monkeypatch, budget):
     assert batches == [{"day", "item"}]
 
 
+@pytest.mark.filterwarnings("ignore:lazy. a join will hold")
+@pytest.mark.parametrize("budget", ["50KB", "200KB"])
+@pytest.mark.parametrize("how", ["inner", "chain", "ordered", "semi", "left"])
+def test_read_whole_where_few_row_groups_are_left(files, reads, how, budget):
+    def query(sales, days, items):
+        few = days.filter(col("month") == 3)
+        if how == "semi":
+            joined = sales.join(few, left_on="day", right_on="d", how="semi")
+            return (
+                joined.group_by("item")
+                .agg(col("amount").count().alias("n"))
+                .sort("item")
+            )
+        joined = sales.join(few, left_on="day", right_on="d")
+        if how == "left":
+            joined = joined.join(items, left_on="item", right_on="i", how="left")
+        elif how != "inner":
+            joined = joined.join(items, left_on="item", right_on="i")
+        if how == "ordered":
+            return joined
+        return (
+            joined.group_by("item").agg(col("amount").sum().alias("total")).sort("item")
+        )
+
+    frames = {name: pd.read_parquet(path).lazy() for name, path in files.items()}
+    tables = {name: scan(path) for name, path in files.items()}
+    result = query(**tables).collect(memory_budget=budget)
+    tm.assert_frame_equal(result, query(**frames).collect())
+    if budget == "200KB":
+        # the file is too big for this budget, two of its ten row groups are not
+        assert reads == [(1_000, ["day"])]
+
+
 @pytest.mark.parametrize("how", ["left", "inner"])
 @pytest.mark.parametrize("key", ["item", "small"])
 def test_right_table(files, reads, how, key):

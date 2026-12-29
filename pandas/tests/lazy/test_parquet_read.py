@@ -104,9 +104,9 @@ class TestTextSearch:
         calls = []
         batches = PhysicalParquetScan._row_group_batches
 
-        def spy(self, dataset, rows):
+        def spy(self, dataset, rows, **kwargs):
             calls.append(rows)
-            return batches(self, dataset, rows)
+            return batches(self, dataset, rows, **kwargs)
 
         monkeypatch.setattr(PhysicalParquetScan, "_row_group_batches", spy)
         return calls

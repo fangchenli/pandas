@@ -7,6 +7,7 @@ import itertools
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet
 import pytest
 
 from pandas._libs.lazy_rows import (
@@ -27,13 +28,18 @@ from pandas.lazy.engine import (
     group_batches,
     run,
 )
-from pandas.lazy.physical import batching
+from pandas.lazy.physical import (
+    batching,
+    fused,
+)
+from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.groupby import (
     coded,
     places,
     reduce,
     stream,
 )
+from pandas.lazy.physical.scan import parquet
 
 INTS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"]
 
@@ -315,6 +321,41 @@ class TestKernels:
         assert aggregate_at_places(*args, 0, 3, None, rows, first)
         assert not aggregate_at_places(*args, 0, 4, None, rows, first)
 
+    @pytest.mark.parametrize("n_sums", [1, 2, 3, 4, 5, 8, 9])
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_sums_side_by_side(self, n_sums, missing):
+        # the same bits as added one by one, which few rows a call are
+        rng = np.random.default_rng(n_sums)
+        n = 3_000
+        key = rng.integers(0, 6, n)
+        columns = [
+            rng.normal(size=n) * 10.0 ** rng.integers(-9, 9, n) for _ in "ab" * 5
+        ]
+        columns = [(values, None) for values in columns[:n_sums]]
+        if missing:
+            columns[0][0][::5] = np.nan
+            columns[-1][0][7] = np.inf
+            bits = pa.array(rng.random(n + 3) < 0.7).buffers()[1]
+            columns[n_sums // 2] = (
+                rng.integers(0, 99, n).astype(np.int32),
+                (np.frombuffer(bits, np.uint8), 3),
+            )
+
+        def added(rows_at_once):
+            rows, first = np.zeros((2, 7), dtype=np.int64)
+            steps = [(0, np.zeros(14), *column) for column in columns]
+            steps += [(3, np.zeros(7, dtype=np.int64), *column) for column in columns]
+            keys = [(key, None, 0, 6, 1, 1)]
+            for lo in range(0, n, rows_at_once):
+                hi = min(lo + rows_at_once, n)
+                assert aggregate_at_places(keys, steps, lo, hi, None, rows, first)
+            return [*(out for _, out, _, _ in steps), rows, first]
+
+        expected = added(20)
+        for rows_at_once in (n, 1_000):
+            for found, wanted in zip(added(rows_at_once), expected, strict=True):
+                tm.assert_numpy_array_equal(found, wanted)
+
     def test_wrong_input(self):
         key = np.array([0, 1, 2])
         rows, first = np.zeros((2, 4), dtype=np.int64)
@@ -420,6 +461,60 @@ class TestBatches:
         tm.assert_frame_equal(result, expected, rtol=1e-12)
         assert memory.used == 0
         assert len(grouped) > 5
+
+    @pytest.mark.parametrize("backend", [None, "pyarrow", "numpy_nullable"])
+    @pytest.mark.parametrize("keys", [["t"], ["w"], ["whole"], ["b", "t"], ["d"]])
+    @pytest.mark.parametrize("budget", [10**9, 100_000])
+    def test_most_rows_kept(self, tmp_path, monkeypatch, backend, keys, budget):
+        # the rows that a filter drops stay in place, also where only they have
+        # missing values
+        rng = np.random.default_rng(3)
+        n = 20_000
+        k = rng.integers(0, 100, n)
+        texts = np.array(["a", "b", None, "c"], dtype=object)
+        table = pa.table(
+            {
+                "k": k,
+                "t": pa.array(texts[rng.integers(0, 4, n)]),
+                "w": rng.integers(0, 5, n),
+                "whole": pa.array(rng.integers(0, 9, n), mask=k > 90),
+                "v": pa.array(rng.random(n), mask=(k > 95) | (k < 3)),
+                "b": pa.array(k % 2 == 0, mask=k > 90),
+                "d": pa.array(rng.integers(0, 9, n).astype("M8[D]"), mask=k > 90),
+            }
+        )
+        path = tmp_path / "t.parquet"
+        pa.parquet.write_table(table, path, row_group_size=2_000)
+        monkeypatch.setattr(group_batches, "_FEW_GROUPS", 0.5)
+        marked = []
+        whole = parquet.PhysicalParquetScan._read_kept_rows
+
+        def recorded(self, *args):
+            out = whole(self, *args)
+            marked.append(SELECTION_COL in out and not out[SELECTION_COL].all())
+            return out
+
+        monkeypatch.setattr(parquet.PhysicalParquetScan, "_read_kept_rows", recorded)
+        source = scan(path) if backend is None else scan(path, dtype_backend=backend)
+        query = (
+            source.filter(col("k") <= 90)
+            .with_columns((col("v") * (1 - col("k"))).alias("x"))
+            .group_by(*keys)
+            .agg(
+                *(
+                    getattr(col(name), func)().alias(f"{name}_{func}")
+                    for name in ("whole", "v", "x", "k")
+                    for func in ("sum", "mean", "count", "min")
+                )
+            )
+        )
+        result = query.collect(memory_budget=MemoryBudget(budget))
+        assert len(marked) > 5 and all(marked)
+        monkeypatch.setattr(fused, "DEFER_SELECTION_MIN_FRACTION", 2.0)
+        marked.clear()
+        expected = query.collect()
+        assert not any(marked)
+        tm.assert_frame_equal(result, expected, rtol=1e-12)
 
     @pytest.mark.parametrize("keys", KEYS)
     def test_no_table_beside_partial_tables(

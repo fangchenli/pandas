@@ -146,16 +146,17 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
         or not runs_morsels()
     ):
         return None
-    if chain.order_free:
-        return budget.choice(
-            chain, "stream_slot", lambda: _largest_scan(chain.bases, budget)
-        )
-    # the rows come in the first table's order: only its batches, one after
-    # the other, give them so (the query may run again with its order seen,
-    # hence the choice of its own)
+    # where the rows come in the first table's order, only its batches, one after the
+    # other, give them so
+    bases = chain.bases if chain.order_free else chain.bases[:1]
     return budget.choice(
-        chain, "ordered_slot", lambda: _largest_scan(chain.bases[:1], budget)
+        chain, _slot_choice(chain), lambda: _largest_scan(bases, budget)
     )
+
+
+def _slot_choice(chain: PhysicalJoinChain) -> str:
+    # (the query may run again with its order seen)
+    return "stream_slot" if chain.order_free else "ordered_slot"
 
 
 class StreamedSide(NamedTuple):
@@ -183,9 +184,35 @@ def streamed_sides(
         )
     if not takes_left_batches(join):
         return {}
-    # (the query may run again with its order seen)
-    what = "free_sides" if join.order_free else "ordered_sides"
-    return budget.choice(join, what, functools.partial(_streamed_sides, join, budget))
+    return budget.choice(
+        join, _sides_choice(join), functools.partial(_streamed_sides, join, budget)
+    )
+
+
+def _sides_choice(join: PhysicalHashJoin) -> str:
+    return "free_sides" if join.order_free else "ordered_sides"
+
+
+def read_whole_after_all(
+    join: PhysicalJoinChain | PhysicalHashJoin,
+    slot: int,
+    scan: PhysicalParquetScan,
+    share: float,
+    budget: MemoryBudget | None,
+) -> None:
+    """Read the file ``scan``, the only table that ``join`` was to take in batches,
+    whole if ``share`` of its rows fit: the keys of the others rule out the rest."""
+    if budget is None or _is_too_big(
+        int(share * scan.decoded_size()),
+        int(share * scan.held_size(scan.file_rows())),
+        budget,
+    ):
+        return
+    if isinstance(join, PhysicalJoinChain):
+        if stream_slot(join, budget) == slot:
+            budget.choose(join, _slot_choice(join), None)
+    elif streamed_sides(join, budget) == {slot: StreamedSide()}:
+        budget.choose(join, _sides_choice(join), {})
 
 
 def takes_left_batches(join: PhysicalHashJoin) -> bool:
@@ -371,13 +398,14 @@ def _largest_scan(bases: Sequence[PhysicalPlan], budget: MemoryBudget) -> int | 
     slot = max(range(len(sizes)), key=sizes.__getitem__)
     if not tables[slot]:
         return None
-    # (dictionary-coded columns can take several times what they decode to)
     held = sum(scan.held_size(scan.file_rows()) for scan in tables[slot])
-    if not budget.too_big_to_read_whole(sizes[slot]) and (
-        held <= budget.share(KEPT_SHARE)
-    ):
-        return None
-    return slot
+    return slot if _is_too_big(sizes[slot], held, budget) else None
+
+
+def _is_too_big(decoded: int, held: int, budget: MemoryBudget) -> bool:
+    """Whether a table is too big to read whole. (Columns in dictionary codes can take
+    several times what they decode to.)"""
+    return budget.too_big_to_read_whole(decoded) or held > budget.share(KEPT_SHARE)
 
 
 class Probe(NamedTuple):

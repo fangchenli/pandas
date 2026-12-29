@@ -43,6 +43,7 @@ from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.join.memory import (
     Probe,
     probes_from,
+    read_whole_after_all,
     split_tables,
 )
 from pandas.lazy.physical.scan.key_filter import (
@@ -231,6 +232,11 @@ def filter_by_keys(feeder: Pipeline, sink: NodeSink, context: ExecutionContext) 
             group_filters=tuple(skipping),
             shared=None,
         )
+        if skipping:
+            assert isinstance(sink.node, (PhysicalJoinChain, PhysicalHashJoin))
+            read_whole_after_all(
+                sink.node, feeder.sink_slot, scan, least_groups, context.memory_budget
+            )
 
 
 def _range_of(scan: PhysicalParquetScan, column: str) -> tuple[float, float] | None:

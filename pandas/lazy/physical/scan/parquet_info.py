@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from pandas.lazy.backends.arrow.groupby import distinct_rows
 from pandas.lazy.backends.parquet_files import (
+    group_rows,
     kept,
 )
 from pandas.lazy.backends.types import (
@@ -154,14 +155,14 @@ class ParquetInfo(PhysicalPlan):
     def _row_groups(self) -> Iterator[tuple[pq.FileMetaData, list[int]]]:
         """Each file's footer with the row groups of it that are scanned."""
         for fragment in self.dataset().get_fragments():
-            yield fragment.metadata, [info.id for info in fragment.row_groups]
+            yield fragment.metadata, [group for group, _ in group_rows(fragment)]
 
     def file_rows(self) -> int:
         """The rows scanned, before the predicate and limit."""
         return sum(
-            metadata.row_group(g).num_rows
-            for metadata, groups in self._row_groups()
-            for g in groups
+            rows
+            for fragment in self.dataset().get_fragments()
+            for _, rows in group_rows(fragment)
         )
 
     def row_count(self) -> int | None:
@@ -205,7 +206,7 @@ class ParquetInfo(PhysicalPlan):
     ) -> int:
         """About the bytes that ``columns`` of one file's rows decode to."""
         if self.pieces is not None:
-            read = [info.id for info in fragment.row_groups]
+            read = [group for group, _ in group_rows(fragment)]
             return _decoded_size(fragment.metadata, columns, read)
         return kept(
             f"decoded size {columns}",
@@ -386,9 +387,10 @@ class ParquetInfo(PhysicalPlan):
             fragment, group, _ = found[int(place * (len(found) - 1))]
         else:
             fragment = next(iter(dataset.get_fragments()), None)
-            if fragment is None or not fragment.row_groups:
+            all_groups = [] if fragment is None else group_rows(fragment)
+            if not all_groups:
                 return None
-            group = fragment.row_groups[0].id
+            group, _ = all_groups[0]
         try:
             file = pq.ParquetFile(
                 fragment.path,
@@ -493,7 +495,7 @@ class ParquetInfo(PhysicalPlan):
             matching = fragment
             if test is not None:
                 matching = fragment.subset(filter=test, schema=dataset.schema)
-            groups = {info.id: info.num_rows for info in matching.row_groups}
+            groups = dict(group_rows(matching))
             left = groups_left(fragment.metadata, set(groups), tests)
             found += [(fragment, i, n) for i, n in groups.items() if n and i in left]
         return found

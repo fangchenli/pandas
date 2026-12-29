@@ -36,6 +36,8 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    import pyarrow.dataset as ds
+
 _Stamp = tuple[int, ...]
 
 # Files whose footers are kept, those of the latest queries
@@ -137,6 +139,20 @@ def footer(path: str) -> pq.FileMetaData:
 def arrow_schema(path: str) -> pa.Schema:
     """The schema of the file ``path``."""
     return kept("schema", [path], lambda: parquet_file(path, footer(path)).schema_arrow)
+
+
+def group_rows(fragment: ds.ParquetFileFragment) -> list[tuple[int, int]]:
+    """The numbers of the row groups of a file that are scanned, and their rows."""
+    metadata = fragment.metadata
+    n = metadata.num_row_groups
+    if fragment.num_row_groups < n:
+        return [(group.id, group.num_rows) for group in fragment.row_groups]
+    # (Arrow makes an object for each: a thousand take longer than a small query)
+    return kept(
+        "row groups",
+        [fragment.path],
+        lambda: [(i, metadata.row_group(i).num_rows) for i in range(n)],
+    )
 
 
 def reads_as_codes(chunk: pq.ColumnChunkMetaData) -> bool:
