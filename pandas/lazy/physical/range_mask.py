@@ -33,6 +33,7 @@ from pandas.lazy.backends.convert import (
     unpacked_bits,
     valid_bits,
 )
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.times import (
     as_time,
     ticks_in_unit,
@@ -271,7 +272,8 @@ def _pieces(arrays: ArrayDict, node: IRNode) -> list[_Piece] | None:
     pieces: list[_Piece] = []
     start = 0
     for chunk in arr.chunks if hasattr(arr, "chunks") else [arr]:
-        spec = range_spec({rng[0]: arrow_values(chunk)}, node)
+        values = counted_in_numpy(arrow_values(chunk), "values", copied=False)
+        spec = range_spec({rng[0]: values}, node)
         if spec is None:
             return None
         pieces.append(_Piece(start, spec, *valid_bits(chunk)))

@@ -19,6 +19,7 @@ import pyarrow as pa
 
 from pandas._libs.lazy_pieces import Pieces
 
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
@@ -149,9 +150,7 @@ def _validity(arr: pa.ChunkedArray, rows: list[int]) -> pa.Buffer | None:
     def fill(task: tuple[int, ...]) -> None:
         i = task[0]
         ch = chunks[i]
-        valid[rows[i] : rows[i] + len(ch)] = ch.is_valid().to_numpy(
-            zero_copy_only=False
-        )
+        valid[rows[i] : rows[i] + len(ch)] = copied_to_numpy(ch.is_valid(), "mask")
 
     _run([(i,) for i in range(len(chunks))], fill)
     return pa.py_buffer(np.packbits(valid, bitorder="little"))

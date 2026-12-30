@@ -44,6 +44,7 @@ from pandas.lazy.backends.convert import (
     selection_mask,
     valid_bits,
 )
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import split_operands
 from pandas.lazy.ir import (
@@ -106,7 +107,10 @@ def _column(arr: object, n_rows: int) -> _Column | None:
     else:
         return None
     pieces = [
-        (arrow_values(chunk.view(stored)), *valid_bits(chunk))
+        (
+            counted_in_numpy(arrow_values(chunk.view(stored)), "values", copied=False),
+            *valid_bits(chunk),
+        )
         for chunk in (arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr])
         if len(chunk)
     ]

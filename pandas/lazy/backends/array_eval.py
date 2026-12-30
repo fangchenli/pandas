@@ -41,11 +41,11 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     spread,
 )
-from pandas.lazy.backends.arrow.gaps import value_where
 from pandas.lazy.backends.arrow.core import (
     arrow_nan_to_null,
     parallel_elementwise,
 )
+from pandas.lazy.backends.arrow.gaps import value_where
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     arrow_times,
@@ -60,6 +60,10 @@ from pandas.lazy.backends.convert import (
     series_of_array,
 )
 from pandas.lazy.backends.domain import outside_kernel_domain
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.core import UFUNCS
 from pandas.lazy.backends.numpy.slices import (
     any_row,
@@ -267,9 +271,7 @@ def _category_matches(chunk: pa.DictionaryArray, value: object) -> np.ndarray:
     """The rows of ``chunk`` whose category equals ``value`` (missing rows
     match nothing), from the raw codes."""
     hits = np.flatnonzero(
-        pc.fill_null(pc.equal(chunk.dictionary, value), False).to_numpy(
-            zero_copy_only=False
-        )
+        copied_to_numpy(pc.fill_null(pc.equal(chunk.dictionary, value), False), "mask")
     )
     n = len(chunk)
     if len(hits) == 0:
@@ -288,7 +290,7 @@ def _category_matches(chunk: pa.DictionaryArray, value: object) -> np.ndarray:
         found = table.take(codes, mode="clip")
     if indices.null_count:
         # a missing row's code is whatever the producer left there
-        found &= indices.is_valid().to_numpy(zero_copy_only=False)
+        found &= copied_to_numpy(indices.is_valid(), "mask")
     return found
 
 
@@ -742,7 +744,7 @@ def _as_numbers(value: Any, to: pa.DataType) -> Any:
     if _is_missing(value):
         return value
     if isinstance(value, np.ndarray):
-        value = pa.array(value, from_pandas=True)
+        value = copied_to_arrow(value, "values", from_pandas=True)
     if is_arrow(value) or isinstance(value, pa.Scalar):
         if pa.types.is_boolean(value.type):
             value = value.cast(pa.uint8())
@@ -865,7 +867,7 @@ def _numpy_case_when(
     if isinstance(missing, bool):
         missing = np.full(n, missing)
     if result.dtype.kind in "iub":
-        return pa.array(result, mask=missing)
+        return copied_to_arrow(result, "result", mask=missing)
     if result.dtype.kind in "fmM":
         gap = np.nan if result.dtype.kind == "f" else "NaT"
         return where(missing, np.array(gap, dtype=result.dtype), result)
@@ -1050,14 +1052,14 @@ def _objects_as_bools(args: Sequence[object]) -> list[object]:
     for arg in args:
         if isinstance(arg, np.ndarray) and arg.dtype == object:
             try:
-                bools = pa.array(arg, from_pandas=True)
+                bools = copied_to_arrow(arg, "values", from_pandas=True)
             except (pa.ArrowInvalid, pa.ArrowTypeError):
                 return list(args)
             if not (pa.types.is_boolean(bools.type) or pa.types.is_null(bools.type)):
                 return list(args)
             arg = bools.cast(pa.bool_())
             if not in_arrow:
-                arg = arg.fill_null(False).to_numpy(zero_copy_only=False)
+                arg = copied_to_numpy(arg.fill_null(False), "mask")
         out.append(arg)
     return out
 
@@ -1148,7 +1150,7 @@ def _arrow_cast(arr: ArrayLike, dtype: object) -> PyArrowArray | None:
     if isinstance(arr, np.ndarray):
         if arr.dtype.kind not in ("iu" if text_target else "iufb"):
             return None  # (a float or boolean as text is eager's to write)
-        source: PyArrowArray = pa.array(arr, from_pandas=True)
+        source: PyArrowArray = copied_to_arrow(arr, "values", from_pandas=True)
     elif is_arrow(arr):
         source = arr
         t = arr.type
@@ -1376,9 +1378,7 @@ class ArrayEvaluator:
         planned = self._node_dtype(node)
         if planned is None or planned.na_semantics != "nan":
             return result
-        return result.to_numpy(zero_copy_only=False).astype(
-            planned.numpy_dtype, copy=False
-        )
+        return copied_to_numpy(result, "values").astype(planned.numpy_dtype, copy=False)
 
     def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
         """Narrow NumPy or nullable integer columns of an arithmetic call with a scalar
@@ -1475,7 +1475,7 @@ class ArrayEvaluator:
             return selection_to_numpy(part)
         # (numbers just made for a NumPy column: no conversion of the user's data)
         numbers = part if part.null_count else part.cast(pa.int32())
-        return numbers.to_numpy(zero_copy_only=False)
+        return copied_to_numpy(numbers, "values")
 
     def _texts_of_days(self, node: Call, times: ArrayLike) -> pa.Array | None:
         """``strftime`` of a NumPy column of days (which may be in Arrow here)."""
@@ -1487,7 +1487,7 @@ class ArrayEvaluator:
         if is_zoned_timestamp(times):
             return None  # (the format asks for the zone, see ``_of_local_times``)
         if not isinstance(times, np.ndarray) and is_arrow_backed(times):
-            times = one_chunk(times).to_numpy(zero_copy_only=False)
+            times = copied_to_numpy(one_chunk(times), "values")
         if not isinstance(times, np.ndarray) or times.ndim != 1:
             return None
         return texts_of_days(times, node.kwargs["format"])
@@ -1512,7 +1512,7 @@ class ArrayEvaluator:
         tz = planned.pandas_dtype.tz if in_numpy else maybe_get_tz(times.type.tz)
         if tz is None:
             return None
-        shown = local_times(one_chunk(times).to_numpy(zero_copy_only=False), tz)
+        shown = local_times(copied_to_numpy(one_chunk(times), "values"), tz)
         if shown is None:
             return None
         local: ArrayLike = shown
@@ -1555,7 +1555,7 @@ class ArrayEvaluator:
 
         kind = arrow_type_of_times(self._node_dtype(node))
         if not isinstance(local, np.ndarray):
-            local = one_chunk(local).to_numpy(zero_copy_only=False)
+            local = copied_to_numpy(one_chunk(local), "values")
         if (
             kind is None
             or tz is None
@@ -1571,7 +1571,7 @@ class ArrayEvaluator:
             exact = self._eager_call(node, [few], "a time that comes twice or never")
             if not is_zoned_timestamp(exact) or exact.type.unit != kind.unit:
                 return None
-            utc[rows] = one_chunk(exact).to_numpy(zero_copy_only=False)
+            utc[rows] = copied_to_numpy(one_chunk(exact), "values")
         moved = arrow_times(utc, kind)
         return moved if isinstance(times, np.ndarray) else pa.chunked_array([moved])
 
@@ -2031,7 +2031,7 @@ class ArrayEvaluator:
             or planned.na_semantics != "nan"
         ):
             return value
-        return value.to_numpy(zero_copy_only=False)
+        return copied_to_numpy(value, "values")
 
     def _call_backend(
         self, node: Call, args: list[Any]
@@ -2325,7 +2325,7 @@ class ArrayEvaluator:
                 and pa.types.is_floating(result.type)
             ):
                 # (a masked integer beside NaN is a float: missing is NaN)
-                return np.asarray(result.to_numpy(zero_copy_only=False))
+                return np.asarray(copied_to_numpy(result, "values"))
             return result
         if not any(getattr(v, "tzinfo", None) is not None for v in known):
             # (NumPy has no times with a zone)
@@ -2460,7 +2460,7 @@ class ArrayEvaluator:
         if ranks is None:
             return None
         if is_arrow_backed(values):
-            return pa.array(ranks, from_pandas=True)
+            return copied_to_arrow(ranks, "result", from_pandas=True)
         return ranks
 
     def _eager_node(self, node: Call, reason: str) -> ArrayLike:

@@ -9,6 +9,7 @@ as a division by zero.
 from __future__ import annotations
 
 from datetime import datetime
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,6 +19,7 @@ from pandas._libs.lazy_pieces import fill_missing
 
 from pandas.lazy.backends.arrow.chunks import pieces_of_numbers
 from pandas.lazy.backends.arrow.views import in_place
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
@@ -199,6 +201,7 @@ class FloatsWithGaps:
         return self.take(np.arange(rows.start, rows.stop, dtype=np.int64))
 
     def take(self, rows: np.ndarray) -> np.ndarray:
+        start = perf_counter()
         out = np.empty(len(rows), dtype=np.float64)
         valid = np.empty((len(rows) + 7) // 8, dtype=np.uint8)
         missing = self._pieces.take(
@@ -206,7 +209,7 @@ class FloatsWithGaps:
         )
         if missing:
             fill_missing(valid, 0, out, np.nan)
-        return out
+        return counted_in_numpy(out, "values", copied=True, since=start)
 
 
 def floats_with_gaps(

@@ -30,10 +30,6 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
-from pandas.lazy.backends.arrow.gaps import (
-    filled,
-    has_nan,
-)
 from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
     take_numbers,
@@ -42,6 +38,11 @@ from pandas.lazy.backends.arrow.chunks import (
     worth_taking,
     worth_threads,
 )
+from pandas.lazy.backends.arrow.gaps import (
+    filled,
+    has_nan,
+)
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.numpy.slices import are_rows_of
 from pandas.lazy.backends.times import (
     as_time,
@@ -206,7 +207,7 @@ def time_set(values: Sequence[object], stored: pa.DataType) -> pa.Array | None:
             return None
         kind = found
     ticks = members_in_unit(values, kind, stored.unit)
-    return pa.array(ticks, pa.int64()).cast(stored)
+    return copied_to_arrow(ticks, "key", type=pa.int64()).cast(stored)
 
 
 def with_both_zeros(value_set: pa.Array, column: pa.DataType) -> pa.Array:
@@ -236,7 +237,9 @@ def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     # refuses against a typed column)
     value_set = time_set(values, arr.type)
     if value_set is None:
-        value_set = pa.array(values) if len(values) else pa.nulls(0, arr.type)
+        value_set = (
+            copied_to_arrow(values, "key") if len(values) else pa.nulls(0, arr.type)
+        )
     value_set = with_both_zeros(value_set, arr.type)
     return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 

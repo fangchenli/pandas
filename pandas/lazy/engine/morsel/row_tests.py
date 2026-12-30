@@ -31,6 +31,7 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
     valid_bits,
 )
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import (
     is_row_wise,
@@ -156,7 +157,10 @@ def _stored_test(source: ArrayDict, part: IRNode) -> tuple[object, ...] | None:
             return ("empty",)
     held = pa.int64() if dtype.kind == "M" else arr.type
     pieces = [
-        (arrow_values(chunk.view(held)), *valid_bits(chunk))
+        (
+            counted_in_numpy(arrow_values(chunk.view(held)), "values", copied=False),
+            *valid_bits(chunk),
+        )
         for chunk in (arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr])
     ]
     least, most, *strict = spec[2:]

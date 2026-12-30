@@ -21,6 +21,7 @@ Missing keys match each other, as in ``pd.merge``.
 from __future__ import annotations
 
 from bisect import bisect_right
+from time import perf_counter
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -42,6 +43,7 @@ from pandas.lazy.backends.convert import arrow_values
 from pandas.lazy.backends.ledger import (
     copied_to_arrow,
     copied_to_numpy,
+    counted_in_numpy,
 )
 from pandas.lazy.backends.numpy.join import (
     KeyMembers,
@@ -324,7 +326,8 @@ def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
         return arr
     chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
     if len(chunks) == 1 and not arr.null_count and arr.type == pa.int64():
-        return arrow_values(chunks[0])
+        return counted_in_numpy(arrow_values(chunks[0]), "key", copied=False)
+    start = perf_counter()
     out = np.empty(len(arr), dtype=np.int64)
     starts = np.cumsum([0, *map(len, chunks)]).tolist()
 
@@ -338,7 +341,7 @@ def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
             _copy(chunk, a - start, b - start, fill, out[a:b])
 
     by_slices(len(out), copy)
-    return out
+    return counted_in_numpy(out, "key", copied=True, since=start)
 
 
 def _copy(chunk: pa.Array, lo: int, hi: int, fill: int, out: np.ndarray) -> None:
@@ -411,7 +414,8 @@ def stored_keys(arr: ArrayLike, missing: int, nowhere: int) -> StoredKeys | None
         valid = None
         if chunk.null_count:
             valid = np.frombuffer(chunk.buffers()[0], np.uint8)
-        pieces.append((arrow_values(chunk), valid, chunk.offset))
+        values = counted_in_numpy(arrow_values(chunk), "key", copied=False)
+        pieces.append((values, valid, chunk.offset))
     return StoredKeys(pieces, missing, nowhere)
 
 

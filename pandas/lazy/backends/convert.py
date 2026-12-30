@@ -729,8 +729,7 @@ def arrow_values(chunk: pa.Array) -> np.ndarray:
     data = chunk.buffers()[1]
     if data is None:
         return np.empty(0, dtype=dtype)
-    view = np.frombuffer(data, dtype, len(chunk), chunk.offset * dtype.itemsize)
-    return counted_in_numpy(view, "values", copied=False)
+    return np.frombuffer(data, dtype, len(chunk), chunk.offset * dtype.itemsize)
 
 
 def valid_bits(chunk: pa.Array) -> tuple[np.ndarray | None, int]:
