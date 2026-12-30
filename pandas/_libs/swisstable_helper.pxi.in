@@ -188,8 +188,8 @@ cdef class Swiss{{name}}Map(SwissMap):
         self.used = True
         return 0
 
-    cdef int _make_table(self) except -1:
-        self.table = swiss_{{table}}_init_with_hint(self.size_hint, True)
+    cdef int _make_table(self, bint uses_vals) except -1:
+        self.table = swiss_{{table}}_init_with_hint(self.size_hint, uses_vals)
         if self.table == NULL:
             raise MemoryError()
         return 0
@@ -238,11 +238,11 @@ cdef class Swiss{{name}}Map(SwissMap):
             )
             self.n_keys = range_map.n_keys
             return range_result
-        self._make_table()
+        self._make_table(return_inverse)
 
         {{elif not args}}
         self._start()
-        self._make_table()
+        self._make_table(return_inverse)
 
         {{endif}}
         cdef:
@@ -381,11 +381,11 @@ cdef class Swiss{{name}}Map(SwissMap):
             )
             self.n_keys = range_map.n_keys
             return range_result
-        self._make_table()
+        self._make_table(True)
 
         {{elif not args}}
         self._start()
-        self._make_table()
+        self._make_table(True)
 
         {{endif}}
         cdef:

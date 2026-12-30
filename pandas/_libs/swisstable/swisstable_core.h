@@ -229,6 +229,10 @@ static inline size_t swiss_sparse_capacity(size_t n, size_t lookups) {
 // of mostly distinct data then rarely collide.
 #define SWISS_START_CAPACITY ((size_t)1 << 16)
 #define SWISS_START_GROWTH (SWISS_START_CAPACITY / 2)
+// Without values a table of twice the slots takes about the same memory. The
+// keys are still looked at after SWISS_START_GROWTH of them, as moving them
+// costs, and up to 100,000 values then never move.
+#define SWISS_START_CAPACITY_KEYS (2 * SWISS_START_CAPACITY)
 
 // Capacity that a table made with a hint of n values starts with
 static inline size_t swiss_start_capacity(size_t n) {

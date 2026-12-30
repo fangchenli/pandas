@@ -129,8 +129,9 @@ static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
 static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool uses_vals) { \
     SwissTable_##name *table = swiss_##name##_init_with_capacity( \
         swiss_capacity_hint(n), uses_vals); \
-    if (table && table->capacity > SWISS_START_CAPACITY) { \
-        swiss_##name##_reset(table, SWISS_START_CAPACITY); \
+    size_t start = uses_vals ? SWISS_START_CAPACITY : SWISS_START_CAPACITY_KEYS; \
+    if (table && table->capacity > start) { \
+        swiss_##name##_reset(table, start); \
         table->growth_left = SWISS_START_GROWTH; \
     } \
     return table; \
