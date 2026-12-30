@@ -35,6 +35,10 @@ SQL: [SQL.md](SQL.md) lists what is refused.
 - **A time beside a date.** An Arrow column of times compared with a column of dates
   compares them as times. A NumPy column of times follows eager pandas there: never
   equal, and an order raises.
+- **Whole numbers past 2**53 joined to floats.** NumPy keys compare as floats in every
+  join, as in `pd.merge`, so whole numbers that share a float all match. With a nullable
+  or an Arrow key on one side a semi or an anti join compares them exactly, while an
+  inner join compares as floats or raises `ArrowInvalid`, as eager pandas does.
 - **Small frames.** A query costs about half a millisecond to plan and start. A single
   filter is faster than eager pandas only from some hundred thousand rows on; a group-by
   or a join is about level at 1,000 rows.

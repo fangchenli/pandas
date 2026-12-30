@@ -278,7 +278,19 @@ def members_in_pandas(
         in_arrow = isinstance(column.dtype, pd.ArrowDtype) and column.dtype.kind == "f"
         return column + 0.0 if in_arrow else column
 
+    def alike(one: pd.Series, other: pd.Series) -> pd.Series:
+        # (``pd.merge`` compares NumPy whole numbers with floats as floats, and so
+        # do the join kernels; ``isin`` would compare those past 2**53 exactly)
+        both = isinstance(one.dtype, np.dtype) and isinstance(other.dtype, np.dtype)
+        if both and one.dtype.kind in "iu" and other.dtype.kind == "f":
+            return one.astype(np.float64)
+        return one
+
     of_left, of_right = [*map(with_one_zero, left)], [*map(with_one_zero, right)]
+    of_left, of_right = (
+        [*map(alike, of_left, of_right)],
+        [*map(alike, of_right, of_left)],
+    )
     if len(left) > 1:
         rows = pd.MultiIndex.from_arrays(of_left)
         return rows.isin(pd.MultiIndex.from_arrays(of_right))

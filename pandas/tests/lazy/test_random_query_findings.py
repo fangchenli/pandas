@@ -1493,3 +1493,22 @@ def test_float32_key_keeps_its_type(keys, mode):
     got = frame.lazy().group_by(*keys).agg(col("v").sum().alias("v")).collect(**mode)
     assert got["k"].dtype == frame["k"].dtype
     assert sorted(got["v"]) == [4, 6]  # (the two zeros are one group)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("floats, alike", [("float64", 286), ("float32", 37)])
+def test_whole_numbers_past_2_53_against_floats(floats, alike, how, mode):
+    # the reference evaluator compared the keys exactly, the join kernels (and an
+    # inner join in both) as floats: 2**62 - 7 and 2**62 are the same float
+    whole = 2**62 - np.arange(0, 2000, 7, dtype=np.int64)
+    left = pd.DataFrame({"i": whole, "a": np.arange(len(whole))})
+    right = pd.DataFrame({"i": whole[::5].astype(floats), "b": 1.0})
+    assert (
+        np.isin(whole.astype(np.float64), right["i"].astype(np.float64)).sum() == alike
+    )
+    got = left.lazy().join(right.lazy(), on="i", how=how).collect(**mode)
+    assert len(got) == (alike if how == "semi" else len(left) - alike)
+    assert got["i"].dtype == np.int64
+    matched = left.lazy().join(right.lazy(), on="i").collect(**mode)
+    assert matched["a"].nunique() == alike
