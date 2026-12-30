@@ -2,6 +2,7 @@
 
 import gc
 from pathlib import Path
+import time
 
 import numpy as np
 import pytest
@@ -134,8 +135,15 @@ def test_files_are_removed_with_the_last_reference(path, tmp_path):
         assert all(Path(name).exists() for name in kept.names)
         del query, kept, expected
         workers.last_plan = None
-        gc.collect()
-        assert not list(tmp_path.iterdir())
+        # (a thread that just finished a part of the query may hold them a moment
+        # longer: twice in four runs on the slowest runner they were still there)
+        for _ in range(50):
+            gc.collect()
+            left = [entry.name for entry in tmp_path.iterdir()]
+            if not left:
+                break
+            time.sleep(0.1)
+        assert not left, left
 
 
 def _totals(df):
