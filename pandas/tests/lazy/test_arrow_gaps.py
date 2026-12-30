@@ -1,5 +1,7 @@
 """Missing values of Arrow columns, gone over by their bits (backends/arrow/gaps.py)."""
 
+from itertools import pairwise
+
 import numpy as np
 import pytest
 
@@ -150,9 +152,11 @@ def test_value_where(name, offset, condition_offset):
         assert result is None
         return
     result.validate(full=True)
-    expected = pc.if_else(condition, value, pa.scalar(None, value.type))
-    assert result.to_pylist() == expected.to_pylist()
-    assert result.null_count == expected.null_count
+    # (pc.if_else reads wrong texts from a slice before Arrow 24)
+    rows = zip(condition.to_pylist(), value.to_pylist(), strict=True)
+    expected = [x if there else None for there, x in rows]
+    assert result.to_pylist() == expected
+    assert result.null_count == expected.count(None)
     # the values themselves are not copied
     assert result.buffers()[-1].address >= value.buffers()[-1].address
     one = gaps.value_where(condition, pa.chunked_array([value]))
@@ -195,3 +199,42 @@ def test_when(name, otherwise, pieces):
     total = frame.lazy().select(x=chosen.otherwise(other)).select(s=col("x").sum())
     known = [x for x in expected if x is not None]
     tm.assert_almost_equal(float(total.collect().iloc[0, 0]), float(sum(known)))
+
+
+def _pieces(column, *ends):
+    ends = [0, *ends, len(column)]
+    return pa.chunked_array([column.slice(a, b - a) for a, b in pairwise(ends)])
+
+
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+@pytest.mark.parametrize("offset", [0, 1, 8, 13])
+@pytest.mark.parametrize("ends", [None, (), (17, 37)])
+def test_if_else_of_texts(monkeypatch, ends, offset, kind, old):
+    # GH#64320 pc.if_else itself is wrong here before Arrow 24
+    if old:
+        monkeypatch.setattr(gaps, "pa_version_under25p0", True)
+    chosen = pa.array(np.random.default_rng(0).random(80) < 0.5).slice(3, 60)
+    one = pa.array(["a", "", None, "bcd", "\xe9"] * 20, kind).slice(offset, 60)
+    two = pa.array(["qq", None, "wwww", "", "r"] * 20, kind).slice(5, 60)
+    if ends is not None:
+        one, two = _pieces(one, *ends), _pieces(two, 30)
+    missing, text = pa.scalar(None, kind), pa.scalar("zz", kind)
+
+    def listed(values):
+        return [values.as_py()] * 60 if is_scalar(values) else values.to_pylist()
+
+    def is_scalar(values):
+        return isinstance(values, pa.Scalar)
+
+    for value, otherwise in (
+        (one, missing),
+        (missing, one),
+        (one, text),
+        (text, one),
+        (one, two),
+    ):
+        result = gaps.if_else(chosen, value, otherwise)
+        rows = zip(listed(chosen), listed(value), listed(otherwise), strict=True)
+        assert result.type == kind
+        assert result.to_pylist() == [x if there else y for there, x, y in rows]

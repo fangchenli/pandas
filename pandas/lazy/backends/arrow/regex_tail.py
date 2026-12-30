@@ -33,6 +33,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.gaps import if_else
+
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import PyArrowArray
 
@@ -78,7 +80,7 @@ class TailSplit:
             if done is not None:
                 return done
         found = pc.extract_regex(arr, self.named_head)
-        result = pc.if_else(pc.is_valid(found), self._fill(found, arr.type), arr)
+        result = if_else(pc.is_valid(found), self._fill(found, arr.type), arr)
         if _has_newline(arr):
             newline = pc.fill_null(pc.match_substring(arr, "\n"), False)
             rows = pc.filter(arr, newline)

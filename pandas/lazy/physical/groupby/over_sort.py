@@ -29,8 +29,8 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.gaps import if_else
 from pandas.lazy.backends.convert import missing_values
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.expr import (
@@ -440,7 +440,7 @@ class _SortedGroups:
                 if isinstance(values, np.ndarray):
                     values = np.where(leads, values, np.zeros(1, values.dtype))
                 else:
-                    values = pc.if_else(leads, values, pa.scalar(None, values.type))
+                    values = if_else(leads, values, pa.scalar(None, values.type))
             out[name] = values
         return out
 

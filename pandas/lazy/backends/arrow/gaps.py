@@ -18,6 +18,9 @@ import pyarrow.compute as pc
 
 from pandas._libs.lazy_pieces import fill_missing
 
+from pandas.compat import pa_version_under25p0
+
+from pandas.lazy.backends.arrow.chunks import unsliced
 from pandas.lazy.backends.convert import arrow_values
 from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.numpy.slices import (
@@ -25,10 +28,17 @@ from pandas.lazy.backends.numpy.slices import (
     in_slices,
     min_max,
 )
+from pandas.lazy.backends.types import (
+    is_arrow,
+    is_text_type,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.ledger import CopyOf
-    from pandas.lazy.backends.types import PyArrowArray
+    from pandas.lazy.backends.types import (
+        ArrayLike,
+        PyArrowArray,
+    )
 
 # The types whose missing values ``fill_missing`` writes over
 _FILLED = (pa.float64(), pa.float32(), pa.int64())
@@ -167,3 +177,19 @@ def value_where(condition: pa.Array, value: PyArrowArray) -> pa.Array | None:
         null_count=n - condition.true_count,
         offset=condition.offset,
     )
+
+
+def if_else(
+    condition: ArrayLike,
+    value: PyArrowArray | pa.Scalar,
+    otherwise: PyArrowArray | pa.Scalar,
+) -> PyArrowArray:
+    """``pc.if_else``, also right for texts before Arrow 24. There it reads wrong texts
+    from a slice, and from pieces that do not begin at the same rows (GH#64320)."""
+    if pa_version_under25p0 and (
+        is_text_type(value.type) or is_text_type(otherwise.type)
+    ):
+        condition, value, otherwise = (
+            unsliced(x) if is_arrow(x) else x for x in (condition, value, otherwise)
+        )
+    return pc.if_else(condition, value, otherwise)

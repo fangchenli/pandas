@@ -195,8 +195,7 @@ class BlankedText(LateColumn):
         return np.where(self.keep.take(at), rows, -1)
 
     def gather(self) -> PyArrowArray:
-        import pyarrow.compute as pc
-
+        from pandas.lazy.backends.arrow.gaps import if_else
         from pandas.lazy.physical.gather import take_all_columns
 
         stats["gathered"] += 1
@@ -204,7 +203,7 @@ class BlankedText(LateColumn):
         values = self.source
         if self.rows is not None:
             values = take_all_columns({"c": values}, self.rows, late=False)["c"]
-        return pc.if_else(self.keep, values, pa.scalar("", self.source.type))
+        return if_else(self.keep, values, pa.scalar("", self.source.type))
 
 
 class ComputedColumn(LateColumn):

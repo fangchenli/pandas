@@ -45,7 +45,10 @@ from pandas.lazy.backends.arrow.core import (
     arrow_nan_to_null,
     parallel_elementwise,
 )
-from pandas.lazy.backends.arrow.gaps import value_where
+from pandas.lazy.backends.arrow.gaps import (
+    if_else,
+    value_where,
+)
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     arrow_times,
@@ -822,7 +825,7 @@ def _arrow_case_when(
             if chosen is not None:
                 result = chosen
                 continue
-        result = parallel_elementwise(pc.if_else, condition, value, result)
+        result = parallel_elementwise(if_else, condition, value, result)
     return result if is_arrow(result) else pa.repeat(result, n)
 
 
