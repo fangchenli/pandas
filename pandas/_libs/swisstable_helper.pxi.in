@@ -154,6 +154,7 @@ cdef class Swiss{{name}}Map(SwissMap):
     def unique(
         self,
         const {{c_type}}[:] values,
+        *,
         bint return_inverse=False,
         object mask=None,
     ):
@@ -184,7 +185,7 @@ cdef class Swiss{{name}}Map(SwissMap):
             values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
         ):
             return Swiss{{name}}RangeMap(low, capacity, return_inverse).unique(
-                values, return_inverse, mask
+                values, return_inverse=return_inverse, mask=mask
             )
 
         {{endif}}
@@ -207,7 +208,7 @@ cdef class Swiss{{name}}Map(SwissMap):
         if return_inverse:
             labels = np.empty(n, dtype=np.intp)
 
-        # Loops of their own for the common cases, which are up to 1.4 times faster
+        # Loops of their own for the common cases, which Cython's general loop slows
         {{for masked in [False, True]}}
         {{'elif' if masked else 'if not'}} uses_mask and not return_inverse:
             with nogil:
@@ -591,7 +592,7 @@ def duplicated_{{table}}(
         raise MemoryError()
 
     try:
-        # Loops of their own for the common cases, which are up to 1.5 times faster
+        # Loops of their own for the common cases, which Cython's general loop slows
         {{for masked in [False, True]}}
         {{'elif' if masked else 'if not'}} uses_mask and not keep_last and not mark_first:
             with nogil:
