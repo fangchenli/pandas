@@ -24,10 +24,11 @@ if importlib.util.find_spec("pyarrow") is None:
 else:
     from pandas.lazy.backends.convert import conversion_ledger
 
-# Storage decides: inside the engine no column changes format. Every lazy test
-# runs under a conversion ledger and fails if a data conversion happens; tests
-# that exercise the conversion helpers themselves opt out with
-# ``@pytest.mark.allow_conversion``. Eager fallbacks (no kernel for a
+# Every lazy test runs under a conversion ledger and fails if ``to_arrow`` or
+# ``to_numpy`` of backends/convert.py converts a column; tests of those helpers
+# opt out with ``@pytest.mark.allow_conversion``. The engine does not call
+# them, and the copies its operators make by direct calls are not seen here
+# (lazy_dev/docs/STORAGE_DECIDES.md). Eager fallbacks (no kernel for a
 # column's storage) are allowed: their LazyFallbackWarning is ignored here and
 # tallied for the end-of-run summary (non-xdist runs).
 _FALLBACKS: Counter[tuple[str, str, str]] = Counter()

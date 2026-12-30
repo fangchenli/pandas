@@ -319,7 +319,7 @@ def _direct_address_grouped_arrays(
 # storage into first-appearance codes (selection data: Arrow keys via
 # dictionary_encode, NumPy keys via pd.factorize); NumPy value columns are
 # aggregated on those codes with np.bincount; key values are gathered at each
-# group's first row in their own storage. No column changes format. Mixed
+# group's first row in their own storage. No result changes format. Mixed
 # Arrow-key / NumPy-value aggregations (TPC-H q1's flag/status keys over float
 # measures) otherwise run pandas' single-threaded Cython groupby.
 _CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})

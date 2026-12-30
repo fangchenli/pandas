@@ -1,13 +1,42 @@
-# Storage decides: no column is converted between NumPy and Arrow
+# Storage decides: a column keeps its type, and the plan chooses no backend
 
-Every column runs on the kernels of the format it is **stored** in. NumPy stays NumPy,
-Arrow stays Arrow, and a table may mix the two. The engine never converts a column to the
-other format to reach a faster kernel, so there is no choice of a backend in the plan.
+Three things hold for every query:
 
-Why: a conversion copies the column, and the two formats differ in more than speed, above
-all in what a missing value is. A query whose types depended on the kernel that ran would
-not give what eager pandas gives. ([TYPE_SYSTEM.md](TYPE_SYSTEM.md) tells how the types
-are kept.)
+- **A column comes out in the storage it came in with.** NumPy stays NumPy, Arrow stays
+  Arrow, a nullable column stays nullable, and a table may mix them. The type of a result
+  and what a missing value is never depend on the kernel that ran.
+- **The plan chooses no backend.** The storage of its inputs picks the path of each step
+  when it runs.
+- **No step converts a column for the steps after it.** What a step passes on is in the
+  storage it got.
+
+Why: the two formats differ in more than speed, above all in what a missing value is. A
+query whose types depended on the kernel that ran would not give what eager pandas gives.
+([TYPE_SYSTEM.md](TYPE_SYSTEM.md) tells how the types are kept.)
+
+## Where values do cross
+
+It is not true that no value ever crosses between NumPy and Arrow. Inside one step the
+engine reads or copies the columns that step computes on, where the other format has the
+faster kernel, and puts the result back into the column's own type. Columns that a step
+only passes through are not touched.
+
+| where | what crosses | a copy |
+|---|---|---|
+| reading a file | numbers and times, decoded by Arrow, become NumPy columns as `read_parquet` gives them (not with `dtype_backend="pyarrow"`) | once, as it is read |
+| nullable columns (`Int64`, `boolean`) and times in a zone | held in Arrow inside the engine, their type back in the result | at both ends |
+| filters, joins, distincts, group-bys on Arrow numbers and times in one piece without a missing value | read in place by the kernels for NumPy columns (`backends/arrow/views.py`) | no |
+| group-by | Arrow columns that are added up, if they have missing values or several pieces: as NumPy numbers, NaN for a missing one, where that is exact | yes |
+| windows and ranks over groups | Arrow values as NumPy numbers with a mark for the missing ones | yes |
+| sort | Arrow keys of floats, from 4,000 rows: the kernel for NumPy keys sorts 6M prices in 0.2 s, Arrow in 1.3 s | yes, of the key |
+| joins, distincts, group-bys | keys as numbers or codes, on which rows are matched | yes, of the key |
+| arithmetic on times in a zone | the local times as NumPy numbers | yes |
+| the result | a column computed in the other format: a comparison of texts is made in Arrow and is a NumPy `bool` in pandas | yes |
+| an expression of a NumPy and an Arrow column, or one without a kernel | goes to eager pandas, which converts by its own rules | pandas decides |
+| spill files | NumPy columns written through Arrow and read back | yes |
+
+So "storage decides" means the type, the meaning of a missing value and the path. It
+does not mean that the bytes of an Arrow column are only ever read by Arrow.
 
 ## Expressions
 
@@ -42,15 +71,17 @@ default). They are of two kinds:
 
 ## Whole operators
 
-A table of both formats does not make an operator go to eager pandas. Only positions and
-codes cross from one format to the other:
+A table of both formats does not make an operator go to eager pandas. Between its
+columns only positions and codes cross; what an operator copies of the columns it
+computes on is in the table at the top.
 
 - **Filter:** the condition gives the rows to keep, and each column is gathered in its
   own format.
 - **Group-by, distinct, join, window:** the keys become numbers in their own format
   (codes of texts, or the numbers themselves), and the groups or matches are found on
-  these. Values are then aggregated or gathered where they are stored. Keys of different
-  formats match by value.
+  these. Values are gathered where they are stored. They are aggregated there too, but
+  for Arrow columns that the faster kernels read as NumPy numbers (in place, or by a copy
+  if they have missing values). Keys of different formats match by value.
 - **Sort:** each key becomes codes in sort order if the keys mix the formats.
 - **Arrow columns of numbers and times** in one piece and without a missing value are read
   in place by the kernels for NumPy columns (`backends/arrow/views.py`). Nothing is
@@ -78,16 +109,26 @@ codes cross from one format to the other:
 
 ## How it is checked
 
-`convert.conversion_ledger()` records each crossing that goes through the helpers:
+**Types.** The tests compare every result with eager pandas, type by type, for the same
+data in NumPy, nullable and Arrow columns (`test_differential.py`,
+`test_evaluators_agree.py`, the function matrices). This is what guards the first claim.
 
-| kind | what crosses | allowed |
+**Hand-offs.** Each step that goes to eager pandas is recorded (see above), and
+`collect(strict=True)` raises for one.
+
+**Crossings.** `convert.conversion_ledger()` records the crossings that go through the
+helpers of `backends/convert.py`:
+
+| kind | what crosses | recorded from |
 |---|---|---|
-| `data` | a column | **never** |
-| `selection` | masks, positions, group codes | yes |
-| `source` | a file's columns, as they are read | once |
-| `output` | computed columns, in the result | yes |
-| `spill` | a NumPy column written to a spill file and read again | yes |
+| `source` | a file's columns, as they are read | the scan |
+| `output` | computed columns, in the result | the result |
+| `selection` | masks, positions, group codes | the two helpers for them |
+| `spill` | a NumPy column written to a spill file and read again | the spill store |
+| `data` | a whole column | `convert.to_arrow` and `convert.to_numpy` only |
 
-Every test of `pandas/tests/lazy` runs under a ledger and fails if a `data` conversion
-happens. Tests of the helpers themselves are marked `allow_conversion`. A direct call of
-`.to_numpy()` or `pa.array()` is not seen by the ledger; review has to find those.
+Every test of `pandas/tests/lazy` runs under a ledger and fails on a `data` crossing.
+That check is weaker than it sounds: the engine no longer calls those two helpers, and
+the copies listed in the table at the top are direct calls of `.to_numpy()` and
+`pa.array()`, which the ledger does not see. They are found by review, and their results
+by the type comparison above.

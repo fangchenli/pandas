@@ -37,8 +37,8 @@ class KernelUnavailable(Exception):
     """
     Raised by a kernel for arguments it cannot handle in its own format.
 
-    A kernel never converts its input to the other backend to finish the
-    job (storage decides); it raises this instead and the caller hands the
+    A kernel does not call the other backend's kernel to finish the job
+    (storage decides); it raises this instead and the caller hands the
     operation to eager pandas.
     """
 

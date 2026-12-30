@@ -92,8 +92,8 @@ its groups in the first rows, each time the query is collected.
 | the order of joins, from statistics and samples | whether a table is held, streamed or split, from the sizes in the files and the budget |
 | whether the order of an operator's rows can be seen | the number of threads, by the rows there are |
 
-Which kernel runs is decided by neither: a column stays in its storage
-([STORAGE_DECIDES.md](STORAGE_DECIDES.md)). Estimates of rows only choose between ways to
+Which kernel runs is decided by neither, but by the storage of the columns when the step
+runs ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)). Estimates of rows only choose between ways to
 the same answer.
 
 ## The contract of an operator

@@ -2,8 +2,8 @@
 Backend routing logic for lazy pandas execution.
 
 Storage decides: an expression runs on the kernels of the format its inputs
-are stored in. The engine never converts a column to the other format to
-reach a kernel; when the input's own format has no kernel (or the inputs mix
+are stored in. The router never sends a column to the kernels of the other
+format; when the input's own format has no kernel (or the inputs mix
 formats), the expression is evaluated by eager pandas instead (see
 ``ArrayEvaluator._eager_call``).
 """

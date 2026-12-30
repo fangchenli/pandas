@@ -92,14 +92,15 @@ if TYPE_CHECKING:
 # Conversion Ledger
 # =============================================================================
 #
-# Storage decides: a column runs on the kernels of the format it is stored in
-# (NumPy or Arrow) for its whole life inside the engine. The engine never
-# routes *data* to the other format. Two kinds of crossing remain, and both
-# go through this module so they can be audited:
+# Storage decides: a column comes out of the engine in the format it is
+# stored in (NumPy or Arrow), and no step converts it for the steps after it.
+# The crossings that go through this module are recorded, so that they can
+# be audited. Operators also copy the values they compute on by direct calls
+# (group-by sums, windows, sort keys; lazy_dev/docs/STORAGE_DECIDES.md lists
+# them), and those are not recorded.
 #
-# - ``data``: a column's values change format. Allowed only at the source
-#   boundary (a file scan producing the dtypes eager pandas would) and
-#   counted everywhere else as a defect.
+# - ``data``: ``to_arrow`` or ``to_numpy`` of this module changed a column's
+#   format. Counted as a defect; the engine does not call them.
 # - ``source``: a file scan turns Arrow batches into the dtypes eager pandas
 #   gives them (``read_parquet``/``read_csv``). The one place a column's
 #   format is chosen; allowed, and recorded so it can be measured.
@@ -195,7 +196,7 @@ _LEDGERS: ContextVar[tuple[ConversionLedger, ...]] = ContextVar(
 
 
 class DataConversionError(AssertionError):
-    """A column's values crossed NumPy <-> Arrow under a strict ledger."""
+    """``to_arrow`` or ``to_numpy`` converted a column under a strict ledger."""
 
 
 class StrictModeError(RuntimeError):
@@ -250,8 +251,8 @@ class LazyFallbackWarning(PerformanceWarning):
     """
     An operation had no kernel for its inputs' storage and ran in eager pandas.
 
-    Storage decides which kernels run; the engine never converts a column to
-    reach a kernel of the other format. When the inputs' own format has no
+    Storage decides which kernels run; an expression is not sent to the
+    kernels of the other format. When the inputs' own format has no
     kernel, or an operation mixes NumPy and Arrow inputs, eager pandas
     evaluates it instead (pandas' semantics then decide the result format).
     """

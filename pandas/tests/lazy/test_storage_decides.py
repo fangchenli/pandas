@@ -1,14 +1,14 @@
 """
-Storage decides: no column changes format inside the engine.
+Storage decides: a column comes out in the format it came in with.
 
-Each column runs on the kernels of the format it is stored in (NumPy stays
-NumPy, Arrow stays Arrow). A file scan yields the dtypes eager ``read_*``
-gives, so collect needs no conversion. Where a column's storage has no
-kernel, eager pandas evaluates that operation (a recorded
-``LazyFallbackWarning``) on the column as stored.
+NumPy stays NumPy and Arrow stays Arrow in the result, whatever kernels read
+the values on the way (lazy_dev/docs/STORAGE_DECIDES.md lists where a step
+copies them). A file scan yields the dtypes eager ``read_*`` gives, so collect
+needs no conversion. Where a column's storage has no kernel, eager pandas
+evaluates that operation (a recorded ``LazyFallbackWarning``) on the column as
+stored.
 
-The conftest gate already fails any lazy test that converts data; these tests
-pin the user-visible contracts and the ledger itself.
+These tests pin the user-visible contracts and the ledger itself.
 """
 
 import warnings

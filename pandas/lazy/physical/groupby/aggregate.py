@@ -236,15 +236,11 @@ class PhysicalHashAggregate(PhysicalUnary):
     Uses hash table for grouping - good for high cardinality.
     Uses kernel dispatch for efficient aggregation on Arrow or NumPy arrays.
 
-    Arrow GroupBy Optimization
-    --------------------------
-    When input data is Arrow-backed (e.g., from Parquet scan), this operator
-    uses PyArrow's native group_by() function which provides:
-
-    - Zero-copy aggregation on Arrow tables
-    - Multi-threaded execution for most aggregations
-    - Efficient memory usage through Arrow's columnar format
-    - Hardware-optimized SIMD operations in Arrow's C++ backend
+    Arrow columns
+    -------------
+    Keys and values in Arrow are grouped on views or codes where those
+    kernels take them (values with missing rows by a copy as NumPy numbers),
+    and otherwise by PyArrow's own ``group_by``. The results are in Arrow.
 
     The Arrow path is automatically selected when:
     1. Input arrays are PyArrow arrays (from Parquet scan or Arrow-backed DataFrame)
@@ -946,11 +942,8 @@ class PhysicalHashAggregate(PhysicalUnary):
         drops unselected rows itself; every other path gathers the selected
         rows first.
 
-        When data is Arrow-backed, uses PyArrow's native Table.group_by()
-        for both single-key and multi-key groupby. This provides:
-        - Zero-copy aggregation (no conversion overhead)
-        - Multi-threaded execution
-        - Efficient SIMD operations from Arrow's C++ backend
+        Arrow columns are grouped on views or codes where those kernels take
+        them, and otherwise by Arrow's own ``Table.group_by``.
         """
 
         quantiles = self._quantiles()

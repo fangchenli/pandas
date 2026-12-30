@@ -9,8 +9,9 @@ disk in [LARGER_THAN_MEMORY.md](LARGER_THAN_MEMORY.md).
 - **Loops in C, plans in Python.** Python hands out pieces of tens of thousands of rows.
   Every loop over rows is a kernel of Arrow, NumPy or our Cython, without the interpreter
   lock, so threads are enough and processes are not needed.
-- **Columns stay in their storage.** Nothing is converted between NumPy and Arrow to reach a
-  faster kernel ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
+- **Columns keep their storage.** A column comes out as NumPy, nullable or Arrow as it came
+  in, and the plan chooses no backend. Inside one step, values may be read or copied in the
+  other format where that kernel is faster ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
 - **pandas defines the answer.** Joins, group keys, ties of a sort and missing values follow
   pandas, or pandas' own kernel is used.
 - **Rows are copied late.** Row numbers move through a plan, and a column is gathered when

@@ -72,10 +72,9 @@ def scan(
         the scan yields eager pandas' dtypes (NumPy numerics, Arrow-backed
         ``str``); ``"numpy_nullable"`` gives masked dtypes (``Int64``,
         ``Float64``, ``boolean``, ``string``) and ``"pyarrow"`` ``ArrowDtype``
-        throughout. The engine runs each column on the kernels of the format
-        it is stored in and never converts it, so this choice sets the format
-        for the whole query; each column keeps its dtype's missing-value
-        semantics (a masked column is stored in Arrow, with ``pd.NA``
+        throughout. A column keeps its storage through the query, so this
+        choice sets the dtypes of the result and what a missing value is (a
+        masked column is stored in Arrow inside the engine, with ``pd.NA``
         semantics).
 
     Returns

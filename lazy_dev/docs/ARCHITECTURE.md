@@ -120,7 +120,7 @@ the keys into the backend kernel registry.
 ## Type System (`types.py`)
 
 `Schema` maps column names to `LazyDtype`: the kind of value, the NumPy and the Arrow type,
-and the storage the column has. The storage decides which kernels run. A result has the
+and the storage the column has. The storage decides which path a step takes. A result has the
 type and the storage that eager pandas gives, but for the cases in
 [EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md).
 

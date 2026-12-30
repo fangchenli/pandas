@@ -97,9 +97,10 @@ JSON files, windows of calendar months, duplicate column labels. See
 
 Two rules shape most of it:
 
-- **The storage decides.** A NumPy column runs on NumPy and Cython kernels, an Arrow
-  column on Arrow's. Data is not converted to get to a faster kernel
-  ([STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
+- **The storage decides.** A column comes out as NumPy, nullable or Arrow as it came in,
+  so the type of a result never depends on the kernel that ran, and the plan chooses no
+  backend. Inside one step the engine may read or copy the values in the other format
+  where that kernel is faster ([STORAGE_DECIDES.md](STORAGE_DECIDES.md) lists where).
 - **There is a second way to every answer.** `collect(use_physical_planner=False)` runs a
   plan with ordinary eager calls. The tests hold the engine against it, against DuckDB,
   and against the same query with other plans.

@@ -158,9 +158,9 @@ class PhysicalPlanner:
     The planner picks each operator's algorithm (fused pipelines, joins
     by side and key, group-bys by key kind, top-k, footer and partial
     aggregates) from the plan and the statistics it knows. It does not pick
-    a backend: storage decides, so each kernel runs on the column as the
-    data stores it (NumPy or Arrow) and no column is converted to reach one
-    (lazy_dev/docs/STORAGE_DECIDES.md).
+    a backend: the storage of a step's columns (NumPy or Arrow) decides its
+    path when it runs, and a column comes out in the storage it has
+    (lazy_dev/docs/STORAGE_DECIDES.md lists where a step copies values).
 
     Pipeline Boundaries
     -------------------

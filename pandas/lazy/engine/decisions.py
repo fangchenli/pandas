@@ -9,9 +9,10 @@ rest is annotation for
 Arrow) and what its sink will do (a group-by's key and value storage, a
 join's expected build side, a sort's input storage).
 
-No backend is chosen here, nor anywhere else: storage decides, so each
-kernel runs on the column as the data stores it and no column is converted
-to reach one (lazy_dev/docs/STORAGE_DECIDES.md).
+No backend is chosen here, nor anywhere else in a plan: the storage of a
+step's columns decides its path when it runs, and a column comes out in the
+storage it has (lazy_dev/docs/STORAGE_DECIDES.md lists where a step copies
+values).
 """
 
 from __future__ import annotations

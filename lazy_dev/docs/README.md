@@ -25,7 +25,7 @@ code.
 | [OPTIMIZER.md](OPTIMIZER.md) | every pass, their order, and when a rewrite is not safe |
 | [ENGINE_DESIGN.md](ENGINE_DESIGN.md) | pipelines, morsels, threads, vector kernels, row order |
 | [LARGER_THAN_MEMORY.md](LARGER_THAN_MEMORY.md) | files, the memory budget, spilling |
-| [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | why no column is converted between NumPy and Arrow |
+| [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | why a column keeps its storage, and where values cross between NumPy and Arrow |
 | [KERNELS.md](KERNELS.md) | which kernel does what, and how fast |
 | [TYPE_SYSTEM.md](TYPE_SYSTEM.md) | how a plan knows the types of its result |
 | [PHYSICAL_DEFAULT.md](PHYSICAL_DEFAULT.md) | what the engine hands to eager pandas |
