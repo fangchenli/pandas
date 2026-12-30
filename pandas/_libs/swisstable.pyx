@@ -47,6 +47,11 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
 cdef enum:
     RANGE_LIMIT = 4
 
+# Keys ahead whose memory a loop asks for if the table is large, see
+# swiss_prefetch in swisstable_generic.h. From 8 to 32 keys measure alike.
+cdef enum:
+    PREFETCH_AHEAD = 16
+
 
 cdef class SwissMap:
     """

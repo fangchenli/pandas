@@ -73,6 +73,8 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     SwissTable_{{table}}* swiss_{{table}}_init_with_hint(size_t n, bint uses_vals)
     {{endif}}
     void swiss_{{table}}_destroy(SwissTable_{{table}} *table)
+    void swiss_{{table}}_prefetch(const SwissTable_{{table}} *table, {{key_t}} key)
+    bint swiss_{{table}}_is_large(const SwissTable_{{table}} *table)
     int swiss_{{table}}_insert_key_only(SwissTable_{{table}} *table, {{key_t}} key)
     int swiss_{{table}}_insert_if_absent(
         SwissTable_{{table}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
@@ -236,6 +238,7 @@ cdef class Swiss{{name}}Map(SwissMap):
             size_t idx = 0
             int ret
             bint uses_mask = mask is not None
+            bint large = False
             const {{c_type}} *data
             const uint8_t[::1] mask_values
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
@@ -257,6 +260,11 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{'elif' if masked else 'if not'}} uses_mask and not return_inverse:
             with nogil:
                 for i in range(n):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            self.table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
                     {{if masked}}
                     if mask_values[i]:
                         na_count += 1
@@ -268,6 +276,8 @@ cdef class Swiss{{name}}Map(SwissMap):
                     {{endif}}
                     ret = swiss_{{table}}_insert_key_only(
                         self.table, {{to_key}}(data[i]))
+                    if ret:
+                        large = swiss_{{table}}_is_large(self.table)
                     if ret:
                         uniques[count] = data[i]
                         count += 1
@@ -288,6 +298,8 @@ cdef class Swiss{{name}}Map(SwissMap):
                     else:
                         ret = swiss_{{table}}_insert_if_absent(
                             self.table, {{to_key}}(data[i]), count, &idx)
+                        if ret:
+                            large = swiss_{{table}}_is_large(self.table)
 
                     if ret < 0:
                         raise MemoryError()
@@ -370,6 +382,7 @@ cdef class Swiss{{name}}Map(SwissMap):
             int ret
             {{c_type}} val, na_value2 = 0
             bint uses_mask = mask is not None
+            bint large = False
             bint uses_na_value = na_value is not None and ignore_na and not uses_mask
             bint equals_na_value
             const {{c_type}} *data
@@ -393,6 +406,11 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
                 for i in range(n):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            self.table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
                     val = data[i]
                     equals_na_value = val == na_value2
                     {{if masked}}
@@ -419,6 +437,8 @@ cdef class Swiss{{name}}Map(SwissMap):
 
                     ret = swiss_{{table}}_insert_if_absent(
                         self.table, {{to_key}}(val), count, &idx)
+                    if ret:
+                        large = swiss_{{table}}_is_large(self.table)
                     if ret < 0:
                         raise MemoryError()
                     if ret:
@@ -459,6 +479,7 @@ cdef class Swiss{{name}}Map(SwissMap):
         SwissTable_{{table}} *table
         const {{c_type}} *data
         uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
+        bint large
 
     # The loops are faster without strides
     if arr.strides[0] != sizeof({{c_type}}):
@@ -473,13 +494,24 @@ cdef class Swiss{{name}}Map(SwissMap):
     if table == NULL:
         raise MemoryError()
 
+    large = swiss_{{table}}_is_large(table)
     try:
         with nogil:
             for i in range(n):
+                if large:
+                    swiss_{{table}}_prefetch(
+                        table,
+                        {{to_key}}(values[min(i + PREFETCH_AHEAD, n - 1)]),
+                    )
                 if swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
                     raise MemoryError()
 
             for i in range(len(arr)):
+                if large:
+                    swiss_{{table}}_prefetch(
+                        table,
+                        {{to_key}}(data[min(i + PREFETCH_AHEAD, len(arr) - 1)]),
+                    )
                 result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
     finally:
         swiss_{{table}}_destroy(table)
@@ -523,6 +555,7 @@ cdef class Swiss{{name}}Map(SwissMap):
         size_t key_count = 0
         int ret
         bint uses_mask = mask is not None
+        bint large = False
         {{c_type}} val
         SwissTable_{{table}} *table
         const {{c_type}} *data
@@ -553,6 +586,11 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
                 for i in range(n):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
                     val = data[i]
                     {{if masked}}
                     if SWISS_UNLIKELY(mask_values[i]):
@@ -571,6 +609,8 @@ cdef class Swiss{{name}}Map(SwissMap):
                     {{endif}}
 
                     ret = swiss_{{table}}_increment(table, {{to_key}}(val))
+                    if ret:
+                        large = swiss_{{table}}_is_large(table)
                     if ret < 0:
                         raise MemoryError()
                     if ret:
@@ -624,6 +664,7 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{endif}}
         bint keep_last = keep == "last", mark_first = keep not in ("first", "last")
         bint uses_mask = mask is not None
+        bint large = False
         SwissTable_{{table}} *table
         const {{c_type}} *data
         const uint8_t[::1] mask_values
@@ -660,6 +701,11 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{'elif' if masked else 'if not'}} uses_mask and not keep_last and not mark_first:
             with nogil:
                 for i in range(n):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
                     {{if masked}}
                     if mask_values[i]:
                         result[i] = na_count > 0
@@ -667,6 +713,8 @@ cdef class Swiss{{name}}Map(SwissMap):
                         continue
                     {{endif}}
                     ret = swiss_{{table}}_insert_key_only(table, {{to_key}}(data[i]))
+                    if ret:
+                        large = swiss_{{table}}_is_large(table)
                     if ret and (
                         ret < 0
                         or not swiss_{{table}}_spread_out(
@@ -689,9 +737,13 @@ cdef class Swiss{{name}}Map(SwissMap):
                     elif mark_first:
                         ret = swiss_{{table}}_insert_if_absent(
                             table, {{to_key}}(data[i]), i, &idx)
+                        if ret:
+                            large = swiss_{{table}}_is_large(table)
                     else:
                         ret = swiss_{{table}}_insert_key_only(
                             table, {{to_key}}(data[i]))
+                        if ret:
+                            large = swiss_{{table}}_is_large(table)
 
                     if ret < 0:
                         raise MemoryError()

@@ -41,7 +41,9 @@
 #if defined(__GNUC__) || defined(__clang__)
   #define SWISS_LIKELY(x) __builtin_expect(!!(x), 1)
   #define SWISS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+  #define SWISS_PREFETCH(ptr) __builtin_prefetch(ptr)
 #else
+  #define SWISS_PREFETCH(ptr) ((void)(ptr))
   #define SWISS_LIKELY(x) (x)
   #define SWISS_UNLIKELY(x) (x)
 #endif
@@ -267,6 +269,23 @@ static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
     return 1; \
 } \
  \
+/* Whether the table does not fit in the cache, so that a prefetch pays. */ \
+/* Only an insert of a new key changes it. */ \
+static inline bool swiss_##name##_is_large(const SwissTable_##name *table) { \
+    return table->capacity > SWISS_CACHED_CAPACITY; \
+} \
+ \
+/* Ask for the memory of a key that is looked up a few keys later. A large */ \
+/* table needs two or three cache lines for a key, khash one. Not worth the */ \
+/* hash if the table is in the cache, see is_large. */ \
+static SWISS_ALWAYS_INLINE void swiss_##name##_prefetch( \
+        const SwissTable_##name *table, key_t key) { \
+    size_t slot = swiss_home_slot(hash_fn(key), table->shift); \
+    SWISS_PREFETCH(&table->ctrl[slot]); \
+    SWISS_PREFETCH(&table->keys[slot]); \
+    if (table->uses_vals) SWISS_PREFETCH(&table->vals[slot]); \
+} \
+ \
 /* Insert a key whose value is not used. Returns as find_or_insert. */ \
 static SWISS_ALWAYS_INLINE int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
     size_t slot = 0; \
@@ -369,6 +388,15 @@ static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val
     table->size += is_new; \
     table->vals[slot] = val; \
     return is_new; \
+} \
+ \
+static inline void swiss_##name##_prefetch(const SwissTable_##name *table, key_t key) { \
+    (void)table; (void)key; \
+} \
+ \
+static inline bool swiss_##name##_is_large(const SwissTable_##name *table) { \
+    (void)table; \
+    return false; \
 } \
  \
 static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
@@ -482,6 +510,15 @@ static inline bool swiss_##name##_spread_out( \
         SwissTable_##name *table, size_t seen, size_t n) { \
     (void)table; (void)seen; (void)n; \
     return true; \
+} \
+ \
+static inline void swiss_##name##_prefetch(const SwissTable_##name *table, key_t key) { \
+    (void)table; (void)key; \
+} \
+ \
+static inline bool swiss_##name##_is_large(const SwissTable_##name *table) { \
+    (void)table; \
+    return false; \
 } \
  \
 static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
