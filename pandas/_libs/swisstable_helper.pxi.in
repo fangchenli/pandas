@@ -47,6 +47,7 @@ def get_dispatch(dtypes):
 # ----------------------------------------------------------------------
 
 cdef extern from "swisstable/swisstable_types.h" nogil:
+    bint SWISS_UNLIKELY(bint x)
     {{if to_key}}
     ctypedef struct {{key_t}}:
         {{c_type.split()[0]}} real
@@ -494,7 +495,7 @@ def value_count_{{table}}(
                 for i in range(n):
                     val = data[i]
                     {{if masked}}
-                    if mask_values[i]:
+                    if SWISS_UNLIKELY(mask_values[i]):
                         na_count += 1
                         if dropna:
                             continue
