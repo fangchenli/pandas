@@ -240,6 +240,15 @@ static inline size_t swiss_start_capacity(size_t n) {
     return capacity < SWISS_START_CAPACITY ? capacity : SWISS_START_CAPACITY;
 }
 
+// Whether a table with size keys can take more before it spreads out, as it is
+// at most 5/8 full when all n values are in. New values get rarer, if anything,
+// so the rest has at most as many as at the rate so far.
+static inline bool swiss_has_room(size_t capacity, size_t size, size_t seen, size_t n) {
+    double rest = n > seen ? (double)(n - seen) : 0.0;
+    double distinct = (double)size + rest * (double)size / (double)seen;
+    return size < capacity / 2 && distinct <= (double)(capacity / 8 * 5);
+}
+
 // Capacity to spread out to, after a part of n values had size distinct ones.
 // The fewer duplicates so far, the more distinct values there must be. For
 // values drawn at random from d distinct ones, seen of them have

@@ -406,6 +406,20 @@ class TestGrowth:
         tm.assert_numpy_array_equal(result, np.arange(3 * n) < 2 * n)
         assert duplicated(values, keep=False).all()
 
+    @pytest.mark.parametrize("n_late, grows", [(40_000, False), (400_000, True)])
+    def test_keeps_capacity_while_few_new_values(self, n_late, grows):
+        # hardly any of the first values are new, so the table looks large enough
+        distinct = np.arange(n_late, dtype=np.int64) * 1000
+        values = np.concatenate([np.tile(distinct[:32_000], 30), distinct])
+        table = swisstable.SwissInt64Map(len(values))
+        uniques = table.unique(values)
+        assert (table.capacity > 2**17) == grows
+        assert len(table) == n_late
+        tm.assert_numpy_array_equal(uniques, distinct)
+        result = swisstable.duplicated_int64(values)
+        first = np.r_[np.arange(32_000), np.arange(30 * 32_000 + 32_000, len(values))]
+        tm.assert_numpy_array_equal(np.flatnonzero(~result), first)
+
     @pytest.mark.parametrize("repeats", [1, 2, 10])
     def test_spreads_out_when_estimate_is_wrong(self, repeats):
         # sorted values look as if there were few distinct ones

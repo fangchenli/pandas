@@ -252,6 +252,11 @@ static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
 static inline bool swiss_##name##_spread_out( \
         SwissTable_##name *table, size_t seen, size_t n) { \
     if (table->growth_left != 0 || table->capacity >= table->allocated) return true; \
+    if (swiss_has_room(table->capacity, table->size, seen, n)) { \
+        /* Look again later */ \
+        table->growth_left = table->capacity / 8; \
+        return true; \
+    } \
     size_t capacity = swiss_estimated_capacity(table->size, seen, n); \
     /* At least 4 times larger, so that there are few rehashes */ \
     if (capacity < 4 * table->capacity) capacity = 4 * table->capacity; \
