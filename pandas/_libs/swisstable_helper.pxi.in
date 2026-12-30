@@ -91,8 +91,12 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     {{else}}
     int swiss_{{table}}_increment(SwissTable_{{table}} *table, {{key_t}} key)
     {{endif}}
-    bint swiss_{{table}}_spread_out(
+    bint swiss_{{table}}_make_room(
         SwissTable_{{table}} *table, size_t seen, size_t n)
+    size_t swiss_{{table}}_run_length(
+        const SwissTable_{{table}} *table, size_t remaining)
+    void swiss_{{table}}_end_run(
+        SwissTable_{{table}} *table, const SwissTable_{{table}} *run)
     bint swiss_{{table}}_get(
         const SwissTable_{{table}} *table, {{key_t}} key, size_t *val_out)
     bint swiss_{{table}}_contains(const SwissTable_{{table}} *table, {{key_t}} key)
@@ -247,6 +251,8 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{endif}}
         cdef:
             Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
+            Py_ssize_t start = 0, stop
+            SwissTable_{{table}} run
             size_t idx = 0
             int ret
             bint uses_mask = mask is not None
@@ -271,59 +277,68 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{for masked in [False, True]}}
         {{'elif' if masked else 'if not'}} uses_mask and not return_inverse:
             with nogil:
-                for i in range(n):
-                    if large:
-                        swiss_{{table}}_prefetch(
-                            self.table,
-                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
-                        )
-                    {{if masked}}
-                    if mask_values[i]:
-                        na_count += 1
-                        if na_idx < 0:
-                            na_idx = count
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        self.table, start - na_count, n - na_count
+                    ):
+                        raise MemoryError()
+                    run = self.table[0]
+                    large = swiss_{{table}}_is_large(&run)
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for i in range(start, stop):
+                        if large:
+                            swiss_{{table}}_prefetch(
+                                &run,
+                                {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                            )
+                            swiss_prefetch_values(
+                                &data[min(i + VALUES_AHEAD, n - 1)])
+                        {{if masked}}
+                        if mask_values[i]:
+                            na_count += 1
+                            if na_idx < 0:
+                                na_idx = count
+                                uniques[count] = data[i]
+                                count += 1
+                            continue
+                        {{endif}}
+                        if swiss_{{table}}_insert_key_only(
+                            &run, {{to_key}}(data[i])
+                        ):
                             uniques[count] = data[i]
                             count += 1
-                        continue
-                    {{endif}}
-                    ret = swiss_{{table}}_insert_key_only(
-                        self.table, {{to_key}}(data[i]))
-                    if ret:
-                        large = swiss_{{table}}_is_large(self.table)
-                    if ret:
-                        uniques[count] = data[i]
-                        count += 1
-                        if ret < 0 or not swiss_{{table}}_spread_out(
-                            self.table, i + 1 - na_count, n - na_count
-                        ):
-                            raise MemoryError()
+                    swiss_{{table}}_end_run(self.table, &run)
+                    start = stop
         {{endfor}}
         else:
             with nogil:
-                for i in range(n):
-                    if uses_mask and mask_values[i]:
-                        na_count += 1
-                        ret = na_idx < 0
-                        if ret:
-                            na_idx = count
-                        idx = na_idx
-                    else:
-                        ret = swiss_{{table}}_insert_if_absent(
-                            self.table, {{to_key}}(data[i]), count, &idx)
-                        if ret:
-                            large = swiss_{{table}}_is_large(self.table)
-
-                    if ret < 0:
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        self.table, start - na_count, n - na_count
+                    ):
                         raise MemoryError()
-                    if ret:
-                        uniques[count] = data[i]
-                        idx = count
-                        count += 1
-                        if not swiss_{{table}}_spread_out(
-                            self.table, i + 1 - na_count, n - na_count
-                        ):
-                            raise MemoryError()
-                    labels[i] = idx
+                    run = self.table[0]
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for i in range(start, stop):
+                        if uses_mask and mask_values[i]:
+                            na_count += 1
+                            ret = na_idx < 0
+                            if ret:
+                                na_idx = count
+                            idx = na_idx
+                        else:
+                            ret = swiss_{{table}}_insert_if_absent(
+                                &run, {{to_key}}(data[i]), count, &idx)
+
+                        if ret:
+                            uniques[count] = data[i]
+                            idx = count
+                            count += 1
+                        labels[i] = idx
+                    swiss_{{table}}_end_run(self.table, &run)
+                    start = stop
 
         self.n_keys = count - (na_idx >= 0)
         result = [uniques.base[:count].copy()]
@@ -390,8 +405,9 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{endif}}
         cdef:
             Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
+            Py_ssize_t start = 0, stop
+            SwissTable_{{table}} run
             size_t idx = 0
-            int ret
             {{c_type}} val, na_value2 = 0
             bint uses_mask = mask is not None
             bint large = False
@@ -417,52 +433,57 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{for masked in [False, True]}}
         {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
-                for i in range(n):
-                    if large:
-                        swiss_{{table}}_prefetch(
-                            self.table,
-                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
-                        )
-                    val = data[i]
-                    equals_na_value = val == na_value2
-                    {{if masked}}
-                    # As in khash, a masked value is a value like any other
-                    # when missing values are not ignored
-                    if ignore_na and mask_values[i]:
-                        na_count += 1
-                        labels[i] = na_sentinel
-                        continue
-                    {{else}}
-                    {{if isna}}
-                    if ignore_na and {{isna}}:
-                        na_count += 1
-                        labels[i] = na_sentinel
-                        continue
-                    {{endif}}
-                    # & instead of `and`: else the compiler may test val == 0 first,
-                    # which is hard to predict for booleans
-                    if uses_na_value & equals_na_value:
-                        na_count += 1
-                        labels[i] = na_sentinel
-                        continue
-                    {{endif}}
-
-                    ret = swiss_{{table}}_insert_if_absent(
-                        self.table, {{to_key}}(val), count, &idx)
-                    if ret:
-                        large = swiss_{{table}}_is_large(self.table)
-                    if ret < 0:
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        self.table, start - na_count, n - na_count
+                    ):
                         raise MemoryError()
-                    if ret:
-                        uniques[count] = val
-                        labels[i] = count
-                        count += 1
-                        if not swiss_{{table}}_spread_out(
-                            self.table, i + 1 - na_count, n - na_count
+                    run = self.table[0]
+                    large = swiss_{{table}}_is_large(&run)
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for i in range(start, stop):
+                        if large:
+                            swiss_{{table}}_prefetch(
+                                &run,
+                                {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                            )
+                            swiss_prefetch_values(
+                                &data[min(i + VALUES_AHEAD, n - 1)])
+                        val = data[i]
+                        equals_na_value = val == na_value2
+                        {{if masked}}
+                        # As in khash, a masked value is a value like any other
+                        # when missing values are not ignored
+                        if ignore_na and mask_values[i]:
+                            na_count += 1
+                            labels[i] = na_sentinel
+                            continue
+                        {{else}}
+                        {{if isna}}
+                        if ignore_na and {{isna}}:
+                            na_count += 1
+                            labels[i] = na_sentinel
+                            continue
+                        {{endif}}
+                        # & instead of `and`: else the compiler may test val == 0 first,
+                        # which is hard to predict for booleans
+                        if uses_na_value & equals_na_value:
+                            na_count += 1
+                            labels[i] = na_sentinel
+                            continue
+                        {{endif}}
+
+                        if swiss_{{table}}_insert_if_absent(
+                            &run, {{to_key}}(val), count, &idx
                         ):
-                            raise MemoryError()
-                    else:
-                        labels[i] = idx
+                            uniques[count] = val
+                            labels[i] = count
+                            count += 1
+                        else:
+                            labels[i] = idx
+                    swiss_{{table}}_end_run(self.table, &run)
+                    start = stop
         {{endfor}}
 
         self.n_keys = count - (na_idx >= 0)
@@ -487,8 +508,9 @@ cdef class Swiss{{name}}Map(SwissMap):
 
     {{endif}}
     cdef:
-        Py_ssize_t i, n = len(values)
+        Py_ssize_t i, n = len(values), start = 0, stop
         SwissTable_{{table}} *table
+        SwissTable_{{table}} run
         const {{c_type}} *data
         uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
         bint large
@@ -517,14 +539,22 @@ cdef class Swiss{{name}}Map(SwissMap):
     large = swiss_{{table}}_is_large(table)
     try:
         with nogil:
-            for i in range(n):
-                if large:
-                    swiss_{{table}}_prefetch(
-                        table,
-                        {{to_key}}(values[min(i + PREFETCH_AHEAD, n - 1)]),
-                    )
-                if swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
+            while start < n:
+                if not swiss_{{table}}_make_room(table, start, n):
                     raise MemoryError()
+                run = table[0]
+                stop = start + <Py_ssize_t>swiss_{{table}}_run_length(&run, n - start)
+                for i in range(start, stop):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            &run,
+                            {{to_key}}(values[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
+                        swiss_prefetch_values(
+                            &values[min(i + VALUES_AHEAD, n - 1)])
+                    swiss_{{table}}_insert_key_only(&run, {{to_key}}(values[i]))
+                swiss_{{table}}_end_run(table, &run)
+                start = stop
 
             {{if hashed}}
             if sparse_capacity:
@@ -538,6 +568,8 @@ cdef class Swiss{{name}}Map(SwissMap):
                             table,
                             {{to_key}}(data[min(i + PREFETCH_AHEAD, len(arr) - 1)]),
                         )
+                        swiss_prefetch_values(
+                            &data[min(i + VALUES_AHEAD, len(arr) - 1)])
                     result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
             {{else}}
             for i in range(len(arr)):
@@ -582,12 +614,13 @@ cdef class Swiss{{name}}Map(SwissMap):
     {{endif}}
     cdef:
         Py_ssize_t i, n = len(values), count = 0, na_pos = -1, na_count = 0
+        Py_ssize_t start = 0, stop
+        SwissTable_{{table}} run
         size_t key_count = 0
         {{if hashed}}
         Py_ssize_t n_moved = 0
         size_t slot = 0, table_capacity
         {{endif}}
-        int ret
         bint uses_mask = mask is not None
         bint large = False
         {{c_type}} val
@@ -628,57 +661,58 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{for masked in [False, True]}}
         {{'else' if masked else 'if not uses_mask'}}:
             with nogil:
-                for i in range(n):
-                    if large:
-                        swiss_{{table}}_prefetch(
-                            table,
-                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
-                        )
-                    val = data[i]
-                    {{if masked}}
-                    if SWISS_UNLIKELY(mask_values[i]):
-                        na_count += 1
-                        if dropna:
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        table, start - na_count, n - na_count
+                    ):
+                        raise MemoryError()
+                    {{if hashed}}
+                    if table.capacity != table_capacity:
+                        # The keys so far have moved
+                        table_capacity = table.capacity
+                        n_moved = count
+                    {{endif}}
+                    run = table[0]
+                    large = swiss_{{table}}_is_large(&run)
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for i in range(start, stop):
+                        if large:
+                            swiss_{{table}}_prefetch(
+                                &run,
+                                {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                            )
+                            swiss_prefetch_values(
+                                &data[min(i + VALUES_AHEAD, n - 1)])
+                        val = data[i]
+                        {{if masked}}
+                        if SWISS_UNLIKELY(mask_values[i]):
+                            na_count += 1
+                            if dropna:
+                                continue
+                            if na_pos < 0:
+                                na_pos = count
+                                keys[count] = val
+                                count += 1
                             continue
-                        if na_pos < 0:
-                            na_pos = count
+                        {{elif isna}}
+                        if dropna and {{isna}}:
+                            na_count += 1
+                            continue
+                        {{endif}}
+
+                        {{if hashed}}
+                        if swiss_{{table}}_increment(&run, {{to_key}}(val), &slot):
+                            keys[count] = val
+                            counts[count] = slot
+                            count += 1
+                        {{else}}
+                        if swiss_{{table}}_increment(&run, {{to_key}}(val)):
                             keys[count] = val
                             count += 1
-                        continue
-                    {{elif isna}}
-                    if dropna and {{isna}}:
-                        na_count += 1
-                        continue
-                    {{endif}}
-
-                    {{if hashed}}
-                    ret = swiss_{{table}}_increment(table, {{to_key}}(val), &slot)
-                    {{else}}
-                    ret = swiss_{{table}}_increment(table, {{to_key}}(val))
-                    {{endif}}
-                    if ret:
-                        large = swiss_{{table}}_is_large(table)
-                    if ret < 0:
-                        raise MemoryError()
-                    if ret:
-                        keys[count] = val
-                        {{if hashed}}
-                        counts[count] = slot
-                        if table.capacity != table_capacity:
-                            # Grown before this key was inserted
-                            table_capacity = table.capacity
-                            n_moved = count
                         {{endif}}
-                        count += 1
-                        if not swiss_{{table}}_spread_out(
-                            table, i + 1 - na_count, n - na_count
-                        ):
-                            raise MemoryError()
-                        {{if hashed}}
-                        if table.capacity != table_capacity:
-                            table_capacity = table.capacity
-                            n_moved = count
-                        {{endif}}
+                    swiss_{{table}}_end_run(table, &run)
+                    start = stop
         {{endfor}}
 
         {{if not hashed}}
@@ -725,6 +759,8 @@ cdef class Swiss{{name}}Map(SwissMap):
     """
     cdef:
         Py_ssize_t i, j, n = len(values), first_na = -1, na_count = 0
+        Py_ssize_t start = 0, stop
+        SwissTable_{{table}} run
         size_t idx = 0
         int ret
         {{if has_range}}
@@ -769,60 +805,64 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{for masked in [False, True]}}
         {{'elif' if masked else 'if not'}} uses_mask and not keep_last and not mark_first:
             with nogil:
-                for i in range(n):
-                    if large:
-                        swiss_{{table}}_prefetch(
-                            table,
-                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
-                        )
-                    {{if masked}}
-                    if mask_values[i]:
-                        result[i] = na_count > 0
-                        na_count += 1
-                        continue
-                    {{endif}}
-                    ret = swiss_{{table}}_insert_key_only(table, {{to_key}}(data[i]))
-                    if ret:
-                        large = swiss_{{table}}_is_large(table)
-                    if ret and (
-                        ret < 0
-                        or not swiss_{{table}}_spread_out(
-                            table, i + 1 - na_count, n - na_count
-                        )
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        table, start - na_count, n - na_count
                     ):
                         raise MemoryError()
-                    result[i] = not ret
+                    run = table[0]
+                    large = swiss_{{table}}_is_large(&run)
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for i in range(start, stop):
+                        if large:
+                            swiss_{{table}}_prefetch(
+                                &run,
+                                {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                            )
+                            swiss_prefetch_values(
+                                &data[min(i + VALUES_AHEAD, n - 1)])
+                        {{if masked}}
+                        if mask_values[i]:
+                            result[i] = na_count > 0
+                            na_count += 1
+                            continue
+                        {{endif}}
+                        result[i] = not swiss_{{table}}_insert_key_only(
+                            &run, {{to_key}}(data[i]))
+                    swiss_{{table}}_end_run(table, &run)
+                    start = stop
         {{endfor}}
         else:
             with nogil:
-                for j in range(n):
-                    i = n - 1 - j if keep_last else j
-                    if uses_mask and mask_values[i]:
-                        na_count += 1
-                        ret = first_na < 0
-                        if ret:
-                            first_na = i
-                        idx = first_na
-                    elif mark_first:
-                        ret = swiss_{{table}}_insert_if_absent(
-                            table, {{to_key}}(data[i]), i, &idx)
-                        if ret:
-                            large = swiss_{{table}}_is_large(table)
-                    else:
-                        ret = swiss_{{table}}_insert_key_only(
-                            table, {{to_key}}(data[i]))
-                        if ret:
-                            large = swiss_{{table}}_is_large(table)
-
-                    if ret < 0:
-                        raise MemoryError()
-                    if ret and not swiss_{{table}}_spread_out(
-                        table, j + 1 - na_count, n - na_count
+                while start < n:
+                    if not swiss_{{table}}_make_room(
+                        table, start - na_count, n - na_count
                     ):
                         raise MemoryError()
-                    result[i] = not ret
-                    if mark_first and not ret:
-                        result[idx] = 1
+                    run = table[0]
+                    stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
+                        &run, n - start)
+                    for j in range(start, stop):
+                        i = n - 1 - j if keep_last else j
+                        if uses_mask and mask_values[i]:
+                            na_count += 1
+                            ret = first_na < 0
+                            if ret:
+                                first_na = i
+                            idx = first_na
+                        elif mark_first:
+                            ret = swiss_{{table}}_insert_if_absent(
+                                &run, {{to_key}}(data[i]), i, &idx)
+                        else:
+                            ret = swiss_{{table}}_insert_key_only(
+                                &run, {{to_key}}(data[i]))
+
+                        result[i] = not ret
+                        if mark_first and not ret:
+                            result[idx] = 1
+                    swiss_{{table}}_end_run(table, &run)
+                    start = stop
     finally:
         swiss_{{table}}_destroy(table)
 

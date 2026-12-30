@@ -48,6 +48,10 @@
   #define SWISS_UNLIKELY(x) (x)
 #endif
 
+// Ask for the memory of values that a loop reads later, see VALUES_AHEAD in
+// swisstable.pyx
+static inline void swiss_prefetch_values(const void *ptr) { SWISS_PREFETCH(ptr); }
+
 /*
  * SWISSTABLE_INIT - Generate a complete Swiss Table implementation
  *
@@ -264,28 +268,8 @@ static inline bool swiss_##name##_spread_out( \
     return swiss_##name##_rehash(table, capacity); \
 } \
  \
-/* Find the slot of a key, inserting the key if it is absent. */ \
-/* Returns 1 if inserted, 0 if the key was there, -1 if out of memory. */ \
-/* The caller sets the value of an inserted key. */ \
-static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
-        SwissTable_##name *table, key_t key, size_t *slot) { \
-    uint64_t hash = hash_fn(key); \
-    if (table->capacity != 0 && swiss_##name##_probe(table, key, hash, slot, true)) { \
-        return 0; \
-    } \
-    if (table->growth_left == 0) { \
-        if (!swiss_##name##_grow(table)) return -1; \
-        swiss_##name##_probe(table, key, hash, slot, true); \
-    } \
-    swiss_##name##_set_ctrl(table, *slot, swiss_h2(hash)); \
-    table->keys[*slot] = key; \
-    table->size++; \
-    table->growth_left--; \
-    return 1; \
-} \
- \
 /* Whether the table does not fit in the cache, so that a prefetch pays. */ \
-/* Only an insert of a new key changes it. */ \
+/* Only growth changes it. */ \
 static inline bool swiss_##name##_is_large(const SwissTable_##name *table) { \
     return table->capacity > SWISS_CACHED_CAPACITY; \
 } \
@@ -301,32 +285,75 @@ static SWISS_ALWAYS_INLINE void swiss_##name##_prefetch( \
     if (table->uses_vals) SWISS_PREFETCH(&table->vals[slot]); \
 } \
  \
-/* Insert a key whose value is not used. Returns as find_or_insert. */ \
-static SWISS_ALWAYS_INLINE int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
+/* Runs: a loop over many values makes room, copies the table struct to a */ \
+/* local variable, and inserts as many values as surely fit into the copy. */ \
+/* Its fields then stay in registers. Through the pointer the compiler */ \
+/* loads them again for every value, as the bytes that the loop writes */ \
+/* could be theirs: half of the time of an insert in a small table. */ \
+ \
+/* Make room for one more key at least, after seen of n values. */ \
+/* Returns false if out of memory. */ \
+static inline bool swiss_##name##_make_room( \
+        SwissTable_##name *table, size_t seen, size_t n) { \
+    if (table->growth_left != 0) return true; \
+    if (!swiss_##name##_spread_out(table, seen, n)) return false; \
+    return table->growth_left != 0 || swiss_##name##_grow(table); \
+} \
+ \
+/* How many of the remaining values fit for sure: each takes a slot at most */ \
+static inline size_t swiss_##name##_run_length( \
+        const SwissTable_##name *table, size_t remaining) { \
+    return remaining < table->growth_left ? remaining : table->growth_left; \
+} \
+ \
+/* Write back what a run changed in its copy of the table */ \
+static inline void swiss_##name##_end_run( \
+        SwissTable_##name *table, const SwissTable_##name *run) { \
+    table->size = run->size; \
+    table->growth_left = run->growth_left; \
+} \
+ \
+/* Find the slot of a key, inserting the key if it is absent. The table must */ \
+/* have room, see make_room. Returns whether the key was inserted. */ \
+/* The caller sets the value of an inserted key. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
+        SwissTable_##name *table, key_t key, size_t *slot) { \
+    uint64_t hash = hash_fn(key); \
+    if (swiss_##name##_probe(table, key, hash, slot, true)) return 0; \
+    swiss_##name##_set_ctrl(table, *slot, swiss_h2(hash)); \
+    table->keys[*slot] = key; \
+    table->size++; \
+    table->growth_left--; \
+    return 1; \
+} \
+ \
+/* Insert a key whose value is not used. As find_or_insert. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_insert_key_only( \
+        SwissTable_##name *table, key_t key) { \
     size_t slot = 0; \
     return swiss_##name##_find_or_insert(table, key, &slot); \
 } \
  \
 /* Set the value of a key if it is absent, else write its value to *val_out. */ \
-/* Returns as find_or_insert. */ \
+/* As find_or_insert. */ \
 static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent( \
         SwissTable_##name *table, key_t key, val_t new_val, val_t *val_out) { \
     size_t slot = 0; \
     int ret = swiss_##name##_find_or_insert(table, key, &slot); \
-    if (ret == 1) { \
+    if (ret) { \
         table->vals[slot] = new_val; \
-    } else if (ret == 0) { \
+    } else { \
         *val_out = table->vals[slot]; \
     } \
     return ret; \
 } \
  \
-/* Add 1 to the value of a key, which starts at 0. Returns as find_or_insert. */ \
+/* Add 1 to the value of a key, which starts at 0. As find_or_insert. */ \
 /* The key stays in *slot until the capacity changes. */ \
 static SWISS_ALWAYS_INLINE int swiss_##name##_increment( \
         SwissTable_##name *table, key_t key, size_t *slot) { \
     int ret = swiss_##name##_find_or_insert(table, key, slot); \
-    if (ret >= 0) table->vals[*slot] = ret ? 1 : table->vals[*slot] + 1; \
+    table->vals[*slot] = ret ? 1 : table->vals[*slot] + 1; \
     return ret; \
 } \
  \
@@ -411,11 +438,22 @@ static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool us
     return swiss_##name##_init_with_capacity(n, uses_vals); \
 } \
  \
-/* There is always room */ \
-static inline bool swiss_##name##_spread_out( \
+/* Runs, see SWISSTABLE_INIT: there is always room, all values are one run */ \
+static inline bool swiss_##name##_make_room( \
         SwissTable_##name *table, size_t seen, size_t n) { \
     (void)table; (void)seen; (void)n; \
     return true; \
+} \
+ \
+static inline size_t swiss_##name##_run_length( \
+        const SwissTable_##name *table, size_t remaining) { \
+    (void)table; \
+    return remaining; \
+} \
+ \
+static inline void swiss_##name##_end_run( \
+        SwissTable_##name *table, const SwissTable_##name *run) { \
+    *table = *run; \
 } \
  \
 static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
@@ -496,8 +534,9 @@ static inline bool swiss_##name##_find_range( \
         const key_t *keys, size_t n, size_t limit, key_t *low, size_t *capacity) { \
     key_t min = keys[0], max = keys[0]; \
     ukey_t width = 0; \
-    for (size_t i = 0; i < n;) { \
-        size_t end = n - i > 4096 ? i + 4096 : n; \
+    /* A short first block: scattered keys are common, and often few */ \
+    for (size_t i = 0, block = 64; i < n; block = 4096) { \
+        size_t end = n - i > block ? i + block : n; \
         for (; i < end; i++) { \
             min = keys[i] < min ? keys[i] : min; \
             max = keys[i] > max ? keys[i] : max; \
@@ -542,11 +581,22 @@ static inline ukey_t swiss_##name##_slot(const SwissTable_##name *table, key_t k
     return (ukey_t)((ukey_t)key - (ukey_t)table->low); \
 } \
  \
-/* There is always room */ \
-static inline bool swiss_##name##_spread_out( \
+/* Runs, see SWISSTABLE_INIT: there is always room, all values are one run */ \
+static inline bool swiss_##name##_make_room( \
         SwissTable_##name *table, size_t seen, size_t n) { \
     (void)table; (void)seen; (void)n; \
     return true; \
+} \
+ \
+static inline size_t swiss_##name##_run_length( \
+        const SwissTable_##name *table, size_t remaining) { \
+    (void)table; \
+    return remaining; \
+} \
+ \
+static inline void swiss_##name##_end_run( \
+        SwissTable_##name *table, const SwissTable_##name *run) { \
+    *table = *run; \
 } \
  \
 static inline void swiss_##name##_prefetch(const SwissTable_##name *table, key_t key) { \

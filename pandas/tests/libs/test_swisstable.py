@@ -689,3 +689,38 @@ def test_value_count_after_growth(dtype, n, masked):
         keys, counts = keys[:n], counts[:n]
     tm.assert_numpy_array_equal(keys, pool)
     tm.assert_numpy_array_equal(counts, expected.astype(np.int64))
+
+
+@pytest.mark.parametrize("dtype", HASHED)
+@pytest.mark.parametrize("repeats", [1, 3, 40])
+def test_new_keys_between_repeats(dtype, repeats):
+    # Values are inserted in runs as long as the room that is left: with
+    # repeats between the new keys the runs get short before the table grows
+    n = 3000
+    pool = spread_values(dtype, n + 2)[2:]  # without the NaN
+    indexer = np.repeat(np.arange(n), repeats)
+    indexer[1::2] = indexer[1::2] // 2
+    values = pool[indexer]
+    first = np.unique(indexer, return_index=True)[1]
+    order = np.argsort(first)
+    expected_uniques = pool[np.unique(indexer)[order]]
+    expected_codes = np.argsort(order)[np.searchsorted(np.unique(indexer), indexer)]
+
+    name = dtype.replace("uint", "UInt") if dtype[0] == "u" else dtype.capitalize()
+    new_map = getattr(swisstable, f"Swiss{name}Map")
+
+    # No size hint: the table starts empty and grows many times
+    uniques, codes = new_map().factorize(values)
+    tm.assert_numpy_array_equal(uniques, expected_uniques)
+    tm.assert_numpy_array_equal(codes, expected_codes.astype(np.intp))
+    tm.assert_numpy_array_equal(new_map().unique(values), expected_uniques)
+
+    is_duplicate = np.ones(len(values), dtype=bool)
+    is_duplicate[np.sort(first)] = False
+    duplicated = getattr(swisstable, f"duplicated_{dtype}")
+    tm.assert_numpy_array_equal(duplicated(values), is_duplicate)
+
+    value_count = getattr(swisstable, f"value_count_{dtype}")
+    keys, counts, _ = value_count(values, dropna=False)
+    tm.assert_numpy_array_equal(keys, expected_uniques)
+    tm.assert_numpy_array_equal(counts, np.bincount(expected_codes).astype(np.int64))

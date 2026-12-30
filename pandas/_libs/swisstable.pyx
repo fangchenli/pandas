@@ -41,6 +41,7 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
     size_t swiss_capacity_hint(size_t n)
     size_t swiss_start_capacity(size_t n)
     size_t swiss_sparse_capacity(size_t n, size_t lookups)
+    void swiss_prefetch_values(const void *ptr)
 
 
 # Integers get an array instead of a hash table if they cover a range of at
@@ -52,6 +53,12 @@ cdef enum:
 # swiss_prefetch in swisstable_generic.h. From 8 to 32 keys measure alike.
 cdef enum:
     PREFETCH_AHEAD = 16
+
+# Values ahead that such a loop asks for as well. The requests for the table
+# crowd out the processor's own reading ahead in the values, and the loop then
+# waits for them: duplicated on a large table was 30% to 60% slower without.
+cdef enum:
+    VALUES_AHEAD = 128
 
 
 cdef class SwissMap:
