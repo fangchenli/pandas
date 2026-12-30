@@ -3,7 +3,7 @@
  *
  * Usage:
  *   // Define a Swiss Table for int64_t keys -> size_t values:
- *   SWISSTABLE_INIT(int64, int64_t, size_t, hash_int64, key_equal_int64)
+ *   SWISSTABLE_INIT(int64, int64_t, size_t, hash_int64, key_equal_int64, key_equal_int64)
  *
  *   // This creates:
  *   //   - SwissTable_int64 (the struct type)
@@ -57,11 +57,12 @@
  *   val_t     - Value type (e.g., size_t)
  *   hash_fn   - Hash function: uint64_t hash_fn(key_t key)
  *   equal_fn  - Equality function: bool equal_fn(key_t a, key_t b)
+ *   same_fn   - As equal_fn, but without branches
  */
-#define SWISSTABLE_INIT(name, key_t, val_t, hash_fn, equal_fn) \
-    SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn)
+#define SWISSTABLE_INIT(name, key_t, val_t, hash_fn, equal_fn, same_fn) \
+    SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn, same_fn)
 
-#define SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn) \
+#define SWISSTABLE_INIT_IMPL(name, key_t, val_t, hash_fn, equal_fn, same_fn) \
  \
 /* Table structure */ \
 typedef struct { \
@@ -307,10 +308,11 @@ static SWISS_ALWAYS_INLINE int swiss_##name##_insert_if_absent( \
 } \
  \
 /* Add 1 to the value of a key, which starts at 0. Returns as find_or_insert. */ \
-static SWISS_ALWAYS_INLINE int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
-    size_t slot = 0; \
-    int ret = swiss_##name##_find_or_insert(table, key, &slot); \
-    if (ret >= 0) table->vals[slot] = ret ? 1 : table->vals[slot] + 1; \
+/* The key stays in *slot until the capacity changes. */ \
+static SWISS_ALWAYS_INLINE int swiss_##name##_increment( \
+        SwissTable_##name *table, key_t key, size_t *slot) { \
+    int ret = swiss_##name##_find_or_insert(table, key, slot); \
+    if (ret >= 0) table->vals[*slot] = ret ? 1 : table->vals[*slot] + 1; \
     return ret; \
 } \
  \
@@ -318,6 +320,27 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_contains(const SwissTable_##name 
     size_t slot = 0; \
     return table->capacity != 0 && swiss_##name##_probe( \
         table, key, hash_fn(key), &slot, table->capacity > SWISS_CACHED_CAPACITY); \
+} \
+ \
+/* Create a table for contains_sparse, with a capacity >= 16. It reads the */ \
+/* keys of EMPTY slots too, so they are set. Returns NULL if out of memory. */ \
+static inline SwissTable_##name* swiss_##name##_init_sparse(size_t capacity) { \
+    SwissTable_##name *table = swiss_##name##_init_with_capacity(capacity, false); \
+    if (table) memset((void*)table->keys, 0, capacity * sizeof(key_t)); \
+    return table; \
+} \
+ \
+/* As contains. If few slots are full, the first slot settles nearly all keys, */ \
+/* so whether the key is there needs no branch, which the CPU would guess wrong */ \
+/* half of the time if half of the keys are there. */ \
+static SWISS_ALWAYS_INLINE bool swiss_##name##_contains_sparse( \
+        const SwissTable_##name *table, key_t key) { \
+    uint64_t hash = hash_fn(key); \
+    size_t slot = swiss_home_slot(hash, table->shift); \
+    bool empty = table->ctrl[slot] == CTRL_EMPTY; \
+    bool found = !empty & same_fn(table->keys[slot], key); \
+    if (SWISS_LIKELY(empty | found)) return found; \
+    return swiss_##name##_probe(table, key, hash, &slot, false); \
 } \
  \
 /* Write the value of a key to *val_out. Returns whether it was found. */ \

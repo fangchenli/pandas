@@ -215,6 +215,15 @@ static inline size_t swiss_capacity_hint(size_t n) {
 // keys, about what fits in the second level cache
 #define SWISS_CACHED_CAPACITY ((size_t)1 << 17)
 
+// Capacity of a table of n keys for so many lookups that sparse keys pay off,
+// see contains_sparse, or 0 if they do not. At most 1/4 full, if possible 1/8.
+static inline size_t swiss_sparse_capacity(size_t n, size_t lookups) {
+    size_t limit = lookups < SWISS_CACHED_CAPACITY ? lookups : SWISS_CACHED_CAPACITY;
+    size_t capacity = swiss_capacity_for(n);
+    if (capacity > limit / 4) return 0;
+    return capacity * (capacity > limit / 8 ? 4 : 8);
+}
+
 // Largest part of a table that is used at first if there may be many
 // duplicates, and the number of keys it is used for. Half full: the first keys
 // of mostly distinct data then rarely collide.

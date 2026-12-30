@@ -41,6 +41,7 @@ def get_dispatch(dtypes):
 }}
 
 {{for name, dtype, c_type, key_t, to_key, isna, table, args, has_range in get_dispatch(dtypes)}}
+{{py: hashed = not args and dtype not in ('int8', 'uint8', 'int16', 'uint16')}}
 
 # ----------------------------------------------------------------------
 # {{table}}
@@ -67,6 +68,9 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     ctypedef struct SwissTable_{{table}}:
         size_t capacity
         size_t size
+        {{if hashed}}
+        size_t *vals
+        {{endif}}
 
     SwissTable_{{table}}* swiss_{{table}}_init_with_capacity(
         size_t capacity, bint uses_vals)
@@ -78,7 +82,15 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     int swiss_{{table}}_insert_key_only(SwissTable_{{table}} *table, {{key_t}} key)
     int swiss_{{table}}_insert_if_absent(
         SwissTable_{{table}} *table, {{key_t}} key, size_t new_val, size_t *val_out)
+    {{if hashed}}
+    int swiss_{{table}}_increment(
+        SwissTable_{{table}} *table, {{key_t}} key, size_t *slot)
+    SwissTable_{{table}}* swiss_{{table}}_init_sparse(size_t capacity)
+    bint swiss_{{table}}_contains_sparse(
+        const SwissTable_{{table}} *table, {{key_t}} key)
+    {{else}}
     int swiss_{{table}}_increment(SwissTable_{{table}} *table, {{key_t}} key)
+    {{endif}}
     bint swiss_{{table}}_spread_out(
         SwissTable_{{table}} *table, size_t seen, size_t n)
     bint swiss_{{table}}_get(
@@ -480,6 +492,9 @@ cdef class Swiss{{name}}Map(SwissMap):
         const {{c_type}} *data
         uint8_t[::1] result = np.empty(len(arr), dtype=np.uint8)
         bint large
+        {{if hashed}}
+        size_t sparse_capacity = swiss_sparse_capacity(n, len(arr))
+        {{endif}}
 
     # The loops are faster without strides
     if arr.strides[0] != sizeof({{c_type}}):
@@ -488,6 +503,11 @@ cdef class Swiss{{name}}Map(SwissMap):
 
     {{if args}}
     table = swiss_{{table}}_init(low, capacity, False)
+    {{elif hashed}}
+    if sparse_capacity:
+        table = swiss_{{table}}_init_sparse(sparse_capacity)
+    else:
+        table = swiss_{{table}}_init_with_capacity(swiss_capacity_for(n), False)
     {{else}}
     table = swiss_{{table}}_init_with_capacity(swiss_capacity_for(n), False)
     {{endif}}
@@ -506,13 +526,23 @@ cdef class Swiss{{name}}Map(SwissMap):
                 if swiss_{{table}}_insert_key_only(table, {{to_key}}(values[i])) < 0:
                     raise MemoryError()
 
+            {{if hashed}}
+            if sparse_capacity:
+                for i in range(len(arr)):
+                    result[i] = swiss_{{table}}_contains_sparse(
+                        table, {{to_key}}(data[i]))
+            else:
+                for i in range(len(arr)):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, len(arr) - 1)]),
+                        )
+                    result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
+            {{else}}
             for i in range(len(arr)):
-                if large:
-                    swiss_{{table}}_prefetch(
-                        table,
-                        {{to_key}}(data[min(i + PREFETCH_AHEAD, len(arr) - 1)]),
-                    )
                 result[i] = swiss_{{table}}_contains(table, {{to_key}}(data[i]))
+            {{endif}}
     finally:
         swiss_{{table}}_destroy(table)
 
@@ -553,6 +583,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     cdef:
         Py_ssize_t i, n = len(values), count = 0, na_pos = -1, na_count = 0
         size_t key_count = 0
+        {{if hashed}}
+        Py_ssize_t n_moved = 0
+        size_t slot = 0, table_capacity
+        {{endif}}
         int ret
         bint uses_mask = mask is not None
         bint large = False
@@ -561,7 +595,13 @@ cdef class Swiss{{name}}Map(SwissMap):
         const {{c_type}} *data
         const uint8_t[::1] mask_values
         {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
+        {{if hashed}}
+        # At first the slot of each key, to read its count without looking it
+        # up. The first n_moved keys have moved since, when the table grew.
+        int64_t[::1] counts = np.empty(n, dtype=np.int64)
+        {{else}}
         int64_t[::1] counts
+        {{endif}}
 
     # The loops are faster without strides
     if values.strides[0] != sizeof({{c_type}}):
@@ -579,6 +619,9 @@ cdef class Swiss{{name}}Map(SwissMap):
     {{endif}}
     if table == NULL:
         raise MemoryError()
+    {{if hashed}}
+    table_capacity = table.capacity
+    {{endif}}
 
     try:
         # A mask is tested in a loop of its own
@@ -608,32 +651,58 @@ cdef class Swiss{{name}}Map(SwissMap):
                         continue
                     {{endif}}
 
+                    {{if hashed}}
+                    ret = swiss_{{table}}_increment(table, {{to_key}}(val), &slot)
+                    {{else}}
                     ret = swiss_{{table}}_increment(table, {{to_key}}(val))
+                    {{endif}}
                     if ret:
                         large = swiss_{{table}}_is_large(table)
                     if ret < 0:
                         raise MemoryError()
                     if ret:
                         keys[count] = val
+                        {{if hashed}}
+                        counts[count] = slot
+                        if table.capacity != table_capacity:
+                            # Grown before this key was inserted
+                            table_capacity = table.capacity
+                            n_moved = count
+                        {{endif}}
                         count += 1
                         if not swiss_{{table}}_spread_out(
                             table, i + 1 - na_count, n - na_count
                         ):
                             raise MemoryError()
+                        {{if hashed}}
+                        if table.capacity != table_capacity:
+                            table_capacity = table.capacity
+                            n_moved = count
+                        {{endif}}
         {{endfor}}
 
+        {{if not hashed}}
         counts = np.empty(count, dtype=np.int64)
+        {{endif}}
         with nogil:
             for i in range(count):
                 if i == na_pos:
                     counts[i] = na_count
+                {{if hashed}}
+                elif i >= n_moved:
+                    counts[i] = table.vals[counts[i]]
+                {{endif}}
                 else:
                     swiss_{{table}}_get(table, {{to_key}}(keys[i]), &key_count)
                     counts[i] = key_count
     finally:
         swiss_{{table}}_destroy(table)
 
+    {{if hashed}}
+    return keys.base[:count].copy(), counts.base[:count].copy(), na_pos
+    {{else}}
     return keys.base[:count].copy(), counts.base, na_pos
+    {{endif}}
 
 
 {{'cdef' if args else 'def'}} duplicated_{{table}}(

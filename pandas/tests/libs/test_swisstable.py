@@ -605,3 +605,73 @@ def test_range_of_integers_far_values(dtype):
     for option in (False, True):
         with pd.option_context("compute.use_swisstable", option):
             tm.assert_numpy_array_equal(algos.isin(arr, values), expected)
+
+
+def spread_values(dtype, n):
+    """n distinct values too far apart for a range table, 0 and NaN included"""
+    rng = np.random.default_rng(1)
+    bits = 23 if dtype in ("float32", "complex64") else 31
+    values = np.unique(rng.integers(0, 2**bits, 2 * n + 10))
+    values = rng.permutation(values)[:n].astype(dtype)
+    values[0] = 0
+    if values.dtype.kind in "fc" and n > 1:
+        values[1] = np.nan
+    return values
+
+
+HASHED = [
+    "int64", "uint64", "int32", "uint32",
+    "float64", "float32", "complex128", "complex64",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("dtype", HASHED)
+@pytest.mark.parametrize("n", [1, 13, 14, 100, 5000, 20_000])
+@pytest.mark.parametrize("n_arr", [10, 1000, 150_000])
+def test_ismember_sparse_table(dtype, n, n_arr):
+    # With enough lookups the table is sparse, see swiss_sparse_capacity
+    pool = spread_values(dtype, 2 * n)
+    is_in = np.zeros(2 * n, dtype=bool)
+    is_in[np.random.default_rng(2).permutation(2 * n)[:n]] = True
+    indexer = np.random.default_rng(3).integers(0, 2 * n, n_arr)
+
+    ismember = getattr(swisstable, f"ismember_{dtype}")
+    result = ismember(pool[indexer], pool[is_in])
+
+    tm.assert_numpy_array_equal(result, is_in[indexer])
+
+
+@pytest.mark.parametrize("dtype", HASHED)
+def test_ismember_sparse_table_absent_zero(dtype):
+    # The keys of empty slots are 0, which must not be found
+    values = spread_values(dtype, 100)[2:]
+    arr = np.zeros(10_000, dtype=dtype)
+
+    result = getattr(swisstable, f"ismember_{dtype}")(arr, values)
+
+    assert not result.any()
+
+
+@pytest.mark.parametrize("dtype", HASHED)
+@pytest.mark.parametrize("n", [1, 1000, 32_768, 32_769, 60_000, 150_000])
+@pytest.mark.parametrize("masked", [False, True])
+def test_value_count_after_growth(dtype, n, masked):
+    # Counts are read from the slots of the keys, which change with the capacity
+    pool = spread_values(dtype, n)
+    indexer = np.concatenate([np.arange(n), np.arange(0, n, 3), np.arange(0, n, 7)])
+    expected = np.bincount(indexer)
+    mask = None
+    if masked:
+        mask = np.zeros(len(indexer), dtype=np.uint8)
+        mask[n:] = 1
+        expected[:] = 1
+
+    value_count = getattr(swisstable, f"value_count_{dtype}")
+    keys, counts, na_pos = value_count(pool[indexer], dropna=False, mask=mask)
+
+    if masked:
+        assert na_pos == n
+        assert counts[n] == len(indexer) - n
+        keys, counts = keys[:n], counts[:n]
+    tm.assert_numpy_array_equal(keys, pool)
+    tm.assert_numpy_array_equal(counts, expected.astype(np.int64))

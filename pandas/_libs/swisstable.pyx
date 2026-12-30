@@ -40,6 +40,7 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
     size_t swiss_capacity_for(size_t n)
     size_t swiss_capacity_hint(size_t n)
     size_t swiss_start_capacity(size_t n)
+    size_t swiss_sparse_capacity(size_t n, size_t lookups)
 
 
 # Integers get an array instead of a hash table if they cover a range of at

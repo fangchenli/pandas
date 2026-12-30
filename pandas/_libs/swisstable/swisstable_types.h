@@ -195,6 +195,24 @@ static inline bool swiss_equal_complex128(swiss_complex128_t a, swiss_complex128
     return swiss_equal_float64(a.real, b.real) && swiss_equal_float64(a.imag, b.imag);
 }
 
+/* The same without branches, for contains_sparse. Elsewhere the first test */
+/* nearly always settles it, and a branch is faster. */
+static inline bool swiss_same_float64(double a, double b) {
+    return ((int)(a == b) | ((int)(a != a) & (int)(b != b))) != 0;
+}
+
+static inline bool swiss_same_float32(float a, float b) {
+    return ((int)(a == b) | ((int)(a != a) & (int)(b != b))) != 0;
+}
+
+static inline bool swiss_same_complex64(swiss_complex64_t a, swiss_complex64_t b) {
+    return ((int)swiss_same_float32(a.real, b.real) & (int)swiss_same_float32(a.imag, b.imag)) != 0;
+}
+
+static inline bool swiss_same_complex128(swiss_complex128_t a, swiss_complex128_t b) {
+    return ((int)swiss_same_float64(a.real, b.real) & (int)swiss_same_float64(a.imag, b.imag)) != 0;
+}
+
 /* ============================================================================
  * Swiss Table Type Instantiations
  *
@@ -202,10 +220,10 @@ static inline bool swiss_equal_complex128(swiss_complex128_t a, swiss_complex128
  * ============================================================================ */
 
 /* Integer types, see DIRECT_TABLE_INIT for the small ones */
-SWISSTABLE_INIT(int64, int64_t, size_t, swiss_hash_int64, swiss_equal_int64)
-SWISSTABLE_INIT(uint64, uint64_t, size_t, swiss_hash_uint64, swiss_equal_uint64)
-SWISSTABLE_INIT(int32, int32_t, size_t, swiss_hash_int32, swiss_equal_int32)
-SWISSTABLE_INIT(uint32, uint32_t, size_t, swiss_hash_uint32, swiss_equal_uint32)
+SWISSTABLE_INIT(int64, int64_t, size_t, swiss_hash_int64, swiss_equal_int64, swiss_equal_int64)
+SWISSTABLE_INIT(uint64, uint64_t, size_t, swiss_hash_uint64, swiss_equal_uint64, swiss_equal_uint64)
+SWISSTABLE_INIT(int32, int32_t, size_t, swiss_hash_int32, swiss_equal_int32, swiss_equal_int32)
+SWISSTABLE_INIT(uint32, uint32_t, size_t, swiss_hash_uint32, swiss_equal_uint32, swiss_equal_uint32)
 DIRECT_TABLE_INIT(int16, int16_t, uint16_t, size_t)
 DIRECT_TABLE_INIT(uint16, uint16_t, uint16_t, size_t)
 DIRECT_TABLE_INIT(int8, int8_t, uint8_t, size_t)
@@ -217,11 +235,15 @@ RANGE_TABLE_INIT(int32_range, int32_t, uint32_t)
 RANGE_TABLE_INIT(uint32_range, uint32_t, uint32_t)
 
 /* Floating point types */
-SWISSTABLE_INIT(float64, double, size_t, swiss_hash_float64, swiss_equal_float64)
-SWISSTABLE_INIT(float32, float, size_t, swiss_hash_float32, swiss_equal_float32)
+SWISSTABLE_INIT(float64, double, size_t, swiss_hash_float64, swiss_equal_float64,
+                swiss_same_float64)
+SWISSTABLE_INIT(float32, float, size_t, swiss_hash_float32, swiss_equal_float32,
+                swiss_same_float32)
 
 /* Complex types */
-SWISSTABLE_INIT(complex64, swiss_complex64_t, size_t, swiss_hash_complex64, swiss_equal_complex64)
-SWISSTABLE_INIT(complex128, swiss_complex128_t, size_t, swiss_hash_complex128, swiss_equal_complex128)
+SWISSTABLE_INIT(complex64, swiss_complex64_t, size_t, swiss_hash_complex64, swiss_equal_complex64,
+                swiss_same_complex64)
+SWISSTABLE_INIT(complex128, swiss_complex128_t, size_t, swiss_hash_complex128, swiss_equal_complex128,
+                swiss_same_complex128)
 
 #endif  /* PANDAS_SWISSTABLE_TYPES_H */
