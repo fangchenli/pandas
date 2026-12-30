@@ -12,7 +12,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
 
+from pandas._libs.lazy_pieces import fill_missing
+
+from pandas.lazy.backends.arrow.chunks import pieces_of_numbers
 from pandas.lazy.backends.arrow.views import in_place
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import split_conjuncts
@@ -30,7 +34,10 @@ from pandas.lazy.types import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        PyArrowArray,
+    )
     from pandas.lazy.ir import IRNode
 
 _COMPARISONS = {
@@ -179,3 +186,45 @@ def columns_in_place(
     if only_compares(condition) and _compares_alike(condition, dtypes):
         return found, True
     return None
+
+
+class FloatsWithGaps:
+    """An Arrow column of float64 that gives a range of rows, or some of them, as NumPy
+    floats, NaN for a missing one."""
+
+    def __init__(self, arr: PyArrowArray) -> None:
+        self._pieces = pieces_of_numbers(arr)
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        return self.take(np.arange(rows.start, rows.stop, dtype=np.int64))
+
+    def take(self, rows: np.ndarray) -> np.ndarray:
+        out = np.empty(len(rows), dtype=np.float64)
+        valid = np.empty((len(rows) + 7) // 8, dtype=np.uint8)
+        missing = self._pieces.take(
+            rows.astype(np.int64, copy=False), out.view(np.uint8), valid
+        )
+        if missing:
+            fill_missing(valid, 0, out, np.nan)
+        return out
+
+
+def floats_with_gaps(
+    condition: IRNode, columns: ArrayDict
+) -> tuple[dict[str, FloatsWithGaps], bool] | None:
+    """``columns_in_place`` for a condition on Arrow columns of float64 with missing
+    values or in several pieces. NaN passes no comparison, as a missing value, but
+    ``not_equal``."""
+    if not only_compares(condition) or _has_call(condition, "not_equal"):
+        return None
+    if not all(
+        is_arrow(column) and column.type == pa.float64() for column in columns.values()
+    ):
+        return None
+    return {name: FloatsWithGaps(column) for name, column in columns.items()}, True
+
+
+def _has_call(node: IRNode, function: str) -> bool:
+    return isinstance(node, Call) and (
+        node.function == function or any(_has_call(arg, function) for arg in node.args)
+    )

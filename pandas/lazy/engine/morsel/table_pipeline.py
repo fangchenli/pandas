@@ -311,6 +311,8 @@ class TablePipeline(MorselPipeline):
         self.edges: list[Edge] = []
         self.build_keys: list[Keys] | None = None  # set on a child
         self.pack: tuple[int, int, int, int] | None = None
+        # the least and the greatest of each column that ``build_keys`` makes one of
+        self.key_ends: list[tuple[int, int]] | None = None
         self.lookup: Lookup | None = None
         # nothing above reads this table's columns (or those below it):
         # its lookup only answers whether a key is present
@@ -407,6 +409,8 @@ class TablePipeline(MorselPipeline):
                     prog.add_range_i8(test[1], test[2], test[3])
                 elif kind == "f8":
                     prog.add_range_f8(test[1], test[2], test[3], test[4], test[5])
+                elif kind == "stored":
+                    prog.add_stored(test[1])
                 elif kind == "code":
                     prog.add_code(test[1], test[2])
                 elif kind == "empty":
@@ -417,6 +421,8 @@ class TablePipeline(MorselPipeline):
                 pack = edge.child.pack
                 k1 = edge.keys[0]
                 k2 = edge.keys[1] if pack is not None else None
+                if edge.child.key_ends is not None and isinstance(k1, lm.StoredWords):
+                    k1.narrow(edge.child.key_ends)
                 kind = lookup.kind
                 if kind == "member":
                     if edge.carry:
@@ -889,6 +895,7 @@ class TablePipeline(MorselPipeline):
         fork(tasks)
         if member is not None:
             # a filter on the keys: marked piece by piece
+            self._find_ends(member)
             self.lookup = Lookup.member_of(member)
             if self.lookup is not None:
                 return
@@ -1027,6 +1034,7 @@ class TablePipeline(MorselPipeline):
             cols = [np.empty(0, dtype=np.int64) for _ in self.build_keys]
         assert cols is not None
         if len(cols) == 1:
+            self._find_ends(cols)
             self.lookup = Lookup(
                 np.ascontiguousarray(cols[0], dtype=np.int64), self.member_only
             )
@@ -1036,6 +1044,18 @@ class TablePipeline(MorselPipeline):
             raise Ineligible
         self.pack = packing
         self.lookup = Lookup(packed_keys(cols, packing), self.member_only)
+
+    def _find_ends(self, words: list[np.ndarray]) -> None:
+        """Keep the range of each key if one number is made of several, for the table
+        that probes this one."""
+        made_by = self.build_keys[0] if self.build_keys else None
+        if not isinstance(made_by, lm.StoredWords):
+            return
+        if sum(map(len, words)) > _FIND_ENDS_MAX_ROWS:
+            return
+        found = made_by.ends(np.concatenate(words))
+        if found is not None:
+            self.key_ends = found
 
     def share_of(self, keys: list[Keys]) -> float:
         """About which share of ``keys``, those of a table that probes this one, are
@@ -1114,6 +1134,10 @@ ROW_RANK = "\0rank"
 
 
 _PILOT_RUNS = 32
+
+# Up to this many keys of a build side are taken apart again for the range of each
+# column (a division each; about a millisecond)
+_FIND_ENDS_MAX_ROWS = 100_000
 
 
 _PILOT_RUN_ROWS = 256

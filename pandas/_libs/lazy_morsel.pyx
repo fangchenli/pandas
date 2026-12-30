@@ -1358,6 +1358,7 @@ DEF _T_EMPTY = 0
 DEF _T_RANGE_I8 = 1
 DEF _T_RANGE_F8 = 2
 DEF _T_CODE = 3
+DEF _T_STORED = 4
 
 DEF _P_EMPTY = 0
 DEF _P_MEMBER = 1
@@ -1514,7 +1515,7 @@ cdef class StoredKeys:
     cdef int64_t nowhere
     cdef list keep
 
-    def __cinit__(self, list pieces, int64_t missing, int64_t nowhere):
+    def __cinit__(self, list pieces, *args, **kwargs):
         cdef const uint8_t[::1] bits
         cdef const double[::1] f8
         cdef const int64_t[::1] i8
@@ -1522,8 +1523,6 @@ cdef class StoredKeys:
         cdef _Stored* piece
         cdef Py_ssize_t n
         self.keep = []
-        self.missing = missing
-        self.nowhere = nowhere
         self.pieces = <_Stored*>malloc(max(len(pieces), 1) * sizeof(_Stored))
         if self.pieces == NULL:
             raise MemoryError
@@ -1556,6 +1555,10 @@ cdef class StoredKeys:
             piece.stop = self.size
             self.n_pieces += 1
             self.keep.append((values, valid))
+
+    def __init__(self, list pieces, int64_t missing, int64_t nowhere):
+        self.missing = missing
+        self.nowhere = nowhere
 
     def __dealloc__(self):
         free(self.pieces)
@@ -1734,6 +1737,10 @@ cdef class StoredWords(StoredKeys):
     cdef int64_t least[_MAX_WORD_KEYS]
     cdef int64_t width[_MAX_WORD_KEYS]
     cdef int n_columns
+    # the keys of each column that the other table has (see ``narrow``)
+    cdef bint narrowed
+    cdef int64_t near_least[_MAX_WORD_KEYS]
+    cdef uint64_t near_span[_MAX_WORD_KEYS]
 
     def add(self, StoredKeys column not None, int64_t least, int64_t width):
         """One more key; the caller sees to it that the number fits an int64."""
@@ -1749,6 +1756,50 @@ cdef class StoredWords(StoredKeys):
         self.least[self.n_columns] = least
         self.width[self.n_columns] = width
         self.n_columns += 1
+
+    def ends(self, const int64_t[::1] words):
+        """The least and the greatest key of each column in ``words``, numbers made by
+        this one. None if there are none."""
+        cdef:
+            uint64_t low[_MAX_WORD_KEYS]
+            uint64_t high[_MAX_WORD_KEYS]
+            uint64_t word, rest, width, digit
+            Py_ssize_t i, found = 0
+            int c
+        for c in range(self.n_columns):
+            low[c] = <uint64_t>INT64_MAX
+            high[c] = 0
+        with nogil:
+            for i in range(words.shape[0]):
+                if words[i] < 0:
+                    continue
+                found += 1
+                word = <uint64_t>words[i]
+                for c in range(self.n_columns - 1, -1, -1):
+                    width = <uint64_t>self.width[c]
+                    rest = word // width
+                    digit = word - rest * width
+                    word = rest
+                    low[c] = min(low[c], digit)
+                    high[c] = max(high[c], digit)
+        if not found:
+            return None
+        return [
+            (self.least[c] + <int64_t>low[c], self.least[c] + <int64_t>high[c])
+            for c in range(self.n_columns)
+        ]
+
+    def narrow(self, ends):
+        """Only rows with keys in ``ends``, the least and the greatest of each column,
+        are asked for: a probe may pass over runs of rows with none."""
+        cdef int c = 0
+        if len(ends) != self.n_columns:
+            raise ValueError("ends for other columns")
+        for least, most in ends:
+            self.near_least[c] = least
+            self.near_span[c] = most - least + 1
+            c += 1
+        self.narrowed = True
 
     cdef void _load(
         self, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n, int64_t* out
@@ -1780,6 +1831,170 @@ cdef class StoredWords(StoredKeys):
                     words[i] = -1
             done += m
 
+    cdef Py_ssize_t _near(
+        self, Py_ssize_t lo, Py_ssize_t n, int64_t* keys, Py_ssize_t* out
+    ) noexcept nogil:
+        """``MorselProgram._near`` for the ends of each column (see ``narrow``)."""
+        cdef int c
+        for c in range(self.n_columns):
+            if _outside(
+                NULL, self.columns[c], self.near_least[c], self.near_span[c], lo, n
+            ):
+                return _in_range(
+                    NULL, self.columns[c], self.near_least[c], self.near_span[c], lo,
+                    n, keys, out,
+                )
+        return -1
+
+
+cdef class StoredRange(StoredKeys):
+    """The test ``least <= value <= most`` of a column in pieces, with bits of the values
+    that are there (those of ``StoredKeys``). For floats the ends may be strict; NaN
+    does not pass. ``absent``: only missing ones pass, whatever the ends are."""
+
+    cdef int64_t least
+    cdef int64_t most
+    cdef double least_float
+    cdef double most_float
+    cdef bint least_strict
+    cdef bint most_strict
+    cdef bint absent
+
+    def __init__(
+        self, list pieces, least, most, bint least_strict=False, bint most_strict=False,
+        bint absent=False,
+    ):
+        if self.n_pieces and self.pieces[0].kind == _S_F8:
+            self.least_float, self.most_float = least, most
+        else:
+            if least_strict or most_strict:
+                raise ValueError("whole numbers have ends that pass")
+            self.least, self.most = least, most
+        self.least_strict = least_strict
+        self.most_strict = most_strict
+        self.absent = absent
+
+    cdef Py_ssize_t _keep(
+        self, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n, Py_ssize_t* out
+    ) noexcept nogil:
+        """The rows that pass, in ``out`` (which may be ``sel``); gives their number."""
+        cdef:
+            Py_ssize_t done = 0, stop, row, kept = 0, m, i, at
+            int p = 0
+            const _Stored* piece
+            Py_ssize_t* rows
+        while done < n:
+            row = sel[done] if sel != NULL else lo + done
+            while row >= self.pieces[p].stop:
+                p += 1
+            piece = &self.pieces[p]
+            if sel == NULL:
+                stop = min(n, piece.stop - lo)
+            elif piece.stop == self.size:
+                stop = n
+            else:
+                stop = done + 1
+                while stop < n and sel[stop] < piece.stop:
+                    stop += 1
+            rows = out + kept
+            m = self._of_piece(
+                piece, sel + done if sel != NULL else NULL, row, stop - done, rows
+            )
+            if piece.bits != NULL and not self.absent:
+                for i in range(m):
+                    at = rows[i] - piece.start + piece.offset
+                    # (never beyond the row that is read)
+                    out[kept] = rows[i]
+                    kept += (piece.bits[at >> 3] >> (at & 7)) & 1
+            else:
+                kept += m
+            done = stop
+        return kept
+
+    cdef Py_ssize_t _of_piece(
+        self, const _Stored* piece, const Py_ssize_t* sel, Py_ssize_t lo, Py_ssize_t n,
+        Py_ssize_t* out,
+    ) noexcept nogil:
+        """The rows of one piece whose value passes, also those that have none."""
+        cdef:
+            int64_t whole[KEYS_AT_ONCE]
+            Py_ssize_t near[KEYS_AT_ONCE]
+            Py_ssize_t start = lo - piece.start, m, k, i, at, kept = 0, done = 0
+            const int32_t* i4
+        if self.absent:
+            if piece.bits == NULL:
+                return 0
+            for i in range(n):
+                lo = sel[i] if sel != NULL else piece.start + start + i
+                at = lo - piece.start + piece.offset
+                out[kept] = lo
+                kept += not (piece.bits[at >> 3] >> (at & 7)) & 1
+            return kept
+        # (the kernels count rows from the piece's first)
+        while done < n:
+            m = min(n - done, KEYS_AT_ONCE)
+            if sel != NULL:
+                for i in range(m):
+                    near[i] = sel[done + i] - piece.start
+            if piece.kind == _S_F8:
+                k = _range_f8(
+                    <const double*>piece.data, near if sel != NULL else NULL,
+                    start + done, m, self.least_float, self.most_float,
+                    self.least_strict, self.most_strict, near,
+                )
+            elif piece.kind == _S_I8:
+                k = _range_i8(
+                    <const int64_t*>piece.data, near if sel != NULL else NULL,
+                    start + done, m, self.least, self.most, near,
+                )
+            else:
+                i4 = <const int32_t*>piece.data
+                if sel != NULL:
+                    for i in range(m):
+                        whole[i] = i4[near[i]]
+                else:
+                    for i in range(m):
+                        whole[i] = i4[start + done + i]
+                if sel != NULL:
+                    k = 0
+                    for i in range(m):
+                        near[k] = near[i]
+                        k += (whole[i] >= self.least) & (whole[i] <= self.most)
+                else:
+                    k = _range_i8(whole, NULL, 0, m, self.least, self.most, near)
+                    for i in range(k):
+                        near[i] += start + done
+            for i in range(k):
+                out[kept + i] = near[i] + piece.start
+            kept += k
+            done += m
+        return kept
+
+    def keep(
+        self, const Py_ssize_t[::1] sel, Py_ssize_t lo, Py_ssize_t n,
+        Py_ssize_t[::1] out,
+    ):
+        """The rows that pass of the ``n`` from ``lo`` on, or of the first of ``sel``,
+        which ascend; gives their number."""
+        cdef Py_ssize_t i, k
+        cdef const Py_ssize_t* sel_p = NULL
+        cdef PyThreadState* save
+        if n <= 0:
+            return 0
+        if out.shape[0] < n or (sel is not None and sel.shape[0] < n):
+            raise ValueError("fewer rows than asked for")
+        if sel is not None:
+            sel_p = &sel[0]
+            for i in range(n):
+                if not (sel_p[i - 1] if i else -1) < sel_p[i] < self.size:
+                    raise IndexError("no such row, or rows in no order")
+        elif lo < 0 or lo + n > self.size:
+            raise IndexError("no such row")
+        save = _release(n)
+        k = self._keep(sel_p, lo, n, &out[0])
+        _restore(save)
+        return k
+
 
 cdef struct _Test:
     int kind
@@ -1809,6 +2024,8 @@ cdef Py_ssize_t _run_test(
         )
     if test.kind == _T_CODE:
         return _code_sel(<const uint8_t*>test.vals, test.table, sel, lo, n, out)
+    if test.kind == _T_STORED:
+        return (<StoredRange>test.vals)._keep(sel, lo, n, out)
     return 0
 
 
@@ -1822,6 +2039,8 @@ cdef struct _Probe:
     # keys that are made for the morsel (StoredKeys), in place of k1 and k2
     void* stored
     void* stored2
+    # ``stored`` if it makes one number of several columns
+    void* words
     int64_t lo1
     int64_t span1
     int64_t lo2
@@ -2044,6 +2263,11 @@ cdef class MorselProgram:
         t.vals = &codes[0] if codes.shape[0] else NULL
         t.table = &table[0]
 
+    def add_stored(self, StoredRange test not None):
+        cdef _Test* t = self._new_test(_T_STORED)
+        self.keep.append(test)
+        t.vals = <const void*>test
+
     cdef _Probe* _new_probe(
         self, int kind, object keys, object keys2,
         object pack, bint unique, bint carry,
@@ -2059,6 +2283,8 @@ cdef class MorselProgram:
         self.keep.append(keys)
         if isinstance(keys, StoredKeys):
             p.stored = <void*>keys
+            if isinstance(keys, StoredWords):
+                p.words = <void*>keys
         else:
             k1 = keys
             p.k1 = &k1[0] if k1.shape[0] else NULL
@@ -2205,6 +2431,8 @@ cdef class MorselProgram:
                 return _in_range(
                     probe.k2, probe.stored2, probe.lo2, probe.span2, lo, n, keys, out
                 )
+        elif probe.words != NULL and (<StoredWords>probe.words).narrowed:
+            return (<StoredWords>probe.words)._near(lo, n, keys, out)
         elif probe.kind in (_P_MEMBER, _P_DENSE, _P_SPARSE):
             if _outside(probe.k1, probe.stored, probe.kmin, probe.span, lo, n):
                 return _in_range(

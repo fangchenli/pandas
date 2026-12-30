@@ -41,6 +41,7 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     spread,
 )
+from pandas.lazy.backends.arrow.gaps import value_where
 from pandas.lazy.backends.arrow.core import (
     arrow_nan_to_null,
     parallel_elementwise,
@@ -805,9 +806,7 @@ def _arrow_case_when(
     otherwise: Any, cases: list[tuple[ArrayLike, object]], n: int
 ) -> pa.Array | pa.ChunkedArray:
     """``when`` of Arrow columns and constants; ``cases`` from the last to the first."""
-    if not is_arrow(otherwise):
-        otherwise = pa.repeat(_arrow_scalar(otherwise), n)
-    result = otherwise
+    result = otherwise if is_arrow(otherwise) else _arrow_scalar(otherwise)
     for condition, value in cases:
         # A null condition must fall through to the otherwise branch
         # (treat null as False), matching pandas when() semantics.
@@ -816,8 +815,13 @@ def _arrow_case_when(
             condition = pc.fill_null(condition, False)
         if not is_arrow(value):
             value = _arrow_scalar(value)
+        elif isinstance(result, pa.Scalar) and not result.is_valid:
+            chosen = value_where(condition, value)
+            if chosen is not None:
+                result = chosen
+                continue
         result = parallel_elementwise(pc.if_else, condition, value, result)
-    return result
+    return result if is_arrow(result) else pa.repeat(result, n)
 
 
 def _numpy_case_when(

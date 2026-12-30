@@ -26,6 +26,7 @@ only passes through are not touched.
 | reading a file | numbers and times, decoded by Arrow, become NumPy columns as `read_parquet` gives them (not with `dtype_backend="pyarrow"`) | once, as it is read |
 | nullable columns (`Int64`, `boolean`) and times in a zone | held in Arrow inside the engine, their type back in the result | at both ends |
 | filters, joins, distincts, group-bys on Arrow numbers and times in one piece without a missing value | read in place by the kernels for NumPy columns (`backends/arrow/views.py`) | no |
+| filters inside joins on Arrow numbers and times with missing values or in pieces | values and bits read in place (`StoredRange` in `_libs/lazy_morsel.pyx`) | no |
 | group-by | Arrow columns that are added up, if they have missing values or several pieces: as NumPy numbers, NaN for a missing one, where that is exact | yes |
 | windows and ranks over groups | Arrow values as NumPy numbers with a mark for the missing ones | yes |
 | sort | Arrow keys of floats, from 4,000 rows: the kernel for NumPy keys sorts 6M prices in 0.2 s, Arrow in 1.3 s | yes, of the key |

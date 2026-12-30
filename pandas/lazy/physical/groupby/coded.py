@@ -23,6 +23,11 @@ from pandas._libs.lazy_rows import number_keys
 from pandas.lazy.backends.arrow.chunks import unsliced
 from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.arrow.core import arrow_take
+from pandas.lazy.backends.arrow.gaps import (
+    floats_with_nan,
+    nan_as_missing,
+    outer_ends,
+)
 from pandas.lazy.backends.arrow.string import grouped_text_extremes
 from pandas.lazy.backends.convert import (
     mask_nan_to_null,
@@ -228,16 +233,14 @@ def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
     if not v.null_count:
         return _arrow_number_as_numpy(v)
     if pa.types.is_integer(t):
-        low, high = (x.as_py() or 0 for x in pc.min_max(v).values())
+        low, high = outer_ends(v)
+        if max(-low, high) * len(v) >= 2**53:
+            low, high = (x.as_py() or 0 for x in pc.min_max(v).values())
         if max(-low, high) * len(v) >= 2**53:
             return None
     if pa.types.is_integer(t) or pa.types.is_floating(t):
-        if isinstance(v, pa.ChunkedArray):
-            return np.concatenate(
-                [copied_to_numpy(c, "values") for c in v.chunks]
-                or [np.empty(0, dtype=t.to_pandas_dtype())]
-            )
-        return copied_to_numpy(v, "values")
+        if not pa.types.is_float16(t):
+            return floats_with_nan(v)
     return None
 
 
@@ -1475,9 +1478,7 @@ def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.
     if func == "sum" and pa.types.is_integer(value_type):
         return _arrow_sum_in_eager_type(copied_to_arrow(arr, "result"), value_type)
     target = pa.float32() if pa.types.is_float32(value_type) else pa.float64()
-    return copied_to_arrow(
-        arr.astype(target.to_pandas_dtype(), copy=False), "result", from_pandas=True
-    )
+    return nan_as_missing(arr.astype(target.to_pandas_dtype(), copy=False))
 
 
 def _quantiles_together(
