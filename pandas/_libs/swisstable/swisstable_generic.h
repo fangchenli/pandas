@@ -207,12 +207,20 @@ static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_
         *other = *table; \
         *table = grown; \
     } \
-    for (size_t i = 0; i < other->capacity; i++) { \
-        if (is_full(other->ctrl[i])) { \
+    /* By groups: a test of each slot would be guessed wrong half of the time */ \
+    for (size_t base = 0; base < other->capacity; base += GROUP_WIDTH) { \
+        uint32_t full = (uint16_t)~group_match( \
+            group_load(&other->ctrl[base]), CTRL_EMPTY); \
+        for (; full != 0; full &= full - 1) { \
+            size_t i = base + countr_zero(full); \
             uint64_t hash = hash_fn(other->keys[i]); \
             size_t slot = swiss_home_slot(hash, table->shift); \
             /* The keys are distinct, so any EMPTY slot of the probe will do */ \
-            for (size_t step = GROUP_WIDTH;; step = swiss_far_step(hash)) { \
+            /* First the slot by itself: loading a group right after a */ \
+            /* control byte in it was written is slow, and keys that were */ \
+            /* neighbours stay neighbours */ \
+            for (size_t step = GROUP_WIDTH; table->ctrl[slot] != CTRL_EMPTY; \
+                    step = swiss_far_step(hash)) { \
                 uint32_t empty = group_match(group_load(&table->ctrl[slot]), CTRL_EMPTY); \
                 if (empty != 0) { \
                     slot = (slot + countr_zero(empty)) & table->mask; \
