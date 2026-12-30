@@ -523,6 +523,8 @@ ctypedef fused htfunc_t:
 
 
 cpdef value_count(ndarray[htfunc_t] values, bint dropna, const uint8_t[:] mask=None):
+    check_mask_length(mask, len(values))
+
     if htfunc_t is object:
         return value_count_object(values, dropna, mask=mask)
 
@@ -559,6 +561,8 @@ cpdef value_count(ndarray[htfunc_t] values, bint dropna, const uint8_t[:] mask=N
 
 
 cpdef duplicated(ndarray[htfunc_t] values, object keep="first", const uint8_t[:] mask=None):
+    check_mask_length(mask, len(values))
+
     if htfunc_t is object:
         return duplicated_object(values, keep, mask=mask)
 

@@ -60,6 +60,16 @@ SIZE_HINT_LIMIT = (1 << 20) + 7
 
 cdef Py_ssize_t _INIT_VEC_CAP = 128
 
+
+cdef int check_mask_length(const uint8_t[:] mask, Py_ssize_t n) except -1:
+    # the loops over values and mask don't check bounds
+    if mask is not None and len(mask) != n:
+        raise ValueError(
+            f"mask and values must have the same length, got {len(mask)} and {n}"
+        )
+    return 0
+
+
 include "hashtable_class_helper.pxi"
 include "hashtable_func_helper.pxi"
 

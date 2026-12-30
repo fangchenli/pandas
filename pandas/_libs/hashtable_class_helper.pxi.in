@@ -472,6 +472,7 @@ cdef class {{name}}HashTable(HashTable):
 
         if self.uses_mask and mask is None:
             raise NotImplementedError  # pragma: no cover
+        check_mask_length(mask, n)
 
         with nogil:
             if self.uses_mask:
@@ -511,6 +512,7 @@ cdef class {{name}}HashTable(HashTable):
 
         if self.uses_mask and mask is None:
             raise NotImplementedError  # pragma: no cover
+        check_mask_length(mask, n)
 
         with nogil:
             for i in range(n):
@@ -551,6 +553,7 @@ cdef class {{name}}HashTable(HashTable):
 
         if self.uses_mask and mask is None:
             raise NotImplementedError  # pragma: no cover
+        check_mask_length(mask, n)
 
         with nogil:
             for i in range(n):
@@ -642,6 +645,7 @@ cdef class {{name}}HashTable(HashTable):
 
         if use_mask:
             mask_values = mask.view("uint8")
+            check_mask_length(mask_values, n)
 
         if use_na_value:
             # We need this na_value2 because we want to allow users

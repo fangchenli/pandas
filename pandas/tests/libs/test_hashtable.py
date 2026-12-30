@@ -214,6 +214,32 @@ class TestHashTable:
             result.astype(np.int64), np.array([-1], dtype=np.int64)
         )
 
+    @pytest.mark.parametrize("mask_length", [0, 2, 4])
+    def test_mask_length_mismatch(self, table_type, dtype, mask_length):
+        if dtype == np.object_:
+            pytest.skip("Mask not supported for object")
+        values = np.arange(3).astype(dtype)
+        mask = np.zeros(mask_length, dtype=np.bool_)
+        msg = "mask and values must have the same length"
+
+        table = table_type(uses_mask=True)
+        with pytest.raises(ValueError, match=msg):
+            table.map_locations(values, mask)
+        assert len(table) == 0
+
+        table.map_locations(values, np.zeros(3, dtype=np.bool_))
+        with pytest.raises(ValueError, match=msg):
+            table.lookup(values, mask)
+        with pytest.raises(ValueError, match=msg):
+            table.hash_inner_join(values, mask)
+
+        table = table_type()
+        with pytest.raises(ValueError, match=msg):
+            table.unique(values, mask=mask)
+        with pytest.raises(ValueError, match=msg):
+            table.factorize(values, mask=mask)
+        assert len(table) == 0
+
     def test_unique(self, table_type, dtype, writable):
         if dtype in (np.int8, np.uint8):
             N = 88
@@ -794,6 +820,18 @@ class TestHelpFunctions:
         # NA is first seen after one distinct value, GH#23074
         assert na_pos == 1
         tm.assert_numpy_array_equal(counts, np.array([3, 2], dtype=np.int64))
+
+    @pytest.mark.parametrize("mask_length", [0, 2, 4])
+    def test_mask_length_mismatch(self, dtype, mask_length):
+        values = np.arange(3).astype(dtype)
+        mask = np.zeros(mask_length, dtype=np.bool_)
+        msg = "mask and values must have the same length"
+        with pytest.raises(ValueError, match=msg):
+            ht.value_count(values, False, mask=mask)
+        with pytest.raises(ValueError, match=msg):
+            ht.mode(values, False, mask=mask)
+        with pytest.raises(ValueError, match=msg):
+            ht.duplicated(values, mask=mask)
 
     def test_value_count_stable(self, dtype, writable):
         # GH12679
