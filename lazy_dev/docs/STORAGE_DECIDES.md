@@ -135,10 +135,11 @@ no ledger open the helpers cost one lookup.
 
 An operator that needs an Arrow column's values in NumPy, or the reverse, calls one of
 the helpers; a direct `.to_numpy(zero_copy_only=False)` or `pa.array()` of a column is
-not seen. Not counted: views of an Arrow column's buffers (`np.frombuffer`) other
-than through `arrow_values` and `number_view`, which copy nothing; the steps handed to eager pandas, which are recorded as hand-offs; the reference
+not seen, and a copy made another way (chunks joined, rows gathered) tells the ledger
+with `counted_in_numpy`. Not counted: views of an Arrow column's buffers
+(`np.frombuffer`) that no operator reports, which copy nothing; the steps handed to eager pandas, which are recorded as hand-offs; the reference
 evaluator, eager capture and the distributed exchange.
 
 Nothing fails on a crossing. What guards the claims is the type comparison above.
 What the three benchmarks copy is in `log/COPIES_BETWEEN_FORMATS.md`: under 1% of the
-time on NumPy tables, 2 to 4% on Arrow tables.
+time on NumPy tables, 2 to 6% on Arrow tables.

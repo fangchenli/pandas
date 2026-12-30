@@ -9,6 +9,7 @@ time.
 from __future__ import annotations
 
 from bisect import bisect_right
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -66,14 +67,15 @@ def floats_with_nan(arr: PyArrowArray, what: CopyOf = "values") -> np.ndarray:
     numbers if none is missing, in place if they are in one chunk, and otherwise floats
     with NaN for a missing one."""
     dtype = np.dtype(arr.type.to_pandas_dtype())
+    start = perf_counter()
     if not arr.null_count:
         chunks = _chunks(arr)
         if len(chunks) == 1:
             return counted_in_numpy(arrow_values(chunks[0]), what, copied=False)
-        return counted_in_numpy(_copied(arr, dtype, 0), what, copied=True)
+        return counted_in_numpy(_copied(arr, dtype, 0), what, copied=True, since=start)
     if dtype != np.float32:
         dtype = np.dtype(np.float64)
-    return counted_in_numpy(_copied(arr, dtype, np.nan), what, copied=True)
+    return counted_in_numpy(_copied(arr, dtype, np.nan), what, copied=True, since=start)
 
 
 def nan_as_missing(values: np.ndarray) -> pa.Array:
