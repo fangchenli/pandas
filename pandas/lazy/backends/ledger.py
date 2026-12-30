@@ -49,12 +49,13 @@ if TYPE_CHECKING:
 # - ``selection``: a derived selection vector (boolean mask or take indices)
 #   is reformatted so it can be applied to a column of the other format.
 #
-# and, as a ``CopyEvent``, what an operator reads of the columns it computes
-# on (``copied_to_numpy``, ``copied_to_arrow``): values, keys, masks, codes,
-# and results put back into the column's type.
+# and, as a ``CopyEvent`` with its bytes and seconds, what an operator reads of
+# the columns it computes on (``copied_to_numpy``, ``copied_to_arrow``): values,
+# keys, masks, codes, results put back into the column's type, and the
+# selection vectors above.
 
 ConversionKind = Literal["selection", "output", "source", "spill"]
-CopyOf = Literal["values", "key", "mask", "codes", "result"]
+CopyOf = Literal["values", "key", "mask", "codes", "result", "selection"]
 Direction = Literal["numpy->arrow", "arrow->numpy"]
 
 
@@ -238,12 +239,16 @@ def copied_to_arrow(
     return out
 
 
-def counted_in_numpy(out: np.ndarray, what: CopyOf, *, copied: bool) -> np.ndarray:
+def counted_in_numpy(
+    out: np.ndarray, what: CopyOf, *, copied: bool, since: float | None = None
+) -> np.ndarray:
     """``out``, told to the open ledgers as the values of an Arrow column that a step
-    got in another way than ``copied_to_numpy``."""
+    got in another way than ``copied_to_numpy``; ``since`` is the ``perf_counter()``
+    at which a copy began."""
     ledgers = _LEDGERS.get()
     if ledgers:
-        event = CopyEvent(what, "arrow->numpy", out.nbytes, copied, 0.0, _site(2))
+        seconds = 0.0 if since is None else perf_counter() - since
+        event = CopyEvent(what, "arrow->numpy", out.nbytes, copied, seconds, _site(2))
         for ledger in ledgers:
             ledger.copies.append(event)
     return out

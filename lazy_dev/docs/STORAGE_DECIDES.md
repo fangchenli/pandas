@@ -123,19 +123,21 @@ it is open. Every test of `pandas/tests/lazy` runs under one.
 |---|---|---|
 | `source` event | a file's columns, as they are read | the scan |
 | `output` event | computed columns, in the result | the result |
-| `selection` event | masks, positions, group codes | the two helpers for them |
+| `selection` event, and a copy | masks, positions, group codes | the two helpers for them |
 | `spill` event | a NumPy column written to a spill file and read again | the spill store |
 | a copy (`ledger.copies`) | what an operator reads of a column in the other format, and a result put back into the column's type | `copied_to_numpy`, `copied_to_arrow`, `counted_in_numpy` |
 
-A copy carries what it is of (`values`, `key`, `mask`, `codes`, `result`), the direction,
+A copy carries what it is of (`values`, `key`, `mask`, `codes`, `result`, `selection`), the direction,
 the bytes, whether the bytes were copied or read in place, the seconds of the call and
 the line that made it. `ledger.copied_bytes()` adds up the bytes that were copied. With
 no ledger open the helpers cost one lookup.
 
 An operator that needs an Arrow column's values in NumPy, or the reverse, calls one of
 the helpers; a direct `.to_numpy(zero_copy_only=False)` or `pa.array()` of a column is
-not seen. Not counted: views of an Arrow column's buffers (`np.frombuffer`), which copy
-nothing; the steps handed to eager pandas, which are recorded as hand-offs; the reference
+not seen. Not counted: views of an Arrow column's buffers (`np.frombuffer`) other
+than through `arrow_values` and `number_view`, which copy nothing; the steps handed to eager pandas, which are recorded as hand-offs; the reference
 evaluator, eager capture and the distributed exchange.
 
 Nothing fails on a crossing. What guards the claims is the type comparison above.
+What the three benchmarks copy is in `log/COPIES_BETWEEN_FORMATS.md`: under 1% of the
+time on NumPy tables, 2 to 4% on Arrow tables.

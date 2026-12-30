@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import itertools
+from time import perf_counter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1368,7 +1369,8 @@ def _arrow_number_as_numpy(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
         if v.num_chunks == 0:
             return None
         if v.num_chunks > 1:
+            start = perf_counter()
             joined = np.concatenate([c.to_numpy() for c in v.chunks])
-            return counted_in_numpy(joined, "values", copied=True)
+            return counted_in_numpy(joined, "values", copied=True, since=start)
         v = v.chunk(0)
     return counted_in_numpy(v.to_numpy(), "values", copied=False)

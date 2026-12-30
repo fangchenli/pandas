@@ -108,6 +108,20 @@ class TestLedger:
         copied_to_numpy(pa.array([1.0, None]), "values")
         assert ledger.copies == []
 
+    def test_a_mask_for_a_selection_is_counted(self):
+        df = pd.DataFrame(
+            {
+                "s": pd.array(["a", "b", "a", None], dtype="str"),
+                "v": np.arange(4.0),
+            }
+        )
+        with conversion_ledger() as ledger:
+            got = df.lazy().filter(col("s") == "a").collect(use_physical_planner=True)
+        assert got["v"].tolist() == [0.0, 2.0]
+        assert ledger.selection
+        masks = ledger.copied("selection")
+        assert masks and all(e.nbytes >= 4 for e in masks)
+
     def test_a_query_reports_what_it_copies(self):
         df = pd.DataFrame(
             {

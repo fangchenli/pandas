@@ -14,6 +14,7 @@ import datetime
 import decimal
 from functools import partial
 import json
+from time import perf_counter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +44,9 @@ from pandas.lazy.backends.ledger import (  # noqa: F401  (imported from here by 
     FallbackKind,
     StrictModeError,
     conversion_ledger,
+    copied_to_arrow,
+    copied_to_numpy,
+    counted_in_numpy,
     record_conversion,
 )
 from pandas.lazy.backends.numpy.slices import (
@@ -725,7 +729,8 @@ def arrow_values(chunk: pa.Array) -> np.ndarray:
     data = chunk.buffers()[1]
     if data is None:
         return np.empty(0, dtype=dtype)
-    return np.frombuffer(data, dtype, len(chunk), chunk.offset * dtype.itemsize)
+    view = np.frombuffer(data, dtype, len(chunk), chunk.offset * dtype.itemsize)
+    return counted_in_numpy(view, "values", copied=False)
 
 
 def valid_bits(chunk: pa.Array) -> tuple[np.ndarray | None, int]:
@@ -819,8 +824,10 @@ def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     if is_arrow(sel):
         record_conversion("selection", "arrow->numpy", len(sel))
         if pa.types.is_boolean(sel.type):
-            return _true_rows(sel)
-        return sel.to_numpy(zero_copy_only=False)
+            start = perf_counter()
+            rows = _true_rows(sel)
+            return counted_in_numpy(rows, "selection", copied=True, since=start)
+        return copied_to_numpy(sel, "selection")
     return np.asarray(sel)
 
 
@@ -854,7 +861,7 @@ def selection_to_arrow(sel: ArrayLike) -> pa.Array:
         return sel
     sel = np.asarray(sel)
     record_conversion("selection", "numpy->arrow", len(sel))
-    return pa.array(sel)
+    return copied_to_arrow(sel, "selection")
 
 
 # =============================================================================
