@@ -506,3 +506,48 @@ def test_other_aggregates_above_a_join(function, low_gates):
     joined = sales.lazy().join(days.lazy(), left_on="day", right_on="date")
     price = col("price")
     _check(joined.agg(getattr(price, function)().alias("x"), price.sum().alias("s")))
+
+
+@pytest.mark.parametrize("dtype", ["int64", "int32", "float64"])
+@pytest.mark.parametrize("sizes", [[500], [3, 64, 200, 129]], ids=str)
+@pytest.mark.parametrize("part", [0, 0.05, 0.9, 1])
+def test_missing_ones_by_64_rows(dtype, sizes, part):
+    rng = np.random.default_rng(5)
+    values, pieces = [], []
+    for skipped, size in enumerate(sizes, start=3):
+        numbers = rng.integers(890, 910, size + skipped).astype(dtype)
+        array = pa.array(numbers, mask=rng.random(len(numbers)) < part)
+        pieces.append(array.slice(skipped))
+        values += pieces[-1].to_pylist()
+    keys = stored_keys(pa.chunked_array(pieces), MISSING, NOWHERE)
+    expected = _expected(values)
+    assert _loaded(keys) == expected
+    for lo, n in [(1, 63), (5, 64), (7, 130), (66, 5), (2, len(values) - 2)]:
+        assert _loaded(keys, lo=lo, n=n) == expected[lo : lo + n]
+    rows = np.flatnonzero(rng.random(len(values)) < 0.5)
+    assert _loaded(keys, sel=rows, n=len(rows)) == [expected[row] for row in rows]
+
+
+@pytest.mark.parametrize("held", [[], [None], [0], [97, None]])
+@pytest.mark.parametrize("chunk", [101, 4096, 10_000])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_keys_in_a_range_where_they_lie(held, chunk, compiled, low_gates, monkeypatch):
+    monkeypatch.setattr(table_pipeline, "_COMPILED_MORSELS", compiled)
+    rng = np.random.default_rng(7)
+    n = 10_000
+    numbers = pa.array(rng.integers(0, 100, n), mask=rng.random(n) < 0.07)
+    pieces = [numbers.slice(i, chunk) for i in range(0, n, chunk)]
+    big = pa.table({"k": pa.chunked_array(pieces), "v": np.arange(n)})
+    small = pa.table({"k": pa.array([40, 41, 43, 47, *held], pa.int64())})
+    big, small = (t.to_pandas(types_mapper=pd.ArrowDtype) for t in (big, small))
+    small["w"] = pd.array(range(len(small)), dtype="int64[pyarrow]")
+    query = (
+        big.lazy()
+        .join(small.lazy(), on="k")
+        .group_by("w")
+        .agg(col("v").sum().alias("v"), col("v").count().alias("n"))
+    )
+    expected = big.merge(small, on="k").groupby("w")["v"].agg(["sum", "count"])
+    result = query.collect().sort_values("w")
+    assert result["v"].tolist() == expected["sum"].tolist()
+    assert result["n"].tolist() == expected["count"].tolist()

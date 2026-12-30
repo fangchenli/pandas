@@ -35,7 +35,10 @@ import numpy as np
 
 cimport numpy as cnp
 
-from pandas._libs.lazy_bits cimport bits_of
+from pandas._libs.lazy_bits cimport (
+    bits_of,
+    fill_unset,
+)
 from pandas._libs.lazy_memory cimport (
     give_memory,
     take_memory,
@@ -1459,34 +1462,30 @@ cdef void _load_piece(
     """The keys of ``n`` rows of one piece, ``lo`` on or those of ``sel``."""
     cdef Py_ssize_t i, at, blocks = 0
     cdef const uint8_t* bits = piece.bits
+    cdef int64_t there
     if sel == NULL:
-        if bits == NULL:
-            if stored_t is double:
-                blocks = n // KEY_BLOCK
-                for i in range(blocks):
-                    _load_floats(
-                        values + (lo - piece.start + i * KEY_BLOCK), missing, nowhere,
-                        out + i * KEY_BLOCK,
-                    )
-            for i in range(blocks * KEY_BLOCK, n):
-                out[i] = _key_of(values[lo - piece.start + i], missing, nowhere)
-        else:
-            for i in range(n):
-                at = lo - piece.start + i
-                out[i] = _key_of(values[at], missing, nowhere)
-                at += piece.offset
-                if not (bits[at >> 3] >> (at & 7)) & 1:
-                    out[i] = missing
-    else:
-        for i in range(n):
-            if i + _AHEAD < n:
-                LAZY_PREFETCH(&values[sel[i + _AHEAD] - piece.start])
-            at = sel[i] - piece.start
-            out[i] = _key_of(values[at], missing, nowhere)
-            if bits != NULL:
-                at += piece.offset
-                if not (bits[at >> 3] >> (at & 7)) & 1:
-                    out[i] = missing
+        values += lo - piece.start
+        if stored_t is double:
+            blocks = n // KEY_BLOCK
+            for i in range(blocks):
+                _load_floats(
+                    values + i * KEY_BLOCK, missing, nowhere, out + i * KEY_BLOCK
+                )
+        for i in range(blocks * KEY_BLOCK, n):
+            out[i] = _key_of(values[i], missing, nowhere)
+        if bits != NULL:
+            fill_unset(bits, piece.offset + lo - piece.start, n, missing, out)
+        return
+    for i in range(n):
+        if i + _AHEAD < n:
+            LAZY_PREFETCH(&values[sel[i + _AHEAD] - piece.start])
+        at = sel[i] - piece.start
+        out[i] = _key_of(values[at], missing, nowhere)
+        if bits != NULL:
+            at += piece.offset
+            # (without a branch: which are missing cannot be foreseen)
+            there = -<int64_t>((bits[at >> 3] >> (at & 7)) & 1)
+            out[i] = missing ^ ((out[i] ^ missing) & there)
 
 
 # (a multiple of KEY_BLOCK)
@@ -1616,6 +1615,43 @@ cdef class StoredKeys:
         if least <= -MOST_WHOLE or most >= MOST_WHOLE:
             return NULL
         return <const double*>self.pieces[0].data
+
+    cdef Py_ssize_t _whole_in_range(
+        self, int64_t least, int64_t most, Py_ssize_t lo, Py_ssize_t n, Py_ssize_t* out
+    ) noexcept nogil:
+        """``_in_range`` with the numbers compared where they lie. -1 for other types
+        than int64, and if one of the keys is that of a missing one."""
+        cdef Py_ssize_t start, stop, hi = lo + n, m, i, at, kept = 0
+        cdef const _Stored* piece
+        cdef Py_ssize_t* rows
+        cdef int p
+        if self.n_pieces == 0 or least <= self.missing <= most:
+            return -1
+        # (the pieces are of one type)
+        if self.pieces[0].kind != _S_I8:
+            return -1
+        for p in range(self.n_pieces):
+            piece = &self.pieces[p]
+            if piece.stop <= lo:
+                continue
+            if piece.start >= hi:
+                break
+            start = max(lo, piece.start) - piece.start
+            stop = min(hi, piece.stop) - piece.start
+            rows = out + kept
+            m = _range_i8(
+                <const int64_t*>piece.data, NULL, start, stop - start, least, most, rows
+            )
+            for i in range(m):
+                at = rows[i]
+                # (never beyond the row that is read)
+                out[kept] = piece.start + at
+                if piece.bits == NULL:
+                    kept += 1
+                else:
+                    at += piece.offset
+                    kept += (piece.bits[at >> 3] >> (at & 7)) & 1
+        return kept
 
     def load(
         self, const Py_ssize_t[::1] sel, Py_ssize_t lo, Py_ssize_t n,
@@ -1841,6 +1877,9 @@ cdef Py_ssize_t _in_range(
         return _range_f8(
             floats, NULL, lo, n, <double>least, <double>most, False, False, out
         )
+    m = (<StoredKeys>stored)._whole_in_range(least, most, lo, n, out)
+    if m >= 0:
+        return m
     (<StoredKeys>stored)._load(NULL, lo, n, keys)
     m = _range_i8(keys, NULL, 0, n, least, most, out)
     for i in range(m):

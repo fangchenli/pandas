@@ -101,11 +101,11 @@ cdef void _drop_missing(
         i += 1
     while i + 8 <= n:
         bits = valid[(bit + i) >> 3]
-        if bits != 255:
-            memcpy(&kept, out + i, 8)
-            memcpy(&there, _bytes_of_bits[bits], 8)
-            kept &= there
-            memcpy(out + i, &kept, 8)
+        # (always: which have a missing value cannot be foreseen)
+        memcpy(&kept, out + i, 8)
+        memcpy(&there, _bytes_of_bits[bits], 8)
+        kept &= there
+        memcpy(out + i, &kept, 8)
         i += 8
     while i < n:
         out[i] &= (valid[(bit + i) >> 3] >> ((bit + i) & 7)) & 1

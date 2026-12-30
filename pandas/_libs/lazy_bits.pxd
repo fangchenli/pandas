@@ -1,6 +1,7 @@
 # Bits of eight bytes at a time
 from libc.stdint cimport (
     int64_t,
+    uint8_t,
     uint64_t,
 )
 
@@ -49,3 +50,28 @@ cdef extern from *:
     # Those of a float. (To read an array of floats through a pointer to integers is
     # undefined in C: the compiler may do it before the array is written.)
     int64_t bits_of "lazy_bits_of" (double value) noexcept nogil
+
+
+cdef inline void fill_unset(
+    const uint8_t* bits, Py_ssize_t offset, Py_ssize_t n, int64_t fill, int64_t* out
+) noexcept nogil:
+    """Write ``fill`` to ``out`` where the bit is not set; that of the first value is
+    number ``offset``. Goes over 64 bits at a time and to those that are not set."""
+    cdef Py_ssize_t i = 0, at
+    cdef uint64_t missing
+    while i < n and (offset + i) & 7:
+        at = offset + i
+        if not (bits[at >> 3] >> (at & 7)) & 1:
+            out[i] = fill
+        i += 1
+    while i + 64 <= n:
+        missing = ~eight_bytes(&bits[(offset + i) >> 3])
+        while missing:
+            out[i + lowest_bit(missing)] = fill
+            missing &= missing - 1
+        i += 64
+    while i < n:
+        at = offset + i
+        if not (bits[at >> 3] >> (at & 7)) & 1:
+            out[i] = fill
+        i += 1

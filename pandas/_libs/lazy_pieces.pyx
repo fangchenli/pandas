@@ -31,6 +31,7 @@ from libc.string cimport memcpy
 
 from pandas._libs.lazy_bits cimport (
     eight_bytes,
+    fill_unset,
     lowest_bit,
 )
 
@@ -129,19 +130,15 @@ def copy_integers(
     """
     cdef:
         Py_ssize_t i, n = values.shape[0]
-        const uint8_t* bits
-        int64_t keep
 
     if out.shape[0] != n or valid.shape[0] * 8 < offset + n:
         raise ValueError("values, validity and result differ in length")
     if not n:
         return
-    bits = &valid[0]
     with nogil:
         for i in range(n):
-            # (without a branch: which are missing cannot be foreseen)
-            keep = -<int64_t>_is_set(bits, offset + i)
-            out[i] = (<int64_t>values[i] & keep) | (fill & ~keep)
+            out[i] = <int64_t>values[i]
+        fill_unset(&valid[0], offset, n, fill, &out[0])
 
 
 cdef struct Piece:
