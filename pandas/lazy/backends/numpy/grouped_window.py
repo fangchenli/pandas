@@ -26,8 +26,12 @@ import pyarrow.compute as pc
 
 from pandas.lazy import threads
 from pandas.lazy.backends.arrow.chunks import take_numbers
+from pandas.lazy.backends.arrow.gaps import (
+    filled,
+    floats_with_nan,
+    present,
+)
 from pandas.lazy.backends.ledger import (
-    copied_to_arrow,
     copied_to_numpy,
 )
 from pandas.lazy.backends.numpy.slices import (
@@ -587,7 +591,7 @@ def _arrow_window(
     )
     storage = values.cast(pa.int64()) if timed else values
     if pa.types.is_float64(t):
-        data = copied_to_numpy(storage, "values")
+        data = floats_with_nan(storage)
         if int(np.isnan(data).sum()) != values.null_count:
             return None
     else:
@@ -596,7 +600,9 @@ def _arrow_window(
             filler = np.iinfo(t.to_pandas_dtype()).max
         elif function == "cum_max":
             filler = np.iinfo(t.to_pandas_dtype()).min
-        data = copied_to_numpy(pc.fill_null(storage, filler), "values")
+        data = floats_with_nan(
+            storage if not storage.null_count else filled(storage, filler)
+        )
     data = np.ascontiguousarray(data)
     out = np.empty(len(data), dtype=data.dtype)
     if function in _SHIFTS:
@@ -622,7 +628,7 @@ def _arrow_window(
             # a running sum of inf and -inf: eager makes it missing for an
             # Arrow column and keeps NaN for a masked one
             return None
-    result = copied_to_arrow(out, "result", mask=absent if absent.any() else None)
+    result = present(out, ~absent)
     return result.cast(t) if timed else result
 
 

@@ -30,6 +30,10 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.gaps import (
+    filled,
+    has_nan,
+)
 from pandas.lazy.backends.arrow.chunks import (
     one_chunk,
     take_numbers,
@@ -96,6 +100,9 @@ def arrow_fill_null(arr: PyArrowArray, fill_value: Any) -> PyArrowArray:
         return _fill_dictionary_nulls(arr, fill_value)
     if not arr.null_count and not is_arrow(fill_value):
         return arr
+    found = filled(arr, fill_value)
+    if found is not None:
+        return found
     return parallel_elementwise(pc.fill_null, arr, fill_value)
 
 
@@ -138,6 +145,8 @@ def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
     replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
     """
     if not is_arrow(result) or not pa.types.is_floating(result.type) or not is_nan_na():
+        return result
+    if not pa.types.is_float16(result.type) and not has_nan(result):
         return result
     nan = pc.is_nan(result)
     if not pc.any(nan).as_py():

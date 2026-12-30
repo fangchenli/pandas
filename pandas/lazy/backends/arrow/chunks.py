@@ -267,6 +267,13 @@ def _pieces(arr: pa.ChunkedArray) -> Pieces:
     return made
 
 
+def pieces_of_numbers(arr: pa.ChunkedArray | pa.Array) -> Pieces:
+    """The buffers of a column of numbers, for ``Pieces.take``."""
+    if isinstance(arr, pa.ChunkedArray):
+        return _pieces(arr)
+    return _pieces_of([arr], arr.type)
+
+
 def _on_threads[T](fn: Callable[[int], T], items: range) -> list[T]:
     if len(items) < 2 or on_elementwise_thread() or thread_count() < 2:
         return [fn(item) for item in items]
@@ -296,10 +303,7 @@ def take_numbers[A: (pa.Array, pa.ChunkedArray)](arr: A, rows: np.ndarray) -> A 
     not in the column."""
     if not _fixed_width(arr.type):
         return None
-    if isinstance(arr, pa.ChunkedArray):
-        pieces = _pieces(arr)
-    else:
-        pieces = _pieces_of([arr], arr.type)
+    pieces = pieces_of_numbers(arr)
     n, width = len(rows), arr.type.bit_width // 8
     rows = np.ascontiguousarray(rows)
     values = np.empty(n * width, dtype=np.uint8)

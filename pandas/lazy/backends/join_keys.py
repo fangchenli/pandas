@@ -32,6 +32,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy.backends.arrow.gaps import outer_ends
 from pandas.lazy.backends.arrow.text_keys import (
     TextKeys,
     key_slots,
@@ -492,8 +493,7 @@ def _unused(arr: ArrayLike) -> tuple[int, int]:
     if isinstance(arr, np.ndarray):
         low, high = min_max(arr)
     else:
-        ends = pc.min_max(arr)
-        low, high = ends["min"].as_py(), ends["max"].as_py()
+        low, high = outer_ends(arr)
     # (next to the others: a lookup by position stays as short)
     if high <= _INT64.max - 2:
         return high + 1, high + 2

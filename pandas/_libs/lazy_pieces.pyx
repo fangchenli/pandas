@@ -385,6 +385,12 @@ cdef inline Py_ssize_t _piece_of(Pieces column, int64_t row) noexcept nogil:
 cdef enum:
     BLOCK = 64
 
+# Bytes of a column that no longer fit in a core's own cache, and of steps that the
+# processor does not foresee
+cdef enum:
+    LONG = 1 << 20
+    PAGE = 4096
+
 cdef uint8_t THERE = 255
 
 
@@ -448,19 +454,24 @@ cdef Py_ssize_t _take_scattered(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 cdef bint _scattered(Pieces column, const int64_t[::1] rows) noexcept nogil:
-    """Whether many rows are in another piece than the row before, by a sample."""
+    """Whether many rows are far from the row before, by a sample: in another piece,
+    or in a column that is longer than the cache."""
     cdef:
-        Py_ssize_t i, step, n = rows.shape[0], changes = 0
+        Py_ssize_t i, step, n = rows.shape[0], far = 0
         int64_t a, b
+        bint long = column.n * column.width >= LONG
 
-    if column.n_pieces < 2 or n < 1024:
+    if n < 1024 or (column.n_pieces < 2 and not long):
         return False
     step = n // 64
     for i in range(1, 65):
         a, b = rows[i * step - 2], rows[i * step - 1]
         if 0 <= a < column.n and 0 <= b < column.n:
-            changes += _piece_of(column, a) != _piece_of(column, b)
-    return changes > 8
+            if long and not -PAGE < (b - a) * column.width < PAGE:
+                far += 1
+            else:
+                far += _piece_of(column, a) != _piece_of(column, b)
+    return far > 8
 
 
 @cython.boundscheck(False)

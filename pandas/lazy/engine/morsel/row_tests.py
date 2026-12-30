@@ -8,6 +8,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas._libs import lazy_morsel as lm
 
@@ -17,9 +18,20 @@ from pandas.lazy.backends.arrow.codes import (
     column_codes,
     selection_table,
 )
-from pandas.lazy.backends.arrow.conditions import columns_in_place
-from pandas.lazy.backends.arrow.views import InPlace
-from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.arrow.conditions import (
+    columns_in_place,
+    floats_with_gaps,
+)
+from pandas.lazy.backends.arrow.views import (
+    InPlace,
+    viewed_dtype,
+)
+from pandas.lazy.backends.convert import (
+    arrow_values,
+    selection_to_numpy,
+    valid_bits,
+)
+from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.expr_props import (
     is_row_wise,
     split_conjuncts,
@@ -30,6 +42,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.range_mask import (
+    as_range,
     datetime_value,
     int_bounds,
     is_number,
@@ -116,7 +129,61 @@ def _present_test(source: ArrayDict, part: IRNode) -> tuple[object, ...] | None:
     return None
 
 
-_RANK = {"empty": 0, "i8": 1, "f8": 1, "code": 2, "expr": 3}
+def _stored_test(source: ArrayDict, part: IRNode) -> tuple[object, ...] | None:
+    """A range test, ``is_null`` or ``is_not_null`` of an Arrow column in several pieces
+    or with missing values, whose numbers and bits the kernel reads where they lie."""
+    name = _tested_column(part)
+    arr = None if name is None else source.get(name)
+    if name is None or not is_arrow(arr):
+        return None
+    dtype = viewed_dtype(arr.type)
+    if dtype is None or not (dtype.kind == "M" or dtype.name in _STORED):
+        return None
+    floats = dtype.kind == "f"
+    function = part.function if isinstance(part, Call) else ""
+    spec: tuple[Any, ...] | None
+    if function in ("is_null", "is_not_null"):
+        if floats:  # (NaN is there, and has rules of its own)
+            return None
+        spec = ("i8", None, _I64_MIN, _I64_MAX)
+    else:
+        # (the bounds as they are for a column of that type)
+        like = {name: np.empty(0, np.int64 if dtype == np.int32 else dtype)}
+        spec = range_spec(like, part) or _bound_test(like, part)
+        if spec is None:
+            return None
+        if spec[0] == "empty":
+            return ("empty",)
+    held = pa.int64() if dtype.kind == "M" else arr.type
+    pieces = [
+        (arrow_values(chunk.view(held)), *valid_bits(chunk))
+        for chunk in (arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr])
+    ]
+    least, most, *strict = spec[2:]
+    above, below = strict or (False, False)
+    absent = function == "is_null"
+    return "stored", lm.StoredRange(pieces, least, most, above, below, absent)
+
+
+# Types of values that ``StoredRange`` reads (times as int64)
+_STORED = ("int64", "int32", "float64")
+
+
+def _tested_column(part: IRNode) -> str | None:
+    """The column of a range, of one of its bounds, or of a test for missing values."""
+    found = as_range(part) or literal_bound(part)
+    if found is not None:
+        return found[0]
+    if (
+        isinstance(part, Call)
+        and part.function in ("is_null", "is_not_null")
+        and isinstance(part.args[0], FieldRef)
+    ):
+        return part.args[0].name
+    return None
+
+
+_RANK = {"empty": 0, "i8": 1, "f8": 1, "stored": 1, "code": 2, "expr": 3}
 
 
 def compile_tests(
@@ -135,6 +202,7 @@ def compile_tests(
             tests.append(("empty",) if spec[0] == "empty" else spec)
             continue
         spec = _bound_test(seen, part) or _present_test(seen, part)
+        spec = spec or _stored_test(source, part)
         if spec is not None:
             tests.append(spec)
             continue
@@ -154,7 +222,8 @@ def compile_tests(
             return None
         names: set[str] = set()
         collect_columns(part, names)
-        found = columns_in_place(part, {name: source.get(name) for name in names})
+        read = {name: source.get(name) for name in names}
+        found = columns_in_place(part, read) or floats_with_gaps(part, read)
         if not names or found is None:
             return None
         columns, viewed = found
@@ -173,6 +242,8 @@ def run_test(
     if kind == "f8":
         a, b, a_strict, b_strict = test[2:]
         return lm.range_sel_f8(test[1], sel, lo, n, a, b, a_strict, b_strict, out)
+    if kind == "stored":
+        return test[1].keep(sel, lo, n, out)
     if kind == "code":
         return lm.code_sel(test[1], test[2], sel, lo, n, out)
     if kind == "empty":

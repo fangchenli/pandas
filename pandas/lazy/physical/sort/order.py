@@ -25,6 +25,7 @@ from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.codes import index_codes
+from pandas.lazy.backends.arrow.gaps import floats_with_nan
 from pandas.lazy.backends.arrow.sort import row_numbers
 from pandas.lazy.backends.arrow.text_sort import text_ranks
 from pandas.lazy.backends.convert import (
@@ -177,7 +178,7 @@ def _floats_in_numpy(key: ArrayLike) -> ArrayLike:
         return key
     if pa.types.is_float16(key.type):
         return key
-    values = copied_to_numpy(one_chunk(key), "key")
+    values = floats_with_nan(key, "key")
     if key.null_count:
         missing = by_slices(len(values), bool, lambda lo, hi: np.isnan(values[lo:hi]))
         if np.count_nonzero(missing) != key.null_count:
