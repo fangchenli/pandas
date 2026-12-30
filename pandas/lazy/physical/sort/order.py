@@ -32,6 +32,7 @@ from pandas.lazy.backends.convert import (
     missing_values,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.join import join_pool
 from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.backends.numpy.slices import (
@@ -176,7 +177,7 @@ def _floats_in_numpy(key: ArrayLike) -> ArrayLike:
         return key
     if pa.types.is_float16(key.type):
         return key
-    values = one_chunk(key).to_numpy(zero_copy_only=False)
+    values = copied_to_numpy(one_chunk(key), "key")
     if key.null_count:
         missing = by_slices(len(values), bool, lambda lo, hi: np.isnan(values[lo:hi]))
         if np.count_nonzero(missing) != key.null_count:
@@ -386,7 +387,7 @@ def _texts_up_to(key: PyArrowArray, descending: bool, k: int) -> np.ndarray | No
     if not kth.is_valid:
         return None
     kept = pc.greater_equal(key, kth) if descending else pc.less_equal(key, kth)
-    mask = pc.fill_null(kept, False).to_numpy(zero_copy_only=False)
+    mask = copied_to_numpy(pc.fill_null(kept, False), "mask")
     return np.flatnonzero(mask)
 
 

@@ -10,6 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends.arrow.groupby import distinct_rows
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.types import (
     is_text_type,
     n_rows,
@@ -116,7 +117,7 @@ def few_computed_groups(
         return False
     sample = found[0]
     try:
-        table = pa.table({key: pa.array(sample[key]) for key in keys})
+        table = pa.table({key: copied_to_arrow(sample[key], "key") for key in keys})
         groups = distinct_rows(table)
     except (KeyError, TypeError, pa.ArrowException):
         return False

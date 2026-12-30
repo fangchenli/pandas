@@ -22,7 +22,6 @@ pa = pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 duckdb = pytest.importorskip("duckdb")
 
-pytestmark = pytest.mark.allow_conversion
 SEEDS = range(int(os.environ.get("LAZY_SQL_SEEDS", "100")))
 
 

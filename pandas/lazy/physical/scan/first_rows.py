@@ -21,6 +21,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
+
 if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
@@ -192,7 +197,7 @@ def _groups(scan: PhysicalParquetScan, wanted: FirstRows) -> list[_Group] | None
 
 def _numbers(column: ArrayLike, unit: str) -> np.ndarray:
     """The values of ``column`` that are not missing, as the statistics count them."""
-    values = pa.array(column, from_pandas=True)
+    values = copied_to_arrow(column, "values", from_pandas=True)
     if isinstance(values, pa.ChunkedArray):
         values = values.combine_chunks()
     values = values.drop_null()
@@ -203,4 +208,4 @@ def _numbers(column: ArrayLike, unit: str) -> np.ndarray:
         values = values.cast(kind, safe=False).cast(pa.int64())
     elif pa.types.is_floating(values.type):
         values = values.filter(pc.invert(pc.is_nan(values)))
-    return values.to_numpy(zero_copy_only=False)
+    return copied_to_numpy(values, "values")

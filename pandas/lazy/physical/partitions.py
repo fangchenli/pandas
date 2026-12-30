@@ -35,6 +35,7 @@ from pandas.lazy.backends.convert import (
     concat_parts,
     missing_values,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.backends.raw_file import (
     RawFile,
@@ -596,10 +597,10 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
             arr = arr.cast(pa.int8())
         elif not pa.types.is_integer(t):
             arr = arr.view(pa.int64() if t.bit_width == 64 else pa.int32())
-        v = arr.fill_null(0).to_numpy(zero_copy_only=False)
+        v = copied_to_numpy(arr.fill_null(0), "key")
         out = _int_hash(v)
     elif pa.types.is_floating(t):
-        v = arr.cast(pa.float64()).fill_null(0.0).to_numpy(zero_copy_only=False)
+        v = copied_to_numpy(arr.cast(pa.float64()).fill_null(0.0), "key")
         return _column_hash(np.where(nulls, np.nan, v) if nulls is not None else v, n)
     else:
         # decimals, binary and the rest: through their pandas values

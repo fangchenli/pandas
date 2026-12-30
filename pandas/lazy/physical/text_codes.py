@@ -22,6 +22,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.coded_text import texts_of
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.types import n_rows
 from pandas.lazy.ir import (
     FieldRef,
@@ -114,11 +118,11 @@ class TextCodes:
             known = self.values[name] = pa.concat_arrays([known, fresh])
             found = pc.index_in(values, value_set=known)
         # (a missing value of the dictionary itself stays missing)
-        place = np.append(found.fill_null(-1).to_numpy(zero_copy_only=False), -1)
+        place = np.append(copied_to_numpy(found.fill_null(-1), "codes"), -1)
         indices = chunk.indices
         if indices.null_count:
             indices = indices.cast(pa.int64()).fill_null(-1)
-        return place.astype(np.int32)[indices.to_numpy(zero_copy_only=False)]
+        return place.astype(np.int32)[copied_to_numpy(indices, "codes")]
 
     def decode(self, arrays: ArrayDict, dictionaries: bool = False) -> ArrayDict:
         """``arrays`` with the values of the coded columns: a categorical as
@@ -127,7 +131,9 @@ class TextCodes:
         for name, values in self.values.items():
             codes = arrays[name]
             missing = codes < 0
-            indices = pa.array(codes, mask=missing if missing.any() else None)
+            indices = copied_to_arrow(
+                codes, "codes", mask=missing if missing.any() else None
+            )
             if name in self.categoricals:
                 out[name] = pa.DictionaryArray.from_arrays(
                     indices, values, ordered=self.categoricals[name].ordered
@@ -190,7 +196,7 @@ def text_codes(arr: pa.DictionaryArray | pa.ChunkedArray) -> np.ndarray:
     out, n_values = [], 0
     for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
         indices = chunk.indices.cast(pa.int64())
-        codes = indices.fill_null(-1 - n_values).to_numpy(zero_copy_only=False)
+        codes = copied_to_numpy(indices.fill_null(-1 - n_values), "codes")
         out.append(codes + n_values)
         n_values += len(chunk.dictionary)
     return np.concatenate(out)

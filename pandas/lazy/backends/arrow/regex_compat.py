@@ -40,6 +40,7 @@ from pandas.core.arrays._arrow_string_mixins import (
 )
 from pandas.core.arrays.string_arrow import _unescaped_end_anchor
 from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.threads import (
     elementwise_pool,
     in_parts,
@@ -191,7 +192,7 @@ def answer_in_python(
     answers = [per_row(s) for s in taken]
     if not isinstance(result, pa.ChunkedArray):
         return pc.replace_with_mask(
-            result, pa.array(mask), pa.array(answers, type=result.type)
+            result, pa.array(mask), copied_to_arrow(answers, "result", type=result.type)
         )
     # only the chunks that hold such a row are built again (the column is
     # often millions of rows, and a few rows need Python)
@@ -202,7 +203,7 @@ def answer_in_python(
         lo, hi = np.searchsorted(at, [start, stop])
         if hi > lo:
             # (not a slice of all: Arrow 16 reads one from its start)
-            some = pa.array(answers[lo:hi], type=result.type)
+            some = copied_to_arrow(answers[lo:hi], "result", type=result.type)
             chunk = pc.replace_with_mask(chunk, pa.array(mask[start:stop]), some)
         chunks.append(chunk)
         start = stop

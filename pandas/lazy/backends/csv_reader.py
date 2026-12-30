@@ -32,11 +32,12 @@ from pandas._libs import lib
 from pandas.errors import ParserError
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.parquet_files import kept
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.files import (
-    file_size,
     csv_files_at,
+    file_size,
     is_file,
     is_url,
     open_lines,
@@ -536,7 +537,9 @@ class _Parser:
             elif values.dtype != object:
                 out[name] = values
             elif lib.infer_dtype(values, skipna=True) in ("boolean", "empty"):
-                out[name] = pa.array(values, type=pa.bool_(), from_pandas=True)
+                out[name] = copied_to_arrow(
+                    values, "values", type=pa.bool_(), from_pandas=True
+                )
             else:
                 return None
         return out

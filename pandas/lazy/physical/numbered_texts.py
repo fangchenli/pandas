@@ -39,6 +39,10 @@ from pandas.lazy.backends.convert import (
     arrow_booleans,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.objects import codes_of_objects
 from pandas.lazy.backends.numpy.slices import (
     any_missing,
@@ -158,7 +162,7 @@ def _distinct_texts(values: PyArrowArray) -> tuple[np.ndarray, pa.Array]:
     if isinstance(values, pa.ChunkedArray):
         values = values.combine_chunks()
     coded = pc.dictionary_encode(values, null_encoding="encode")
-    numbers = coded.indices.to_numpy(zero_copy_only=False)
+    numbers = copied_to_numpy(coded.indices, "codes")
     return numbers.astype(np.int64, copy=False), coded.dictionary
 
 
@@ -310,7 +314,7 @@ def as_ranks(column: object) -> ArrayLike | None:
     ranks = _numbers(numbered, _ranks(numbered.source))
     if not any_missing(ranks):
         return ranks
-    return pa.array(ranks, mask=ranks < 0)
+    return copied_to_arrow(ranks, "codes", mask=ranks < 0)
 
 
 def shared_ranks(a: object, b: object) -> tuple[np.ndarray, np.ndarray] | None:
@@ -374,7 +378,9 @@ def _with_numbers(arrays: ArrayDict, names: Iterable[str]) -> ArrayDict:
         if column is not None:
             found = _numbers(column)
             missing = found is not column.rows and any_missing(found)
-            numbers[name] = pa.array(found, mask=found < 0) if missing else found
+            numbers[name] = (
+                copied_to_arrow(found, "codes", mask=found < 0) if missing else found
+            )
     if not numbers:
         return arrays
     return LateColumns({**{n: _raw(arrays, n) for n in dict.keys(arrays)}, **numbers})

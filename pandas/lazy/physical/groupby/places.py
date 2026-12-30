@@ -26,6 +26,7 @@ from pandas._libs.lazy_rows import (
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.core import parallel_elementwise
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.numpy.slices import (
     any_row,
     by_slices,
@@ -457,7 +458,7 @@ def _in_arrow(
 
     def made(found: dict[tuple[str, str], np.ndarray]) -> ArrayLike:
         mask = None if count is None else found[count] == 0
-        values = pa.array(make(found), mask=mask, from_pandas=True)
+        values = copied_to_arrow(make(found), "result", mask=mask, from_pandas=True)
         return _arrow_sum_in_eager_type(values, kind) if func == "sum" else values
 
     return made

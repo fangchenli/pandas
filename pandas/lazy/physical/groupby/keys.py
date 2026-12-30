@@ -30,6 +30,7 @@ from pandas.lazy.backends.convert import (
     missing_values,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
@@ -479,7 +480,7 @@ def coded_by_runs(sample: list[ArrayLike], n: int) -> bool:
         arr = one_chunk(key)
         wide = wide or pc.sum(pc.binary_length(arr)).as_py() > len(arr)
         differs = pc.not_equal(arr.slice(1), arr.slice(0, len(new)))
-        new |= differs.to_numpy(zero_copy_only=False)
+        new |= copied_to_numpy(differs, "mask")
     return wide and bool(np.count_nonzero(new) <= _RUNS_PAY * len(new))
 
 
@@ -1607,11 +1608,11 @@ def numbers_of_key(arr: ArrayLike) -> np.ndarray | None:
         return None
     t = arr.type
     if pa.types.is_timestamp(t) or pa.types.is_duration(t):
-        return one_chunk(arr).to_numpy(zero_copy_only=False)
+        return copied_to_numpy(one_chunk(arr), "key")
     if not arr.null_count and (pa.types.is_integer(t) or pa.types.is_date32(t)):
         if pa.types.is_date32(t):
             arr = arr.cast(pa.int32())
-        return one_chunk(arr).to_numpy(zero_copy_only=False)
+        return copied_to_numpy(one_chunk(arr), "key")
     return None
 
 
@@ -1728,7 +1729,9 @@ def _first_appearance_key_codes(
         if pc.any(pc.is_nan(arr)).as_py():
             return None
         numbers = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-        return _first_appearance_key_codes(numbers.to_numpy(), ordered, alone)
+        return _first_appearance_key_codes(
+            copied_to_numpy(numbers, "key"), ordered, alone
+        )
     if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_boolean(t) and not arr.null_count:

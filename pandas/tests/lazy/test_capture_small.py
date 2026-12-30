@@ -16,8 +16,6 @@ from pandas.lazy.capture.base import unwrap
 
 pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.allow_conversion
-
 
 @pytest.fixture(autouse=True)
 def small_tables(monkeypatch):

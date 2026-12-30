@@ -17,6 +17,7 @@ from pandas.lazy.backends.convert import (
     eager_source_columns,
     record_conversion,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
@@ -279,7 +280,7 @@ def _fill_missing(chunk: pa.Array, valid: pa.Buffer | None, place: np.ndarray) -
         place = place.view(np.int64)
     missing = iNaT if place.dtype == np.int64 else np.nan
     if valid is None or place.dtype == np.float16:
-        place[chunk.is_null().to_numpy(zero_copy_only=False)] = missing
+        place[copied_to_numpy(chunk.is_null(), "mask")] = missing
     else:
         fill_missing(np.frombuffer(valid, np.uint8), chunk.offset, place, missing)
 

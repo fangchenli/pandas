@@ -116,19 +116,26 @@ data in NumPy, nullable and Arrow columns (`test_differential.py`,
 **Hand-offs.** Each step that goes to eager pandas is recorded (see above), and
 `collect(strict=True)` raises for one.
 
-**Crossings.** `convert.conversion_ledger()` records the crossings that go through the
-helpers of `backends/convert.py`:
+**Crossings.** `conversion_ledger()` (`backends/ledger.py`) records what crosses while
+it is open. Every test of `pandas/tests/lazy` runs under one.
 
-| kind | what crosses | recorded from |
+| recorded as | what crosses | recorded from |
 |---|---|---|
-| `source` | a file's columns, as they are read | the scan |
-| `output` | computed columns, in the result | the result |
-| `selection` | masks, positions, group codes | the two helpers for them |
-| `spill` | a NumPy column written to a spill file and read again | the spill store |
-| `data` | a whole column | `convert.to_arrow` and `convert.to_numpy` only |
+| `source` event | a file's columns, as they are read | the scan |
+| `output` event | computed columns, in the result | the result |
+| `selection` event | masks, positions, group codes | the two helpers for them |
+| `spill` event | a NumPy column written to a spill file and read again | the spill store |
+| a copy (`ledger.copies`) | what an operator reads of a column in the other format, and a result put back into the column's type | `copied_to_numpy`, `copied_to_arrow`, `counted_in_numpy` |
 
-Every test of `pandas/tests/lazy` runs under a ledger and fails on a `data` crossing.
-That check is weaker than it sounds: the engine no longer calls those two helpers, and
-the copies listed in the table at the top are direct calls of `.to_numpy()` and
-`pa.array()`, which the ledger does not see. They are found by review, and their results
-by the type comparison above.
+A copy carries what it is of (`values`, `key`, `mask`, `codes`, `result`), the direction,
+the bytes, whether the bytes were copied or read in place, the seconds of the call and
+the line that made it. `ledger.copied_bytes()` adds up the bytes that were copied. With
+no ledger open the helpers cost one lookup.
+
+An operator that needs an Arrow column's values in NumPy, or the reverse, calls one of
+the helpers; a direct `.to_numpy(zero_copy_only=False)` or `pa.array()` of a column is
+not seen. Not counted: views of an Arrow column's buffers (`np.frombuffer`), which copy
+nothing; the steps handed to eager pandas, which are recorded as hand-offs; the reference
+evaluator, eager capture and the distributed exchange.
+
+Nothing fails on a crossing. What guards the claims is the type comparison above.

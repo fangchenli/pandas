@@ -25,6 +25,10 @@ from pandas.lazy.backends.arrow.regex_compat import (
     python_semantics,
 )
 from pandas.lazy.backends.arrow.regex_tail import cached_split_tail
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.threads import (
     elementwise_pool,
@@ -228,9 +232,13 @@ def _char_lengths(arr: PyArrowArray) -> PyArrowArray | None:
             _CHAIN_MIN_ROWS,
         )
         out_type = pa.int64() if pa.types.is_large_string(ch.type) else pa.int32()
-        mask = ch.is_null().to_numpy(zero_copy_only=False) if ch.null_count else None
+        mask = copied_to_numpy(ch.is_null(), "mask") if ch.null_count else None
         out_chunks.append(
-            pa.array(lengths.astype(out_type.to_pandas_dtype(), copy=False), mask=mask)
+            copied_to_arrow(
+                lengths.astype(out_type.to_pandas_dtype(), copy=False),
+                "result",
+                mask=mask,
+            )
         )
     if isinstance(arr, pa.ChunkedArray):
         return pa.chunked_array(
@@ -366,7 +374,7 @@ def grouped_text_extremes(
     for ch in chunks:
         offsets, data = _string_buffers(ch)
         valid = (
-            ch.is_valid().to_numpy(zero_copy_only=False).view(np.uint8)
+            copied_to_numpy(ch.is_valid(), "mask").view(np.uint8)
             if ch.null_count
             else np.zeros(0, dtype=np.uint8)
         )
@@ -442,7 +450,7 @@ def string_literals_mask(
         offsets, data = _string_buffers(ch)
         part = out[pos : pos + n]
         if ch.null_count:
-            part[ch.is_null().to_numpy(zero_copy_only=False)] = 0
+            part[copied_to_numpy(ch.is_null(), "mask")] = 0
         test = partial(literals_equal_masked, offsets, data, encoded)
         in_parts(
             n,
@@ -481,11 +489,11 @@ def _contains_literal_chain(
         unsure = np.flatnonzero(status == 2)
         if len(unsure):
             recheck = pc.match_substring_regex(ch.take(unsure), pattern)
-            hit[unsure] = recheck.to_numpy(zero_copy_only=False)
+            hit[unsure] = copied_to_numpy(recheck, "mask")
         mask = None
         if ch.null_count:
-            mask = ch.is_null().to_numpy(zero_copy_only=False)
-        out_chunks.append(pa.array(hit, type=pa.bool_(), mask=mask))
+            mask = copied_to_numpy(ch.is_null(), "mask")
+        out_chunks.append(copied_to_arrow(hit, "result", type=pa.bool_(), mask=mask))
     return _bool_result(arr, out_chunks)
 
 

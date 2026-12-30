@@ -39,6 +39,10 @@ from pandas._libs.lazy_text_join import (
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import text_column
 from pandas.lazy.backends.convert import missing_values
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.types import (
     is_text_type,
     n_rows,
@@ -170,7 +174,7 @@ def numbers_of_texts(arr: pa.Array | pa.ChunkedArray, ids: TextIds) -> np.ndarra
             indices = chunk.indices
             if indices.null_count:
                 indices = indices.cast(pa.int64()).fill_null(-1)
-                part[:] = of_value[indices.to_numpy(zero_copy_only=False)]
+                part[:] = of_value[copied_to_numpy(indices, "codes")]
             else:
                 values_of_codes(indices.to_numpy(), of_value, part)
     return out
@@ -213,11 +217,11 @@ def _places(
     missing = _missing(arr)
     coded = arr.dictionary_encode()
     at = pc.index_in(coded.dictionary, texts.cast(coded.dictionary.type))
-    at = at.fill_null(-1).to_numpy(zero_copy_only=False)
+    at = copied_to_numpy(at.fill_null(-1), "codes")
     if not len(at):
         at = np.array([-1], dtype=np.int32)
     codes = coded.indices.fill_null(0) if missing is not None else coded.indices
-    return at[codes.to_numpy(zero_copy_only=False)], missing
+    return at[copied_to_numpy(codes, "codes")], missing
 
 
 def _plain(arr: ArrayLike) -> _Plain | None:
@@ -243,7 +247,7 @@ def _plain(arr: ArrayLike) -> _Plain | None:
             arr = arr.view(pa.int64() if t.bit_width == 64 else pa.int32())
         if missing is not None:
             arr = arr.fill_null(0)
-        arr = arr.to_numpy(zero_copy_only=False)
+        arr = copied_to_numpy(arr, "key")
     kind, size = arr.dtype.kind, arr.dtype.itemsize
     if kind in "mM":
         missing = np.isnat(arr).view(np.uint8)
@@ -541,10 +545,10 @@ def unpacked(
             )
         elif pa.types.is_temporal(arr.type):
             wide = arr.type.bit_width == 64
-            held = pa.array(values if wide else values.astype(np.int32))
+            held = copied_to_arrow(values if wide else values.astype(np.int32), "key")
             out[column.name] = held.view(arr.type)
         else:
-            out[column.name] = pa.array(values).cast(arr.type)
+            out[column.name] = copied_to_arrow(values, "key").cast(arr.type)
     return out
 
 

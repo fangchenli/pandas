@@ -38,6 +38,7 @@ from pandas.lazy.backends.join_keys import (
     paired_keys,
     ranked_keys,
 )
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.numpy.join import (
     dense_unique_join,
     inner_join_indexers_i8,
@@ -199,7 +200,7 @@ def _in_planned_arrow(arrays: ArrayDict, schema: Schema | None) -> ArrayDict:
         if (arr.dtype.kind in "iu" and pa.types.is_integer(kind)) or (
             arr.dtype.kind == "b" and pa.types.is_boolean(kind)
         ):
-            typed = pa.array(arr, type=kind)
+            typed = copied_to_arrow(arr, "key", type=kind)
             late = isinstance(column, LateColumn)
             moved[name] = LateColumn(typed, column.rows) if late else typed
     if not moved:

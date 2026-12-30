@@ -24,21 +24,10 @@ if importlib.util.find_spec("pyarrow") is None:
 else:
     from pandas.lazy.backends.convert import conversion_ledger
 
-# Every lazy test runs under a conversion ledger and fails if ``to_arrow`` or
-# ``to_numpy`` of backends/convert.py converts a column; tests of those helpers
-# opt out with ``@pytest.mark.allow_conversion``. The engine does not call
-# them, and the copies its operators make by direct calls are not seen here
-# (lazy_dev/docs/STORAGE_DECIDES.md). Eager fallbacks (no kernel for a
-# column's storage) are allowed: their LazyFallbackWarning is ignored here and
-# tallied for the end-of-run summary (non-xdist runs).
+# Every lazy test runs under a ledger. Eager fallbacks (no kernel for a column's
+# storage) are allowed: their LazyFallbackWarning is ignored here and tallied
+# for the end-of-run summary (non-xdist runs).
 _FALLBACKS: Counter[tuple[str, str, str]] = Counter()
-
-
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers",
-        "allow_conversion: test may convert a column between NumPy and Arrow",
-    )
 
 
 def pytest_collection_modifyitems(items):
@@ -83,18 +72,11 @@ def _plans_of_small_tables(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _storage_decides(request):
+def _storage_decides():
     with conversion_ledger() as ledger:
         yield
     for event in ledger.fallback_events:
         _FALLBACKS[(event.kind, event.op, event.reason)] += 1
-    if ledger.data and "allow_conversion" not in request.keywords:
-        sites = sorted({e.site for e in ledger.data})
-        pytest.fail(
-            f"{len(ledger.data)} NumPy<->Arrow data conversion(s) inside the "
-            f"engine: {sites}",
-            pytrace=False,
-        )
 
 
 def pytest_terminal_summary(terminalreporter):

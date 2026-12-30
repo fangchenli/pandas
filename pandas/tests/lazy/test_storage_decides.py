@@ -33,9 +33,12 @@ from pandas.lazy.backends.convert import (
     LazyFallbackWarning,
     StrictModeError,
     conversion_ledger,
-    to_arrow,
 )
 from pandas.lazy.backends.grouped import ints_as_64_bits
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 
 
 def _mixed_frame(n=12):
@@ -60,20 +63,63 @@ def _collect_both(q):
 
 
 class TestLedger:
-    @pytest.mark.allow_conversion
-    def test_records_data_conversion(self):
+    def test_counts_a_copy_to_numpy(self):
+        missing = pa.array([1.0, None, 3.0])
         with conversion_ledger() as ledger:
-            to_arrow(np.arange(3))
-        assert len(ledger.data) == 1
-        assert ledger.data[0].direction == "numpy->arrow"
+            got = copied_to_numpy(missing, "values")
+        tm.assert_numpy_array_equal(got, np.array([1.0, np.nan, 3.0]))
+        (event,) = ledger.copies
+        assert (event.what, event.direction) == ("values", "arrow->numpy")
+        assert event.copied and event.nbytes == 24
+        assert event.site.endswith(".py:" + event.site.rsplit(":", 1)[1])
+        assert "test_storage_decides" in event.site
+        assert ledger.copied_bytes() == 24
 
-    @pytest.mark.allow_conversion
-    def test_raise_on_data(self):
-        from pandas.lazy.backends.convert import DataConversionError
+    def test_a_read_in_place_is_no_copy(self):
+        whole = pa.array([1, 2, 3])
+        with conversion_ledger() as ledger:
+            copied_to_numpy(whole, "key")
+            copied_to_arrow(np.arange(3), "result")
+        assert [e.copied for e in ledger.copies] == [False, False]
+        assert ledger.copied_bytes() == 0
 
-        with pytest.raises(DataConversionError):
-            with conversion_ledger(raise_on_data=True):
-                to_arrow(np.arange(3))
+    def test_counts_a_copy_to_arrow(self):
+        with conversion_ledger() as ledger:
+            got = copied_to_arrow(np.array([True, False]), "mask")
+            texts = copied_to_arrow(np.array(["a", None], dtype=object), "result")
+        assert got.equals(pa.array([True, False]))
+        assert texts.equals(pa.array(["a", None]))
+        assert [e.direction for e in ledger.copies] == ["numpy->arrow"] * 2
+        assert all(e.copied for e in ledger.copies)
+        assert ledger.copied_bytes("mask") == got.nbytes
+        assert ledger.copied_bytes() == got.nbytes + texts.nbytes
+
+    def test_options_reach_arrow(self):
+        values = np.array([1.0, np.nan])
+        hidden = np.array([False, True])
+        assert copied_to_arrow(values, "result", from_pandas=True).null_count == 1
+        assert copied_to_arrow(values, "result").null_count == 0
+        assert copied_to_arrow(values, "result", mask=hidden).null_count == 1
+        assert copied_to_arrow(values, "result", type=pa.float32()).type == "float"
+
+    def test_nothing_is_kept_without_a_ledger(self):
+        with conversion_ledger() as ledger:
+            pass
+        copied_to_numpy(pa.array([1.0, None]), "values")
+        assert ledger.copies == []
+
+    def test_a_query_reports_what_it_copies(self):
+        df = pd.DataFrame(
+            {
+                "k": pd.array([1, 2, 1, None], dtype="int64[pyarrow]"),
+                "v": pd.array([1.0, None, 3.0, 4.0], dtype="float64[pyarrow]"),
+            }
+        )
+        q = df.lazy().group_by("k").agg(col("v").sum().alias("s"))
+        with conversion_ledger() as ledger:
+            q.collect(use_physical_planner=True)
+        assert ledger.copies
+        assert all("pandas/lazy" in e.site.replace("\\", "/") for e in ledger.copies)
 
 
 class TestMixedFrame:
@@ -106,7 +152,6 @@ class TestMixedFrame:
     )
     def test_matches_eager_without_conversion(self, build):
         physical, eager, ledger = _collect_both(build(_mixed_frame().lazy()))
-        assert ledger.data == []
         tm.assert_frame_equal(physical, eager)
 
     def test_arrow_arithmetic_stays_arrow(self):
@@ -121,7 +166,6 @@ class TestMixedFrame:
         )
         q = left.lazy().join(right.lazy(), on="s", how="left")
         physical, eager, ledger = _collect_both(q)
-        assert ledger.data == []
         tm.assert_frame_equal(physical, eager)
 
     def test_mixed_operands_fall_back_to_eager(self):
@@ -146,17 +190,13 @@ class TestScanDtypes:
         return path
 
     def test_parquet_matches_read_parquet(self, parquet_path):
-        with conversion_ledger() as ledger:
-            got = scan(parquet_path).collect(use_physical_planner=True)
-        assert ledger.data == []
+        got = scan(parquet_path).collect(use_physical_planner=True)
         tm.assert_frame_equal(got, pd.read_parquet(parquet_path))
 
     def test_parquet_pyarrow_backend_stays_arrow(self, parquet_path):
-        with conversion_ledger() as ledger:
-            got = scan(parquet_path, dtype_backend="pyarrow").collect(
-                use_physical_planner=True
-            )
-        assert ledger.data == []
+        got = scan(parquet_path, dtype_backend="pyarrow").collect(
+            use_physical_planner=True
+        )
         expected = pd.read_parquet(parquet_path, dtype_backend="pyarrow")
         tm.assert_frame_equal(got, expected)
 
@@ -193,11 +233,9 @@ class TestScanDtypes:
         path = tmp_path / "t.parquet"
         df.to_parquet(path)
         eager = pd.read_parquet(path, dtype_backend="numpy_nullable")
-        with conversion_ledger() as ledger:
-            got = query(scan(path, dtype_backend="numpy_nullable")).collect(
-                use_physical_planner=True
-            )
-        assert ledger.data == []
+        got = query(scan(path, dtype_backend="numpy_nullable")).collect(
+            use_physical_planner=True
+        )
         expected = query(eager.lazy()).collect(use_physical_planner=False)
         tm.assert_frame_equal(
             got.reset_index(drop=True), expected.reset_index(drop=True)
@@ -225,9 +263,7 @@ class TestScanDtypes:
             .group_by("s")
             .agg(col("f").sum().alias("fs"))
         )
-        with conversion_ledger() as ledger:
-            got = q.collect(use_physical_planner=True)
-        assert ledger.data == []
+        got = q.collect(use_physical_planner=True)
         assert got["fs"].dtype == np.float64
         frame = pd.read_parquet(parquet_path)
         eager = (
@@ -243,9 +279,7 @@ class TestScanDtypes:
         pd.DataFrame({"i": [1, 2, 3], "x": [0.5, None, 2.0], "s": list("abc")}).to_csv(
             path, index=False
         )
-        with conversion_ledger() as ledger:
-            got = scan(path).collect(use_physical_planner=True)
-        assert ledger.data == []
+        got = scan(path).collect(use_physical_planner=True)
         tm.assert_frame_equal(got, pd.read_csv(path))
 
 
@@ -264,7 +298,6 @@ class TestSpillKeepsStorage:
         }
         with conversion_ledger() as ledger:
             back = from_table(to_table(arrays))
-        assert ledger.data == []
         assert {e.kind for e in ledger.events} == {"spill"}
         tm.assert_numpy_array_equal(back["f"], arrays["f"])
         tm.assert_numpy_array_equal(back["i"], arrays["i"])
@@ -541,7 +574,6 @@ class TestAuditRegressions:
         q = left.lazy().join(right.lazy(), on="k")
         with conversion_ledger() as ledger:
             got = q.collect(use_physical_planner=True, preserve_index=True)
-        assert ledger.data == []
         assert {e.kind for e in ledger.events} <= {"selection", "output"}
         assert got.sort_index().index.tolist() == [10, 20]
 
@@ -642,7 +674,6 @@ class TestShiftAndArithmeticDtypes:
         ):
             physical, eager, ledger = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
-        assert ledger.data == []
 
     def test_float_lag_is_masked(self):
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0]})

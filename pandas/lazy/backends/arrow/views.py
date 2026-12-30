@@ -20,7 +20,7 @@ import pyarrow as pa
 from pandas.core.dtypes.dtypes import ArrowDtype
 
 from pandas.core.arrays import NumpyExtensionArray
-
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.types import is_arrow
 
 if TYPE_CHECKING:
@@ -50,7 +50,8 @@ def number_view(values: object) -> np.ndarray | None:
         if values.num_chunks != 1:
             return None
         values = values.chunk(0)
-    return cast("pa.Array", values).to_numpy(zero_copy_only=True)
+    view = cast("pa.Array", values).to_numpy(zero_copy_only=True)
+    return counted_in_numpy(view, "values", copied=False)
 
 
 def whole_numbers(values: ExtensionArray) -> np.ndarray | None:

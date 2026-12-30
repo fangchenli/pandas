@@ -19,6 +19,7 @@ from pandas.lazy.backends.arrow.chunks import (
     _offsets,
     one_chunk,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.sort import stable_argsort
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.threads import (
@@ -65,13 +66,13 @@ def _ordered(
         return _ordered_by_rank(texts, descending)
     rows = np.empty(0, dtype=np.int64)
     if texts.null_count:
-        rows = np.flatnonzero(texts.is_valid().to_numpy(zero_copy_only=False))
+        rows = np.flatnonzero(copied_to_numpy(texts.is_valid(), "mask"))
     words = _Words(texts, descending)
     found = _ordered_by_words(words, rows, len(rows) if texts.null_count else len(arr))
     if found is None or not texts.null_count:
         return found
     order, is_new = found
-    missing = np.flatnonzero(texts.is_null().to_numpy(zero_copy_only=False))
+    missing = np.flatnonzero(copied_to_numpy(texts.is_null(), "mask"))
     ends = np.zeros(len(missing), dtype=bool)
     ends[0] = True
     return np.concatenate([order, missing]), np.concatenate([is_new, ends])

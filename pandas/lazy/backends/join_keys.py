@@ -38,6 +38,10 @@ from pandas.lazy.backends.arrow.text_keys import (
     ranked_codes,
 )
 from pandas.lazy.backends.convert import arrow_values
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.join import (
     KeyMembers,
     by_slices,
@@ -144,7 +148,7 @@ def as_ticks(arr: ArrayLike) -> ArrayLike:
         return arr.cast(pa.int32() if pa.types.is_date32(arr.type) else pa.int64())
     ticks = arr.view(np.int64)
     if len(ticks) and ticks.min() == _INT64.min:
-        return pa.array(ticks, mask=ticks == _INT64.min)
+        return copied_to_arrow(ticks, "key", mask=ticks == _INT64.min)
     return ticks
 
 
@@ -152,7 +156,7 @@ def _in_unit(ticks: ArrayLike, times: int) -> ArrayLike | None:
     """``ticks`` in a unit ``times`` as fine; None if one does not fit an int64."""
     if times == 1:
         return ticks
-    column = pa.array(ticks) if isinstance(ticks, np.ndarray) else ticks
+    column = copied_to_arrow(ticks, "key") if isinstance(ticks, np.ndarray) else ticks
     try:
         finer = pc.multiply_checked(column, times)
     except pa.ArrowInvalid:
@@ -239,7 +243,7 @@ def _whole_pair(
         high = _largest(other)
         if not isinstance(other, np.ndarray) and other.null_count:
             numbers = cast("np.ndarray", out[gaps[0]])
-            out[gaps[0]] = pa.array(numbers, mask=numbers == MISSING)
+            out[gaps[0]] = copied_to_arrow(numbers, "key", mask=numbers == MISSING)
             return out[0], out[1]
         if high == _INT64.max:
             return None
@@ -288,15 +292,13 @@ def _bits(arr: ArrayLike) -> ArrayLike:
     values = _floats(arr) + 0.0  # (-0.0 is 0.0)
     missing = np.isnan(values)
     bits = values.view(np.int64)
-    return pa.array(bits, mask=missing) if missing.any() else bits
+    return copied_to_arrow(bits, "key", mask=missing) if missing.any() else bits
 
 
 def _floats(arr: ArrayLike) -> np.ndarray:
     """The float64 values, NaN for a missing one."""
-    if isinstance(arr, pa.ChunkedArray):
-        arr = arr.to_numpy()
-    elif isinstance(arr, pa.Array):
-        arr = arr.to_numpy(zero_copy_only=False)
+    if isinstance(arr, (pa.ChunkedArray, pa.Array)):
+        arr = copied_to_numpy(arr, "key")
     return arr.astype(np.float64, copy=False)
 
 
@@ -470,7 +472,11 @@ def whole_keys(arr: ArrayLike) -> ArrayLike | None:
         if found is None:
             return None
         numbers, missing, _ = found
-        return pa.array(numbers, mask=numbers == MISSING) if missing else numbers
+        return (
+            copied_to_arrow(numbers, "key", mask=numbers == MISSING)
+            if missing
+            else numbers
+        )
     if isinstance(arr, np.ndarray):
         low, high = min_max(arr) if len(arr) else (0, 0)
     else:

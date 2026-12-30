@@ -20,7 +20,6 @@ pytest.importorskip("sqlglot", minversion="30.41.0")
 duckdb = pytest.importorskip("duckdb")
 
 pytestmark = [
-    pytest.mark.allow_conversion,
     # eager's query, where numexpr is installed
     pytest.mark.filterwarnings("ignore:Engine has switched:RuntimeWarning"),
 ]

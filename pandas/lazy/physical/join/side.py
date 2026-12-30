@@ -50,6 +50,7 @@ from pandas.lazy.backends.join_keys import (
     is_i64_key,
     is_int_key,
 )
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.numpy.join import KeyMembers
 from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.types import n_rows
@@ -375,7 +376,9 @@ class HeldSide:
             (key,) = self.right_keys
             keys: ArrayLike = self.members.keys()
             if self.members.missing:
-                keys = pa.chunked_array([pa.array(keys), pa.nulls(1, pa.int64())])
+                keys = pa.chunked_array(
+                    [copied_to_arrow(keys, "key"), pa.nulls(1, pa.int64())]
+                )
             self.arrays = {key: keys}
         return self.arrays
 

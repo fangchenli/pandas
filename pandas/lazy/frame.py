@@ -215,8 +215,8 @@ def _is_bare_group_key(g: Expr) -> bool:
 
 @contextmanager
 def _strict_scope(strict: bool) -> Iterator[None]:
-    """Raise ``StrictModeError`` for any eager fallback or data conversion
-    the enclosed execution makes (``collect(strict=True)``)."""
+    """Raise ``StrictModeError`` for any eager fallback the enclosed execution
+    makes (``collect(strict=True)``)."""
     if not strict:
         yield
         return
@@ -227,11 +227,6 @@ def _strict_scope(strict: bool) -> Iterator[None]:
     if ledger.fallbacks:
         op, reason = ledger.fallbacks[0]
         raise StrictModeError(f"lazy: {op!r} evaluated by eager pandas ({reason})")
-    if ledger.data:
-        event = ledger.data[0]
-        raise StrictModeError(
-            f"lazy: {event.direction} data conversion at {event.site}"
-        )
 
 
 # How many DataFrames ``collect(streaming=True)`` makes before they are asked for
@@ -1953,8 +1948,7 @@ class LazyDataFrame:
         Raises
         ------
         StrictModeError
-            If strict=True and an eager fallback or a data conversion
-            was required.
+            If strict=True and an eager fallback was required.
         ValueError
             If streaming=True or order="relaxed" is given with
             use_physical_planner=False, or batch_size is not positive.

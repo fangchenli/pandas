@@ -15,6 +15,7 @@ from pandas.lazy.backends.join_keys import (
     is_number_key,
     whole_keys,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.types import (
     is_text,
     n_rows,
@@ -322,7 +323,7 @@ def _rows_among(
     itself where that is not a quick test."""
     if len(keys) <= _FEW_TEXTS and is_text(column) and is_text(keys):
         values = pc.unique(keys).cast(column.type)
-        kept = pc.is_in(column, value_set=values).to_numpy(zero_copy_only=False)
+        kept = copied_to_numpy(pc.is_in(column, value_set=values), "mask")
         return np.flatnonzero(kept) if rows is None else rows[kept[rows]]
     found = KeyFilter.of("", keys)
     whole = whole_keys(column) if found and is_number_key(column) else None

@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.arrow.coded_text import texts_of
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.threads import in_parts
 
 if TYPE_CHECKING:
@@ -132,8 +133,10 @@ def texts_of_days(arr: np.ndarray, format: str) -> pa.Array | None:
     else:
         each, codes = np.unique(numbers, return_inverse=True)
     times = pd.DatetimeIndex(each.view("datetime64[D]").astype("datetime64[s]"))
-    texts = pa.array(times.strftime(format).to_numpy(), pa.large_string())
-    places = pa.array(codes.astype(np.int32), mask=missing)
+    texts = copied_to_arrow(
+        times.strftime(format).to_numpy(), "result", type=pa.large_string()
+    )
+    places = copied_to_arrow(codes.astype(np.int32), "codes", mask=missing)
     return texts_of([pa.DictionaryArray.from_arrays(places, texts)])
 
 

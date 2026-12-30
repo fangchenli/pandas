@@ -29,6 +29,10 @@ from pandas.lazy.backends.convert import (
     missing_values,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.grouped_window import (
     _with_missing,
     register_partition_aggregate,
@@ -230,17 +234,17 @@ def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
     if pa.types.is_integer(t) or pa.types.is_floating(t):
         if isinstance(v, pa.ChunkedArray):
             return np.concatenate(
-                [c.to_numpy(zero_copy_only=False) for c in v.chunks]
+                [copied_to_numpy(c, "values") for c in v.chunks]
                 or [np.empty(0, dtype=t.to_pandas_dtype())]
             )
-        return v.to_numpy(zero_copy_only=False)
+        return copied_to_numpy(v, "values")
     return None
 
 
 def _validity_as_float(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
     """0.0 for a row with a value, NaN for a missing one (NaN is one too):
     counted like a float column."""
-    missing = v.is_null(nan_is_null=True).to_numpy(zero_copy_only=False)
+    missing = copied_to_numpy(v.is_null(nan_is_null=True), "mask")
     return np.where(missing, np.nan, 0.0)
 
 
@@ -438,8 +442,9 @@ def _codes_as_categories(
     """Per-group codes (float64, NaN where a group has no value) read back
     as the column's categories."""
     missing = np.isnan(arr)
-    indices = pa.array(
+    indices = copied_to_arrow(
         np.where(missing, 0, arr).astype(dtype.index_type.to_pandas_dtype()),
+        "codes",
         type=dtype.index_type,
         mask=missing if missing.any() else None,
     )
@@ -1018,7 +1023,7 @@ def partition_aggregate(
     if is_arrow(values) and isinstance(per_group, np.ndarray) and not all_valid:
         # (a count of an Arrow column: a row with no group is missing in
         # the column's storage, as eager reindexes it)
-        per_group = pa.array(per_group, from_pandas=True)
+        per_group = copied_to_arrow(per_group, "result", from_pandas=True)
     return _at_group_rows(per_group, gid, valid, all_valid)
 
 
@@ -1418,11 +1423,11 @@ def _arrow_numbers(v: pa.Array | pa.ChunkedArray, func: str) -> np.ndarray | Non
             return None
     values = (
         np.concatenate(
-            [c.to_numpy(zero_copy_only=False) for c in v.chunks]
+            [copied_to_numpy(c, "values") for c in v.chunks]
             or [np.empty(0, dtype=np.float64)]
         )
         if isinstance(v, pa.ChunkedArray)
-        else v.to_numpy(zero_copy_only=False)
+        else copied_to_numpy(v, "values")
     )
     values = values.astype(np.float64, copy=False)
     if pa.types.is_floating(t) and int(np.isnan(values).sum()) != v.null_count:
@@ -1456,7 +1461,7 @@ def _numbers_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa
     missing."""
     if func in _CODED_DISTINCT_AGGS:
         return arr
-    found = pa.array(arr, from_pandas=True)
+    found = copied_to_arrow(arr, "result", from_pandas=True)
     if func in _CODED_SPREAD_AGGS or func in _CODED_ORDER_AGGS:
         return found if found.type == pa.float64() else pc.cast(found, pa.float64())
     return found if found.type == value_type else pc.cast(found, value_type)
@@ -1468,9 +1473,11 @@ def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.
     float column's own float type, a mean as float64 (float32 for float32);
     a mean of a group with no value is missing."""
     if func == "sum" and pa.types.is_integer(value_type):
-        return _arrow_sum_in_eager_type(pa.array(arr), value_type)
+        return _arrow_sum_in_eager_type(copied_to_arrow(arr, "result"), value_type)
     target = pa.float32() if pa.types.is_float32(value_type) else pa.float64()
-    return pa.array(arr.astype(target.to_pandas_dtype(), copy=False), from_pandas=True)
+    return copied_to_arrow(
+        arr.astype(target.to_pandas_dtype(), copy=False), "result", from_pandas=True
+    )
 
 
 def _quantiles_together(

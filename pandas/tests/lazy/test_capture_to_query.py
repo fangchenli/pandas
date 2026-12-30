@@ -19,8 +19,6 @@ from pandas.lazy.capture import (
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 
-pytestmark = pytest.mark.allow_conversion
-
 
 @pytest.fixture
 def orders():

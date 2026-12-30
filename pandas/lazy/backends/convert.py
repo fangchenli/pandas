@@ -10,17 +10,10 @@ This module provides utilities for:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import (
-    dataclass,
-    field,
-)
 import datetime
 import decimal
 from functools import partial
 import json
-import sys
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +36,15 @@ from pandas.core.dtypes.generic import ABCSeries
 from pandas.core.dtypes.missing import isna
 
 from pandas.lazy.backends.arrow.chunks import unsliced
+from pandas.lazy.backends.ledger import (  # noqa: F401  (imported from here by the frame and tests)
+    _LEDGERS,
+    ConversionLedger,
+    FallbackEvent,
+    FallbackKind,
+    StrictModeError,
+    conversion_ledger,
+    record_conversion,
+)
 from pandas.lazy.backends.numpy.slices import (
     by_slices,
     joined,
@@ -64,7 +66,6 @@ if TYPE_CHECKING:
     from collections.abc import (
         Hashable,
         Iterable,
-        Iterator,
         Mapping,
     )
 
@@ -86,165 +87,6 @@ if TYPE_CHECKING:
         LazyDtype,
         Schema,
     )
-
-
-# =============================================================================
-# Conversion Ledger
-# =============================================================================
-#
-# Storage decides: a column comes out of the engine in the format it is
-# stored in (NumPy or Arrow), and no step converts it for the steps after it.
-# The crossings that go through this module are recorded, so that they can
-# be audited. Operators also copy the values they compute on by direct calls
-# (group-by sums, windows, sort keys; lazy_dev/docs/STORAGE_DECIDES.md lists
-# them), and those are not recorded.
-#
-# - ``data``: ``to_arrow`` or ``to_numpy`` of this module changed a column's
-#   format. Counted as a defect; the engine does not call them.
-# - ``source``: a file scan turns Arrow batches into the dtypes eager pandas
-#   gives them (``read_parquet``/``read_csv``). The one place a column's
-#   format is chosen; allowed, and recorded so it can be measured.
-# - ``spill``: a NumPy column written to a spill file and restored to NumPy
-#   on reload (a serialization boundary; storage is unchanged).
-# - ``output``: at collect, a column computed in one format is returned in
-#   the dtype eager pandas gives it (e.g. an Arrow ``str`` comparison is a
-#   NumPy ``bool`` in eager pandas). Recorded so it can be measured.
-# - ``selection``: a derived selection vector (boolean mask or take indices)
-#   is reformatted so it can be applied to a column of the other format. A
-#   mixed frame (an Arrow ``str`` key next to NumPy floats) needs this; it
-#   never changes any column's storage.
-
-ConversionKind = Literal["data", "selection", "output", "source", "spill"]
-
-
-@dataclass(frozen=True)
-class ConversionEvent:
-    kind: ConversionKind
-    direction: Literal["numpy->arrow", "arrow->numpy"]
-    length: int
-    site: str
-
-
-# Why an operation was handed to eager pandas:
-#
-# - ``coercion``: its inputs are in different storage (NumPy and Arrow). The
-#   engine has no mixed-storage kernels by design; resolving such an
-#   operation needs a deterministic coercion rule (which format, which
-#   dtype), the job of a unified type system. Until then pandas' own
-#   semantics decide. These are *required* resolutions, not gaps.
-# - ``coverage``: every input shares one storage but that storage has no
-#   kernel for the operation. A kernel gap to close.
-#
-# Converting a column to reach a faster kernel of the other format is never
-# allowed: that is a ``data`` conversion, which the test suite fails on.
-FallbackKind = Literal["coercion", "coverage"]
-
-
-@dataclass(frozen=True)
-class FallbackEvent:
-    op: str
-    reason: str
-    kind: FallbackKind
-
-
-@dataclass(eq=False)  # identity: nested ledgers must not compare equal
-class ConversionLedger:
-    """Conversions recorded while a :func:`conversion_ledger` is active."""
-
-    raise_on_data: bool = False
-    raise_on_fallback: bool = False
-    events: list[ConversionEvent] = field(default_factory=list)
-    # every expression/operator handed to eager pandas
-    fallback_events: list[FallbackEvent] = field(default_factory=list)
-
-    @property
-    def fallbacks(self) -> list[tuple[str, str]]:
-        """(operation, reason) of every eager fallback."""
-        return [(e.op, e.reason) for e in self.fallback_events]
-
-    @property
-    def coercions(self) -> list[FallbackEvent]:
-        """Fallbacks forced by mixed NumPy/Arrow inputs."""
-        return [e for e in self.fallback_events if e.kind == "coercion"]
-
-    @property
-    def coverage_gaps(self) -> list[FallbackEvent]:
-        """Fallbacks for a missing kernel in the inputs' own storage."""
-        return [e for e in self.fallback_events if e.kind == "coverage"]
-
-    @property
-    def data(self) -> list[ConversionEvent]:
-        return [e for e in self.events if e.kind == "data"]
-
-    @property
-    def output(self) -> list[ConversionEvent]:
-        return [e for e in self.events if e.kind == "output"]
-
-    @property
-    def selection(self) -> list[ConversionEvent]:
-        return [e for e in self.events if e.kind == "selection"]
-
-
-# Ledgers open around the running query, innermost last. A context variable:
-# each thread (and each asyncio task) that collects has its own, and the
-# engine's pools run their tasks in a copy of the submitting context
-# (pandas.lazy.threads.LazyPool), so a worker reports to the ledgers of the
-# query it works for and to no other.
-_LEDGERS: ContextVar[tuple[ConversionLedger, ...]] = ContextVar(
-    "pandas_lazy_ledgers", default=()
-)
-
-
-class DataConversionError(AssertionError):
-    """``to_arrow`` or ``to_numpy`` converted a column under a strict ledger."""
-
-
-class StrictModeError(RuntimeError):
-    """``collect(strict=True)`` needed an eager fallback or a data conversion."""
-
-
-@contextmanager
-def conversion_ledger(
-    *, raise_on_data: bool = False, raise_on_fallback: bool = False
-) -> Iterator[ConversionLedger]:
-    """
-    Record every NumPy <-> Arrow crossing the engine makes.
-
-    Parameters
-    ----------
-    raise_on_data : bool, default False
-        Raise :class:`DataConversionError` at the first data conversion
-        instead of only recording it.
-    raise_on_fallback : bool, default False
-        Raise :class:`StrictModeError` at the first operation handed to eager
-        pandas instead of warning.
-    """
-    ledger = ConversionLedger(
-        raise_on_data=raise_on_data, raise_on_fallback=raise_on_fallback
-    )
-    token = _LEDGERS.set((*_LEDGERS.get(), ledger))
-    try:
-        yield ledger
-    finally:
-        _LEDGERS.reset(token)
-
-
-def record_conversion(
-    kind: ConversionKind,
-    direction: Literal["numpy->arrow", "arrow->numpy"],
-    length: int,
-) -> None:
-    ledgers = _LEDGERS.get()
-    if not ledgers:
-        return
-    # Caller of the public helper (skip record_conversion and the helper itself).
-    frame = sys._getframe(2)
-    site = f"{frame.f_code.co_filename}:{frame.f_lineno}"
-    event = ConversionEvent(kind, direction, length, site)
-    for ledger in ledgers:
-        ledger.events.append(event)
-        if kind == "data" and ledger.raise_on_data:
-            raise DataConversionError(f"{direction} data conversion at {site}")
 
 
 class LazyFallbackWarning(PerformanceWarning):
@@ -1185,34 +1027,6 @@ def extract_array(obj: Any) -> ArrayLike:
 # =============================================================================
 
 
-def to_arrow(arr: ArrayLike) -> PyArrowArray:
-    """
-    Convert array to Arrow format.
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to convert.
-
-    Returns
-    -------
-    PyArrowArray
-        Arrow array (Array or ChunkedArray).
-    """
-    # Direct PyArrow types - return as-is
-    if is_arrow(arr):
-        return arr
-    # Pandas ArrowExtensionArray - extract underlying PyArrow ChunkedArray
-    if hasattr(arr, "_pa_array") and isinstance(
-        getattr(arr, "_pa_array", None), pa.ChunkedArray
-    ):
-        return arr._pa_array
-    # NumPy to Arrow. from_pandas=True maps float NaN to null, matching
-    # pandas semantics where NaN means missing.
-    record_conversion("data", "numpy->arrow", len(arr))
-    return pa.array(arr, from_pandas=True)
-
-
 def mask_nan_to_null(arr: PyArrowArray) -> PyArrowArray:
     """
     Replace floating-point NaN values with null.
@@ -1240,31 +1054,6 @@ def mask_nan_to_null(arr: PyArrowArray) -> PyArrowArray:
     if not pc.any(nan_mask).as_py():
         return arr
     return pc.if_else(nan_mask, pa.scalar(None, type=arr.type), arr)
-
-
-def to_numpy(arr: ArrayLike) -> np.ndarray:
-    """
-    Convert array to NumPy format.
-
-    Parameters
-    ----------
-    arr : ArrayLike
-        The array to convert.
-
-    Returns
-    -------
-    np.ndarray
-        NumPy array.
-    """
-    if isinstance(arr, np.ndarray):
-        return arr
-    # Pandas ArrowExtensionArray - extract and convert
-    if hasattr(arr, "_pa_array") and isinstance(
-        getattr(arr, "_pa_array", None), pa.ChunkedArray
-    ):
-        arr = arr._pa_array
-    record_conversion("data", "arrow->numpy", len(arr))
-    return arr.to_numpy(zero_copy_only=False)
 
 
 # =============================================================================

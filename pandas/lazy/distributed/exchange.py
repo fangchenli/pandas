@@ -25,6 +25,7 @@ from pandas.lazy.backends.convert import (
     extract_array,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text,
@@ -137,7 +138,7 @@ def _hash_text(values: pa.Array | pa.ChunkedArray) -> np.ndarray:
             into, beside = hashes[start:end], unused[start:end]
             hash_string_col(offsets, text, into, beside, True, 0, len(chunk))
             if chunk.null_count:
-                into[chunk.is_null().to_numpy(zero_copy_only=False)] = _MISSING
+                into[copied_to_numpy(chunk.is_null(), "mask")] = _MISSING
         start = end
     return hashes
 

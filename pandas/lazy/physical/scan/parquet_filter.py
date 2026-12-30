@@ -26,6 +26,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.slices import nonzero_rows
 from pandas.lazy.backends.parquet_files import reads_as_codes
 from pandas.lazy.backends.types import is_text_type
@@ -363,7 +367,7 @@ class FilterFirst:
                 own = column.indices
                 if own.null_count:
                     own = own.fill_null(len(found) - 1)
-                own = own.to_numpy(zero_copy_only=False)
+                own = copied_to_numpy(own, "values")
                 codes = own if codes is None else codes * np.int32(len(found)) + own
             assert codes is not None
             out = mask[at : at + batch.num_rows].view(np.uint8)
@@ -381,7 +385,7 @@ class FilterFirst:
         if not new:
             return
         arrays = {
-            name: pa.array(column, self.schema.field(name).type)
+            name: copied_to_arrow(column, "values", type=self.schema.field(name).type)
             for name, column in zip(names, zip(*new, strict=True), strict=True)
         }
         seen = pa.table(arrays, metadata=self.schema.metadata)

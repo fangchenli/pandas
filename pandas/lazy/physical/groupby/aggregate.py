@@ -36,6 +36,7 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.numpy.reductions import sliced_reduce
 from pandas.lazy.backends.types import (
     AggSpec,
@@ -182,7 +183,7 @@ def _put_counts_in_arrow(
         if func == "count" and isinstance(values[name], np.ndarray):
             counted = dict.get(input_arrays, column)
             if isinstance(counted, LateColumn) or is_arrow(counted):
-                values[name] = pa.array(values[name])
+                values[name] = copied_to_arrow(values[name], "result")
 
 
 def _with_arguments(func: str, arguments: dict[str, int]) -> Callable[..., Any]:

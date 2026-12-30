@@ -18,6 +18,10 @@ from pandas.lazy.backends.convert import (
     mask_nan_to_null,
     missing_values,
 )
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.ir import (
     Call,
@@ -205,9 +209,10 @@ def _with_floats(arrays: ArrayDict, floats: dict[str, str]) -> ArrayDict:
                 # an Arrow column: a missing value is NaN, which a sum
                 # leaves out as it leaves out the missing value
                 arr = pc.cast(arr, pa.float64(), safe=False)
-                arr = (
-                    arr.combine_chunks() if isinstance(arr, pa.ChunkedArray) else arr
-                ).to_numpy(zero_copy_only=False)
+                arr = copied_to_numpy(
+                    arr.combine_chunks() if isinstance(arr, pa.ChunkedArray) else arr,
+                    "values",
+                )
             out[name] = np.asarray(arr, dtype=np.float64)
     return out
 
@@ -280,7 +285,9 @@ def shaped(
                 out[name] = total / count
             if _arrow_out(node, name):
                 # the mean of an Arrow column: missing where no value, or no number
-                out[name] = pa.array(out[name], mask=np.isnan(out[name]))
+                out[name] = copied_to_arrow(
+                    out[name], "result", mask=np.isnan(out[name])
+                )
         else:
             out[name] = result[plan.names.get(name, name)]
             if is_arrow(out[name]):

@@ -29,6 +29,7 @@ import pyarrow as pa
 from pandas._libs import lazy_morsel as lm
 
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -226,7 +227,9 @@ def reduce_sums(
             key = key.astype(np.int64, copy=False).view(a.dtype)
         else:
             key = key.astype(a.dtype, copy=False)
-        out_keys[i] = key if kinds[i] is None else pa.array(key, kinds[i])
+        out_keys[i] = (
+            key if kinds[i] is None else copied_to_arrow(key, "key", type=kinds[i])
+        )
     first = None
     if order is not None:
         first = lm.slot_mins(comp, order, present, total)

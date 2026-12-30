@@ -15,6 +15,7 @@ from pandas.lazy.backends.convert import (
     missing_values,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.distinct import equality_values
 from pandas.lazy.backends.numpy.objects import factorized
 from pandas.lazy.backends.numpy.slices import (
@@ -50,7 +51,7 @@ def equality_columns(arr: ArrayLike) -> list[np.ndarray]:
         if missing:
             zero = pa.scalar(False if pa.types.is_boolean(arr.type) else 0, arr.type)
             arr = arr.fill_null(zero)
-        values = equality_values(arr.to_numpy(zero_copy_only=False))
+        values = equality_values(copied_to_numpy(arr, "key"))
         if values is not None:
             return [values, *missing]
     codes = _distinct_codes(arr)

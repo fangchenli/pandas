@@ -38,7 +38,6 @@ from pandas.lazy import (
 from pandas.lazy.optimize import join_reorder
 
 # (a join of two storages converts the key of one)
-pytestmark = pytest.mark.allow_conversion
 
 
 def _with_objects(table):

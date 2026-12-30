@@ -188,7 +188,6 @@ class TestNumpyKernels:
         assert result == 2.0
 
 
-@pytest.mark.allow_conversion
 class TestFormatConversion:
     """Tests for format detection and conversion."""
 
@@ -206,35 +205,6 @@ class TestFormatConversion:
 
         assert get_array_backend(pa.array([1])) == "arrow"
         assert get_array_backend(np.array([1])) == "numpy"
-
-    def test_to_arrow(self):
-        """Test converting to Arrow format."""
-        from pandas.lazy.backends.convert import to_arrow
-
-        # NumPy to Arrow
-        np_arr = np.array([1, 2, 3])
-        result = to_arrow(np_arr)
-        assert isinstance(result, (pa.Array, pa.ChunkedArray))
-
-        # Arrow stays Arrow
-        pa_arr = pa.array([1, 2, 3])
-        result = to_arrow(pa_arr)
-        assert result is pa_arr
-
-    def test_to_numpy(self):
-        """Test converting to NumPy format."""
-        from pandas.lazy.backends.convert import to_numpy
-
-        # Arrow to NumPy
-        pa_arr = pa.array([1, 2, 3])
-        result = to_numpy(pa_arr)
-        assert isinstance(result, np.ndarray)
-        tm.assert_numpy_array_equal(result, np.array([1, 2, 3]))
-
-        # NumPy stays NumPy
-        np_arr = np.array([1, 2, 3])
-        result = to_numpy(np_arr)
-        assert result is np_arr
 
 
 class TestArrayExtraction:

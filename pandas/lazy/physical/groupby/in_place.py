@@ -22,6 +22,7 @@ import pyarrow as pa
 
 from pandas.lazy.backends.arrow.chunks import takes_texts
 from pandas.lazy.backends.arrow.views import number_view
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.types import is_arrow
 from pandas.lazy.physical.groupby.coded import (
     _numbers_as_arrow,
@@ -106,11 +107,11 @@ def in_arrow_types(
             # a key
             if not isinstance(values, np.ndarray):
                 continue
-            found = pa.array(values, type=_kind(arrays, name))
+            found = copied_to_arrow(values, "result", type=_kind(arrays, name))
         else:
             kind, func = made[name]
             if func in _COUNTS:
-                found = pa.array(values)
+                found = copied_to_arrow(values, "result")
             elif func in ("sum", "mean"):
                 found = _summed_as_arrow(values, kind, func)
             else:

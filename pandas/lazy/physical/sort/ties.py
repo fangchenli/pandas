@@ -17,6 +17,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     selection_to_numpy,
 )
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.types import (
     is_arrow,
     n_rows,
@@ -78,7 +79,7 @@ def _same_values(a: ArrayLike, b: ArrayLike) -> bool:
     if pa.types.is_floating(a.type):
         # (NaN is not missing here)
         return a.is_null().equals(b.is_null()) and _same_values(
-            a.to_numpy(zero_copy_only=False), b.to_numpy(zero_copy_only=False)
+            copied_to_numpy(a, "key"), copied_to_numpy(b, "key")
         )
     return a.equals(b)
 

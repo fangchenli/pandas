@@ -30,6 +30,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.types import (
     is_arrow,
     is_text_type,
@@ -277,10 +281,10 @@ def spread(
         return None
     if result.null_count:
         valid = coded.lookup(np.asarray(result.is_valid()))
-        values = coded.lookup(result.fill_null(False).to_numpy(zero_copy_only=False))
-        out = pa.array(values, mask=~valid)
+        values = coded.lookup(copied_to_numpy(result.fill_null(False), "mask"))
+        out = copied_to_arrow(values, "result", mask=~valid)
     else:
-        out = pa.array(coded.lookup(result.to_numpy(zero_copy_only=False)))
+        out = copied_to_arrow(coded.lookup(copied_to_numpy(result, "mask")), "result")
     return pa.chunked_array([out]) if chunked else out
 
 
@@ -291,7 +295,7 @@ def selection_table(result: PyArrowArray, coded: CodedColumn) -> np.ndarray | No
     if isinstance(result, pa.ChunkedArray):
         result = result.combine_chunks()
     if isinstance(result, pa.Array) and pa.types.is_boolean(result.type):
-        result = result.fill_null(False).to_numpy(zero_copy_only=False)
+        result = copied_to_numpy(result.fill_null(False), "mask")
     if not (isinstance(result, np.ndarray) and result.dtype == bool):
         return None
     table = np.zeros(256, dtype=bool)

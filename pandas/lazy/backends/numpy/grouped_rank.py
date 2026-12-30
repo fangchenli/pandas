@@ -22,6 +22,7 @@ import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import missing_values
+from pandas.lazy.backends.ledger import copied_to_numpy
 from pandas.lazy.backends.numpy.grouped_window import partition_codes
 from pandas.lazy.backends.numpy.slices import by_slices
 from pandas.lazy.backends.types import (
@@ -74,10 +75,7 @@ def _key_codes(arr: ArrayLike) -> tuple[np.ndarray, int] | None:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
     codes = np.concatenate(
-        [
-            np.asarray(c.indices.fill_null(-1).to_numpy(zero_copy_only=False))
-            for c in chunks
-        ]
+        [np.asarray(copied_to_numpy(c.indices.fill_null(-1), "codes")) for c in chunks]
     ).astype(np.int64, copy=False)
     return codes, len(chunks[-1].dictionary)
 
@@ -98,13 +96,13 @@ def order_keys(arr: ArrayLike) -> tuple[np.ndarray, np.ndarray | None] | None:
         if isinstance(arr, pa.ChunkedArray):
             arr = one_chunk(arr)
         if arr.null_count:
-            valid = np.asarray(arr.is_valid().to_numpy(zero_copy_only=False))
+            valid = np.asarray(copied_to_numpy(arr.is_valid(), "mask"))
         if pa.types.is_temporal(t):
             arr = arr.cast(pa.int64()) if t.bit_width == 64 else arr.cast(pa.int32())
         if valid is not None:
             zero = pa.scalar(False if pa.types.is_boolean(arr.type) else 0, arr.type)
             arr = arr.fill_null(zero)
-        values = np.asarray(arr.to_numpy(zero_copy_only=False))
+        values = np.asarray(copied_to_numpy(arr, "values"))
     elif isinstance(arr, np.ndarray) and arr.dtype.kind in "iufbmM":
         values = arr.view(np.int64) if arr.dtype.kind in "mM" else arr
         missing = missing_values(arr)

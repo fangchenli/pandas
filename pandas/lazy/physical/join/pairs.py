@@ -25,6 +25,10 @@ from pandas.lazy.backends.join_keys import (
     packed_keys,
     paired_keys,
 )
+from pandas.lazy.backends.ledger import (
+    copied_to_arrow,
+    copied_to_numpy,
+)
 from pandas.lazy.backends.numpy.join import (
     dense_unique_join,
     inner_join_indexers_i8,
@@ -304,7 +308,7 @@ def _bool_or_time(key: ArrayLike, other: ArrayLike) -> PyArrowArray | None:
             key = pd.array(key)
         if getattr(key.dtype, "kind", "") not in ("b", "m", "M"):
             return None
-        key = pa.array(key, from_pandas=True)
+        key = copied_to_arrow(key, "key", from_pandas=True)
     of = key.type
     known = types.is_boolean(of) or types.is_timestamp(of) or types.is_duration(of)
     return key if known else None
@@ -360,17 +364,17 @@ def in_storage_of(key: ArrayLike, joined: ArrayLike) -> ArrayLike:
     if isinstance(joined, np.ndarray) and joined.dtype == object and is_arrow(key):
         # (pd.merge finds no common type of a nullable and an Arrow column)
         if not pa.types.is_floating(key.type):
-            return pa.array(joined, type=key.type, from_pandas=True)
+            return copied_to_arrow(joined, "key", type=key.type, from_pandas=True)
         missing = isna(joined)
         floats = np.where(missing, 0.0, joined).astype("float64")
-        return pa.array(floats, mask=missing).cast(key.type)
+        return copied_to_arrow(floats, "key", mask=missing).cast(key.type)
     if isinstance(joined, np.ndarray):
         return joined
     if not isinstance(key, np.ndarray):
         return joined.cast(key.type)
     if key.dtype.kind not in "mM":
         return joined
-    return joined.to_numpy(zero_copy_only=False).astype(key.dtype)
+    return copied_to_numpy(joined, "key").astype(key.dtype)
 
 
 def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:

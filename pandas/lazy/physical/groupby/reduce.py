@@ -22,6 +22,7 @@ from pandas.lazy import threads
 from pandas.lazy.backends.arrow.codes import index_codes
 from pandas.lazy.backends.arrow.views import whole_numbers
 from pandas.lazy.backends.convert import missing_values
+from pandas.lazy.backends.ledger import counted_in_numpy
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.join import strictly_increasing
 from pandas.lazy.backends.numpy.slices import (
@@ -1367,6 +1368,7 @@ def _arrow_number_as_numpy(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
         if v.num_chunks == 0:
             return None
         if v.num_chunks > 1:
-            return np.concatenate([c.to_numpy() for c in v.chunks])
+            joined = np.concatenate([c.to_numpy() for c in v.chunks])
+            return counted_in_numpy(joined, "values", copied=True)
         v = v.chunk(0)
-    return v.to_numpy()
+    return counted_in_numpy(v.to_numpy(), "values", copied=False)

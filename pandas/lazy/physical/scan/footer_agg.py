@@ -19,6 +19,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.parquet_files import group_rows
 from pandas.lazy.ir import (
     Alias,
@@ -155,7 +156,9 @@ class PhysicalFooterAggregate(PhysicalPlan):
             if any_null[column]:
                 found = [*found, None]
             try:
-                surrogate[column] = pa.array(found, type=file_schema.field(column).type)
+                surrogate[column] = copied_to_arrow(
+                    found, "values", type=file_schema.field(column).type
+                )
             except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
                 return None
 
