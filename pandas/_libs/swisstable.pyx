@@ -3,8 +3,9 @@
 Swiss tables for the numeric dtypes, an experimental alternative to khash
 (see the option ``compute.use_swisstable``).
 
-The tables are in C, in swisstable/. This wraps them in a class with khash's
-``HashTable`` methods, and in the functions ismember_*, value_count_* and
+The tables are in the headers in swisstable/, which need a C++ compiler for
+xsimd. This wraps them in a class with the ``unique`` and ``factorize`` of
+khash's ``HashTable``, and in the functions ismember_*, value_count_* and
 duplicated_*, for each dtype. The variants *_range are for integers that cover
 a small range, and are used by the others.
 """
@@ -42,6 +43,12 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
 # most this many times their number
 cdef enum:
     RANGE_LIMIT = 4
+
+
+cdef class SwissMap:
+    """
+    Base class of the tables of all dtypes.
+    """
 
 
 include "swisstable_helper.pxi"

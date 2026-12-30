@@ -10,6 +10,7 @@ import functools
 import operator
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     TypeVar,
     cast,
@@ -26,7 +27,6 @@ from pandas._libs import (
     hashtable as htable,
     iNaT,
     lib,
-    swisstable,
 )
 from pandas._libs.missing import NA
 from pandas.errors import Pandas4Warning
@@ -86,6 +86,9 @@ from pandas.core.construction import (
 from pandas.core.indexers import validate_indices
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas._libs import swisstable
     from pandas._typing import (
         AnyArrayLike,
         ArrayLike,
@@ -308,12 +311,9 @@ _hashtables = {
     "object": htable.PyObjectHashTable,
 }
 
-# The dtypes with a Swiss Table; the others always use _hashtables
-_swisstables = {
-    name: getattr(swisstable, f"Swiss{table.__name__.removesuffix('HashTable')}Map")
-    for name, table in _hashtables.items()
-    if name not in ("string", "object")
-}
+# The Swiss Table of each dtype that has one, see set_use_swisstable; the
+# others always use _hashtables
+_swisstables: dict[str, type[swisstable.SwissMap]] = {}
 
 # Set through the option compute.use_swisstable
 _USE_SWISSTABLE = False
@@ -321,10 +321,18 @@ _USE_SWISSTABLE = False
 
 def set_use_swisstable(v: bool = True) -> None:
     global _USE_SWISSTABLE
+    if v and not _swisstables:
+        # Imported here, so that pandas does not load it unless it is used
+        from pandas._libs import swisstable
+
+        for name, table in _hashtables.items():
+            if name not in ("string", "object"):
+                suffix = table.__name__.removesuffix("HashTable")
+                _swisstables[name] = getattr(swisstable, f"Swiss{suffix}Map")
     _USE_SWISSTABLE = v
 
 
-def _get_swisstable_func(name: str, dtype: np.dtype):
+def _get_swisstable_func(name: str, dtype: np.dtype) -> Callable[..., Any] | None:
     """
     Get the Swiss Table version of a hashtable function for a dtype.
 
@@ -335,16 +343,28 @@ def _get_swisstable_func(name: str, dtype: np.dtype):
 
 
 @functools.lru_cache
-def _find_swisstable_func(name: str, dtype: np.dtype):
-    if not dtype.isnative:
-        return None
+def _find_swisstable_func(name: str, dtype: np.dtype) -> Callable[..., Any] | None:
+    from pandas._libs import swisstable
+
     return getattr(swisstable, f"{name}_{dtype.name}", None)
+
+
+@overload
+def _get_hashtable_algo(
+    values: np.ndarray, allow_swisstable: Literal[False] = ...
+) -> tuple[type[htable.HashTable], np.ndarray]: ...
+
+
+@overload
+def _get_hashtable_algo(
+    values: np.ndarray, allow_swisstable: Literal[True]
+) -> tuple[type[htable.HashTable | swisstable.SwissMap], np.ndarray]: ...
 
 
 def _get_hashtable_algo(
     values: np.ndarray,
     allow_swisstable: bool = False,
-) -> tuple[type[htable.HashTable], np.ndarray]:
+) -> tuple[type[htable.HashTable | swisstable.SwissMap], np.ndarray]:
     """
     Parameters
     ----------

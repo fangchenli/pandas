@@ -205,6 +205,7 @@ sources_to_install = [
     'reshape.pyi',
     'sas.pyi',
     'sparse.pyi',
+    'swisstable.pyi',
     'testing.pyi',
     'tslib.pyi',
     'writers.pyi',

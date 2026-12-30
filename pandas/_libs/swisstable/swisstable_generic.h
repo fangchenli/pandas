@@ -93,7 +93,7 @@ static inline void swiss_##name##_reset(SwissTable_##name *table, size_t capacit
 } \
  \
 /* Create an empty table with a capacity of 0 or a power of 2 >= 16. */ \
-/* Without uses_vals, only insert_key_only, contains and delete work. */ \
+/* Without uses_vals, only insert_key_only and contains work. */ \
 /* Returns NULL if out of memory. */ \
 static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
         size_t capacity, bool uses_vals) { \
@@ -129,11 +129,6 @@ static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool us
         table->growth_left = SWISS_START_GROWTH; \
     } \
     return table; \
-} \
-/* Remove all keys but keep the capacity */ \
-static inline void swiss_##name##_clear(SwissTable_##name *table) { \
-    if (table->capacity == 0) return; \
-    swiss_##name##_reset(table, table->capacity); \
 } \
  \
 /* The first GROUP_WIDTH control bytes are mirrored at the end, so that a */ \
@@ -188,7 +183,7 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
     } \
 } \
  \
-/* Rehash to another capacity; drops the slots of deleted keys. */ \
+/* Rehash to another capacity. */ \
 /* Returns false if out of memory, leaving the table as it was. */ \
 static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_t capacity) { \
     bool in_place = capacity <= table->allocated; \
@@ -232,7 +227,7 @@ static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_
 } \
 /* Make room for more keys */ \
 static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
-    size_t capacity = swiss_grown_capacity(table->capacity, table->size); \
+    size_t capacity = swiss_grown_capacity(table->capacity); \
     return swiss_##name##_rehash( \
         table, capacity > table->allocated ? capacity : table->allocated); \
 } \
@@ -268,14 +263,6 @@ static SWISS_ALWAYS_INLINE int swiss_##name##_find_or_insert( \
     table->size++; \
     table->growth_left--; \
     return 1; \
-} \
- \
-/* Set the value of a key. Returns as find_or_insert. */ \
-static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
-    size_t slot = 0; \
-    int ret = swiss_##name##_find_or_insert(table, key, &slot); \
-    if (ret >= 0) table->vals[slot] = val; \
-    return ret; \
 } \
  \
 /* Insert a key whose value is not used. Returns as find_or_insert. */ \
@@ -321,36 +308,6 @@ static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key,
     } \
     *val_out = table->vals[slot]; \
     return true; \
-} \
- \
-/* Remove a key. Returns whether it was found. */ \
-static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
-    size_t slot = 0; \
-    if (table->capacity == 0 || !swiss_##name##_probe( \
-        table, key, hash_fn(key), &slot, table->capacity > SWISS_CACHED_CAPACITY)) { \
-        return false; \
-    } \
-    /* Not EMPTY, which would end the probes of other keys. The slot is not */ \
-    /* given back to growth_left: only a rehash makes it usable again. */ \
-    swiss_##name##_set_ctrl(table, slot, CTRL_DELETED); \
-    table->size--; \
-    return true; \
-} \
- \
-/* The first slot >= slot that has a key, or the capacity */ \
-static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, size_t slot) { \
-    while (slot < table->capacity && !is_full(table->ctrl[slot])) { \
-        slot++; \
-    } \
-    return slot; \
-} \
- \
-static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t slot) { \
-    return table->keys[slot]; \
-} \
- \
-static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t slot) { \
-    return table->vals[slot]; \
 }
 
 /*
@@ -403,11 +360,6 @@ static inline bool swiss_##name##_spread_out( \
     return true; \
 } \
  \
-static inline void swiss_##name##_clear(SwissTable_##name *table) { \
-    memset(table->used, 0, table->capacity); \
-    table->size = 0; \
-} \
- \
 static inline int swiss_##name##_insert(SwissTable_##name *table, key_t key, val_t val) { \
     size_t slot = (ukey_t)key; \
     int is_new = !table->used[slot]; \
@@ -453,29 +405,6 @@ static inline bool swiss_##name##_get(const SwissTable_##name *table, key_t key,
     if (!table->used[(ukey_t)key]) return false; \
     *val_out = table->vals[(ukey_t)key]; \
     return true; \
-} \
- \
-static inline bool swiss_##name##_delete(SwissTable_##name *table, key_t key) { \
-    bool found = table->used[(ukey_t)key]; \
-    table->used[(ukey_t)key] = 0; \
-    table->size -= found; \
-    return found; \
-} \
- \
-static inline size_t swiss_##name##_iter_next(const SwissTable_##name *table, size_t slot) { \
-    while (slot < table->capacity && !table->used[slot]) { \
-        slot++; \
-    } \
-    return slot; \
-} \
- \
-static inline key_t swiss_##name##_key_at(const SwissTable_##name *table, size_t slot) { \
-    (void)table; \
-    return (key_t)(ukey_t)slot; \
-} \
- \
-static inline val_t swiss_##name##_val_at(const SwissTable_##name *table, size_t slot) { \
-    return table->vals[slot]; \
 }
 
 /*
@@ -516,22 +445,22 @@ static inline bool swiss_##name##_find_range( \
  \
 static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
     if (!table) return; \
-    free(table->used); \
-    free(table->vals); \
-    free(table); \
+    SWISSTABLE_FREE(table->used); \
+    SWISSTABLE_FREE(table->vals); \
+    SWISSTABLE_FREE(table); \
 } \
  \
 /* The values must be less than 2^32 - 1 */ \
 static inline SwissTable_##name* swiss_##name##_init( \
         key_t low, size_t capacity, bool uses_vals) { \
-    SwissTable_##name *table = (SwissTable_##name*)calloc(1, sizeof(SwissTable_##name)); \
+    SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_CALLOC(1, sizeof(SwissTable_##name)); \
     if (!table) return NULL; \
     table->low = low; \
     table->capacity = capacity; \
     if (uses_vals) { \
-        table->vals = (uint32_t*)calloc(capacity, sizeof(uint32_t)); \
+        table->vals = (uint32_t*)SWISSTABLE_CALLOC(capacity, sizeof(uint32_t)); \
     } else { \
-        table->used = (uint8_t*)calloc(capacity, 1); \
+        table->used = (uint8_t*)SWISSTABLE_CALLOC(capacity, 1); \
     } \
     if (!table->vals && !table->used) { \
         swiss_##name##_destroy(table); \

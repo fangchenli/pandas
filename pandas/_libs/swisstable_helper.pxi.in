@@ -70,12 +70,6 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     SwissTable_{{table}}* swiss_{{table}}_init_with_capacity(
         size_t capacity, bint uses_vals)
     SwissTable_{{table}}* swiss_{{table}}_init_with_hint(size_t n, bint uses_vals)
-    void swiss_{{table}}_clear(SwissTable_{{table}} *table)
-    int swiss_{{table}}_insert(SwissTable_{{table}} *table, {{key_t}} key, size_t val)
-    bint swiss_{{table}}_delete(SwissTable_{{table}} *table, {{key_t}} key)
-    size_t swiss_{{table}}_iter_next(const SwissTable_{{table}} *table, size_t index)
-    {{key_t}} swiss_{{table}}_key_at(const SwissTable_{{table}} *table, size_t index)
-    size_t swiss_{{table}}_val_at(const SwissTable_{{table}} *table, size_t index)
     {{endif}}
     void swiss_{{table}}_destroy(SwissTable_{{table}} *table)
     int swiss_{{table}}_insert_key_only(SwissTable_{{table}} *table, {{key_t}} key)
@@ -117,7 +111,7 @@ cdef bint find_range_{{dtype}}(
 
 {{if args}}
 
-cdef class Swiss{{name}}Map:
+cdef class Swiss{{name}}Map(SwissMap):
     """
     Array with a slot for each integer of a small range: {{dtype}} -> uint32
     """
@@ -133,127 +127,27 @@ cdef class Swiss{{name}}Map:
 
 {{else}}
 
-cdef class Swiss{{name}}Map:
+cdef class Swiss{{name}}Map(SwissMap):
     """
     Swiss table hash map: {{dtype}} -> size_t
     """
     cdef SwissTable_{{table}} *table
 
-    def __cinit__(self, size_t size_hint=0):
-        self.table = swiss_{{table}}_init_with_hint(size_hint, True)
+    def __cinit__(self, int64_t size_hint=0):
+        # Like khash's tables, any size that fits in int64 is taken
+        self.table = swiss_{{table}}_init_with_hint(max(size_hint, 0), True)
         if self.table == NULL:
             raise MemoryError()
 
     def __dealloc__(self):
         swiss_{{table}}_destroy(self.table)
 
-    def insert(self, {{c_type}} key, size_t value) -> bool:
-        """
-        Set the value of a key; returns whether the key is new.
-        """
-        cdef int ret = swiss_{{table}}_insert(self.table, {{to_key}}(key), value)
-        if ret < 0:
-            raise MemoryError()
-        return ret == 1
-
-    def get(self, {{c_type}} key, default=None):
-        cdef size_t val
-        if swiss_{{table}}_get(self.table, {{to_key}}(key), &val):
-            return val
-        return default
-
-    def delete(self, {{c_type}} key) -> bool:
-        return swiss_{{table}}_delete(self.table, {{to_key}}(key))
-
-    def clear(self) -> None:
-        swiss_{{table}}_clear(self.table)
-
-    # `object item`: Cython converts a C integer argument here through
-    # Py_ssize_t, which overflows for large uint64 keys
-    def __getitem__(self, object item):
-        cdef:
-            {{c_type}} key = item
-            size_t val
-        if swiss_{{table}}_get(self.table, {{to_key}}(key), &val):
-            return val
-        raise KeyError(item)
-
-    def __setitem__(self, object item, size_t value):
-        self.insert(item, value)
-
-    def __delitem__(self, object item):
-        if not self.delete(item):
-            raise KeyError(item)
-
-    def __contains__(self, object item) -> bool:
-        cdef {{c_type}} key = item
-        return swiss_{{table}}_contains(self.table, {{to_key}}(key))
-
     def __len__(self) -> int:
-        return self.table.size
-
-    def __iter__(self):
-        for key, _ in self.items():
-            yield key
-
-    def items(self):
-        cdef:
-            size_t index = swiss_{{table}}_iter_next(self.table, 0)
-            {{key_t}} key
-        while index < self.table.capacity:
-            key = swiss_{{table}}_key_at(self.table, index)
-            {{if to_key}}
-            yield complex(key.real, key.imag), swiss_{{table}}_val_at(self.table, index)
-            {{else}}
-            yield key, swiss_{{table}}_val_at(self.table, index)
-            {{endif}}
-            index = swiss_{{table}}_iter_next(self.table, index + 1)
-
-    @property
-    def size(self) -> int:
         return self.table.size
 
     @property
     def capacity(self) -> int:
         return self.table.capacity
-
-    @property
-    def load_factor(self) -> float:
-        if self.table.capacity == 0:
-            return 0.0
-        return <double>self.table.size / <double>self.table.capacity
-
-    def __repr__(self) -> str:
-        return f"Swiss{{name}}Map(size={self.size}, capacity={self.capacity})"
-
-    def map_locations(self, const {{c_type}}[:] values) -> None:
-        """
-        Map each value to its position; the last position wins for duplicates.
-        """
-        cdef Py_ssize_t i, n = len(values)
-
-        with nogil:
-            for i in range(n):
-                if swiss_{{table}}_insert(self.table, {{to_key}}(values[i]), i) < 0:
-                    raise MemoryError()
-
-    def lookup(self, const {{c_type}}[:] values) -> ndarray:
-        """
-        Look up the value stored for each key, -1 where the key is missing.
-        """
-        cdef:
-            Py_ssize_t i, n = len(values)
-            size_t val
-            intp_t[::1] locs = np.empty(n, dtype=np.intp)
-
-        with nogil:
-            for i in range(n):
-                if swiss_{{table}}_get(self.table, {{to_key}}(values[i]), &val):
-                    locs[i] = val
-                else:
-                    locs[i] = -1
-
-        return locs.base
 
 {{endif}}
 

@@ -4,7 +4,9 @@
  * Based on Google's Abseil Swiss Tables design:
  * https://abseil.io/about/design/swisstables
  *
- * Algorithm: Open addressing with SIMD-accelerated quadratic probing
+ * Algorithm: open addressing. A probe compares the 16 control bytes at the
+ * home slot at once, then the next group, then groups a fixed step apart that
+ * depends on the key (swiss_far_step).
  *
  * Key features:
  * - Control bytes store 7-bit hash fragments (h2)
@@ -19,10 +21,11 @@
 #ifndef PANDAS_SWISSTABLE_CORE_H
 #define PANDAS_SWISSTABLE_CORE_H
 
+#include <Python.h>  // for PyTraceMalloc_Track
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#include <stdlib.h>  // for malloc, free (used by SWISSTABLE_MALLOC/FREE defaults)
+#include <stdlib.h>  // for malloc, calloc, free
 #include <string.h>  // for memcpy, memset
 #include <assert.h>  // for assert in countr_zero
 
@@ -40,7 +43,6 @@
 
 // Control byte values
 #define CTRL_EMPTY   ((int8_t)0x80)  // -128: Empty slot
-#define CTRL_DELETED ((int8_t)0xFE)  // -2: Deleted slot (tombstone)
 // 0x00-0x7F: Occupied slot, stores swiss_h2(hash)
 
 // Number of control bytes that are compared at once
@@ -68,14 +70,27 @@ static inline int8_t swiss_h2(uint64_t hash) {
     return (int8_t)(((hash >> 20) ^ hash) & 0x7F);
 }
 
-// Memory allocation macros (default to malloc/free; can be overridden by pandas).
-#ifndef SWISSTABLE_MALLOC
-#define SWISSTABLE_MALLOC(size) malloc(size)
-#endif
+// Memory is reported to tracemalloc in the domain that khash uses (see
+// khash_python.h), so that the tables of both show up alike.
+#define SWISSTABLE_TRACE_DOMAIN 424242
 
-#ifndef SWISSTABLE_FREE
-#define SWISSTABLE_FREE(ptr) free(ptr)
-#endif
+static inline void *swiss_traced(void *ptr, size_t size) {
+    if (ptr != NULL) {
+        PyTraceMalloc_Track(SWISSTABLE_TRACE_DOMAIN, (uintptr_t)ptr, size);
+    }
+    return ptr;
+}
+
+static inline void swiss_traced_free(void *ptr) {
+    if (ptr != NULL) {
+        PyTraceMalloc_Untrack(SWISSTABLE_TRACE_DOMAIN, (uintptr_t)ptr);
+    }
+    free(ptr);
+}
+
+#define SWISSTABLE_MALLOC(size) swiss_traced(malloc(size), size)
+#define SWISSTABLE_CALLOC(num, size) swiss_traced(calloc(num, size), (num) * (size))
+#define SWISSTABLE_FREE(ptr) swiss_traced_free(ptr)
 
 // Group: GROUP_WIDTH control bytes, compared at once
 #ifdef SWISSTABLE_SIMD
@@ -205,11 +220,9 @@ static inline size_t swiss_estimated_capacity(size_t size, size_t seen, size_t n
     return normalize_capacity((size_t)(2.0 * distinct));
 }
 
-// Capacity to rehash to when no slot is left: the same one if tombstones
-// used up at least half of the slots, else double
-static inline size_t swiss_grown_capacity(size_t capacity, size_t size) {
-    if (capacity == 0) return 16;
-    return size < capacity_to_growth(capacity) / 2 ? capacity : capacity * 2;
+// Capacity to rehash to when no slot is left
+static inline size_t swiss_grown_capacity(size_t capacity) {
+    return capacity == 0 ? 16 : capacity * 2;
 }
 
 #endif  // PANDAS_SWISSTABLE_CORE_H
