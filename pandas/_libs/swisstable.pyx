@@ -12,6 +12,7 @@ a small range, and are used by the others.
 
 from libc.math cimport isnan
 from libc.stdint cimport (
+    SIZE_MAX,
     UINT32_MAX,
     int8_t,
     int16_t,
@@ -25,6 +26,7 @@ from libc.stdint cimport (
 
 import numpy as np
 
+cimport cython
 cimport numpy as cnp
 from numpy cimport (
     intp_t,
@@ -37,6 +39,7 @@ cnp.import_array()
 cdef extern from "swisstable/swisstable_core.h" nogil:
     size_t swiss_capacity_for(size_t n)
     size_t swiss_capacity_hint(size_t n)
+    size_t swiss_start_capacity(size_t n)
 
 
 # Integers get an array instead of a hash table if they cover a range of at

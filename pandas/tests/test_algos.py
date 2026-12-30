@@ -1398,13 +1398,17 @@ class TestIsin:
         # GH#59609: dropping the unrepresentable targets leaves both sides
         # uint64, so the fix must not push this onto the object hashtable.
         seen = []
-        real_ismember = ht.ismember
+
+        def record(func):
+            return lambda comps, values: seen.append(comps.dtype) or func(comps, values)
+
+        monkeypatch.setattr(algos.htable, "ismember", record(ht.ismember))
+        # with compute.use_swisstable, the function comes from here instead
+        real_get = algos._get_swisstable_func
         monkeypatch.setattr(
-            algos.htable,
-            "ismember",
-            lambda comps, values: (
-                seen.append(comps.dtype) or real_ismember(comps, values)
-            ),
+            algos,
+            "_get_swisstable_func",
+            lambda name, dtype: (func := real_get(name, dtype)) and record(func),
         )
         ser = pd.Series([635554097106142143], dtype="uint64")
 

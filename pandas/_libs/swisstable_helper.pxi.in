@@ -112,11 +112,15 @@ cdef bint find_range_{{dtype}}(
 
 {{if args}}
 
+# Not reachable from Python: nothing checks that the keys are within the range.
+# Only made here, for values that find_range_{{dtype}} has looked at.
+@cython.internal
 cdef class Swiss{{name}}Map(SwissMap):
     """
     Array with a slot for each integer of a small range: {{dtype}} -> uint32
     """
     cdef SwissTable_{{table}} *table
+    cdef Py_ssize_t n_keys
 
     def __cinit__(self{{args}}, bint uses_vals):
         self.table = swiss_{{table}}_init(low, capacity, uses_vals)
@@ -132,23 +136,49 @@ cdef class Swiss{{name}}Map(SwissMap):
     """
     Swiss table hash map: {{dtype}} -> size_t
     """
+    # Made by the first call, which may not need it: see find_range
     cdef SwissTable_{{table}} *table
+    cdef size_t size_hint
+    cdef Py_ssize_t n_keys
+    cdef bint used
 
     def __cinit__(self, int64_t size_hint=0):
         # Like khash's tables, any size that fits in int64 is taken
-        self.table = swiss_{{table}}_init_with_hint(max(size_hint, 0), True)
-        if self.table == NULL:
-            raise MemoryError()
+        self.size_hint = <size_t>min(max(size_hint, 0), <int64_t>(SIZE_MAX // 2))
 
     def __dealloc__(self):
         swiss_{{table}}_destroy(self.table)
 
     def __len__(self) -> int:
-        return self.table.size
+        return self.n_keys
 
     @property
     def capacity(self) -> int:
+        """
+        Slots of the hash table, or those it would start with.
+        """
+        if self.table == NULL:
+            {{if dtype in ('int8', 'uint8', 'int16', 'uint16')}}
+            # One slot for each integer of the dtype
+            return 1 << (8 * sizeof({{c_type}}))
+            {{else}}
+            return swiss_start_capacity(self.size_hint)
+            {{endif}}
         return self.table.capacity
+
+    cdef int _start(self) except -1:
+        # A map takes one call of unique or factorize: what it holds would
+        # otherwise depend on whether the first values covered a small range
+        if self.used:
+            raise ValueError("A Swiss table map can only be used once")
+        self.used = True
+        return 0
+
+    cdef int _make_table(self) except -1:
+        self.table = swiss_{{table}}_init_with_hint(self.size_hint, True)
+        if self.table == NULL:
+            raise MemoryError()
+        return 0
 
 {{endif}}
 
@@ -182,12 +212,23 @@ cdef class Swiss{{name}}Map(SwissMap):
             {{c_type}} low
             size_t capacity
 
-        if self.table.size == 0 and find_range_{{dtype}}(
+            Swiss{{name}}RangeMap range_map
+
+        self._start()
+        if find_range_{{dtype}}(
             values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
         ):
-            return Swiss{{name}}RangeMap(low, capacity, return_inverse).unique(
+            range_map = Swiss{{name}}RangeMap(low, capacity, return_inverse)
+            range_result = range_map.unique(
                 values, return_inverse=return_inverse, mask=mask
             )
+            self.n_keys = range_map.n_keys
+            return range_result
+        self._make_table()
+
+        {{elif not args}}
+        self._start()
+        self._make_table()
 
         {{endif}}
         cdef:
@@ -205,6 +246,8 @@ cdef class Swiss{{name}}Map(SwissMap):
             values = np.ascontiguousarray(values)
         data = &values[0]
         if uses_mask:
+            if len(mask) != n:
+                raise ValueError("mask and values differ in length")
             mask_values = np.ascontiguousarray(mask).view(np.uint8)
         if return_inverse:
             labels = np.empty(n, dtype=np.intp)
@@ -258,6 +301,7 @@ cdef class Swiss{{name}}Map(SwissMap):
                             raise MemoryError()
                     labels[i] = idx
 
+        self.n_keys = count - (na_idx >= 0)
         result = [uniques.base[:count].copy()]
         if return_inverse:
             result.append(labels.base)
@@ -301,12 +345,23 @@ cdef class Swiss{{name}}Map(SwissMap):
             {{c_type}} low
             size_t capacity
 
-        if self.table.size == 0 and find_range_{{dtype}}(
+            Swiss{{name}}RangeMap range_map
+
+        self._start()
+        if find_range_{{dtype}}(
             values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
         ):
-            return Swiss{{name}}RangeMap(low, capacity, True).factorize(
+            range_map = Swiss{{name}}RangeMap(low, capacity, True)
+            range_result = range_map.factorize(
                 values, na_sentinel, na_value, mask, ignore_na
             )
+            self.n_keys = range_map.n_keys
+            return range_result
+        self._make_table()
+
+        {{elif not args}}
+        self._start()
+        self._make_table()
 
         {{endif}}
         cdef:
@@ -327,6 +382,8 @@ cdef class Swiss{{name}}Map(SwissMap):
             values = np.ascontiguousarray(values)
         data = &values[0]
         if uses_mask:
+            if len(mask) != n:
+                raise ValueError("mask and values differ in length")
             mask_values = np.ascontiguousarray(mask).view(np.uint8)
         if uses_na_value:
             na_value2 = na_value
@@ -376,12 +433,13 @@ cdef class Swiss{{name}}Map(SwissMap):
                         labels[i] = idx
         {{endfor}}
 
+        self.n_keys = count - (na_idx >= 0)
         return uniques.base[:count].copy(), labels.base
 
 
-def ismember_{{table}}(
+{{'cdef' if args else 'def'}} ismember_{{table}}(
     const {{c_type}}[:] arr, const {{c_type}}[:] values{{args}}
-) -> ndarray:
+){{'' if args else ' -> ndarray'}}:
     """
     Return whether each element of arr is in values, NaNs being equal.
     """
@@ -429,9 +487,9 @@ def ismember_{{table}}(
     return result.base.view(np.bool_)
 
 
-def value_count_{{table}}(
+{{'cdef' if args else 'def'}} value_count_{{table}}(
     const {{c_type}}[:] values{{args}}, bint dropna=True, const uint8_t[:] mask=None
-) -> tuple[ndarray, ndarray, int]:
+){{'' if args else ' -> tuple[ndarray, ndarray, int]'}}:
     """
     Count each unique value, in order of appearance, NaNs being equal.
 
@@ -477,6 +535,8 @@ def value_count_{{table}}(
         values = np.ascontiguousarray(values)
     data = &values[0]
     if uses_mask:
+        if len(mask) != n:
+            raise ValueError("mask and values differ in length")
         mask_values = np.ascontiguousarray(mask)
 
     {{if args}}
@@ -536,9 +596,9 @@ def value_count_{{table}}(
     return keys.base[:count].copy(), counts.base, na_pos
 
 
-def duplicated_{{table}}(
+{{'cdef' if args else 'def'}} duplicated_{{table}}(
     const {{c_type}}[:] values{{args}}, object keep="first", const uint8_t[:] mask=None
-) -> ndarray:
+){{'' if args else ' -> ndarray'}}:
     """
     Return whether each value is a duplicate, NaNs being equal.
 
@@ -582,6 +642,8 @@ def duplicated_{{table}}(
         values = np.ascontiguousarray(values)
     data = &values[0]
     if uses_mask:
+        if len(mask) != n:
+            raise ValueError("mask and values differ in length")
         mask_values = np.ascontiguousarray(mask)
 
     {{if args}}

@@ -436,6 +436,39 @@ class TestGrowth:
         tm.assert_numpy_array_equal(result, np.arange(50_000) % 3 == 0)
 
 
+@pytest.mark.parametrize("step", [1, 20])
+@pytest.mark.parametrize("method", ["unique", "factorize"])
+def test_map_is_used_once(method, step):
+    # with or without the array for a small range, the map counts its keys
+    # and takes no second call
+    table = swisstable.SwissInt64Map()
+    values = np.array([2, 1, 2], dtype=np.int64) * step
+    getattr(table, method)(values)
+    assert len(table) == 2
+    with pytest.raises(ValueError, match="only be used once"):
+        getattr(table, method)(values)
+
+
+def test_range_tables_are_internal():
+    # nothing checks their keys against the range, so Python cannot reach them
+    assert not [name for name in dir(swisstable) if "range" in name.lower()]
+
+
+@pytest.mark.parametrize("step", [1, 20])
+def test_mask_of_another_length(step):
+    values = np.arange(10, dtype=np.int64) * step
+    msg = "mask and values differ in length"
+    for mask in [np.zeros(3, dtype=bool), np.zeros(11, dtype=bool)]:
+        with pytest.raises(ValueError, match=msg):
+            swisstable.SwissInt64Map().factorize(values, mask=mask)
+        with pytest.raises(ValueError, match=msg):
+            swisstable.SwissInt64Map().unique(values, mask=mask)
+        with pytest.raises(ValueError, match=msg):
+            swisstable.duplicated_int64(values, mask=mask.view(np.uint8))
+        with pytest.raises(ValueError, match=msg):
+            swisstable.value_count_int64(values, True, mask=mask.view(np.uint8))
+
+
 @pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16"])
 def test_every_small_integer(dtype):
     info = np.iinfo(dtype)

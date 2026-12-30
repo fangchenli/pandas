@@ -89,7 +89,18 @@ static inline void swiss_traced_free(void *ptr) {
 }
 
 #define SWISSTABLE_MALLOC(size) swiss_traced(malloc(size), size)
-#define SWISSTABLE_CALLOC(num, size) swiss_traced(calloc(num, size), (num) * (size))
+
+// Arrays of num elements: NULL if their size does not fit in size_t, which
+// 32-bit platforms can reach
+static inline void *swiss_malloc_array(size_t num, size_t size, size_t extra) {
+    if (num > (SIZE_MAX - extra) / size) return NULL;
+    return SWISSTABLE_MALLOC(num * size + extra);
+}
+
+static inline void *swiss_calloc_array(size_t num, size_t size) {
+    if (num > SIZE_MAX / size) return NULL;
+    return swiss_traced(calloc(num, size), num * size);
+}
 #define SWISSTABLE_FREE(ptr) swiss_traced_free(ptr)
 
 // Group: GROUP_WIDTH control bytes, compared at once
@@ -154,9 +165,11 @@ static inline int countr_zero(uint16_t x) {
 #endif
 }
 
-// Normalize capacity to power of 2, minimum 16
+// Normalize capacity to power of 2, minimum 16. SIZE_MAX if there is no such
+// power of 2: no allocation of that capacity succeeds, see swiss_malloc_array.
 static inline size_t normalize_capacity(size_t n) {
     if (n < 16) return 16;
+    if (n > SIZE_MAX / 2 + 1) return SIZE_MAX;
 
     // Round up to next power of 2
     n--;
@@ -183,7 +196,10 @@ static inline size_t capacity_to_growth(size_t capacity) {
 
 // Smallest capacity that holds n elements without growing
 static inline size_t swiss_capacity_for(size_t n) {
-    return n == 0 ? 0 : normalize_capacity((n * 16 + 12) / 13);
+    // 16 / 13 of n, rounded up, without products that may not fit in size_t
+    if (n == 0) return 0;
+    if (n > SIZE_MAX / 2) return SIZE_MAX;
+    return normalize_capacity(n + n / 13 * 3 + (n % 13 * 3 + 12) / 13);
 }
 
 // Starting capacity for a table that is offered n values, many of which may
@@ -205,6 +221,12 @@ static inline size_t swiss_capacity_hint(size_t n) {
 #define SWISS_START_CAPACITY ((size_t)1 << 16)
 #define SWISS_START_GROWTH (SWISS_START_CAPACITY / 2)
 
+// Capacity that a table made with a hint of n values starts with
+static inline size_t swiss_start_capacity(size_t n) {
+    size_t capacity = swiss_capacity_hint(n);
+    return capacity < SWISS_START_CAPACITY ? capacity : SWISS_START_CAPACITY;
+}
+
 // Capacity to spread out to, after a part of n values had size distinct ones.
 // The fewer duplicates so far, the more distinct values there must be. For
 // values drawn at random from d distinct ones, seen of them have
@@ -222,6 +244,7 @@ static inline size_t swiss_estimated_capacity(size_t size, size_t seen, size_t n
 
 // Capacity to rehash to when no slot is left
 static inline size_t swiss_grown_capacity(size_t capacity) {
+    if (capacity > SIZE_MAX / 2) return SIZE_MAX;
     return capacity == 0 ? 16 : capacity * 2;
 }
 

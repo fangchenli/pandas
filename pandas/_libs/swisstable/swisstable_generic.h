@@ -104,10 +104,10 @@ static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
     memset(table, 0, sizeof(*table)); \
     table->uses_vals = uses_vals; \
     if (capacity > 0) { \
-        table->ctrl = (int8_t*)SWISSTABLE_MALLOC(capacity + GROUP_WIDTH); \
-        table->keys = (key_t*)SWISSTABLE_MALLOC(capacity * sizeof(key_t)); \
+        table->ctrl = (int8_t*)swiss_malloc_array(capacity, 1, GROUP_WIDTH); \
+        table->keys = (key_t*)swiss_malloc_array(capacity, sizeof(key_t), 0); \
         if (uses_vals) { \
-            table->vals = (val_t*)SWISSTABLE_MALLOC(capacity * sizeof(val_t)); \
+            table->vals = (val_t*)swiss_malloc_array(capacity, sizeof(val_t), 0); \
         } \
         if (!table->ctrl || !table->keys || (uses_vals && !table->vals)) { \
             swiss_##name##_destroy(table); \
@@ -342,7 +342,7 @@ static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
     table->capacity = (size_t)1 << (8 * sizeof(key_t)); \
     table->size = 0; \
     table->used = (uint8_t*)SWISSTABLE_MALLOC(table->capacity); \
-    table->vals = uses_vals ? (val_t*)SWISSTABLE_MALLOC(table->capacity * sizeof(val_t)) : NULL; \
+    table->vals = uses_vals ? (val_t*)swiss_malloc_array(table->capacity, sizeof(val_t), 0) : NULL; \
     if (!table->used || (uses_vals && !table->vals)) { \
         swiss_##name##_destroy(table); \
         return NULL; \
@@ -455,14 +455,14 @@ static inline void swiss_##name##_destroy(SwissTable_##name *table) { \
 /* The values must be less than 2^32 - 1 */ \
 static inline SwissTable_##name* swiss_##name##_init( \
         key_t low, size_t capacity, bool uses_vals) { \
-    SwissTable_##name *table = (SwissTable_##name*)SWISSTABLE_CALLOC(1, sizeof(SwissTable_##name)); \
+    SwissTable_##name *table = (SwissTable_##name*)swiss_calloc_array(1, sizeof(SwissTable_##name)); \
     if (!table) return NULL; \
     table->low = low; \
     table->capacity = capacity; \
     if (uses_vals) { \
-        table->vals = (uint32_t*)SWISSTABLE_CALLOC(capacity, sizeof(uint32_t)); \
+        table->vals = (uint32_t*)swiss_calloc_array(capacity, sizeof(uint32_t)); \
     } else { \
-        table->used = (uint8_t*)SWISSTABLE_CALLOC(capacity, 1); \
+        table->used = (uint8_t*)swiss_calloc_array(capacity, 1); \
     } \
     if (!table->vals && !table->used) { \
         swiss_##name##_destroy(table); \
