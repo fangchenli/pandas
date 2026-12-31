@@ -175,6 +175,7 @@ from pandas.core.construction import (
     warn_compound_dtype,
     warn_non_native_byteorder,
 )
+from pandas.core.indexes import _text_engine
 from pandas.core.indexers import (
     disallow_ndim_indexing,
     is_valid_positional_slice,
@@ -906,6 +907,15 @@ class Index(IndexOpsMixin, PandasObject):
     ) -> libindex.IndexEngine | libindex.ExtensionEngine | libindex.MaskedIndexEngine:
         # For base class (object dtype) we get ObjectEngine
         dtype = self.dtype
+        if (
+            _text_engine.USE
+            and isinstance(dtype, StringDtype)
+            and dtype.storage == "pyarrow"
+            and type(self) is Index
+        ):
+            return _text_engine.ArrowTextEngine(  # type: ignore[return-value]
+                self._values, dtype.na_value
+            )
         target_values = self._get_engine_target()
 
         if isinstance(dtype, ArrowDtype) and dtype.kind in "Mm":
@@ -4112,6 +4122,9 @@ class Index(IndexOpsMixin, PandasObject):
                 tgt_values = engine._extract_level_codes(  # type: ignore[union-attr]
                     target
                 )
+            elif isinstance(self._engine, _text_engine.ArrowTextEngine):
+                # reads the target's Arrow buffers; no object array
+                tgt_values = target._values  # type: ignore[assignment]
             else:
                 tgt_values = target._get_engine_target()
 

@@ -155,6 +155,7 @@ libs_sources = {
     'tslib': {'sources': ['tslib.pyx']},
     'testing': {'sources': ['testing.pyx']},
     'writers': {'sources': ['writers.pyx']},
+    'text_table': {'sources': ['text_table.pyx']},
 }
 
 cython_args = ['--include-dir', meson.current_build_dir()]
