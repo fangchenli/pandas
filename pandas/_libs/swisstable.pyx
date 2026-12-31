@@ -44,8 +44,6 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
     void swiss_prefetch_values(const void *ptr)
 
 
-# Integers get an array instead of a hash table if they cover a range of at
-# most this many times their number
 cdef ndarray shrink(ndarray arr, Py_ssize_t count):
     """
     Cut a result array that was made for the largest possible result to the
@@ -60,6 +58,8 @@ cdef ndarray shrink(ndarray arr, Py_ssize_t count):
     return arr
 
 
+# Integers get an array instead of a hash table if they cover a range of at
+# most this many times their number
 cdef enum:
     RANGE_LIMIT = 4
 
