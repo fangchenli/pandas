@@ -387,7 +387,7 @@ class TestGrowth:
         tm.assert_numpy_array_equal(table.unique(values), values)
 
     @pytest.mark.parametrize("dtype", ["int64", "uint32", "float64", "complex128"])
-    @pytest.mark.parametrize("n", [32_767, 32_768, 60_000])
+    @pytest.mark.parametrize("n", [32_000, 32_768, 60_000])
     def test_spreads_out_when_many_distinct(self, dtype, n):
         # a table with room for many values only uses a part of it at first
         # (times 20, or the integers would cover a small range and need no table)

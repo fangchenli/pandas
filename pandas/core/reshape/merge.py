@@ -3039,7 +3039,10 @@ def _factorize_keys(
     hash_join_available = (
         how in ("inner", "left") and not sort and lk.dtype.kind in "iufb"
     )
-    swiss_klass = algos._get_swisstable(lk_data.dtype.name)
+    # (bool keys are looked up as uint8)
+    swiss_klass = algos._get_swisstable(
+        "uint8" if lk_data.dtype == np.bool_ else lk_data.dtype.name
+    )
     if swiss_klass is not None:
         return _factorize_keys_swisstable(
             swiss_klass,

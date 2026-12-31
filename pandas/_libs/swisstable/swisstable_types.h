@@ -19,7 +19,8 @@
  * -----------------------
  * - NaN: All NaN values hash to the same value and compare equal
  * - Zero: +0.0 and -0.0 hash to the same value (they compare equal via ==)
- * - Complex NaN: If either component is NaN, the complex value is treated as NaN
+ * - Complex: compared per component, as khash does; a NaN component equals a
+ *   NaN component
  */
 
 #ifndef PANDAS_SWISSTABLE_TYPES_H

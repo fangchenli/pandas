@@ -408,7 +408,7 @@ cdef class Swiss{{name}}Map(SwissMap):
 
         {{endif}}
         cdef:
-            Py_ssize_t i, n = len(values), count = 0, na_idx = -1, na_count = 0
+            Py_ssize_t i, n = len(values), count = 0, na_count = 0
             Py_ssize_t start = 0, stop
             SwissTable_{{table}} run
             size_t idx = 0
@@ -490,7 +490,7 @@ cdef class Swiss{{name}}Map(SwissMap):
                     start = stop
         {{endfor}}
 
-        self.n_keys = count - (na_idx >= 0)
+        self.n_keys = count
         return shrink(uniques.base, count), labels.base
 
 
@@ -1006,15 +1006,26 @@ cdef class Swiss{{name}}Locations(HashTable):
         """
         {{if has_range}}
         if self.range_table != NULL:
-            return self.range_table.capacity * sizeof(uint32_t)
+            return (
+                sizeof(SwissTable_{{table}}_range)
+                + self.range_table.capacity * sizeof(uint32_t)
+            )
         {{endif}}
         if self.table == NULL:
             return 0
         {{if hashed}}
-        # A control byte, a key and a location per slot
-        return self.table.capacity * (1 + sizeof({{key_t}}) + sizeof(size_t))
+        # A control byte, a key and a location per slot, and the control
+        # bytes of the first group again after the last
+        return (
+            sizeof(SwissTable_{{table}})
+            + self.table.capacity * (1 + sizeof({{key_t}}) + sizeof(size_t))
+            + 16
+        )
         {{else}}
-        return self.table.capacity * (1 + sizeof(size_t))
+        return (
+            sizeof(SwissTable_{{table}})
+            + self.table.capacity * (1 + sizeof(size_t))
+        )
         {{endif}}
 
     def map_locations(

@@ -76,11 +76,11 @@ def use_numba_cb(key: str) -> None:
 
 use_swisstable_doc = """
 : bool
-    Use Swiss Tables (SIMD-accelerated hash tables) for hash table operations
-    on numeric data like isin(), unique(), factorize(), duplicated(),
-    value_counts() and mode(), for merges on numeric keys, group-bys on
-    several keys and lookups in numeric and datetime-like indexes, instead of
-    the default khash implementation. An index that has already looked
+    Use Swiss Tables (SIMD-accelerated hash tables) instead of the default
+    khash implementation for hash-based operations on NumPy and masked numeric
+    and datetime-like data: isin(), unique(), factorize(), duplicated(),
+    value_counts(), mode(), merges, group-bys and index lookups. Object, string
+    and PyArrow-backed data are not affected. An index that has already looked
     something up keeps its table.
     Integers that cover a small range use an array instead.
     The results are the same. This is experimental. Default is False.

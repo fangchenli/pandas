@@ -5,9 +5,10 @@ Swiss tables for the numeric dtypes, an experimental alternative to khash
 
 The tables are in the headers in swisstable/, which need a C++ compiler for
 xsimd. This wraps them in a class with the ``unique`` and ``factorize`` of
-khash's ``HashTable``, and in the functions ismember_*, value_count_* and
-duplicated_*, for each dtype. The variants *_range are for integers that cover
-a small range, and are used by the others.
+khash's ``HashTable``, in the functions ismember_*, match_*, value_count_* and
+duplicated_*, and in a ``Swiss<Name>Locations`` class for the index engines,
+for each dtype. The variants *_range are for integers that cover a small
+range, and are used by the others.
 """
 
 from libc.math cimport isnan

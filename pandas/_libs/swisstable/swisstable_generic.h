@@ -2,12 +2,13 @@
  * Type-Generic Swiss Table Implementation for pandas
  *
  * Usage:
- *   // Define a Swiss Table for int64_t keys -> size_t values:
- *   SWISSTABLE_INIT(int64, int64_t, size_t, hash_int64, key_equal_int64, key_equal_int64)
+ *   // See swisstable_types.h for the instantiations, one per key type:
+ *   SWISSTABLE_INIT(int64, int64_t, size_t, ...)
  *
  *   // This creates:
  *   //   - SwissTable_int64 (the struct type)
- *   //   - swiss_int64_init(), swiss_int64_destroy(), etc.
+ *   //   - swiss_int64_init_with_capacity(), swiss_int64_init_with_hint(),
+ *   //     swiss_int64_destroy(), etc.
  *
  * Similar to khash's KHASH_INIT macro system.
  *
@@ -288,7 +289,11 @@ static SWISS_ALWAYS_INLINE void swiss_##name##_prefetch( \
 /* Returns false if out of memory. */ \
 static inline bool swiss_##name##_make_room( \
         SwissTable_##name *table, size_t seen, size_t n) { \
-    if (table->growth_left != 0) return true; \
+    /* Not a run of a few values each time: with one slot left and only */ \
+    /* known keys to come, every value would be a run of its own */ \
+    if (table->growth_left >= SWISS_SHORT_RUN || \
+            table->growth_left >= n - seen) return true; \
+    table->growth_left = 0; \
     if (!swiss_##name##_spread_out(table, seen, n)) return false; \
     return table->growth_left != 0 || swiss_##name##_grow(table); \
 } \
@@ -601,8 +606,16 @@ static inline bool swiss_##name##_is_large(const SwissTable_##name *table) { \
     return false; \
 } \
  \
+/* The slot of a key that was in the range when the range was found. The \
+   values are read again without the GIL: if another thread has written to \
+   them, the answer is wrong, as with khash, but stays inside the table. */ \
+static inline size_t swiss_##name##_own_slot(const SwissTable_##name *table, key_t key) { \
+    ukey_t slot = swiss_##name##_slot(table, key); \
+    return slot < table->capacity ? (size_t)slot : 0; \
+} \
+ \
 static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t key) { \
-    size_t slot = (size_t)swiss_##name##_slot(table, key); \
+    size_t slot = swiss_##name##_own_slot(table, key); \
     int is_new = !table->used[slot]; \
     table->used[slot] = 1; \
     return is_new; \
@@ -610,7 +623,7 @@ static inline int swiss_##name##_insert_key_only(SwissTable_##name *table, key_t
  \
 static inline int swiss_##name##_insert_if_absent( \
         SwissTable_##name *table, key_t key, size_t new_val, size_t *val_out) { \
-    size_t slot = (size_t)swiss_##name##_slot(table, key); \
+    size_t slot = swiss_##name##_own_slot(table, key); \
     uint32_t val = table->vals[slot]; \
     if (val != 0) { \
         *val_out = val - 1; \
@@ -621,7 +634,7 @@ static inline int swiss_##name##_insert_if_absent( \
 } \
  \
 static inline int swiss_##name##_increment(SwissTable_##name *table, key_t key) { \
-    size_t slot = (size_t)swiss_##name##_slot(table, key); \
+    size_t slot = swiss_##name##_own_slot(table, key); \
     uint32_t val = table->vals[slot]; \
     table->vals[slot] = val + 1 + (val == 0); \
     return val == 0; \
@@ -635,7 +648,7 @@ static inline bool swiss_##name##_contains(const SwissTable_##name *table, key_t
  \
 static inline bool swiss_##name##_get( \
         const SwissTable_##name *table, key_t key, size_t *val_out) { \
-    uint32_t val = table->vals[(size_t)swiss_##name##_slot(table, key)]; \
+    uint32_t val = table->vals[swiss_##name##_own_slot(table, key)]; \
     *val_out = (size_t)val - 1; \
     return val != 0; \
 } \
