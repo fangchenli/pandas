@@ -341,7 +341,7 @@ cdef class Swiss{{name}}Map(SwissMap):
                     start = stop
 
         self.n_keys = count - (na_idx >= 0)
-        result = [uniques.base[:count].copy()]
+        result = [shrink(uniques.base, count)]
         if return_inverse:
             result.append(labels.base)
         if uses_mask:
@@ -487,7 +487,7 @@ cdef class Swiss{{name}}Map(SwissMap):
         {{endfor}}
 
         self.n_keys = count - (na_idx >= 0)
-        return uniques.base[:count].copy(), labels.base
+        return shrink(uniques.base, count), labels.base
 
 
 {{'cdef' if args else 'def'}} ismember_{{table}}(
@@ -733,9 +733,9 @@ cdef class Swiss{{name}}Map(SwissMap):
         swiss_{{table}}_destroy(table)
 
     {{if hashed}}
-    return keys.base[:count].copy(), counts.base[:count].copy(), na_pos
+    return shrink(keys.base, count), shrink(counts.base, count), na_pos
     {{else}}
-    return keys.base[:count].copy(), counts.base, na_pos
+    return shrink(keys.base, count), counts.base, na_pos
     {{endif}}
 
 

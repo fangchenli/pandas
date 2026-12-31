@@ -46,6 +46,20 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
 
 # Integers get an array instead of a hash table if they cover a range of at
 # most this many times their number
+cdef ndarray shrink(ndarray arr, Py_ssize_t count):
+    """
+    Cut a result array that was made for the largest possible result to the
+    count elements that were written, without a copy.
+
+    The caller made the array and holds the only reference besides its own
+    memoryview, which it must not use afterwards (as the Vector classes of
+    hashtable.pyx do).
+    """
+    if count < len(arr):
+        arr.resize(count, refcheck=False)
+    return arr
+
+
 cdef enum:
     RANGE_LIMIT = 4
 
