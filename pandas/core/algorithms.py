@@ -330,6 +330,10 @@ def set_use_swisstable(v: bool = True) -> None:
                 suffix = table.__name__.removesuffix("HashTable")
                 _swisstables[name] = getattr(swisstable, f"Swiss{suffix}Map")
     _USE_SWISSTABLE = v
+    # The index engines choose their table themselves
+    from pandas._libs import index as libindex
+
+    libindex.set_use_swisstable(v)
 
 
 def _get_swisstable(ndtype: str) -> type[swisstable.SwissMap] | None:

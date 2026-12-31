@@ -48,6 +48,22 @@ from decimal import InvalidOperation
 multiindex_nulls_shift = 2
 
 
+# The module swisstable if the option compute.use_swisstable is on, else None.
+# Engines that are filled afterwards use its tables.
+cdef object _swisstable = None
+
+
+def set_use_swisstable(bint v):
+    global _swisstable
+    if v:
+        # Imported here, so that pandas does not load it unless it is used
+        from pandas._libs import swisstable
+
+        _swisstable = swisstable
+    else:
+        _swisstable = None
+
+
 cdef bint is_definitely_invalid_key(object val):
     try:
         hash(val)
@@ -145,6 +161,7 @@ cdef class IndexEngine:
     cdef readonly:
         ndarray values
         ndarray mask
+        # A khash table, or a Swiss*Locations of swisstable.pyx
         HashTable mapping
         bint over_size_threshold
 

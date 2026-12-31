@@ -37,8 +37,12 @@ cdef class {{prefix}}{{name}}Engine({{engine}}):
 
     cdef _make_hash_table(self, Py_ssize_t n):
     {{if engine == 'MaskedIndexEngine'}}
+        if _swisstable is not None:
+            return _swisstable.Swiss{{name}}Locations(n, uses_mask=True)
         return _hash.{{name}}HashTable(n, uses_mask=True)
     {{else}}
+        if _swisstable is not None:
+            return _swisstable.Swiss{{name}}Locations(n)
         return _hash.{{name}}HashTable(n)
     {{endif}}
 

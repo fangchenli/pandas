@@ -10,6 +10,8 @@ from pandas.core.arrays import ExtensionArray
 
 multiindex_nulls_shift: int
 
+def set_use_swisstable(v: bool) -> None: ...
+
 class IndexEngine:
     over_size_threshold: bool
     def __init__(self, values: np.ndarray) -> None: ...

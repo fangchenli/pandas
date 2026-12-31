@@ -26,6 +26,8 @@ from libc.stdint cimport (
 
 import numpy as np
 
+from pandas._libs.hashtable cimport HashTable
+
 cimport cython
 cimport numpy as cnp
 from numpy cimport (

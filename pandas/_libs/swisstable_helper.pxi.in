@@ -965,4 +965,221 @@ cdef class Swiss{{name}}Map(SwissMap):
 
     return result.base.view(np.bool_)
 
+
+{{if not args}}
+
+cdef class Swiss{{name}}Locations(HashTable):
+    """
+    Where each value of an index is, for the index engines: {{dtype}} -> intp
+
+    A HashTable only in name, so that an engine can hold it in place of a
+    khash table. Filled once by map_locations and then only read. Integers that cover a
+    small range get an array instead of a hash table.
+    """
+    cdef SwissTable_{{table}} *table
+    {{if has_range}}
+    cdef SwissTable_{{table}}_range *range_table
+    {{endif}}
+    cdef size_t size_hint
+    cdef Py_ssize_t n_keys
+    cdef Py_ssize_t na_position
+    cdef bint uses_mask
+    cdef bint filled
+
+    def __cinit__(self, int64_t size_hint=0, bint uses_mask=False):
+        self.size_hint = <size_t>min(max(size_hint, 0), <int64_t>(SIZE_MAX // 2))
+        self.uses_mask = uses_mask
+        self.na_position = -1
+
+    def __dealloc__(self):
+        swiss_{{table}}_destroy(self.table)
+        {{if has_range}}
+        swiss_{{table}}_range_destroy(self.range_table)
+        {{endif}}
+
+    def __len__(self) -> int:
+        return self.n_keys + (self.na_position != -1)
+
+    def sizeof(self, deep: bool = False) -> int:
+        """
+        The size of the table in bytes.
+        """
+        {{if has_range}}
+        if self.range_table != NULL:
+            return self.range_table.capacity * sizeof(uint32_t)
+        {{endif}}
+        if self.table == NULL:
+            return 0
+        {{if hashed}}
+        # A control byte, a key and a location per slot
+        return self.table.capacity * (1 + sizeof({{key_t}}) + sizeof(size_t))
+        {{else}}
+        return self.table.capacity * (1 + sizeof(size_t))
+        {{endif}}
+
+    def map_locations(
+        self, const {{c_type}}[:] values, const uint8_t[:] mask=None
+    ) -> None:
+        """
+        Store the position of each value; of the first, if a value repeats.
+
+        len() of the table is then smaller than len(values), and an index
+        engine does not look such values up in it. NaNs are equal to each
+        other. With a mask, the masked values are one missing value.
+        """
+        cdef:
+            Py_ssize_t i, n = len(values), start = 0, stop, count = 0
+            Py_ssize_t na_position = -1, na_count = 0
+            SwissTable_{{table}} run
+            size_t idx = 0
+            bint large, uses_mask = mask is not None
+            {{if has_range}}
+            {{c_type}} low
+            size_t capacity
+            {{endif}}
+
+        if self.filled:
+            raise ValueError("map_locations can only be called once")
+        self.filled = True
+        if uses_mask and len(mask) != n:
+            raise ValueError("mask and values differ in length")
+
+        {{if has_range}}
+        if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
+            self.range_table = swiss_{{table}}_range_init(low, capacity, True)
+            if self.range_table == NULL:
+                raise MemoryError()
+            with nogil:
+                for i in range(n):
+                    if uses_mask and mask[i]:
+                        na_position = i
+                        continue
+                    count += swiss_{{table}}_range_insert_if_absent(
+                        self.range_table, values[i], i, &idx
+                    )
+            self.n_keys = count
+            self.na_position = na_position
+            return
+
+        {{endif}}
+        self.table = swiss_{{table}}_init_with_hint(max(self.size_hint, <size_t>n), True)
+        if self.table == NULL:
+            raise MemoryError()
+
+        with nogil:
+            while start < n:
+                if not swiss_{{table}}_make_room(self.table, start - na_count, n - na_count):
+                    raise MemoryError()
+                run = self.table[0]
+                large = swiss_{{table}}_is_large(&run)
+                stop = start + <Py_ssize_t>swiss_{{table}}_run_length(&run, n - start)
+                for i in range(start, stop):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            &run,
+                            {{to_key}}(values[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
+                    if uses_mask and mask[i]:
+                        na_position = i
+                        na_count += 1
+                        continue
+                    count += swiss_{{table}}_insert_if_absent(
+                        &run, {{to_key}}(values[i]), i, &idx
+                    )
+                swiss_{{table}}_end_run(self.table, &run)
+                start = stop
+        self.n_keys = count
+        self.na_position = na_position
+
+    def lookup(
+        self, const {{c_type}}[:] values, const uint8_t[:] mask=None
+    ) -> ndarray:
+        """
+        The position of each value, -1 if it is not there.
+
+        Returns
+        -------
+        ndarray[intp]
+        """
+        cdef:
+            Py_ssize_t i, n = len(values)
+            size_t idx = 0
+            const {{c_type}} *data
+            intp_t[::1] result = np.empty(n, dtype=np.intp)
+            bint large, uses_mask = mask is not None
+
+        if n == 0:
+            return result.base
+        if uses_mask and len(mask) != n:
+            raise ValueError("mask and values differ in length")
+        # The loops are faster without strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
+        data = &values[0]
+
+        with nogil:
+            {{if has_range}}
+            if self.range_table != NULL:
+                for i in range(n):
+                    if uses_mask and mask[i]:
+                        result[i] = self.na_position
+                    elif swiss_{{table}}_range_get_checked(
+                        self.range_table, data[i], &idx
+                    ):
+                        result[i] = idx
+                    else:
+                        result[i] = -1
+            elif self.table == NULL:
+            {{else}}
+            if self.table == NULL:
+            {{endif}}
+                for i in range(n):
+                    result[i] = self.na_position if uses_mask and mask[i] else -1
+            else:
+                large = swiss_{{table}}_is_large(self.table)
+                for i in range(n):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            self.table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
+                        swiss_prefetch_values(&data[min(i + VALUES_AHEAD, n - 1)])
+                    if uses_mask and mask[i]:
+                        result[i] = self.na_position
+                    elif swiss_{{table}}_get(self.table, {{to_key}}(data[i]), &idx):
+                        result[i] = idx
+                    else:
+                        result[i] = -1
+        return result.base
+
+    def get_item(self, {{c_type}} val):
+        """
+        The position of val. Raises KeyError if it is not there.
+        """
+        cdef size_t idx = 0
+
+        {{if has_range}}
+        if self.range_table != NULL:
+            if swiss_{{table}}_range_get_checked(self.range_table, val, &idx):
+                return idx
+            raise KeyError(val)
+        {{endif}}
+        if self.table != NULL and swiss_{{table}}_get(
+            self.table, {{to_key}}(val), &idx
+        ):
+            return idx
+        raise KeyError(val)
+
+    def get_na(self):
+        """
+        The position of the missing value. Raises KeyError if there is none.
+        """
+        if not self.uses_mask:
+            raise NotImplementedError
+        if self.na_position == -1:
+            raise KeyError("NA")
+        return self.na_position
+
+{{endif}}
+
 {{endfor}}

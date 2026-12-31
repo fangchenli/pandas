@@ -845,3 +845,159 @@ def test_mode_matches_khash(dtype, dropna, values):
     with pd.option_context("compute.use_swisstable", True):
         result = ser.mode(dropna=dropna)
     tm.assert_series_equal(result, expected)
+
+
+def _locations_class(dtype):
+    return getattr(swisstable, _map_class(dtype).__name__[:-3] + "Locations")
+
+
+class TestLocations:
+    """Swiss*Locations: the table of an index engine"""
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    @pytest.mark.parametrize("n", [0, 1, 100, 40_000])
+    def test_lookup(self, dtype, n):
+        # NaN and 0 are the first two of spread_values
+        values = spread_values(dtype, n + 2)[1:]
+        if np.dtype(dtype).itemsize < 4:
+            values = np.unique(values)
+        n = len(values)
+        table = _locations_class(dtype)(n)
+        assert table.sizeof() == 0
+        table.map_locations(values)
+        assert len(table) == n
+        assert table.sizeof() > 0
+
+        target = np.concatenate([values[::-3], values[:5]])
+        expected = np.concatenate([np.arange(n)[::-3], np.arange(n)[:5]])
+        result = table.lookup(target)
+        tm.assert_numpy_array_equal(result, expected.astype(np.intp))
+        # Strides
+        result = table.lookup(np.repeat(target, 2)[::2])
+        tm.assert_numpy_array_equal(result, expected.astype(np.intp))
+
+        if n and np.dtype(dtype).itemsize >= 4:
+            assert table.get_item(values[n // 2]) == n // 2
+            absent = np.array([3], dtype=dtype)
+            tm.assert_numpy_array_equal(table.lookup(absent), np.array([-1]))
+            with pytest.raises(KeyError, match="3"):
+                table.get_item(absent[0])
+        with pytest.raises(NotImplementedError, match="^$"):
+            table.get_na()
+        with pytest.raises(ValueError, match="only be called once"):
+            table.map_locations(values)
+
+    @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
+    def test_nan_is_a_key(self, dtype):
+        values = np.array([1.5, np.nan, 3], dtype=dtype)
+        table = _locations_class(dtype)()
+        table.map_locations(values)
+        assert len(table) == 3
+        assert table.get_item(np.nan) == 1
+        tm.assert_numpy_array_equal(
+            table.lookup(values[::-1]), np.array([2, 1, 0], dtype=np.intp)
+        )
+
+    @pytest.mark.parametrize("dtype", INTS)
+    def test_range_of_integers(self, dtype):
+        # A small range gets an array; lookups may be anywhere outside of it
+        info = np.iinfo(dtype)
+        values = np.arange(100, 0, -1, dtype=dtype)
+        table = _locations_class(dtype)(len(values))
+        table.map_locations(values)
+        target = np.array([info.min, 0, 1, 100, 101, info.max], dtype=dtype)
+        expected = np.array([-1, -1, 99, 0, -1, -1], dtype=np.intp)
+        tm.assert_numpy_array_equal(table.lookup(target), expected)
+        assert table.get_item(100) == 0
+        for key in [info.min, 0, 101, info.max]:
+            with pytest.raises(KeyError, match=str(key)):
+                table.get_item(key)
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    @pytest.mark.parametrize("step", [1, 100_003])
+    def test_repeated_values(self, dtype, step):
+        if np.dtype(dtype).itemsize < 4:
+            step = 1
+        values = (np.arange(90) % 40 * step).astype(dtype)
+        table = _locations_class(dtype)(len(values))
+        table.map_locations(values)
+        assert len(table) == 40
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    @pytest.mark.parametrize("step", [1, 100_003])
+    def test_mask(self, dtype, step):
+        if np.dtype(dtype).itemsize < 4:
+            step = 1
+        values = (np.arange(50) * step).astype(dtype)
+        mask = np.zeros(50, dtype=bool)
+        table = _locations_class(dtype)(50, uses_mask=True)
+        with pytest.raises(ValueError, match="differ in length"):
+            _locations_class(dtype)(50, uses_mask=True).map_locations(values, mask[:3])
+        mask[7] = True
+        table.map_locations(values, mask)
+        assert len(table) == 50
+        assert table.get_na() == 7
+        target_mask = np.array([False, True, False])
+        result = table.lookup(values[[7, 3, 9]], target_mask)
+        # The value under the mask of the index is not a key
+        tm.assert_numpy_array_equal(result, np.array([-1, 7, 9], dtype=np.intp))
+        with pytest.raises(ValueError, match="differ in length"):
+            table.lookup(values, target_mask)
+
+        without_na = _locations_class(dtype)(50, uses_mask=True)
+        without_na.map_locations(values, np.zeros(50, dtype=bool))
+        with pytest.raises(KeyError, match="NA"):
+            without_na.get_na()
+        result = without_na.lookup(values[[7, 3, 9]], target_mask)
+        tm.assert_numpy_array_equal(result, np.array([7, -1, 9], dtype=np.intp))
+
+
+@pytest.mark.parametrize(
+    "dtype", [*DTYPES, "Int64", "Float32", "UInt8", "M8[ns]", "m8[ns]"]
+)
+@pytest.mark.parametrize("step", [1, 100_003])
+@pytest.mark.parametrize("unique", [True, False])
+def test_index_matches_khash(dtype, step, unique):
+    if dtype.lower().endswith(("int8", "int16")):
+        step = 1
+    values = pd.Series(np.arange(60)[::-1] % (60 if unique else 40) * step)
+    target = pd.Series([step, 7 * step, 3, 59 * step, 10**4])
+    if dtype not in INTS:
+        values = values.astype("float64" if dtype[0] not in "mM" else dtype)
+        values[13] = np.nan if dtype.startswith("complex") else None
+        target = target.astype(values.dtype)
+        target[1] = values[13]
+    if dtype.lower().endswith("int8"):
+        target[4] = 101
+
+    def func():
+        # A new index each time: its engine keeps the table
+        index = pd.Index(values.astype(dtype))
+        other = pd.Index(target.astype(dtype))
+        ser = pd.Series(np.arange(len(index)), index=index)
+        key = index[5]
+        result = [
+            index.is_unique,
+            index.get_indexer_for(other),
+            index.get_loc(key),
+            key in index,
+            other[4] in index,
+            index.isin(other),
+            index.intersection(other),
+            ser.reindex(other) if unique else ser.loc[[key]],
+            ser.loc[key],
+            index._engine.sizeof() > 0,
+        ]
+        for key in [other[4], 2.5, "a", None]:
+            try:
+                result.append(index.get_loc(key))
+            except KeyError as err:
+                result.append(str(err))
+        return result
+
+    with pd.option_context("compute.use_swisstable", False):
+        expected = func()
+    with pd.option_context("compute.use_swisstable", True):
+        result = func()
+    for left, right in zip(result, expected, strict=True):
+        tm.assert_equal(left, right)

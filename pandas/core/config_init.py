@@ -78,8 +78,10 @@ use_swisstable_doc = """
 : bool
     Use Swiss Tables (SIMD-accelerated hash tables) for hash table operations
     on numeric data like isin(), unique(), factorize(), duplicated(),
-    value_counts() and mode(), for merges on numeric keys and for group-bys
-    on several keys, instead of the default khash implementation.
+    value_counts() and mode(), for merges on numeric keys, group-bys on
+    several keys and lookups in numeric and datetime-like indexes, instead of
+    the default khash implementation. An index that has already looked
+    something up keeps its table.
     Integers that cover a small range use an array instead.
     The results are the same. This is experimental. Default is False.
     Valid values: False, True
