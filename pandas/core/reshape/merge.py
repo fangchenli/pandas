@@ -100,6 +100,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from pandas._libs import swisstable
     from pandas._typing import (
         AnyArrayLike,
         ArrayLike,
@@ -3038,6 +3039,17 @@ def _factorize_keys(
     hash_join_available = (
         how in ("inner", "left") and not sort and lk.dtype.kind in "iufb"
     )
+    swiss_klass = algos._get_swisstable(lk_data.dtype.name)
+    if swiss_klass is not None:
+        return _factorize_keys_swisstable(
+            swiss_klass,
+            lk_data,
+            rk_data,
+            lk_mask,
+            rk_mask,
+            sort=sort,
+            how=how if hash_join_available else None,
+        )
     if hash_join_available:
         rlab = rizer.factorize(rk_data, mask=rk_mask)
         if rizer.get_count() == len(rlab):
@@ -3082,6 +3094,93 @@ def _factorize_keys(
             rlab = algos.take_nd(ranks, rlab, fill_value=-1)
         else:
             llab, rlab = _sort_labels(uniques, llab, rlab)
+
+    # NA group
+    lmask = llab == -1
+    lany = lmask.any()
+    rmask = rlab == -1
+    rany = rmask.any()
+
+    if lany or rany:
+        if lany:
+            np.putmask(llab, lmask, count)
+        if rany:
+            np.putmask(rlab, rmask, count)
+        count += 1
+
+    return llab, rlab, count
+
+
+def _factorize_keys_swisstable(
+    klass: type[swisstable.SwissMap],
+    lk: np.ndarray,
+    rk: np.ndarray,
+    lk_mask: npt.NDArray[np.bool_] | None,
+    rk_mask: npt.NDArray[np.bool_] | None,
+    sort: bool,
+    how: str | None,
+) -> (
+    tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]
+    | tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], Literal[-1]]
+):
+    """
+    The numeric part of _factorize_keys with a Swiss Table.
+
+    Unique right keys are looked up, as with khash. Otherwise both sides are
+    factorized together, as a Swiss Table map takes one call. The side that
+    the khash Factorizer would see first comes first, which gives each key
+    the same code.
+
+    Parameters
+    ----------
+    klass : type[SwissMap]
+    lk, rk : np.ndarray
+        Keys of the same numeric dtype.
+    lk_mask, rk_mask : np.ndarray[bool] or None
+        Both or neither; True where a key is missing.
+    sort : bool
+    how : str or None
+        "inner" or "left" if the join may return indexers, see _factorize_keys.
+    """
+    if lk.dtype == np.bool_:
+        lk, rk = lk.view(np.uint8), rk.view(np.uint8)
+
+    if how is not None and (rk_mask is None or not rk_mask.any()):
+        match = algos._get_swisstable_func("match", lk.dtype)
+        assert match is not None
+        ridx = match(lk, rk)
+        if ridx is not None:
+            # Unique right keys without a missing one: each left key has
+            # the position of its match, or none
+            if lk_mask is not None:
+                np.putmask(ridx, lk_mask, -1)
+            if how == "inner":
+                found = ridx != -1
+                lidx = found.nonzero()[0].astype(np.intp, copy=False)
+                return lidx, ridx[found], -1
+            return np.arange(len(lk), dtype=np.intp), ridx, -1
+
+    first, second = (rk, lk) if how is not None else (lk, rk)
+    n_first = len(first)
+    values = np.concatenate([first, second])
+    mask = None
+    if lk_mask is not None:
+        assert rk_mask is not None
+        mask = np.concatenate(
+            [rk_mask, lk_mask] if how is not None else [lk_mask, rk_mask]
+        )
+    uniques, labels = klass(len(values)).factorize(values, mask=mask)
+    count = len(uniques)
+    if how is not None:
+        rlab, llab = labels[:n_first], labels[n_first:]
+    else:
+        llab, rlab = labels[:n_first], labels[n_first:]
+
+    if sort:
+        ranks = np.empty(count, dtype=np.intp)
+        ranks[np.argsort(uniques)] = np.arange(count, dtype=np.intp)
+        llab = algos.take_nd(ranks, llab, fill_value=-1)
+        rlab = algos.take_nd(ranks, rlab, fill_value=-1)
 
     # NA group
     lmask = llab == -1

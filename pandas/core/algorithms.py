@@ -332,6 +332,14 @@ def set_use_swisstable(v: bool = True) -> None:
     _USE_SWISSTABLE = v
 
 
+def _get_swisstable(ndtype: str) -> type[swisstable.SwissMap] | None:
+    """
+    The Swiss Table of the dtype with this name, or None if it has none or
+    compute.use_swisstable is off.
+    """
+    return _swisstables.get(ndtype) if _USE_SWISSTABLE else None
+
+
 def _get_swisstable_func(name: str, dtype: np.dtype) -> Callable[..., Any] | None:
     """
     Get the Swiss Table version of a hashtable function for a dtype.
@@ -1291,6 +1299,36 @@ def duplicated(
     return func(values, keep=keep, mask=mask)
 
 
+def _mode_from_counts(
+    keys: np.ndarray, counts: npt.NDArray[np.int64], na_pos: int
+) -> tuple[np.ndarray, npt.NDArray[np.bool_] | None]:
+    """
+    The most frequent of the keys, in their order, as htable.mode returns them.
+
+    Parameters
+    ----------
+    keys : np.ndarray
+    counts : np.ndarray[np.int64]
+    na_pos : int
+        Position of the masked NA entry in keys, -1 if there is none.
+
+    Returns
+    -------
+    modes : np.ndarray
+    res_mask : np.ndarray[bool] or None
+        True where a mode is the masked NA entry; None if keys has none.
+    """
+    if len(keys) == 0:
+        return keys, None
+    is_mode = counts == counts.max()
+    res_mask = None
+    if na_pos != -1:
+        res_mask = np.zeros(len(keys), dtype=np.bool_)
+        res_mask[na_pos] = True
+        res_mask = res_mask[is_mode]
+    return keys[is_mode], res_mask
+
+
 def mode(
     values: ArrayLike, dropna: bool = True, mask: npt.NDArray[np.bool_] | None = None
 ) -> tuple[np.ndarray, npt.NDArray[np.bool_]] | ExtensionArray:
@@ -1319,7 +1357,11 @@ def mode(
 
     values = _ensure_data(values)
 
-    npresult, res_mask = htable.mode(values, dropna=dropna, mask=mask)
+    count_func = _get_swisstable_func("value_count", values.dtype)
+    if count_func is None:
+        npresult, res_mask = htable.mode(values, dropna=dropna, mask=mask)
+    else:
+        npresult, res_mask = _mode_from_counts(*count_func(values, dropna, mask=mask))
     if res_mask is None:
         res_mask = np.zeros(npresult.shape, dtype=np.bool_)
     else:

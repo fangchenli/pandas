@@ -77,8 +77,9 @@ def use_numba_cb(key: str) -> None:
 use_swisstable_doc = """
 : bool
     Use Swiss Tables (SIMD-accelerated hash tables) for hash table operations
-    on numeric data like isin(), unique(), factorize(), duplicated() and
-    value_counts(), instead of the default khash implementation.
+    on numeric data like isin(), unique(), factorize(), duplicated(),
+    value_counts() and mode(), for merges on numeric keys and for group-bys
+    on several keys, instead of the default khash implementation.
     Integers that cover a small range use an array instead.
     The results are the same. This is experimental. Default is False.
     Valid values: False, True

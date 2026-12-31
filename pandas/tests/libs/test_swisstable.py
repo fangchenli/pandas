@@ -724,3 +724,124 @@ def test_new_keys_between_repeats(dtype, repeats):
     keys, counts, _ = value_count(values, dropna=False)
     tm.assert_numpy_array_equal(keys, expected_uniques)
     tm.assert_numpy_array_equal(counts, np.bincount(expected_codes).astype(np.int64))
+
+
+class TestMatch:
+    """match_*(): where each element of arr is in unique values"""
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    @pytest.mark.parametrize("n", [0, 1, 50, 100, 40_000])
+    def test_positions(self, dtype, n):
+        # 0 and NaN are the first two of spread_values
+        values = spread_values(dtype, n + 2)[2:]
+        if np.dtype(dtype).itemsize < 4:
+            values = np.unique(values)
+        n = len(values)
+        arr = np.concatenate([values[::-3], np.zeros(2, dtype=dtype), values[:5]])
+        expected = np.concatenate(
+            [np.arange(n)[::-3], [-1, -1], np.arange(n)[:5]]
+        ).astype(np.intp)
+        if n and (values == 0).any():
+            expected[expected == -1] = np.flatnonzero(values == 0)[0]
+
+        match = getattr(swisstable, f"match_{dtype}")
+        tm.assert_numpy_array_equal(match(arr, values), expected)
+        # Strides in either argument
+        tm.assert_numpy_array_equal(
+            match(np.repeat(arr, 2)[::2], np.repeat(values, 2)[::2]), expected
+        )
+
+    @pytest.mark.parametrize("dtype", INTS)
+    def test_range_of_integers(self, dtype):
+        # A small range gets an array; arr may be anywhere outside of it
+        info = np.iinfo(dtype)
+        values = np.arange(100, 0, -1, dtype=dtype)
+        arr = np.array([info.min, 0, 1, 100, 101, info.max], dtype=dtype)
+        expected = np.array([-1, -1, 99, 0, -1, -1], dtype=np.intp)
+        result = getattr(swisstable, f"match_{dtype}")(arr, values)
+        tm.assert_numpy_array_equal(result, expected)
+
+    @pytest.mark.parametrize("dtype", DTYPES)
+    @pytest.mark.parametrize("n", [3, 40_000])
+    def test_none_if_not_unique(self, dtype, n):
+        values = spread_values(dtype, n + 2)[2:]
+        match = getattr(swisstable, f"match_{dtype}")
+        assert match(values, np.append(values, values[0])) is None
+        if values.dtype.kind in "fc":
+            with_nan = np.append(values, np.nan).astype(dtype)
+            assert match(values, with_nan) is None
+
+
+def _merge(left, right, **kwargs):
+    return left.merge(right, on="key", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "dtype", [*DTYPES, "bool", "Int64", "Float32", "boolean", "M8[ns]"]
+)
+@pytest.mark.parametrize("unique", [True, False])
+@pytest.mark.parametrize("step", [1, 100_003])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("sort", [True, False])
+def test_merge_matches_khash(dtype, unique, step, how, sort):
+    n = 2 if "bool" in dtype else 120
+    left_key = pd.Series((np.arange(300) * 7 % n * step) % 127)
+    right_key = pd.Series((np.arange(n if unique else 2 * n)[::-1] * step) % 127)
+    if unique:
+        right_key = right_key.drop_duplicates()
+    if dtype not in INTS and dtype != "bool":
+        left_key = left_key.astype("float64" if dtype != "M8[ns]" else dtype)
+        left_key[::11] = None if dtype != "complex128" else np.nan
+        if not unique:
+            right_key = right_key.astype(left_key.dtype)
+            right_key[::9] = None if dtype != "complex128" else np.nan
+    left = pd.DataFrame({"key": left_key.astype(dtype), "a": np.arange(300)})
+    right = pd.DataFrame({"key": right_key.astype(dtype), "b": 1.5})
+
+    with pd.option_context("compute.use_swisstable", False):
+        expected = _merge(left, right, how=how, sort=sort)
+    with pd.option_context("compute.use_swisstable", True):
+        result = _merge(left, right, how=how, sort=sort)
+    tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("sort", [True, False])
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("step", [1, 100_003])
+def test_groupby_several_keys_matches_khash(sort, dropna, step):
+    n = 500
+    df = pd.DataFrame(
+        {
+            "a": np.arange(n)[::-1] * 7 % 13 * step,
+            "b": (np.arange(n) * 5 % 11).astype("float64"),
+            "c": np.arange(n) % 3,
+            "v": np.arange(n, dtype="float64"),
+        }
+    )
+    df.loc[::17, "b"] = np.nan
+
+    def func():
+        return df.groupby(["a", "b", "c"], sort=sort, dropna=dropna)["v"].sum()
+
+    with pd.option_context("compute.use_swisstable", False):
+        expected = func()
+    with pd.option_context("compute.use_swisstable", True):
+        result = func()
+    tm.assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", [*DTYPES, "bool", "Int64", "Float64", "boolean", "M8[ns]"]
+)
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("values", [[], [3, 1, 3, 1, 2], [1, None, None, 1, 0, 0]])
+def test_mode_matches_khash(dtype, dropna, values):
+    if None in values and (dtype in INTS or dtype == "bool"):
+        values = [0 if value is None else value for value in values]
+    ser = pd.Series(values, dtype="float64" if dtype != "M8[ns]" else dtype)
+    ser = ser.astype(dtype)
+    with pd.option_context("compute.use_swisstable", False):
+        expected = ser.mode(dropna=dropna)
+    with pd.option_context("compute.use_swisstable", True):
+        result = ser.mode(dropna=dropna)
+    tm.assert_series_equal(result, expected)

@@ -638,6 +638,16 @@ static inline bool swiss_##name##_get( \
     uint32_t val = table->vals[(size_t)swiss_##name##_slot(table, key)]; \
     *val_out = (size_t)val - 1; \
     return val != 0; \
+} \
+ \
+/* The same for keys that may be out of the range */ \
+static inline bool swiss_##name##_get_checked( \
+        const SwissTable_##name *table, key_t key, size_t *val_out) { \
+    ukey_t slot = swiss_##name##_slot(table, key); \
+    if (slot >= table->capacity) return false; \
+    uint32_t val = table->vals[(size_t)slot]; \
+    *val_out = (size_t)val - 1; \
+    return val != 0; \
 }
 
 #endif  /* PANDAS_SWISSTABLE_GENERIC_H */

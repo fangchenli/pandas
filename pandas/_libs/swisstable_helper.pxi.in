@@ -100,6 +100,10 @@ cdef extern from "swisstable/swisstable_types.h" nogil:
     bint swiss_{{table}}_get(
         const SwissTable_{{table}} *table, {{key_t}} key, size_t *val_out)
     bint swiss_{{table}}_contains(const SwissTable_{{table}} *table, {{key_t}} key)
+    {{if args}}
+    bint swiss_{{table}}_get_checked(
+        const SwissTable_{{table}} *table, {{key_t}} key, size_t *val_out)
+    {{endif}}
 
 {{if to_key}}
 
@@ -579,6 +583,99 @@ cdef class Swiss{{name}}Map(SwissMap):
         swiss_{{table}}_destroy(table)
 
     return result.base.view(np.bool_)
+
+
+{{'cdef' if args else 'def'}} match_{{table}}(
+    const {{c_type}}[:] arr, const {{c_type}}[:] values{{args}}
+):
+    """
+    Return where each element of arr is in values, -1 if it is not.
+
+    Returns None if values has a value twice or a NaN: a join on such keys
+    is not a lookup.
+    """
+    {{if has_range}}
+    cdef:
+        {{c_type}} low
+        size_t capacity
+
+    if find_range_{{dtype}}(
+        values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
+    ):
+        return match_{{dtype}}_range(arr, values, low, capacity)
+
+    {{endif}}
+    cdef:
+        Py_ssize_t i, n = len(values), n_arr = len(arr), start = 0, stop
+        SwissTable_{{table}} *table
+        SwissTable_{{table}} run
+        size_t idx = 0
+        {{c_type}} val
+        const {{c_type}} *data
+        intp_t[::1] result = np.empty(n_arr, dtype=np.intp)
+        bint large, unique = True
+
+    # The loops are faster without strides
+    if arr.strides[0] != sizeof({{c_type}}):
+        arr = np.ascontiguousarray(arr)
+    data = &arr[0] if n_arr else NULL
+
+    {{if args}}
+    table = swiss_{{table}}_init(low, capacity, True)
+    {{else}}
+    table = swiss_{{table}}_init_with_hint(n, True)
+    {{endif}}
+    if table == NULL:
+        raise MemoryError()
+
+    try:
+        with nogil:
+            while unique and start < n:
+                if not swiss_{{table}}_make_room(table, start, n):
+                    raise MemoryError()
+                run = table[0]
+                large = swiss_{{table}}_is_large(&run)
+                stop = start + <Py_ssize_t>swiss_{{table}}_run_length(&run, n - start)
+                for i in range(start, stop):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            &run,
+                            {{to_key}}(values[min(i + PREFETCH_AHEAD, n - 1)]),
+                        )
+                    val = values[i]
+                    {{if isna}}
+                    if {{isna}}:
+                        unique = False
+                        break
+                    {{endif}}
+                    if not swiss_{{table}}_insert_if_absent(
+                        &run, {{to_key}}(val), i, &idx
+                    ):
+                        unique = False
+                        break
+                swiss_{{table}}_end_run(table, &run)
+                start = stop
+
+            if unique:
+                large = swiss_{{table}}_is_large(table)
+                for i in range(n_arr):
+                    if large:
+                        swiss_{{table}}_prefetch(
+                            table,
+                            {{to_key}}(data[min(i + PREFETCH_AHEAD, n_arr - 1)]),
+                        )
+                        swiss_prefetch_values(
+                            &data[min(i + VALUES_AHEAD, n_arr - 1)])
+                    if swiss_{{table}}_get{{'_checked' if args else ''}}(
+                        table, {{to_key}}(data[i]), &idx
+                    ):
+                        result[i] = idx
+                    else:
+                        result[i] = -1
+    finally:
+        swiss_{{table}}_destroy(table)
+
+    return result.base if unique else None
 
 
 {{'cdef' if args else 'def'}} value_count_{{table}}(

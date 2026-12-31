@@ -713,12 +713,22 @@ def compress_group_index(
         obs_group_ids = group_index[unique_mask]
     else:
         size_hint = len(group_index)
-        table = hashtable.Int64HashTable(size_hint)
-
         group_index = ensure_int64(group_index)
 
         # note, group labels come out ascending (ie, 1,2,3 etc)
-        comp_ids, obs_group_ids = table.get_labels_groupby(group_index)
+        # Imported here: algorithms imports this module
+        from pandas.core import algorithms
+
+        swiss_klass = algorithms._get_swisstable("int64")
+        if swiss_klass is None:
+            table = hashtable.Int64HashTable(size_hint)
+            comp_ids, obs_group_ids = table.get_labels_groupby(group_index)
+        else:
+            # A negative index is a missing group: label -1 and not observed
+            missing = group_index < 0
+            obs_group_ids, comp_ids = swiss_klass(size_hint).factorize(
+                group_index, mask=missing if missing.any() else None
+            )
 
         if sort and len(obs_group_ids) > 0:
             obs_group_ids, comp_ids = _reorder_by_uniques(obs_group_ids, comp_ids)
