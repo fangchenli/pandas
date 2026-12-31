@@ -42,6 +42,10 @@ cdef extern from "swisstable/swisstable_core.h" nogil:
     size_t swiss_start_capacity(size_t n)
     size_t swiss_sparse_capacity(size_t n, size_t lookups)
     void swiss_prefetch_values(const void *ptr)
+    void swiss_free_array(void *ptr)
+    bint swiss_value_count_room(
+        void **keys, int64_t **counts, size_t key_size, size_t *room, size_t needed
+    )
 
 
 # Integers get an array instead of a hash table if they cover a range of at

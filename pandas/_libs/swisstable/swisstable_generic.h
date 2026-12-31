@@ -75,7 +75,8 @@ typedef struct { \
     int shift;           /* 64 - log2(capacity), see swiss_home_slot */ \
     size_t size;         /* Number of keys */ \
     size_t growth_left;  /* EMPTY slots that can be used before a rehash */ \
-    size_t allocated;    /* Number of slots that the arrays have room for */ \
+    size_t limit;        /* Capacity up to which spread_out chooses the next */ \
+                         /* one, from the number of values that are offered */ \
     int8_t *ctrl; \
     key_t *keys; \
     val_t *vals; \
@@ -120,22 +121,24 @@ static inline SwissTable_##name* swiss_##name##_init_with_capacity( \
             swiss_##name##_destroy(table); \
             return NULL; \
         } \
-        table->allocated = capacity; \
+        table->limit = capacity; \
         swiss_##name##_reset(table, capacity); \
     } \
     return table; \
 } \
  \
 /* Create an empty table that is offered n keys, maybe with many duplicates. */ \
-/* The arrays have room for n keys, but only a part is used until it is full: */ \
-/* few distinct keys spread over a large table would miss the cache. */ \
-/* Returns NULL if out of memory. */ \
+/* It starts small: few distinct keys spread over a large table would miss */ \
+/* the cache, and arrays for n keys are so large that the allocator gets */ \
+/* them from the system and gives them back on every call, at a page fault */ \
+/* for each page used. See spread_out. Returns NULL if out of memory. */ \
 static inline SwissTable_##name* swiss_##name##_init_with_hint(size_t n, bool uses_vals) { \
-    SwissTable_##name *table = swiss_##name##_init_with_capacity( \
-        swiss_capacity_hint(n), uses_vals); \
+    size_t capacity = swiss_capacity_hint(n); \
     size_t start = uses_vals ? SWISS_START_CAPACITY : SWISS_START_CAPACITY_KEYS; \
-    if (table && table->capacity > start) { \
-        swiss_##name##_reset(table, start); \
+    SwissTable_##name *table = swiss_##name##_init_with_capacity( \
+        capacity < start ? capacity : start, uses_vals); \
+    if (table && capacity > start) { \
+        table->limit = capacity; \
         table->growth_left = SWISS_START_GROWTH; \
     } \
     return table; \
@@ -196,22 +199,14 @@ static SWISS_ALWAYS_INLINE bool swiss_##name##_probe( \
 /* Rehash to another capacity. */ \
 /* Returns false if out of memory, leaving the table as it was. */ \
 static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_t capacity) { \
-    bool in_place = capacity <= table->allocated; \
-    /* Either a copy of this table, or the arrays that it gets */ \
+    /* The arrays that this table gets, then the ones that it had */ \
     SwissTable_##name *other = swiss_##name##_init_with_capacity( \
-        in_place ? table->capacity : capacity, table->uses_vals); \
+        capacity, table->uses_vals); \
     if (!other) return false; \
-    if (in_place) { \
-        memcpy(other->ctrl, table->ctrl, table->capacity); \
-        memcpy(other->keys, table->keys, table->capacity * sizeof(key_t)); \
-        if (table->uses_vals) memcpy(other->vals, table->vals, table->capacity * sizeof(val_t)); \
-        other->size = table->size; \
-        swiss_##name##_reset(table, capacity); \
-    } else { \
-        SwissTable_##name grown = *other; \
-        *other = *table; \
-        *table = grown; \
-    } \
+    SwissTable_##name grown = *other; \
+    *other = *table; \
+    *table = grown; \
+    if (table->limit < other->limit) table->limit = other->limit; \
     /* By groups: a test of each slot would be guessed wrong half of the time */ \
     for (size_t base = 0; base < other->capacity; base += GROUP_WIDTH) { \
         uint32_t full = (uint16_t)~group_match( \
@@ -245,17 +240,15 @@ static SWISS_NOINLINE bool swiss_##name##_rehash(SwissTable_##name *table, size_
 } \
 /* Make room for more keys */ \
 static SWISS_NOINLINE bool swiss_##name##_grow(SwissTable_##name *table) { \
-    size_t capacity = swiss_grown_capacity(table->capacity); \
-    return swiss_##name##_rehash( \
-        table, capacity > table->allocated ? capacity : table->allocated); \
+    return swiss_##name##_rehash(table, swiss_grown_capacity(table->capacity)); \
 } \
  \
-/* If only a part of the arrays is used and it is full, use as much as the */ \
-/* keys seen so far suggest. To call after inserting one of n keys. Without */ \
-/* it, the next insert uses all of the arrays. Returns false if out of memory. */ \
+/* If the table is full and still below its limit, rehash to the capacity */ \
+/* that the keys seen so far suggest. To call after inserting one of n keys. */ \
+/* Without it, the table doubles. Returns false if out of memory. */ \
 static inline bool swiss_##name##_spread_out( \
         SwissTable_##name *table, size_t seen, size_t n) { \
-    if (table->growth_left != 0 || table->capacity >= table->allocated) return true; \
+    if (table->growth_left != 0 || table->capacity >= table->limit) return true; \
     if (swiss_has_room(table->capacity, table->size, seen, n)) { \
         /* Look again later */ \
         table->growth_left = table->capacity / 8; \
@@ -264,7 +257,7 @@ static inline bool swiss_##name##_spread_out( \
     size_t capacity = swiss_estimated_capacity(table->size, seen, n); \
     /* At least 4 times larger, so that there are few rehashes */ \
     if (capacity < 4 * table->capacity) capacity = 4 * table->capacity; \
-    if (capacity > table->allocated) capacity = table->allocated; \
+    if (capacity > table->limit) capacity = table->limit; \
     return swiss_##name##_rehash(table, capacity); \
 } \
  \

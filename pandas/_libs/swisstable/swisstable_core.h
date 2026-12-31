@@ -103,6 +103,36 @@ static inline void *swiss_calloc_array(size_t num, size_t size) {
 }
 #define SWISSTABLE_FREE(ptr) swiss_traced_free(ptr)
 
+static inline void swiss_free_array(void *ptr) { SWISSTABLE_FREE(ptr); }
+
+// Make two arrays, of elements of key_size bytes and of int64_t, large enough
+// for needed elements, keeping what they hold. Returns false if out of memory,
+// leaving them as they were.
+static inline bool swiss_value_count_room(void **keys, int64_t **counts,
+                                          size_t key_size, size_t *room,
+                                          size_t needed) {
+    if (needed <= *room) return true;
+    size_t grown = *room > SIZE_MAX / 2 ? SIZE_MAX : 2 * *room;
+    if (grown < needed) grown = needed;
+    void *new_keys = swiss_malloc_array(grown, key_size, 0);
+    int64_t *new_counts = (int64_t *)swiss_malloc_array(grown, sizeof(int64_t), 0);
+    if (!new_keys || !new_counts) {
+        SWISSTABLE_FREE(new_keys);
+        SWISSTABLE_FREE(new_counts);
+        return false;
+    }
+    if (*room != 0) {
+        memcpy(new_keys, *keys, *room * key_size);
+        memcpy(new_counts, *counts, *room * sizeof(int64_t));
+    }
+    SWISSTABLE_FREE(*keys);
+    SWISSTABLE_FREE(*counts);
+    *keys = new_keys;
+    *counts = new_counts;
+    *room = grown;
+    return true;
+}
+
 // Group: GROUP_WIDTH control bytes, compared at once
 #ifdef SWISSTABLE_SIMD
     #ifdef PANDAS_HAVE_SSE2

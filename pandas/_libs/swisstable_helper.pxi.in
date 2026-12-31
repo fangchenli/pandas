@@ -627,12 +627,18 @@ cdef class Swiss{{name}}Map(SwissMap):
         SwissTable_{{table}} *table
         const {{c_type}} *data
         const uint8_t[::1] mask_values
-        {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
         {{if hashed}}
-        # At first the slot of each key, to read its count without looking it
-        # up. The first n_moved keys have moved since, when the table grew.
-        int64_t[::1] counts = np.empty(n, dtype=np.int64)
+        # The distinct values and, at first, the slot of each, to read its
+        # count without looking it up. The first n_moved keys have moved
+        # since, when the table grew. They grow with the table: arrays for
+        # n values would come from the system anew on every call.
+        {{c_type}} *keys = NULL
+        int64_t *counts = NULL
+        size_t room = 0
+        {{c_type}}[::1] result_keys
+        int64_t[::1] result_counts
         {{else}}
+        {{c_type}}[::1] keys = np.empty(n, dtype=np.{{dtype}})
         int64_t[::1] counts
         {{endif}}
 
@@ -676,6 +682,15 @@ cdef class Swiss{{name}}Map(SwissMap):
                     large = swiss_{{table}}_is_large(&run)
                     stop = start + <Py_ssize_t>swiss_{{table}}_run_length(
                         &run, n - start)
+                    {{if hashed}}
+                    # Each value of the run can be a new key, and one more
+                    # stands for the missing values
+                    if not swiss_value_count_room(
+                        <void**>&keys, &counts, sizeof({{c_type}}), &room,
+                        <size_t>(count + stop - start + 1)
+                    ):
+                        raise MemoryError()
+                    {{endif}}
                     for i in range(start, stop):
                         if large:
                             swiss_{{table}}_prefetch(
@@ -715,25 +730,38 @@ cdef class Swiss{{name}}Map(SwissMap):
                     start = stop
         {{endfor}}
 
-        {{if not hashed}}
+        {{if hashed}}
+        result_keys = np.empty(count, dtype=np.{{dtype}})
+        result_counts = np.empty(count, dtype=np.int64)
+        with nogil:
+            for i in range(count):
+                result_keys[i] = keys[i]
+                if i == na_pos:
+                    result_counts[i] = na_count
+                elif i >= n_moved:
+                    result_counts[i] = table.vals[counts[i]]
+                else:
+                    swiss_{{table}}_get(table, {{to_key}}(keys[i]), &key_count)
+                    result_counts[i] = key_count
+        {{else}}
         counts = np.empty(count, dtype=np.int64)
-        {{endif}}
         with nogil:
             for i in range(count):
                 if i == na_pos:
                     counts[i] = na_count
-                {{if hashed}}
-                elif i >= n_moved:
-                    counts[i] = table.vals[counts[i]]
-                {{endif}}
                 else:
                     swiss_{{table}}_get(table, {{to_key}}(keys[i]), &key_count)
                     counts[i] = key_count
+        {{endif}}
     finally:
         swiss_{{table}}_destroy(table)
+        {{if hashed}}
+        swiss_free_array(keys)
+        swiss_free_array(counts)
+        {{endif}}
 
     {{if hashed}}
-    return keys.base[:count].copy(), counts.base[:count].copy(), na_pos
+    return result_keys.base, result_counts.base, na_pos
     {{else}}
     return keys.base[:count].copy(), counts.base, na_pos
     {{endif}}
