@@ -768,7 +768,7 @@ class TestMatch:
         match = getattr(swisstable, f"match_{dtype}")
         assert match(values, np.append(values, values[0])) is None
         if values.dtype.kind in "fc":
-            with_nan = np.append(values, np.nan).astype(dtype)
+            with_nan = np.concatenate([values, np.array([np.nan], dtype=dtype)])
             assert match(values, with_nan) is None
 
 
