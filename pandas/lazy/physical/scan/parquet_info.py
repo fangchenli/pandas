@@ -329,11 +329,7 @@ class ParquetInfo(PhysicalPlan):
         the engine: every file stores them as dictionaries, and those, of all
         row groups together, take about ``limit`` bytes at most (None: any)."""
         dataset = self.dataset()
-        if (
-            not names
-            or self.pieces is not None
-            or not isinstance(dataset, ds.FileSystemDataset)
-        ):
+        if not names or not isinstance(dataset, ds.FileSystemDataset):
             return {}
         sizes = dict.fromkeys(sorted(names), 0)
         for fragment in dataset.get_fragments():

@@ -162,13 +162,15 @@ class Planner:
 
     def again(self, n_partitions: int) -> Planner:
         """A planner of the same query that has not started."""
-        return Planner(
+        planner = Planner(
             self._root,
             self._given,
             n_partitions,
             ordered=self._ordered,
             strict=self._strict,
         )
+        planner._sizes = Sizes(self._given, self._sizes)
+        return planner
 
     def plan(self) -> DistributedPlan:
         root = self.step(self._root)
@@ -206,7 +208,7 @@ class Planner:
             else:
                 for node in self._alike.get(id(step.node), [step.node]):
                     known[id(node)] = n
-        self._sizes = Sizes(known)
+        self._sizes = Sizes(known, self._sizes)
         kept = self._kept
         self._steps = {i: step for i, step in self._steps.items() if step in kept}
         self._partials = {i: s for i, s in self._partials.items() if s in kept}

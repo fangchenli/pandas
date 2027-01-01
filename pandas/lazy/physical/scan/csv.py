@@ -28,7 +28,7 @@ from pandas.lazy.backends.csv_reader import (
     CSVReader,
     OtherTypes,
     SourceKey,
-    column_names,
+    names_of_files,
     source_files,
 )
 from pandas.lazy.backends.parquet_files import kept
@@ -245,7 +245,7 @@ class PhysicalCSVScan(PhysicalPlan):
             return None
         files = self._files()
         ranges = None if self.pieces is None else self.pieces.ranges()
-        names = {file: column_names(self.key.format, file) for file in files}
+        names = names_of_files(self.key.format, files)
         columns = list(self.columns) if self.columns else list(self.types)
         if (not files and ranges is None) or any(
             found is None

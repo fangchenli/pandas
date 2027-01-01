@@ -36,6 +36,7 @@ from pyarrow import csv
 
 from pandas.lazy.backends.convert import csv_convert_options
 from pandas.lazy.backends.csv_reader import COMPRESSED
+from pandas.lazy.backends.parquet_files import kept
 from pandas.lazy.files import (
     arrow_input,
     file_size,
@@ -43,6 +44,7 @@ from pandas.lazy.files import (
     filesystem_of,
     is_file,
     is_url,
+    on_each,
     open_lines,
     read_range,
 )
@@ -102,8 +104,12 @@ class CSVFormat:
     ) -> tuple[int, pa.Table]:
         """The bytes of the first block, and its rows. Rows with too few or too many
         values are left out if ``uneven``, else they raise."""
-        with _stream(file) as stream:
-            block = stream.read(self.block_size)
+        if is_url(file) and not file.lower().endswith(COMPRESSED):
+            block = read_range(file, 0, min(self.block_size, file_size(file)))
+            block = block.to_pybytes()
+        else:
+            with _stream(file) as stream:
+                block = stream.read(self.block_size)
         if len(block) == self.block_size:
             block = block[: block.rfind(b"\n") + 1] or block
         read, parse, convert = self.options(columns)
@@ -215,16 +221,24 @@ class CSVPieces:
         A part is empty when there is too little to divide."""
         total = max(sum(part.size for part in self.parts), 1)
         shares: list[list[FilePart]] = [[] for _ in range(n)]
-        before = 0
-        for part in self.parts:
+        starts = itertools.accumulate((part.size for part in self.parts), initial=0)
+
+        def divided(at: tuple[FilePart, int]) -> list[tuple[int, FilePart]]:
+            part, before = at
             size = part.size
             if size < MIN_BYTES_TO_CUT or part.file.lower().endswith(COMPRESSED):
-                shares[min((2 * before + size) * n // (2 * total), n - 1)].append(part)
-            else:
-                wanted = [total * i // n - before for i in range(n + 1)]
-                for i, start, stop in self._cut(part.file, size, wanted):
-                    shares[i].append(FilePart(part.file, stop - start, start, stop))
-            before += size
+                return [(min((2 * before + size) * n // (2 * total), n - 1), part)]
+            wanted = [total * i // n - before for i in range(n + 1)]
+            return [
+                (i, FilePart(part.file, stop - start, start, stop))
+                for i, start, stop in self._cut(part.file, size, wanted)
+            ]
+
+        parts = list(zip(self.parts, starts, strict=False))
+        at_url = bool(parts) and is_url(self.parts[0].file)
+        for pieces in on_each(divided, parts, at_url):
+            for i, piece in pieces:
+                shares[i].append(piece)
         return [replace(self, parts=tuple(share)) for share in shares]
 
     def _cut(
@@ -283,17 +297,22 @@ def find_csv_pieces(
         return None
     if not all(map(is_file, files)):
         return None
-    try:
+
+    def first() -> tuple[pa.Schema, frozenset[str]]:
         block = format.first_block(files[0])
+        return block.schema, columns_with_nulls(block)
+
+    try:
+        schema, nulls = kept(f"first block {format}", files[:1], first)
     except pa.ArrowInvalid:
         # the engine says what is wrong with it
         return None
-    names = block.schema.names
+    names = schema.names
     if len(set(names)) < len(names) or any("\n" in name for name in names):
         return None
-    null_columns |= columns_with_nulls(block)
+    null_columns |= nulls
     parts = tuple(FilePart(file, file_size(file)) for file in files)
-    return CSVPieces(parts, format, block.schema, files[0], null_columns)
+    return CSVPieces(parts, format, schema, files[0], null_columns)
 
 
 def columns_with_nulls(rows: Rows) -> frozenset[str]:

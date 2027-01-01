@@ -14,12 +14,18 @@ import pandas._testing as tm
 pytest.importorskip("pyarrow")
 
 import pyarrow as pa
+import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from pandas.lazy import (
     col,
+    fetch,
     files,
     scan,
+)
+from pandas.lazy.backends import (
+    csv_reader,
+    parquet_files,
 )
 from pandas.lazy.distributed import LocalWorkers
 
@@ -53,6 +59,20 @@ def stored(request, tmp_path_factory):
             pq.write_table(table, path, row_group_size=400)
     (folder / "_SUCCESS").write_text("")
     return folder, request.param
+
+
+@pytest.fixture(autouse=True, params=["local", "store"])
+def _store(request, monkeypatch, tmp_path_factory):
+    """What Arrow has for ``file://``, or a filesystem that it does not take for the
+    local one: files there are fetched ahead."""
+    if request.param == "store":
+        base = tmp_path_factory.mktemp("store")
+        (base / "container").symlink_to("/")
+        store = pafs.SubTreeFileSystem(str(base), pafs.LocalFileSystem())
+        found = store, "container"
+        monkeypatch.setattr(files, "_connected", lambda url, parts, path: found)
+        monkeypatch.setattr(files, "_filesystems", {})
+        parquet_files._kept.clear()
 
 
 @pytest.fixture(scope="module")
@@ -141,7 +161,8 @@ def test_files_listed_as_glob_lists_them(tmp_path):
             path for path in files.files_at(f"{tmp_path}/{pattern}") if ".csv" in path
         ]
         urls = files.files_at(f"{tmp_path.as_uri()}/{pattern}")
-        paths = [Path(files.filesystem_of(url)[1]) for url in urls]
+        inside = [files.filesystem_of(url)[1] for url in urls]
+        paths = [Path(path.removeprefix("container")) for path in inside]
         assert paths == [Path(path) for path in local]
 
 
@@ -167,3 +188,69 @@ def test_format_from_url():
     assert _infer_format("abfs://a@b.net/x.parquet?enable_tls=false") == "parquet"
     assert _infer_format("s3://b/x.CSV?region=x.pq") == "csv"
     assert _infer_format("s3://b.csv/x") is None
+
+
+@pytest.fixture
+def many(tmp_path):
+    """A table of ten files with small row groups, as a folder's URL and a frame."""
+    rng = np.random.default_rng(3)
+    n = 20_000
+    frame = pd.DataFrame(
+        {
+            "k": rng.integers(0, 50, n),
+            "s": rng.choice(["x", "yy", "zzz"], n),
+            "unread": rng.random(n),
+            "v": rng.random(n),
+        }
+    )
+    for i in range(10):
+        rows = frame.iloc[i * n // 10 : (i + 1) * n // 10]
+        rows.to_parquet(tmp_path / f"{i}.parquet", row_group_size=300, index=False)
+        (tmp_path / "csv").mkdir(exist_ok=True)
+        rows.to_csv(tmp_path / "csv" / f"{i}.csv", index=False)
+    return tmp_path, frame
+
+
+@pytest.mark.parametrize("request_bytes", [1 << 22, 500])
+@pytest.mark.parametrize("ahead_bytes", [1 << 25, 1])
+def test_fetched_ahead(many, monkeypatch, request_bytes, ahead_bytes):
+    folder, frame = many
+    monkeypatch.setattr(fetch, "_REQUEST_BYTES", request_bytes)
+    monkeypatch.setattr(fetch, "AHEAD_BYTES", ahead_bytes)
+    rows = scan(f"{folder.as_uri()}/*.parquet")
+    tm.assert_frame_equal(rows.collect(), frame)
+    kept = frame[(frame["v"] > 0.9) & (frame["s"] != "x")]
+    result = rows.filter((col("v") > 0.9) & (col("s") != "x")).select("k", "s")
+    expected = kept[["k", "s"]].reset_index(drop=True)
+    tm.assert_frame_equal(result.collect().reset_index(drop=True), expected)
+    totals = rows.group_by("k").agg(col("v").count().alias("n")).sort("k").collect()
+    assert totals["n"].tolist() == frame.groupby("k").size().tolist()
+    tm.assert_frame_equal(rows.head(5).collect(), frame.head(5))
+
+
+@pytest.mark.parametrize("part_bytes", [1 << 24, 1_000, 7])
+def test_csv_fetched_ahead(many, monkeypatch, part_bytes):
+    folder, frame = many
+    if part_bytes == 7:
+        frame = frame.head(60)
+        folder = folder / "few"
+        folder.mkdir()
+        frame.to_csv(folder / "0.csv", index=False)
+    else:
+        folder = folder / "csv"
+    monkeypatch.setattr(csv_reader, "_URL_PART_BYTES", part_bytes)
+    monkeypatch.setattr(csv_reader, "_PLACE_BYTES", 10)
+    rows = scan(folder.as_uri(), format="csv")
+    tm.assert_frame_equal(rows.filter(col("k") >= 0).collect(), frame)
+
+
+def test_a_file_is_asked_for_once(many, monkeypatch):
+    # a plan does not read what the one before has read
+    asked = []
+    start = files.open_lines
+    monkeypatch.setattr(files, "open_lines", lambda p: asked.append(p) or start(p))
+    monkeypatch.setattr(parquet_files, "_SETTLED", 0)
+    url = (many[0] / "csv").as_uri()
+    for _ in range(2):
+        assert scan(url, format="csv")._plan.estimate_row_count() > 1_000
+        assert len(asked) == 8

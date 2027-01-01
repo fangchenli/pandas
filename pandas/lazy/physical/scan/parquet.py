@@ -702,7 +702,7 @@ class PhysicalParquetScan(ParquetInfo):
         predicate rules out by their statistics are skipped as the scanner
         skips them; the batches hold the columns the predicate reads, for
         the caller to test it on each."""
-        if self.pieces is not None or not isinstance(dataset, ds.FileSystemDataset):
+        if not isinstance(dataset, ds.FileSystemDataset):
             return None
         partitioning = getattr(dataset, "partitioning", None)
         if partitioning is not None and partitioning.schema.names:
@@ -764,6 +764,7 @@ class PhysicalParquetScan(ParquetInfo):
                 *(filters[task[0].path].coded if filters else ()),
                 *self.coded,
             ],
+            [*needed, *(key.column for key in keys)],
         )
 
     def _usable_keys(
@@ -894,10 +895,8 @@ class PhysicalParquetScan(ParquetInfo):
         the result: the decoded columns are never held whole beside it, and are
         copied while they are in the cache. Empty where that is not done: small
         files, or a column without any."""
-        if (
-            self.pieces is not None
-            or self.dtype_backend is not None
-            or not isinstance(dataset, ds.FileSystemDataset)
+        if self.dtype_backend is not None or not isinstance(
+            dataset, ds.FileSystemDataset
         ):
             return {}
         fragments = list(dataset.get_fragments())
@@ -933,7 +932,7 @@ class PhysicalParquetScan(ParquetInfo):
                 if not put_values(column, out[name], start):
                     failed.append(name)
 
-        for _ in read_in_order(tasks, read, lambda task: None):
+        for _ in read_in_order(tasks, read, lambda task: None, names):
             pass
         # (missing integers that the file's statistics do not tell of)
         return {} if failed else out
@@ -945,7 +944,6 @@ class PhysicalParquetScan(ParquetInfo):
         rows = self.file_rows()
         if (
             rows < _PLACED_MIN_ROWS
-            or self.pieces is not None
             or self.dtype_backend is not None
             or not isinstance(dataset, ds.FileSystemDataset)
         ):
@@ -967,7 +965,7 @@ class PhysicalParquetScan(ParquetInfo):
 
         tasks, _ = placed_tasks(list(dataset.get_fragments()))
         chunks: dict[str, list[pa.DictionaryArray]] = {name: [] for name in names}
-        for part in read_in_order(tasks, read, lambda task: names):
+        for part in read_in_order(tasks, read, lambda task: names, names):
             for name in names:
                 chunks[name] += part[name].chunks  # type: ignore[union-attr]
         return {name: texts_of(chunks.pop(name)) for name in names}

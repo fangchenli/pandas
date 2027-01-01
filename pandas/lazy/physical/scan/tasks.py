@@ -8,14 +8,17 @@ import itertools
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pyarrow.compute as pc
-import pyarrow.dataset as ds
 from pyarrow.fs import LocalFileSystem
-import pyarrow.parquet as pq
 
 from pandas.lazy.backends.parquet_files import (
     LocalFile,
     group_rows,
+)
+from pandas.lazy.fetch import (
+    Ahead,
+    Fetched,
+    StoredFile,
+    ranges_of,
 )
 from pandas.lazy.physical.scan.row_groups import groups_left
 from pandas.lazy.threads import (
@@ -26,6 +29,9 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
+    import pyarrow.parquet as pq
+    import pyarrow.dataset as ds
+    import pyarrow.compute as pc
     from collections.abc import (
         Callable,
         Iterator,
@@ -96,12 +102,16 @@ def read_in_order(
     tasks: list[Task],
     read_task: Callable[[pq.ParquetFile, Task, bool], ArrayDict | None],
     coded: Callable[[Task], list[str] | None],
+    columns: Sequence[str],
 ) -> Iterator[ArrayDict]:
     """``read_task`` of the open file and row groups of each task, in order
     (None results left out); up to a thread per core read side by side, each
     decoding its own row groups. With fewer tasks than cores each is told
     (its last argument) to decode its columns side by side too. ``coded``:
-    the text columns of a task's file to read as dictionary codes."""
+    the text columns of a task's file to read as dictionary codes. ``columns``: all
+    that ``read_task`` reads, which for files at a URL is fetched ahead."""
+    if not tasks:
+        return
     metadata: dict[str, pq.FileMetaData] = {}
     for fragment, _, _ in tasks:
         if fragment.path not in metadata:
@@ -111,53 +121,73 @@ def read_in_order(
     # tenth of reading a task; one reader serves one thread at a time.)
     idle: dict[tuple[str, tuple[str, ...]], list[pq.ParquetFile]] = {}
 
-    def read(task: Task) -> ArrayDict | None:
+    def read(task: Task, fetched: Fetched | None) -> ArrayDict | None:
         fragment = task[0]
-        local = isinstance(fragment.filesystem, LocalFileSystem)
         names = coded(task) or []
+        if fetched is not None:
+            return read_task(fetched.parquet(metadata[fragment.path], names), task, few)
         files = idle.setdefault((fragment.path, tuple(names)), [])
         try:
             file = files.pop()
         except IndexError:
-            file = (LocalFile if local else pq.ParquetFile)(
+            file = LocalFile(
                 fragment.path,
                 filesystem=fragment.filesystem,
                 metadata=metadata[fragment.path],
                 read_dictionary=names,
-                # (at a URL, a request for all columns of the row groups, not for each)
-                pre_buffer=not local,
             )
         arrays = read_task(file, task, few)
-        # (one read with ``pre_buffer`` keeps the bytes of what it read)
-        if local and len(metadata) <= _FILES_KEPT_OPEN:
+        if len(metadata) <= _FILES_KEPT_OPEN:
             files.append(file)
         return arrays
 
     width = max(thread_count(), 1)
     few = len(tasks) < width and arrow_use_threads()
+    ahead = None
+    todo: Iterator[tuple[Task, Fetched | None]] = zip(
+        tasks, itertools.repeat(None), strict=False
+    )
+    if not isinstance(tasks[0][0].filesystem, LocalFileSystem):
+        todo = ahead = _fetched_ahead(tasks, columns)
     if len(tasks) == 1:
-        arrays = read(tasks[0])
+        arrays = read(*next(todo))
         if arrays is not None:
             yield arrays
         return
     # (with cores to spare, the kernels may use them too)
     pool = shared_pool("lazy-scan-read" if few else READ_PREFIX, workers=width)
     pending: deque[Future[ArrayDict | None]] = deque()
-    it = iter(tasks)
     try:
-        for task in itertools.islice(it, width + READ_AHEAD):
-            pending.append(pool.submit(read, task))
+        for task, fetched in itertools.islice(todo, width + READ_AHEAD):
+            pending.append(pool.submit(read, task, fetched))
         while pending:
             arrays = pending[0].result()
             pending.popleft()
-            nxt = next(it, None)
-            if nxt is not None:
-                pending.append(pool.submit(read, nxt))
+            for task, fetched in itertools.islice(todo, 1):
+                pending.append(pool.submit(read, task, fetched))
             if arrays is not None:
                 yield arrays
+            if ahead is not None:
+                ahead.go_on()
     finally:
         # (an error, or no more rows are wanted)
+        if ahead is not None:
+            ahead.stop()
         wait([future for future in pending if not future.cancel()])
+
+
+def _fetched_ahead(tasks: list[Task], columns: Sequence[str]) -> Ahead[Task]:
+    """The tasks with the bytes of ``columns`` in their row groups."""
+    files: dict[str, StoredFile] = {}
+
+    def fetch(task: Task) -> Fetched:
+        fragment, groups, _ = task
+        path = fragment.path
+        if path not in files:
+            files[path] = StoredFile(fragment.filesystem, path)
+        return Fetched(files[path], ranges_of(fragment.metadata, groups, columns))
+
+    return Ahead(tasks, fetch)
 
 
 def row_numbers(task: Task) -> np.ndarray:

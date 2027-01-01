@@ -40,18 +40,26 @@ import pyarrow as pa
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterable,
         Sequence,
     )
 
     import pyarrow.fs as pafs
 
+    from pandas.lazy.threads import LazyPool
+
 # What one request asks for. A store sends each at 50 to 200 MB/s, so a longer
 # range is read in several at a time.
 _REQUEST_BYTES = 1 << 23
 REQUESTS_AT_ONCE = 32
+# ... and for each thread of the engine, so that those that wait for a store keep up
+# with it
+_REQUESTS_A_THREAD = 8
 # Read ahead by a reader of lines
 _LINES_BYTES = 1 << 16
+# Of more files than this in a folder, the folder is listed: one request for thousands
+_ASKED_ONE_BY_ONE = 4
 # How long (in seconds) it is taken as known when a file at a URL last changed: a
 # query asks several times
 _KNOWN_FOR = 2.0
@@ -208,18 +216,23 @@ def _info(urls: Sequence[str]) -> list[pafs.FileInfo]:
         for url in [u for u, (at, _) in _infos.items() if now - at > _KNOWN_FOR]:
             del _infos[url]
         found = {url: _infos[url][1] for url in urls if url in _infos}
-    by_store: dict[int, tuple[pafs.FileSystem, list[str], list[str]]] = {}
-    for url in urls:
+    missing = [url for url in dict.fromkeys(urls) if url not in found]
+    in_folders: dict[str, list[str]] = {}
+    for url in missing if len(missing) > _ASKED_ONE_BY_ONE else []:
+        parts = urlsplit(url, allow_fragments=False)
+        folder = parts._replace(path=parts.path.rpartition("/")[0]).geturl()
+        in_folders.setdefault(folder, []).append(url)
+    for folder, inside in in_folders.items():
+        if len(inside) > _ASKED_ONE_BY_ONE:
+            _listing(folder)
+            with _lock:
+                found.update((u, _infos[u][1]) for u in inside if u in _infos)
+    for url in missing:
         if url not in found:
             filesystem, path = filesystem_of(url)
-            _, names, paths = by_store.setdefault(id(filesystem), (filesystem, [], []))
-            names.append(url)
-            paths.append(path)
-    for filesystem, names, paths in by_store.values():
-        infos = filesystem.get_file_info(paths)
-        found.update(zip(names, infos, strict=True))
-        with _lock:
-            _infos.update((n, (now, i)) for n, i in zip(names, infos, strict=True))
+            found[url] = info = filesystem.get_file_info(path)
+            with _lock:
+                _infos[url] = now, info
     return [found[url] for url in urls]
 
 
@@ -258,6 +271,27 @@ def open_lines(path: str) -> BinaryIO:
     filesystem, inside = filesystem_of(path)
     file = cast("io.RawIOBase", filesystem.open_input_file(inside))
     return io.BufferedReader(file, _LINES_BYTES)
+
+
+def on_each[T, U](work: Callable[[T], U], of: Sequence[T], at_url: bool) -> list[U]:
+    """``work`` on each of ``of``, which mostly waits for a store if ``at_url``: then
+    many side by side."""
+    from pandas.lazy.threads import shared_pool
+
+    if len(of) < 2 or not at_url:
+        return list(map(work, of))
+    # (it may itself use the threads that send requests)
+    return list(shared_pool("lazy-files", workers=REQUESTS_AT_ONCE).map(work, of))
+
+
+def starts_of(paths: Sequence[str], n_bytes: int) -> list[bytes]:
+    """The first ``n_bytes`` of each file."""
+
+    def start(path: str) -> bytes:
+        with open_lines(path) as file:
+            return file.read(n_bytes)
+
+    return on_each(start, paths, bool(paths) and is_url(paths[0]))
 
 
 def arrow_input(path: str) -> str | pa.NativeFile:
@@ -372,10 +406,19 @@ def move(source: str, target: str) -> None:
     filesystem.delete_file(before)
 
 
+def request_pool() -> LazyPool:
+    """The threads that wait for stores, which takes no core."""
+    from pandas.lazy.threads import (
+        shared_pool,
+        thread_count,
+    )
+
+    n = max(REQUESTS_AT_ONCE, _REQUESTS_A_THREAD * thread_count())
+    return shared_pool("lazy-requests", workers=n)
+
+
 def read_range(url: str, start: int, stop: int) -> pa.Buffer:
     """The bytes from ``start`` to ``stop`` of the file at ``url``."""
-    from pandas.lazy.threads import shared_pool
-
     filesystem, inside = filesystem_of(url)
     with filesystem.open_input_file(inside) as file:
         if stop - start <= _REQUEST_BYTES:
@@ -387,8 +430,7 @@ def read_range(url: str, start: int, stop: int) -> pa.Buffer:
             data = file.read_at(min(_REQUEST_BYTES, stop - at), at)
             view[at - start : at - start + len(data)] = memoryview(data)
 
-        # (waiting for a store takes no core)
-        pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
+        pool = request_pool()
         for done in [
             pool.submit(read, at) for at in range(start, stop, _REQUEST_BYTES)
         ]:

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from pandas.lazy.optimize.equal_keys import share_of_repeated
 from pandas.lazy.plan import (
+    CSVSource,
     Filter,
     Join,
     LogicalPlan,
@@ -48,9 +49,16 @@ class Size:
 
 
 class Sizes:
-    def __init__(self, known: Mapping[int, int]) -> None:
+    """``before``: the sizes of the same plan with less of it known."""
+
+    def __init__(self, known: Mapping[int, int], before: Sizes | None = None) -> None:
         # by the id of the node
         self.known = known
+        # of files, which do not change while a query runs (with the node, so that
+        # its id stays its own)
+        self._files: dict[int, tuple[LogicalPlan, Size | None]] = (
+            {} if before is None else before._files
+        )
         self._sizes: dict[int, Size | None] = {}
 
     def rows(self, node: LogicalPlan) -> int | None:
@@ -60,7 +68,12 @@ class Sizes:
     def of(self, node: LogicalPlan) -> Size | None:
         """The size of ``node``'s output, None when nothing is known."""
         if id(node) not in self._sizes:
-            size = self._estimated(node)
+            if isinstance(node, (ParquetSource, CSVSource)):
+                if id(node) not in self._files:
+                    self._files[id(node)] = node, self._estimated(node)
+                _, size = self._files[id(node)]
+            else:
+                size = self._estimated(node)
             if (rows := self.known.get(id(node))) is not None:
                 size = Size(rows, max(rows, size.unfiltered if size else 0))
             self._sizes[id(node)] = size

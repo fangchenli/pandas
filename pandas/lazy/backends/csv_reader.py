@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections import deque
 from functools import partial
 import io
+import itertools
 import mmap
 from typing import (
     TYPE_CHECKING,
@@ -35,11 +36,20 @@ from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.parquet_files import kept
 from pandas.lazy.backends.types import is_text_type
+from pandas.lazy.fetch import (
+    Ahead,
+    Fetched,
+    Range,
+    StoredFile,
+)
 from pandas.lazy.files import (
+    changed_at,
     csv_files_at,
     file_size,
+    filesystem_of,
     is_file,
     is_url,
+    on_each,
     open_lines,
     read_range,
 )
@@ -53,6 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Generator,
+        Iterable,
         Iterator,
     )
     from concurrent.futures import Future
@@ -67,7 +78,9 @@ if TYPE_CHECKING:
 # do (a limit), and the next ones grow.
 PART_BYTES = 1 << 23
 # (at a URL: a few requests side by side)
-_URL_PART_BYTES = 1 << 25
+_URL_PART_BYTES = 1 << 24
+# So many parts of files at URLs are cut at a time, each with a small request
+_CUT_AT_ONCE = 64
 _FIRST_PART_BYTES = 1 << 16
 _LAST_PART_BYTES = 1 << 20
 # What is read at a place of a sample
@@ -183,9 +196,24 @@ def column_names(format: CSVFormat, file: str) -> list[str] | None:
     return kept(f"names {format}", [file], lambda: _column_names(format, file))
 
 
+def names_of_files(format: CSVFormat, files: list[str]) -> dict[str, list[str] | None]:
+    """``column_names`` of each file."""
+    at_url = bool(files) and is_url(files[0])
+    if at_url:
+        # (asks for all at once)
+        changed_at(files)
+    names = on_each(lambda file: column_names(format, file), files, at_url)
+    return dict(zip(files, names, strict=True))
+
+
+def first_values(format: CSVFormat, file: str) -> int:
+    """``format.first_values``, looked up once."""
+    return kept(f"first values {format}", [file], lambda: format.first_values(file))
+
+
 def _column_names(format: CSVFormat, file: str) -> list[str] | None:
     with open_lines(file) as lines:
-        start = lines.read(format.first_values(file))
+        start = lines.read(first_values(format, file))
         if start.count(b'"') % 2:
             return None
         # (a value of the first row may have line breaks)
@@ -266,13 +294,14 @@ class CSVReader:
         self.ranges = ranges
         # parsers no thread uses at the moment, with their buffers
         self._idle: dict[tuple[str, ...], list[_Parser]] = {}
+        self._files_at_url: dict[str, StoredFile] = {}
 
     def _all_ranges(self) -> Iterator[tuple[str, int, int]]:
         if self.ranges is not None:
             yield from self.ranges
             return
         for file in self.files:
-            yield file, self.format.first_values(file), file_size(file)
+            yield file, first_values(self.format, file), file_size(file)
 
     def batches[T](
         self, then: Callable[[ArrayDict], T], few: bool = False
@@ -304,18 +333,17 @@ class CSVReader:
         self, then: Callable[[ArrayDict], T], few: bool = False
     ) -> Generator[T]:
         width = max(thread_count(), 1)
-        parts = self._parts(few)
+        ahead = Ahead(self._parts(few), self._fetched)
         pending: deque[tuple[_Part, Future[T]]] = deque()
 
-        def read(part: _Part) -> T:
-            return then(self.rows(part))
+        def read(part: _Part, fetched: Fetched | None = None) -> T:
+            return then(self.rows(part, fetched))
 
         def upcoming() -> tuple[_Part, Future[T]] | None:
-            while len(pending) < width + _READ_AHEAD:
-                part = next(parts, None)
-                if part is None:
-                    break
-                pending.append((part, pool.submit(read, part)))
+            for part, fetched in itertools.islice(
+                ahead, width + _READ_AHEAD - len(pending)
+            ):
+                pending.append((part, pool.submit(read, part, fetched)))
             return pending[0] if pending else None
 
         def read_on(part: _Part, error: _InsideQuotes) -> T:
@@ -354,9 +382,12 @@ class CSVReader:
                             other[name] = _for_both(other.get(name, type_), type_)
                     if not other:
                         yield out
+                    if not few:
+                        ahead.go_on()
                 if other:
                     raise OtherTypes(self.key, other)
             finally:
+                ahead.stop()
                 for _, future in pending:
                     future.cancel()
 
@@ -379,12 +410,11 @@ class CSVReader:
 
     def _parts(self, few: bool) -> Iterator[_Part]:
         size = _FIRST_PART_BYTES if few else PART_BYTES
+        if not few and any(map(is_url, self.names)):
+            yield from self._parts_at_url(self._all_ranges())
+            return
         for file, start, end in self._all_ranges():
-            most, least = (
-                (_URL_PART_BYTES, PART_BYTES)
-                if is_url(file)
-                else (PART_BYTES, _LAST_PART_BYTES)
-            )
+            most, least = PART_BYTES, _LAST_PART_BYTES
             with open_lines(file) as lines:
                 while start < end:
                     stop = end
@@ -398,8 +428,49 @@ class CSVReader:
                     start = stop
                     size = min(2 * size, most)
 
-    def rows(self, part: _Part) -> ArrayDict:
-        """The rows of ``part``, in the types the columns are planned with."""
+    def _parts_at_url(self, ranges: Iterable[tuple[str, int, int]]) -> Iterator[_Part]:
+        def wanted() -> Iterator[_Part]:
+            for file, start, end in ranges:
+                if start >= end:
+                    continue
+                n = max(round((end - start) / _URL_PART_BYTES), 1)
+                cuts = [start + (end - start) * i // n for i in range(n + 1)]
+                for a, b in itertools.pairwise(cuts):
+                    yield _Part(file, a, b)
+
+        def stop(part: _Part) -> int:
+            """The end of the line that the last byte is in."""
+            file = self._stored(part.file)
+            at, end = part.stop - 1, file.size()
+            while at < end:
+                bytes_ = file.read(at, min(_PLACE_BYTES, end - at)).to_pybytes()
+                if (found := bytes_.find(b"\n")) >= 0:
+                    return at + found + 1
+                at += len(bytes_)
+            return end
+
+        before = _Part("", 0, 0)
+        for some in itertools.batched(wanted(), _CUT_AT_ONCE):
+            for part, end in zip(some, on_each(stop, some, at_url=True), strict=True):
+                start = before.stop if part.file == before.file else part.start
+                before = _Part(part.file, max(start, part.start), end)
+                if before.start < end:
+                    yield before
+
+    def _stored(self, file: str) -> StoredFile:
+        if file not in self._files_at_url:
+            self._files_at_url[file] = StoredFile(*filesystem_of(file))
+        return self._files_at_url[file]
+
+    def _fetched(self, part: _Part) -> Fetched | None:
+        """The bytes of a part of a file at a URL, on their way."""
+        if not is_url(part.file):
+            return None
+        return Fetched(self._stored(part.file), [Range(part.start, part.stop)])
+
+    def rows(self, part: _Part, fetched: Fetched | None = None) -> ArrayDict:
+        """The rows of ``part``, in the types the columns are planned with. ``fetched``:
+        its bytes, if they are on their way."""
         names = tuple(self.names[part.file])
         idle = self._idle.setdefault(names, [])
         try:
@@ -407,7 +478,7 @@ class CSVReader:
         except IndexError:
             parser = _Parser(names, self.types, self.format.sep, self.nullable)
         try:
-            columns = parser.read(part)
+            columns = parser.read(part, fetched)
         except _InsideQuotes:
             raise
         except ParserError as error:
@@ -488,10 +559,12 @@ class _Parser:
         self._columns = list(types)
         self._names = list(names)
 
-    def read(self, part: _Part) -> dict[str, ArrayLike]:
+    def read(self, part: _Part, fetched: Fetched | None = None) -> dict[str, ArrayLike]:
         # (mapped, not read: copying it takes a fifth of the time of parsing. The parser
         # lets go of it with the next part)
-        if is_url(part.file):
+        if fetched is not None:
+            data = memoryview(fetched.buffers()[0]).cast("B")
+        elif is_url(part.file):
             data = memoryview(read_range(part.file, part.start, part.stop)).cast("B")
         else:
             data = _mapped(part)

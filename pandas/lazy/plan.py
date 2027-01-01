@@ -98,7 +98,7 @@ from pandas.lazy.files import (
     file_size,
     files_at,
     is_url,
-    open_lines,
+    starts_of,
 )
 from pandas.lazy.ir import (
     Alias,
@@ -1174,70 +1174,18 @@ class CSVSource(LogicalPlan):
         based on file size and average row length from a sample.
         """
         try:
-            path = self.path
-            files = csv_files_at(path)
-            if files != [path]:
-                # Sum estimated row counts from all files
-                total = 0
-                for f in files:
-                    count = self._estimate_single_file_rows(f)
-                    if count is not None:
-                        total += count
-                return total if total > 0 else None
-
-            return self._estimate_single_file_rows(path)
+            files = csv_files_at(self.path)
+            rows = kept("csv rows", files, lambda: _csv_rows(files))
         except _ESTIMATE_ERRORS:
             return None
-
-    def _estimate_single_file_rows(self, path: str) -> int | None:
-        """Estimate row count for a single CSV file."""
-        try:
-            n_bytes = file_size(path)
-
-            # For compressed files, estimate is less accurate
-            if path.endswith(".gz"):
-                # Assume ~5x compression ratio
-                n_bytes *= 5
-
-            # Sample first 64KB to estimate average row length
-            sample_size = min(65536, n_bytes)
-            with open_lines(path) as f:
-                sample = f.read(sample_size)
-
-            # Handle gzip
-            if path.endswith(".gz"):
-                import gzip
-
-                with open_lines(path) as raw, gzip.open(raw, "rb") as f:
-                    sample = f.read(sample_size)
-                    # For gzip, use decompressed sample size ratio
-                    decompressed_size = len(sample)
-                    if decompressed_size > 0:
-                        n_bytes = int(n_bytes * (decompressed_size / sample_size) * 5)
-                    sample_size = decompressed_size
-
-            # Count newlines in sample
-            newlines = sample.count(b"\n")
-            if newlines == 0:
-                return None
-
-            # Estimate average row length
-            avg_row_len = sample_size / newlines
-
-            # Estimate total rows
-            estimated_rows = int(n_bytes / avg_row_len)
-
-            # Subtract header row if present
-            if self.header:
-                estimated_rows -= 1
-
-            # Apply selectivity estimate if predicate is present
-            if self.predicate is not None:
-                estimated_rows = int(estimated_rows * 0.3)
-
-            return max(1, estimated_rows)
-        except _ESTIMATE_ERRORS:
+        if rows is None:
             return None
+        if self.header:
+            rows -= len(files)
+        # Apply selectivity estimate if predicate is present
+        if self.predicate is not None:
+            rows *= 0.3
+        return max(1, int(rows))
 
     def __repr__(self) -> str:
         parts = [f"path={self.path!r}"]
@@ -1248,6 +1196,33 @@ class CSVSource(LogicalPlan):
         if self.sep != ",":
             parts.append(f"sep={self.sep!r}")
         return f"CSVSource({', '.join(parts)})"
+
+
+# Of more files than these, some tell how long a line is
+_SAMPLED_FILES = 8
+_SAMPLED_BYTES = 1 << 16
+# A guess, where the size of the text is not known
+_COMPRESSED_TO = 5
+
+
+def _csv_rows(files: list[str]) -> float | None:
+    """About how many lines CSV files have, by their sizes and the first lines of some
+    of them."""
+    step = max(len(files) / _SAMPLED_FILES, 1)
+    sampled = [files[int(i * step)] for i in range(min(len(files), _SAMPLED_FILES))]
+    n_bytes = lines = 0
+    for file, start in zip(sampled, starts_of(sampled, _SAMPLED_BYTES), strict=True):
+        if file.endswith(".gz"):
+            start = zlib.decompressobj(wbits=31).decompress(start, _SAMPLED_BYTES)
+        n_bytes += len(start)
+        lines += start.count(b"\n")
+    if not lines:
+        return None
+    size = sum(
+        file_size(file) * (_COMPRESSED_TO if file.endswith(".gz") else 1)
+        for file in files
+    )
+    return size * lines / n_bytes
 
 
 def _may_miss_by_value(exprs: tuple[Expr, ...], plan: LogicalPlan) -> bool:
