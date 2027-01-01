@@ -946,6 +946,34 @@ class TestManyValues:
         assert result[is_na].sum() == values.isna().sum()
 
 
+@pytest.mark.parametrize("dtype", [np.int64, np.float64])
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("use_mask", [True, False])
+@pytest.mark.parametrize("n_distinct", [3, 500, 1000])
+def test_value_count_order(dtype, dropna, use_mask, n_distinct):
+    # the counts are found by key if there are few keys, else by going through
+    # the table
+    rng = np.random.default_rng(2)
+    distinct = rng.permutation(10**6)[:n_distinct] * 1009
+    values = distinct[rng.permutation(np.arange(1000) % n_distinct)].astype(dtype)
+    mask = rng.random(1000) < 0.1 if use_mask else None
+
+    keys, counts, na_pos = ht.value_count(values, dropna, mask=mask)
+
+    expected = {}
+    for i, value in enumerate(values.tolist()):
+        if use_mask and mask[i]:
+            if dropna:
+                continue
+            value = "missing"
+        expected[value] = expected.get(value, 0) + 1
+    result = keys.tolist()
+    if na_pos >= 0:
+        result[na_pos] = "missing"
+    assert result == list(expected)
+    assert counts.tolist() == list(expected.values())
+
+
 class TestSmallIntegerRange:
     # integers that cover a small range are looked up in an array, without hashing
 

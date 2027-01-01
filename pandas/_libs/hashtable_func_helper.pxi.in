@@ -103,6 +103,12 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
         bint isna_entry = False
 
         int64_t[::1] result_counts
+        {{if dtype != 'object'}}
+        # Counts below 2**32 leave half of a 64-bit value of the table unused: it
+        # holds the position of the key in result_keys
+        bint has_positions = sizeof(size_t) == 8 and n < UINT32_MAX
+        uint64_t position = 0
+        {{endif}}
 
     # we track the order in which keys are first seen (GH39009),
     # khash-map isn't insertion-ordered, thus:
@@ -163,7 +169,9 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
                         k = kh_put_{{ttype}}(table, val, &ret)
                         if ret < 0:
                             raise MemoryError()
-                        table.vals[k] = 1
+                        if has_positions:
+                            position = result_keys.data.size
+                        table.vals[k] = <size_t>(position << 32 | 1)
                         result_keys.append(val)
         {{endif}}
 
@@ -173,6 +181,19 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
 
         result_counts = np.empty(table.size + na_add, dtype=np.int64)
 
+        {{if dtype != 'object'}}
+        # Going through the table is faster than to look up each key, unless the
+        # table is almost empty
+        if has_positions and table.size >= table.n_buckets // 8:
+            for k in range(table.n_buckets):
+                if kh_exist_{{ttype}}(table, k):
+                    position = <uint64_t>table.vals[k] >> 32
+                    result_counts[position] = table.vals[k] & UINT32_MAX
+            if na_pos >= 0:
+                result_counts[na_pos] = na_counter
+            return result_keys.to_array(), result_counts.base, na_pos
+
+        {{endif}}
         for i in range(table.size + na_add):
             if i == na_pos:
                 result_counts[i] = na_counter
@@ -181,6 +202,11 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
             k = kh_get_{{ttype}}(table, result_keys.data[i])
             {{else}}
             k = kh_get_{{ttype}}(table, result_keys.data.data[i])
+            {{endif}}
+            {{if dtype != 'object'}}
+            if has_positions:
+                result_counts[i] = table.vals[k] & UINT32_MAX
+                continue
             {{endif}}
             result_counts[i] = table.vals[k]
 
