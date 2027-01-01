@@ -899,6 +899,53 @@ def test_unique_label_indices():
     tm.assert_numpy_array_equal(left, right, check_dtype=False)
 
 
+@pytest.mark.parametrize("n_distinct", [10, 150_000, 300_000, 2_000_000])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "int32", "Int64"])
+class TestManyValues:
+    # from two million values on, tables start small and grow to an estimated size
+
+    @pytest.fixture
+    def values(self, n_distinct, dtype):
+        N = 2_000_000
+        rng = np.random.default_rng(2)
+        if n_distinct == N:
+            positions = rng.permutation(N)
+        else:
+            positions = rng.integers(0, n_distinct, N)
+        # spread out, but small enough to be exact in every dtype
+        values = pd.Series(positions * 1009 - 10**6).astype(dtype)
+        if dtype == "Int64":
+            values[::7] = pd.NA
+        elif dtype == "float64":
+            values[::7] = np.nan
+        return values
+
+    def test_factorize(self, values):
+        codes, uniques = pd.factorize(values)
+        missing = values.isna().to_numpy()
+        assert (codes[missing] == -1).all()
+        present = values[~missing].to_numpy()
+        # the uniques are in order of appearance
+        expected, first = np.unique(present, return_index=True)
+        expected = expected[np.argsort(first)]
+        tm.assert_numpy_array_equal(np.asarray(uniques, dtype=present.dtype), expected)
+        tm.assert_numpy_array_equal(expected[codes[~missing]], present)
+
+    def test_value_counts(self, values):
+        result = values.value_counts(sort=False, dropna=False)
+        present = values.dropna().to_numpy()
+        keys, first, counts = np.unique(present, return_index=True, return_counts=True)
+        order = np.argsort(first)
+        is_na = np.asarray(result.index.isna())
+        tm.assert_numpy_array_equal(
+            np.asarray(result.index[~is_na], dtype=present.dtype), keys[order]
+        )
+        tm.assert_numpy_array_equal(
+            result.to_numpy(dtype=np.int64)[~is_na], counts[order].astype(np.int64)
+        )
+        assert result[is_na].sum() == values.isna().sum()
+
+
 class TestSmallIntegerRange:
     # integers that cover a small range are looked up in an array, without hashing
 

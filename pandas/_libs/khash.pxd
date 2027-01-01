@@ -143,6 +143,9 @@ cdef extern from "pandas/vendored/klib/khash_python.h":
     bint kh_exist_strbox(kh_strbox_t*, khiter_t) nogil
 
     khuint_t kh_needed_n_buckets(khuint_t element_n) nogil
+    khuint_t kh_estimated_n_buckets(
+        size_t n_distinct, size_t n_seen, size_t n
+    ) nogil
 
 
 cdef inline int raise_if_errors() except -1:

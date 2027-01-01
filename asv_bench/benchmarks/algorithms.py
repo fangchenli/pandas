@@ -64,6 +64,29 @@ class Factorize:
         pd.factorize(self.data, sort=sort)
 
 
+class ManyValues:
+    # the table does not fit in the CPU cache if it has room for all values
+    params = [[100, 100_000, 3_000_000], ["int64", "float64", "datetime64[ns]"]]
+    param_names = ["n_distinct", "dtype"]
+
+    def setup(self, n_distinct, dtype):
+        N = 3 * 10**6
+        rng = np.random.default_rng(1)
+        distinct = np.unique(rng.integers(0, 2**52, 2 * n_distinct))
+        distinct = rng.permutation(distinct)[:n_distinct]
+        if n_distinct == N:
+            values = distinct
+        else:
+            values = distinct[rng.integers(0, n_distinct, N)]
+        self.series = pd.Series(values).astype(dtype)
+
+    def time_factorize(self, n_distinct, dtype):
+        pd.factorize(self.series)
+
+    def time_value_counts(self, n_distinct, dtype):
+        self.series.value_counts(sort=False)
+
+
 class FactorizePeakmem:
     # peakmem is driven by allocation patterns that vary by dtype; unique/sort
     # are held fixed to keep this benchmark small.

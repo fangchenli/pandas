@@ -26,6 +26,7 @@ from pandas._libs.khash cimport (
     are_equivalent_float64_t,
     are_equivalent_khcomplex64_t,
     are_equivalent_khcomplex128_t,
+    kh_estimated_n_buckets,
     kh_needed_n_buckets,
     kh_python_hash_equal,
     kh_python_hash_func,
@@ -59,7 +60,21 @@ def _set_khash_alloc_fail_countdown(int countdown) -> int:
 SIZE_HINT_LIMIT = (1 << 20) + 7
 
 
+cpdef Py_ssize_t get_start_size_hint(Py_ssize_t n) noexcept:
+    """
+    Number of elements to make room for before n values are looked at.
+
+    There may be far fewer distinct values than values. A table for all of many
+    values is then slow, as it does not fit in the CPU cache: start with one that
+    does. It grows to the size that seems needed, see kh_estimated_n_buckets.
+    """
+    return 200_000 if n >= 2_000_000 else n
+
+
 cdef Py_ssize_t _INIT_VEC_CAP = 128
+
+# Number of distinct values from which on a table grows to an estimated size
+cdef Py_ssize_t LARGE_SIZE = 100_000
 
 # Integers are looked up in an array instead of a hash table if they cover a range
 # of at most this many times the number of values, see hashtable_range_helper.pxi

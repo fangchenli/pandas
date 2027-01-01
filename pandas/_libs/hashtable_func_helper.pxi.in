@@ -132,7 +132,7 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
                     table.vals[k] = 1
                     result_keys.append(val)
         {{else}}
-        if kh_resize_{{ttype}}(table, n) < 0:
+        if kh_resize_{{ttype}}(table, get_start_size_hint(n)) < 0:
             raise MemoryError()
 
         for i in range(n):
@@ -157,6 +157,9 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
                     if k != table.n_buckets:
                         table.vals[k] += 1
                     else:
+                        if (table.n_occupied >= table.upper_bound
+                                and grow_{{ttype}}(table, i, n) < 0):
+                            raise MemoryError()
                         k = kh_put_{{ttype}}(table, val, &ret)
                         if ret < 0:
                             raise MemoryError()

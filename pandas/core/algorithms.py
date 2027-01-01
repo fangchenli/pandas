@@ -826,7 +826,10 @@ def factorize_array(
             values, na_value=na_value, mask=mask, ignore_na=use_na_sentinel
         )
     if result is None:
-        table = hash_klass(size_hint or len(values))
+        size_hint = size_hint or len(values)
+        if values.dtype != object:
+            size_hint = htable.get_start_size_hint(size_hint)
+        table = hash_klass(size_hint)
         result = table.factorize(
             values,
             na_sentinel=-1,

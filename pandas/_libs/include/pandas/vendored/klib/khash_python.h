@@ -719,3 +719,24 @@ static inline khuint_t kh_needed_n_buckets(khuint_t n_elements) {
   khuint_t upper_bound = (khuint_t)(candidate * __ac_HASH_UPPER + 0.5);
   return (upper_bound < n_elements) ? 2 * candidate : candidate;
 }
+
+// utility function: number of buckets to grow a table to, given that the first
+// n_seen of n values had n_distinct distinct ones.
+// Of values drawn at random from d distinct ones, the first n_seen have about
+// d * (1 - exp(-n_seen / d)) distinct ones; the first terms are solved for d.
+static inline khuint_t kh_estimated_n_buckets(size_t n_distinct, size_t n_seen,
+                                              size_t n) {
+  double estimate = (double)n;
+  if (n_distinct < n_seen) {
+    const double duplicated = 1.0 - (double)n_distinct / (double)n_seen;
+    const double seen_per_distinct =
+        2.0 * duplicated * (1.0 + 2.0 / 3.0 * duplicated);
+    // half more than estimated, so that a low estimate rarely grows again
+    const double distinct = 1.5 * (double)n_seen / seen_per_distinct;
+    if (distinct < estimate)
+      estimate = distinct;
+  }
+  // the largest number of elements that kh_needed_n_buckets can handle
+  const double limit = (double)((khuint_t)1 << 30);
+  return kh_needed_n_buckets((khuint_t)(estimate < limit ? estimate : limit));
+}

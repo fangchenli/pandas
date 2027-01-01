@@ -316,6 +316,21 @@ dtypes = [('Complex128', 'complex128', 'khcomplex128_t', 'to_khcomplex128_t'),
 
 {{for name, dtype, c_type, to_c_type in dtypes}}
 
+cdef int grow_{{dtype}}(
+    kh_{{dtype}}_t *table, Py_ssize_t n_seen, Py_ssize_t n
+) noexcept nogil:
+    """
+    Make room at once for as many distinct values as n values seem to have.
+
+    Returns a negative number if there is not enough memory.
+    """
+    cdef uint32_t n_buckets = kh_estimated_n_buckets(table.size, n_seen, n)
+
+    if n_buckets <= table.n_buckets:
+        return 0
+    return kh_resize_{{dtype}}(table, n_buckets)
+
+
 cdef class {{name}}HashTable(HashTable):
 
     def __cinit__(self, int64_t size_hint=1, bint uses_mask=False):
@@ -696,10 +711,6 @@ cdef class {{name}}HashTable(HashTable):
 
                 if k == self.table.n_buckets:
                     # k hasn't been seen yet
-                    k = kh_put_{{dtype}}(self.table, val, &ret)
-                    if ret < 0:
-                        raise MemoryError()
-
                     if needs_resize(ud.size, ud.capacity):
                         with gil:
                             if uniques.external_view_exists:
@@ -713,6 +724,15 @@ cdef class {{name}}HashTable(HashTable):
                                                      "result_mask held, but "
                                                      "Vector.resize() needed")
                                 result_mask.resize(result_mask.data.capacity * 4)
+                        # a good moment for the table to grow as well, which
+                        # would otherwise move all keys at each doubling
+                        if ud.size >= LARGE_SIZE and grow_{{dtype}}(self.table, i, n) < 0:
+                            raise MemoryError()
+
+                    k = kh_put_{{dtype}}(self.table, val, &ret)
+                    if ret < 0:
+                        raise MemoryError()
+
                     append_data_{{dtype}}(ud, val)
                     if use_result_mask:
                         append_data_uint8(rmd, 0)
