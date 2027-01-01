@@ -4,6 +4,7 @@ from cpython.ref cimport (
     Py_INCREF,
     PyObject,
 )
+from libc.stdint cimport UINT32_MAX
 from libc.stdlib cimport (
     free,
     malloc,
@@ -60,7 +61,13 @@ SIZE_HINT_LIMIT = (1 << 20) + 7
 
 cdef Py_ssize_t _INIT_VEC_CAP = 128
 
+# Integers are looked up in an array instead of a hash table if they cover a range
+# of at most this many times the number of values, see hashtable_range_helper.pxi
+cdef enum:
+    RANGE_LIMIT = 4
+
 include "hashtable_class_helper.pxi"
+include "hashtable_range_helper.pxi"
 include "hashtable_func_helper.pxi"
 
 

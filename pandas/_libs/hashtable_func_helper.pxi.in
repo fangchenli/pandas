@@ -523,6 +523,16 @@ ctypedef fused htfunc_t:
 
 
 cpdef value_count(ndarray[htfunc_t] values, bint dropna, const uint8_t[:] mask=None):
+    if (
+        htfunc_t is int8_t or htfunc_t is int16_t
+        or htfunc_t is int32_t or htfunc_t is int64_t
+        or htfunc_t is uint8_t or htfunc_t is uint16_t
+        or htfunc_t is uint32_t or htfunc_t is uint64_t
+    ):
+        result = value_count_range[htfunc_t](values, dropna, mask)
+        if result is not None:
+            return result
+
     if htfunc_t is object:
         return value_count_object(values, dropna, mask=mask)
 
@@ -559,6 +569,16 @@ cpdef value_count(ndarray[htfunc_t] values, bint dropna, const uint8_t[:] mask=N
 
 
 cpdef duplicated(ndarray[htfunc_t] values, object keep="first", const uint8_t[:] mask=None):
+    if (
+        htfunc_t is int8_t or htfunc_t is int16_t
+        or htfunc_t is int32_t or htfunc_t is int64_t
+        or htfunc_t is uint8_t or htfunc_t is uint16_t
+        or htfunc_t is uint32_t or htfunc_t is uint64_t
+    ):
+        result = duplicated_range[htfunc_t](values, keep, mask)
+        if result is not None:
+            return result
+
     if htfunc_t is object:
         return duplicated_object(values, keep, mask=mask)
 
@@ -595,6 +615,16 @@ cpdef duplicated(ndarray[htfunc_t] values, object keep="first", const uint8_t[:]
 
 
 cpdef ismember(ndarray[htfunc_t] arr, ndarray[htfunc_t] values):
+    if (
+        htfunc_t is int8_t or htfunc_t is int16_t
+        or htfunc_t is int32_t or htfunc_t is int64_t
+        or htfunc_t is uint8_t or htfunc_t is uint16_t
+        or htfunc_t is uint32_t or htfunc_t is uint64_t
+    ):
+        result = ismember_range[htfunc_t](arr, values)
+        if result is not None:
+            return result
+
     if htfunc_t is object:
         return ismember_object(arr, values)
 
