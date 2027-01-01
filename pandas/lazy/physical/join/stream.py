@@ -9,7 +9,8 @@ joins, so its result is the union of each batch's result: the other
 tables are run and their lookups built once, for the first batch
 (``jointree.KeptTables``), and every batch is probed through them. The
 consumer above takes the results batch by batch where it can (a group-by
-that takes batches, physical/groupby/stream.py), or joined into one.
+that takes batches, physical/groupby/stream.py), or joined into one. The
+distinct rows of such a scan stream through a chain in the same way.
 
 A chain whose consumer sees the row order streams its first table only: the
 rows come in that table's order, and each batch's are put in the order of the

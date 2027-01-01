@@ -400,6 +400,38 @@ class TestDistinct:
         # the file decodes to ~19 MB: it streams under the small budgets
         assert held == ([] if budget == "1GB" else [True])
 
+    @pytest.mark.parametrize("keys", [("a", "b"), ("a", "b", "c", "q")])
+    @pytest.mark.parametrize("order_seen", [True, False])
+    @pytest.mark.parametrize("budget", ["64KB", "1MB"])
+    def test_distinct_streams_through_a_chain(
+        self, star, streamed, keys, order_seen, budget
+    ):
+        # the distinct rows of a file too big to read whole come to the chain in
+        # batches, as the file's would
+        def query(fact, da, db, dc):
+            rows = (
+                fact.with_columns((col("v") * 2).alias("w"))
+                .filter(col("q") < 40)
+                .distinct(*keys)
+            )
+            joined = rows.join(da, on="a").join(db, on="b").join(dc, on="c")
+            if order_seen:
+                return joined.select("a", "b", "w", "name", "z")
+            totals = joined.group_by("name").agg(
+                col("w").sum().alias("ws"), col("a").count().alias("n")
+            )
+            return totals.sort("name")
+
+        _check(query, star, budget=budget)
+        assert streamed
+
+    def test_distinct_that_fits_is_joined_whole(self, star, streamed):
+        def query(fact, da, db, dc):
+            return fact.distinct("a", "b").join(db, on="b").join(dc, on="c")
+
+        _check(query, star, budget="1GB")
+        assert not streamed
+
     def test_distinct_feeding_a_semi_join(self, star):
         def query(fact, da, db, dc):
             keys = fact.filter(col("q") < 3).select("a").distinct()

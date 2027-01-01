@@ -237,12 +237,12 @@ def takes_join_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
 
 
 def is_streamed_base(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
-    """Whether a pipeline feeds a join chain with the concat of files that
-    streams through it."""
+    """Whether a pipeline feeds a join chain with the concat of files, or the distinct
+    rows of one, that streams through it."""
     source, sink = pipeline.source_sink, pipeline.sink
     return (
         isinstance(source, NodeSink)
-        and isinstance(source.node, PhysicalConcat)
+        and isinstance(source.node, (PhysicalConcat, PhysicalDistinct))
         and isinstance(sink, NodeSink)
         and isinstance(sink.node, PhysicalJoinChain)
         and _joins_in_batches(ctx)

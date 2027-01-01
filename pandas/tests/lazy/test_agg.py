@@ -623,6 +623,53 @@ class TestGroupByHead:
         tm.assert_frame_equal(eager, phys, check_dtype=False)
         assert eager["gk"].tolist() == [10, 20]
 
+    @pytest.mark.parametrize(
+        "kind, as_distinct",
+        [
+            ("int64", True),
+            ("Int64", True),
+            ("int64[pyarrow]", True),
+            ("str", True),
+            ("bool", True),
+            ("datetime64[ns]", True),
+            ("timestamp[us][pyarrow]", True),
+            # -0.0 and 0.0, and the missing values of a category, are told
+            # apart as a group-by does
+            ("float64", False),
+            ("category", False),
+        ],
+    )
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_head_of_each_kind_of_key(self, kind, as_distinct, n):
+        # the first row of each key is a distinct by the keys, which need not
+        # hold its input whole; rows whose key is missing belong to no group
+        rng = np.random.default_rng(5)
+        rows = 3_000
+        numbers = pd.Series(rng.integers(0, 40, rows))
+        if kind in ("str", "category"):
+            key = ("k" + numbers.astype(str)).astype(kind)
+        elif kind in ("datetime64[ns]", "timestamp[us][pyarrow]"):
+            key = (
+                pd.Timestamp("2024-01-01") + pd.to_timedelta(numbers, unit="D")
+            ).astype(kind)
+        elif kind == "bool":
+            key = numbers > 20
+        else:
+            key = numbers.astype(kind)
+        if kind not in ("int64", "bool"):
+            key = key.mask(rng.random(rows) < 0.1)
+        df = pd.DataFrame(
+            {"k": key, "j": rng.integers(0, 3, rows), "v": np.arange(rows)}
+        )
+        query = df.lazy().group_by("k", "j").head(n)
+        plan = query.explain(physical=True)
+        assert ("PhysicalDistinct" in plan) == (as_distinct and n == 1)
+        expected = df.groupby(["k", "j"], sort=False, observed=True).head(n)
+        tm.assert_frame_equal(query.collect(preserve_index=True), expected)
+        expected = expected.reset_index(drop=True)
+        for budget in (None, "1MB"):
+            tm.assert_frame_equal(query.collect(memory_budget=budget), expected)
+
 
 class TestCorrPairwiseComplete:
     """Regression: corr must use pairwise-complete pairs (drop a row when

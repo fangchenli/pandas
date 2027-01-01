@@ -8,8 +8,12 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import numpy as np
+import pyarrow as pa
+
 from pandas.lazy.expr import (
     Expr,
+    col,
     extract_output_name,
 )
 from pandas.lazy.ir import (
@@ -114,12 +118,46 @@ from pandas.lazy.walk import (
 if TYPE_CHECKING:
     import pandas as pd
     from pandas.lazy.backends.budget import MemoryBudget
-    from pandas.lazy.types import Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 
 # =============================================================================
 # Physical Planner
 # =============================================================================
+
+
+def _first_of_each_key(node: GroupByHead, keys: tuple[str, ...]) -> Distinct | None:
+    """``head(1)`` of groups as a distinct by the keys, which need not hold its input
+    whole: of the rows whose keys are not missing, the first of each key. None for keys
+    that a distinct does not tell apart as a group-by does (floats, categories, Python
+    objects)."""
+    if node.n != 1:
+        return None
+    fields = node.input.resolve_schema().fields
+    there = None
+    for name in keys:
+        dtype = fields[name]
+        if dtype.categorical is not None or not (
+            dtype.is_string()
+            or dtype.is_boolean()
+            or dtype.is_datetime()
+            or _is_whole_number(dtype)
+        ):
+            return None
+        if dtype.nullable or dtype.is_datetime():  # (NaT)
+            test = col(name).is_not_null()
+            there = test if there is None else there & test
+    rows = node.input if there is None else Filter(node.input, there)
+    return Distinct(rows, keys)
+
+
+def _is_whole_number(dtype: LazyDtype) -> bool:
+    if dtype.arrow_type is not None:
+        return pa.types.is_integer(dtype.arrow_type)
+    return dtype.numpy_dtype is not None and np.dtype(dtype.numpy_dtype).kind in "iu"
 
 
 def _numbers_of_categories(join: Join) -> Join:
@@ -558,9 +596,12 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_group_by_head(self, node: GroupByHead) -> PhysicalGroupByHead:
+    def _plan_group_by_head(self, node: GroupByHead) -> PhysicalPlan:
         """Plan a GroupByHead (group-wise head; a pipeline breaker)."""
         group_keys = tuple(extract_output_name(e) for e in node.group_by)
+        first = _first_of_each_key(node, group_keys)
+        if first is not None:
+            return self._plan_recursive(first)
         return PhysicalGroupByHead(
             input=self._materialize_for_breaker(node.input, "group_by_head"),
             group_keys=group_keys,

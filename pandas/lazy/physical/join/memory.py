@@ -6,7 +6,8 @@ A join chain keeps every table but the one that streams through it
 (physical/join/stream.py), with their lookups, from its first batch to its
 last. Before a query reads any data this module decides
 
-- which table streams (``stream_slot``: the largest);
+- which table streams (``stream_slot``: the largest, a file scan or the distinct rows
+  of one);
 - which of the others are split by key because together they may not fit
   (``split_tables``; they are joined group by group, physical/join/split.py);
 - which tables of a left, semi or anti join are read batch by batch
@@ -46,6 +47,8 @@ from pandas.lazy.backends.join_keys import (
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
+from pandas.lazy.physical.by_row import works_by_row
+from pandas.lazy.physical.distinct.distinct import PhysicalDistinct
 from pandas.lazy.physical.join.chain import (
     PhysicalJoinChain,
     runs_morsels,
@@ -58,6 +61,7 @@ from pandas.lazy.physical.partitions import (
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.reshape import PhysicalConcat
+from pandas.lazy.physical.scan.csv import PhysicalCSVScan
 from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 from pandas.lazy.types import arrow_type_of_times
 
@@ -150,7 +154,9 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
     # other, give them so
     bases = chain.bases if chain.order_free else chain.bases[:1]
     return budget.choice(
-        chain, _slot_choice(chain), lambda: _largest_scan(bases, budget)
+        chain,
+        _slot_choice(chain),
+        lambda: _largest_scan(bases, budget, distincts=True),
     )
 
 
@@ -392,14 +398,48 @@ def fits_whole(
     return budget is None or _largest_scan(join.children(), budget) is None
 
 
-def _largest_scan(bases: Sequence[PhysicalPlan], budget: MemoryBudget) -> int | None:
+def _largest_scan(
+    bases: Sequence[PhysicalPlan], budget: MemoryBudget, distincts: bool = False
+) -> int | None:
+    """The largest of ``bases`` when it is too big to read whole: file scans, and with
+    ``distincts`` a distinct of a scan's batches, which gives its own."""
     tables = [_scans_of(base) for base in bases]
     sizes = [sum(scan.decoded_size() for scan in scans) for scans in tables]
+    deduplicated = set()
+    if distincts:
+        for i, base in enumerate(bases):
+            scan = None if tables[i] else _scan_of_distinct(base)
+            if scan is not None:
+                # (of the rows before the distinct: it may keep them all)
+                sizes[i] = budget.choice(scan, "scan_size", scan.decoded_size)
+                deduplicated.add(i)
     slot = max(range(len(sizes)), key=sizes.__getitem__)
+    if slot in deduplicated:
+        # (so the distinct takes batches: ``streamed_aggregate`` of engine/batches.py)
+        return slot if budget.too_big_to_read_whole(sizes[slot]) else None
     if not tables[slot]:
         return None
     held = sum(scan.held_size(scan.file_rows()) for scan in tables[slot])
     return slot if _is_too_big(sizes[slot], held, budget) else None
+
+
+def _scan_of_distinct(
+    base: PhysicalPlan,
+) -> PhysicalParquetScan | PhysicalCSVScan | None:
+    """The file scan of which ``base`` is the distinct rows, with nothing but operators
+    that work row by row below and above the distinct."""
+    while works_by_row(base):
+        base = base.children()[0]
+    if not isinstance(base, PhysicalDistinct) or base.sorted_by:
+        return None
+    base = base.input
+    while works_by_row(base):
+        base = base.children()[0]
+    if isinstance(base, PhysicalCSVScan) and not base.in_batches():
+        return None
+    if isinstance(base, (PhysicalParquetScan, PhysicalCSVScan)) and base.limit is None:
+        return base
+    return None
 
 
 def _is_too_big(decoded: int, held: int, budget: MemoryBudget) -> bool:

@@ -30,10 +30,10 @@ gives batches of whole row groups, and the operators above it take them:
 |---|---|---|
 | filter, columns, limit | each batch by itself | `engine/batches.py` |
 | group-by | a partial table per batch, or one table of all groups; if it does not fit, 64 parts by a hash of the key | `physical/groupby/stream.py` |
-| join | the largest table streams, the others are held; those that do not fit are split by the key, and the streamed one with them | `physical/join/memory.py`, `stream.py`, `side.py`, `split.py` |
+| join | the largest table streams, the others are held; those that do not fit are split by the key, and the streamed one with them. The table that streams is a file, a concat of files, or the distinct rows of a file | `physical/join/memory.py`, `stream.py`, `side.py`, `split.py` |
 | outer join in the order of its keys | both tables in ranges of the key | `physical/join/ranges.py` |
 | sort | 256 ranges of the first key, each sorted alone; or sorted runs that are merged | `physical/sort/ranges.py`, `stream.py` |
-| distinct | a table of the keys seen, or two passes over the file | `physical/distinct/` |
+| distinct | a table of the keys seen, or two passes over the file. `group_by(keys).head(1)` runs as a distinct by the keys | `physical/distinct/` |
 | window over groups | parts by a hash of the partition columns | `physical/window_stream.py` |
 | running statistics of a column | batch by batch, with the end of the batch before | `physical/running_stream.py` |
 | concat | its inputs one after the other | `physical/reshape.py` |
@@ -76,3 +76,6 @@ starts again with a type that holds both.
 - Windows that need the whole column or the rows after: `x - x.mean()`, `bfill`, negative
   shifts, `cum_mean`; windows over computed partition keys.
 - Columns that pandas holds as Python objects, such as decimals.
+- `group_by(keys).head(n)` for `n` over 1, or by floats, categories, dates or times in a
+  zone.
+- A table of an inner join that is the result of a group-by, a sort or another join.
