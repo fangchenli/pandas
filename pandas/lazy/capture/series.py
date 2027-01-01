@@ -78,6 +78,7 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
     free_names,
+    planned_dtype,
     reason,
     with_new_numbers,
 )
@@ -111,6 +112,7 @@ from pandas.lazy.capture.values import (
     fits,
     is_label,
     is_missing,
+    is_object_boolean,
     is_scalar,
     is_whole,
     join_missing,
@@ -260,6 +262,32 @@ class CaptureSeries(Proxy):
     def _dtype(self) -> LazyDtype:
         return dtype_of(*self._plan())
 
+    def _has_gaps(self, step: builtins.str) -> bool:
+        """Whether a value is missing, which takes a query."""
+        rows, expr = self._plan()
+        if not planned_dtype(rows, expr).nullable:
+            return False
+        self._session._record("run", step, "missing values in it?")
+        return bool(rows.aggregate([expr.is_null().any()])[0])
+
+    def _as_bool(self, step: builtins.str) -> CaptureSeries:
+        """True, False and NaN of objects as the NumPy bools that eager has where
+        none is missing, for a step that means something else with objects."""
+        rows, expr = self._plan()
+        if not is_object_boolean(rows, expr):
+            return self
+        if self._has_gaps(step):
+            raise Unsupported("True, False and NaN in a column of objects")
+        return self._with(expr.fill_null(False).cast(bool), self.name)
+
+    def _as_masked(self) -> CaptureSeries:
+        """True, False and NaN of objects as the masked booleans that a plan holds,
+        for a step that gives eager's answer for both."""
+        rows, expr = self._plan()
+        if not is_object_boolean(rows, expr):
+            return self
+        return self._with(expr.cast("boolean"), self.name)
+
     def _become(self, eager: Series) -> None:
         self._lent = {}
         self._rows, self._expr, self._eager = None, None, eager
@@ -349,6 +377,8 @@ class CaptureSeries(Proxy):
     def dtype(self) -> Any:
         if self._eager is not None:
             return self._eager.dtype
+        if is_object_boolean(*self._plan()) and not self._has_gaps("Series.dtype"):
+            return np.dtype(bool)  # as eager: objects only beside a missing value
         return stored_type(self._dtype())
 
     def __iter__(self) -> Iterator[object]:
@@ -429,6 +459,7 @@ class CaptureSeries(Proxy):
             return self._of_frame(frame._filter_outside(key))
         if not isinstance(key, CaptureSeries):
             return Now(lambda: Indexer(self, "[]")._read(key))
+        key = key._as_bool("Series.__getitem__")
         if not key._dtype().is_boolean():
             raise Unsupported("a key that is not a mask")
         # under its own name, by which the optimizer finds it (see ``isin``)
@@ -452,6 +483,7 @@ class CaptureSeries(Proxy):
 
     @captured
     def __invert__(self) -> Any:
+        self = self._as_bool("Series.__invert__")
         if not self._dtype().is_boolean():
             raise Unsupported("~ of a column that is not boolean")
         return self._with(~self._plan()[1], self.name)
@@ -675,6 +707,12 @@ class CaptureSeries(Proxy):
             ):
                 raise Unsupported("values of another type")
             return self._with(expr.fill_null(other), self.name)
+        if is_object_boolean(rows, expr) and type(value) in (bool, np.bool_):
+            # booleans from here on: eager keeps the objects, which it has for
+            # the missing values alone, and then takes ``~`` for one of numbers
+            return self._with(
+                expr.fill_null(literal(bool(value))).cast(bool), self.name
+            )
         if not can_store(self._dtype(), value):
             raise Unsupported("a value of another type")
         return self._with(expr.fill_null(literal(value)), self.name)
@@ -834,7 +872,19 @@ class CaptureSeries(Proxy):
                 lambda values: categories.of_values(values, dtype),
                 "the categories of the values",
             )
+        if is_object_boolean(*self._plan()):
+            if dtype is bool or (
+                isinstance(dtype, (str, np.dtype)) and dtype == "bool"
+            ):
+                # a missing value is True, as for any object that is not empty
+                filled = self._plan()[1].fill_null(lit(True))
+                return self._with(filled.cast(bool), self.name)
+            if isinstance(dtype, str) and dtype == "boolean":
+                return self._as_masked()
+            raise Unsupported(f"astype({dtype!r}) of True, False and NaN")
         have = self._dtype()
+        if dtype is bool and have.to_pandas_dtype() == bool:
+            return self._with(self._plan()[1], self.name)
         if (
             not UNRUN.get()
             and isinstance(self.dtype, CategoricalDtype)

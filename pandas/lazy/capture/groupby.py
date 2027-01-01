@@ -571,6 +571,9 @@ class CaptureGroupBy:
         if type(periods) is not int:
             raise Unsupported("several periods")
         moved = expr.lag(periods) if periods >= 0 else expr.lead(-periods)
+        if dtype.to_pandas_dtype() == bool:
+            # True, False and a missing value: objects in eager, as the plan knows
+            return moved.over(keys)
         # the engine's lag has missing values of its own, whatever the storage
         stored = dtype_of(self._plan()[0], expr.shift(periods)).to_pandas_dtype()
         return moved.over(keys).cast(stored)

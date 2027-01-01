@@ -49,6 +49,7 @@ from pandas.lazy.capture.numbered import (
 from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
+    planned_dtype,
 )
 from pandas.lazy.capture.unrun import (
     UNRUN,
@@ -59,8 +60,8 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
-from pandas.lazy.ir import FieldRef
 from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.types import LazyDtype
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -72,10 +73,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.rows import Rows
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
-    from pandas.lazy.types import (
-        LazyDtype,
-        Schema,
-    )
+    from pandas.lazy.types import Schema
 
 
 _SCALARS = (
@@ -167,16 +165,22 @@ def stored_type(dtype: LazyDtype) -> DtypeObj:
 
 
 def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:
-    known = rows.dtypes.get(id(expr))
-    if known is None:
-        schema = rows.reading([expr]).schema
-        if isinstance(expr._ir, FieldRef):
-            dtype = schema[expr._ir.name]
-        else:
-            dtype = infer_expr_dtype(expr._ir, schema)
-        # (the expression too, or another one could get its id)
-        known = rows.dtypes[id(expr)] = expr, dtype
-    return known[1]
+    """The type of ``expr`` as eager pandas has it. A True/False column that a
+    step gave gaps (a left join, a shift) is one of objects there, and a masked
+    boolean in the plan (``is_object_boolean``): as for any column of objects,
+    only what is written for it is planned."""
+    dtype = planned_dtype(rows, expr)
+    return _OBJECTS.with_nullable(dtype.nullable) if dtype.object_in_eager else dtype
+
+
+def is_object_boolean(rows: Rows, expr: Expr) -> bool:
+    """Whether ``expr`` is True, False and NaN in a column of objects in eager
+    pandas, which a comparison with a missing value tells apart from a masked
+    boolean: it is False there (``!=``: True)."""
+    return planned_dtype(rows, expr).object_in_eager
+
+
+_OBJECTS = LazyDtype.from_pandas_dtype(np.dtype(object))
 
 
 def stored_as(expr: Expr, dtype: Any, schema: Schema) -> Expr:

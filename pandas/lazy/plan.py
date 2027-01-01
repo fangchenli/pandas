@@ -144,6 +144,12 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
     """
     from pandas.core.dtypes.cast import find_common_type
 
+    if any(d.object_in_eager for d in dtypes):
+        # objects beside booleans are objects in eager
+        plain = [replace(d, object_in_eager=False) for d in dtypes]
+        out = _unify_concat_dtypes(plain)
+        masked = out.is_boolean() and out.arrow_type is None
+        return replace(out, object_in_eager=True) if masked else out
     first = dtypes[0]
     nullable = any(d.nullable for d in dtypes)
 

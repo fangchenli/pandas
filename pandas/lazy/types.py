@@ -86,6 +86,11 @@ class LazyDtype:
     # dictionary, see ``from_pandas_dtype``), for as long as an operation
     # hands the column on as it is. None once the categories are unknown.
     categorical: CategoricalDtype | None = None
+    # A NumPy bool column that a step gave missing values (a left join, a
+    # shift): masked here, a column of Python objects in eager pandas (True,
+    # False and NaN), in which a missing value compares False (``!=``: True).
+    # The engine does not read this; capture does, which promises eager's values.
+    object_in_eager: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.na_semantics is None:
@@ -365,7 +370,15 @@ class LazyDtype:
             if kind == "b":
                 # eager makes it an object column of True / False / NaN;
                 # a masked boolean holds the same without boxing a value
-                return LazyDtype("boolean", np.dtype("bool"), None, True, "na")
+                objects = self.na_semantics == "nan" or self.object_in_eager
+                return LazyDtype(
+                    "boolean",
+                    np.dtype("bool"),
+                    None,
+                    True,
+                    "na",
+                    object_in_eager=objects,
+                )
         return self.as_nullable()
 
     @property
@@ -389,6 +402,8 @@ class LazyDtype:
             parts.append("nullable")
         if self.na_semantics != self._default_na_semantics():
             parts.append(f"na={self.na_semantics}")
+        if self.object_in_eager:
+            parts.append("objects in eager")
         return f"LazyDtype({', '.join(parts)})"
 
 
@@ -580,6 +595,9 @@ class Schema:
             and [*self.fields] == [*other.fields]
             and self.index_fields == other.index_fields
             and [*self.index_fields] == [*other.index_fields]
+            # (which the comparison of the types leaves out)
+            and [d.object_in_eager for d in self.fields.values()]
+            == [d.object_in_eager for d in other.fields.values()]
         )
 
     @property

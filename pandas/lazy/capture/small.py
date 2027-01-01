@@ -292,11 +292,8 @@ def _with_room(table: Any, keys: list[object]) -> Any:
         types = {None: table.dtype}
     else:
         types = {k: t for k, t in table.dtypes.items() if k not in keys}
-    wider = {
-        name: "float64" if dtype.kind == "i" else "boolean"
-        for name, dtype in types.items()
-        if dtype.kind in "ib"
-    }
+    # (True and False become objects beside a missing value, here as in a plan)
+    wider = {name: "float64" for name, dtype in types.items() if dtype.kind == "i"}
     if not wider:
         return table
     return table.astype(wider if table.ndim == 2 else wider[None])

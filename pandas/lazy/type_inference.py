@@ -1103,7 +1103,7 @@ def _missing_in_numpy_bool(inner: LazyDtype) -> LazyDtype:
         and inner.na_semantics != "na"
         and inner.pandas_dtype is None
     ):
-        return _masked_bool()
+        return replace(_masked_bool(), object_in_eager=True)
     return inner.after_introducing_nulls()
 
 
@@ -1243,6 +1243,13 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
         or len(known) < len(values)
         or any(d.nullable for d in value_types)
     )
+    if nullable and result_dtype.is_boolean() and result_dtype.arrow_type is None:
+        # NumPy bools that are missing where no condition holds, or values of a
+        # column that is one of objects in eager, are objects there
+        if any(d.object_in_eager for d in value_types) or all(
+            d.na_semantics == "nan" for d in value_types
+        ):
+            return replace(_masked_bool(), object_in_eager=True)
     return result_dtype.with_nullable(nullable)
 
 

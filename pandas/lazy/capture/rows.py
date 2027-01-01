@@ -48,6 +48,7 @@ from pandas import (
     Series,
     isna,
 )
+from pandas.arrays import BooleanArray
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.labels import (
     index_of,
@@ -146,6 +147,39 @@ def as_output(expr: Expr, name: str) -> Expr:
     return (
         expr if isinstance(node, FieldRef) and node.name == name else expr.alias(name)
     )
+
+
+def planned_dtype(rows: Rows, expr: Expr) -> LazyDtype:
+    """The type of ``expr`` in a plan over ``rows``."""
+    known = rows.dtypes.get(id(expr))
+    if known is None:
+        schema = rows.reading([expr]).schema
+        if isinstance(expr._ir, FieldRef):
+            dtype = schema[expr._ir.name]
+        else:
+            dtype = infer_expr_dtype(expr._ir, schema)
+        # (the expression too, or another one could get its id)
+        known = rows.dtypes[id(expr)] = expr, dtype
+    return known[1]
+
+
+def with_objects(df: DataFrame, at: list[int]) -> DataFrame:
+    """A result of a plan with the columns ``at``, which a plan holds as masked
+    booleans (``LazyDtype.object_in_eager``), as eager pandas has them: True,
+    False and NaN in a column of objects, or bools if no value is missing."""
+    if not at:
+        return df
+    out = df.copy(deep=False)
+    for i in at:
+        values = df.iloc[:, i].array
+        if not isinstance(values, BooleanArray):
+            continue  # (filled and cast since)
+        if values._mask.any():
+            eager = values.to_numpy(dtype=object, na_value=np.nan)
+        else:
+            eager = values._data
+        out.isetitem(i, Series(eager, index=df.index, copy=False))
+    return out
 
 
 def free_names(prefix: str, taken: Iterable[Hashable]) -> Iterator[str]:
@@ -794,7 +828,16 @@ class Rows:
         self._index = out.index
         self._count = len(out)
         out.columns = index_of(columns)
-        return with_categories(out)
+        return self._as_eager(out, columns)
+
+    def _as_eager(self, out: DataFrame, columns: dict[Hashable, Expr]) -> DataFrame:
+        """``out`` of ``columns`` with the types that a plan held otherwise."""
+        objects = [
+            at
+            for at, expr in enumerate(columns.values())
+            if planned_dtype(self, expr).object_in_eager
+        ]
+        return with_objects(with_categories(out), objects)
 
     def _put_together(self, columns: dict[Hashable, Expr]) -> DataFrame | None:
         """``collect`` without a query, if every column was computed before."""
@@ -814,7 +857,7 @@ class Rows:
         if self._index is None:
             self._index = found[0].index
         self._count = len(self._index)
-        return with_categories(table(found, columns, self._index))
+        return self._as_eager(table(found, columns, self._index), columns)
 
     def labels(self) -> Index:
         """The index alone."""

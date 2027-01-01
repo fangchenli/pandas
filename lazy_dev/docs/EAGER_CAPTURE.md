@@ -34,6 +34,8 @@ compared and the numbers of each round are in its git history (until
 
 - Types follow lazy's rules, which know them before a query runs. Eager's depend
   on the values in places: a left merge keeps `int64` only if every row matched.
+- One type is eager's, because its values are: a True/False column with gaps (see
+  "True, False and NaN").
 - `sort_values` is stable here. Eager's default is not, so its order of ties is
   an accident of the algorithm.
 - Where eager is inconsistent, capture does the consistent thing. Each case is in
@@ -249,6 +251,35 @@ range of its own, so the type tells which one it stands for. No value is ever
 compared with them: `==` with an interval, `isin`, `fillna` and `map` go to eager.
 At 1M rows a filter that keeps all columns takes 90 ms, against 244 by way of the
 reference evaluator and 110 in eager.
+
+### True, False and NaN
+
+A NumPy `bool` column has no missing value. Where a step gives it gaps (the side of a
+left, right or outer merge that may find no partner, `shift`, `where` without another
+value, a `concat` with a frame that lacks the column), eager pandas holds True, False
+and NaN as Python objects, and a missing value then equals nothing: `flag != True`
+keeps the rows without a partner, and `up != up.shift()` is True in the first row.
+A masked `boolean`, which is what a lazy query gives, says `<NA>` to both, and a
+filter drops the row.
+
+Capture has eager's answer. The plan holds the column as a masked boolean and knows
+it for what it is (`LazyDtype.object_in_eager`, which the engine does not read):
+
+- `==` and `!=` with True, False or a column of booleans fill what is missing with
+  False and True. `&` and `|` take a missing value for False, as eager does.
+  `fillna(False)` and `astype(bool)` (a missing value is True) give NumPy bools.
+  `sum`, `mean`, `any`, `all`, `count` and `nunique` are the same for both.
+- `~flag` and `df[flag]` mean something only if no value is missing: eager has a
+  plain `bool` column then. A query finds out ("missing values in it?"), and with
+  gaps eager pandas raises its error.
+- For every other step the column is one of objects, which capture plans little
+  for: eager pandas does the step, on the column as it has it.
+- A result has eager's type: objects if a value is missing, `bool` if none is.
+  `dtypes` asks the query above.
+
+What differs: eager keeps the objects after `fillna(False)` or `ffill()`, here they
+are `bool` again. `~` of such objects is -2 and -1 in eager (Python's `~True`), and a
+mask here. A frame without rows has a `bool` column after `shift`, eager an object one.
 
 ### Steps of each row alone
 

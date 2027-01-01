@@ -23,11 +23,15 @@ from pandas.lazy.capture.numbered import (
     is_numbered,
 )
 from pandas.lazy.capture.reductions import REDUCTIONS
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    Unsupported,
+    planned_dtype,
+)
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.unrun import RowOfTotals
 from pandas.lazy.capture.values import (
     dtype_of,
+    is_object_boolean,
     is_scalar,
     literal,
     numbers_of,
@@ -39,6 +43,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pandas.lazy.capture.base import Proxy
+    from pandas.lazy.capture.rows import Rows
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import LazyDtype
 
@@ -113,6 +118,9 @@ def _binary(name: str) -> Callable[..., Any]:
             self, other = self._beside(other)
         rhs, label = self._operand(other)
         lhs = self._plan()[1]
+        rows = self._plan()[0]
+        if is_object_boolean(rows, lhs) or is_object_boolean(rows, rhs):
+            return self._with(_of_object_booleans(name, rows, lhs, rhs), label)
         if name in _LOGICAL and not (
             self._dtype().is_boolean() and dtype_of(self._plan()[0], rhs).is_boolean()
         ):
@@ -126,6 +134,32 @@ def _binary(name: str) -> Callable[..., Any]:
 
     method.__name__ = name
     return captured(method)
+
+
+def _of_object_booleans(name: str, rows: Rows, lhs: Expr, rhs: Expr) -> Expr:
+    """An operator on True, False and NaN in a column of objects and booleans, as
+    eager has it: a missing value equals nothing, and is False beside ``&`` or
+    ``|``."""
+    if name not in _OF_OBJECT_BOOLEANS:
+        raise Unsupported(f"{name} of True, False and NaN in a column of objects")
+    for expr in (lhs, rhs):
+        dtype = planned_dtype(rows, expr)
+        if not (dtype.object_in_eager or dtype.to_pandas_dtype() == bool):
+            raise Unsupported("True, False and NaN beside values of another type")
+    if name == "__eq__":
+        return (lhs == rhs).fill_null(False).cast(bool)
+    if name == "__ne__":
+        return (lhs != rhs).fill_null(True).cast(bool)
+    lhs, rhs = (
+        expr.fill_null(False).cast(bool)
+        if planned_dtype(rows, expr).object_in_eager
+        else expr
+        for expr in (lhs, rhs)
+    )
+    return lhs & rhs if "and" in name else lhs | rhs
+
+
+_OF_OBJECT_BOOLEANS = ("__eq__", "__ne__", "__and__", "__or__", "__rand__", "__ror__")
 
 
 _REFLECTED = {
@@ -240,8 +274,14 @@ for _cls in (CaptureFrame, CaptureSeries):
         setattr(_cls, _name, _in_place(_name))
 
 
+# what is the same of True, False and NaN in a column of objects as of masked booleans
+_OF_MASKED = ("sum", "mean", "any", "all", "count", "nunique")
+
+
 def _reduction(name: str) -> Callable[..., Any]:
     def method(self: CaptureSeries) -> Any:
+        if name in _OF_MASKED:
+            self = self._as_masked()
         return self._value(name)
 
     method.__name__ = name

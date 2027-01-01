@@ -108,6 +108,7 @@ from pandas.lazy.capture.values import (
     first_and_length,
     is_a_name,
     is_label,
+    is_object_boolean,
     is_scalar,
     level_numbers,
     literal,
@@ -362,7 +363,9 @@ class CaptureFrame(Proxy):
             return self._eager.dtypes
         assert self._rows is not None
         types = {
-            name: stored_type(dtype_of(self._rows, expr))
+            name: CaptureSeries(self._session, name, self._rows, expr).dtype
+            if is_object_boolean(self._rows, expr)
+            else stored_type(dtype_of(self._rows, expr))
             for name, expr in self._columns.items()
         }
         return Series(types, dtype=object).rename_axis(self._columns_name)
@@ -449,6 +452,8 @@ class CaptureFrame(Proxy):
     @captured
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, CaptureSeries):
+            if key._rows is self._rows and self._rows is not None:
+                key = key._as_bool("DataFrame.__getitem__")
             if not self._can_filter(key):
                 return self._filter_outside(key)
             return self._filter(key)
