@@ -6,8 +6,8 @@ several processes of one machine, and one on a Ray cluster**.
 `distributed.simulate.simulate` runs those stages one partition after another
 to check the results, `distributed.local.LocalWorkers` runs them on worker
 processes, and `distributed.on_ray.RayWorkers` on the machines of a Ray cluster.
-Ray has only been tried with several of its nodes on one machine, not over a
-real network. `collect(workers=...)` runs a query on either of the last two, and
+Ray has been tried with several of its nodes on one machine, and on three machines on
+Azure with TPC-H at scale 1, where every result was right. `collect(workers=...)` runs a query on either of the last two, and
 `sink_parquet(workers=...)` writes its result from the workers. `lazy_dev/etl/`
 has a pipeline for a Ray cluster on Azure.
 

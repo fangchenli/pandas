@@ -4,8 +4,13 @@ Raw files in Blob storage are cleaned, joined and written back as Parquet tables
 `pipeline.py`, on a Ray cluster in Kubernetes (AKS with KubeRay). It is what a real
 job looks like, and tests lazy pandas over a real network.
 
-**Nothing here has run on Azure yet.** The job ran on local workers, on a local Ray
-cluster, against Azurite (a local Blob server), and in Kubernetes in a container.
+**It ran on Azure at scale 1 on December 31, 2026**, with three E16ads_v6 workers. The
+job took 28 s and its totals were those of local runs. The 22 queries gave the engine's
+results, in 15.1 s on the cluster, 9.3 s with the engine on one machine, and 7.2 s with
+DuckDB there: this data is too small to gain from more machines. `up.sh` took 22
+minutes, 12 of them for the image, and a worker was ready in about 100 s. All of it took
+42 minutes and about $1.60. Larger data, a machine lost during a job, and the pool
+shrinking have not been tried on Azure.
 
 | File | What it does |
 |---|---|

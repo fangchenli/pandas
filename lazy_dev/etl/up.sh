@@ -10,7 +10,8 @@ azure group create -n "$GROUP" -l "$LOCATION" --tags project=lazy-pandas -o none
 azure deployment group create -g "$GROUP" -n cluster -f cluster.bicep \
     -p mostWorkers="$WORKERS" -o none
 registry=$(output registry)
-azure acr build --registry "$registry" --image "pipeline:$COMMIT" \
+# (with the group, or az looks in the default one of this machine, if it has one)
+azure acr build -g "$GROUP" --registry "$registry" --image "pipeline:$COMMIT" \
     --build-arg COMMIT="$COMMIT" -f Dockerfile . -o none
 
 azure aks get-credentials -g "$GROUP" -n "$(output cluster)" --file "$KUBECONFIG" \
