@@ -352,9 +352,8 @@ for this. Every other node uses its own formula over these sizes.
 
 December 2026, one container with 4 cores and 15 GB. The workers share the cores
 that the engine has to itself, so the difference is overhead. Every result was
-equal to the engine's. A cluster with a real network has not been tried
-(`lazy_dev/etl/` has a pipeline and
-the template of a cluster).
+equal to the engine's. `lazy_dev/etl/README.md`
+has the numbers of a cluster on Azure.
 
 | Seconds in total | Engine, 4 threads | 4 local workers | Ray, 2 nodes of 2 CPUs |
 |---|---|---|---|
