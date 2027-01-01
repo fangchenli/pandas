@@ -4,7 +4,8 @@ The 22 TPC-H queries from Parquet files in Blob storage.
 ``--on cluster`` runs them on the Ray cluster. ``--on engine`` and ``--on duckdb`` run
 them on this machine alone, each in a process of its own, so that a query that runs out
 of memory does not end the rest. The engine's results are kept in ``--out``, and the
-cluster's are compared with them. The times go there too, after every query.
+cluster's are compared with them. The times go there too, after every query, with how
+busy the machines were in the fastest run (see ``usage.py``).
 
     python queries.py --on engine --data abfss://raw@ACCOUNT.dfs.core.windows.net/c \\
         --out abfss://curated@ACCOUNT.dfs.core.windows.net/queries
@@ -27,6 +28,7 @@ sys.path.insert(0, str(BENCHMARKS))
 
 import bench_tpch
 from count_exchanges import ScanTable
+import usage
 
 import pandas as pd
 import pandas.testing as tm
@@ -47,14 +49,25 @@ def query(number: int, data: str):
     return bench_tpch.QUERIES[number][0](frames)
 
 
-def timed(run, repeat: int) -> tuple[pd.DataFrame, list[float]]:
-    """The result of ``run`` and the seconds that each call took."""
-    seconds = []
+def timed(run, repeat: int) -> tuple[pd.DataFrame, list[tuple[float, float]]]:
+    """The result of ``run`` and the time that each call started and ended."""
+    times = []
     for _ in range(repeat):
-        start = time.perf_counter()
+        start = time.time()
         result = run()
-        seconds.append(round(time.perf_counter() - start, 3))
-    return result, seconds
+        times.append((start, time.time()))
+    return result, times
+
+
+def took(times: list[tuple[float, float]], used: usage.Usage) -> dict:
+    """The seconds of each run, and what the machines did in the fastest."""
+    start, end = min(times, key=lambda run: run[1] - run[0])
+    return {
+        "seconds": [round(end - start, 3) for start, end in times],
+        "from": start,
+        "to": end,
+        "usage": used.of(start, end),
+    }
 
 
 def duckdb_query(number: int, data: str):
@@ -87,46 +100,37 @@ def one_here(args: argparse.Namespace, number: int) -> None:
         def run():
             return query(number, args.data).collect(use_physical_planner=True)
 
-    result, seconds = timed(run, args.repeat)
+    result, times = timed(run, args.repeat)
     if args.on == "engine":
         with files.create(answer_of(args.out, number)) as out:
             out.write(pickle.dumps(result))
-    print(json.dumps({"seconds": seconds, "rows": len(result)}))
+    print(json.dumps({"times": times, "rows": len(result)}))
 
 
-def on_this_machine(args: argparse.Namespace, number: int) -> dict:
+def on_this_machine(args: argparse.Namespace, used: usage.Usage, number: int) -> dict:
     command = [sys.executable, __file__, "--one", str(number), "--on", args.on]
     command += ["--data", args.data, "--out", args.out, "--repeat", str(args.repeat)]
     done = subprocess.run(command, check=False, capture_output=True, text=True)
     if done.returncode:
         return {"error": f"exit {done.returncode}: {done.stderr[-500:]}"}
-    return json.loads(done.stdout.splitlines()[-1])
+    ran = json.loads(done.stdout.splitlines()[-1])
+    return {**took(ran.pop("times"), used), **ran}
 
 
 def answer_of(out: str, number: int) -> str:
     return files.joined(out, f"engine-{number}.pickle")
 
 
-def bytes_sent() -> int:
-    """What this machine has sent over the network so far."""
-    return sum(
-        int((card / "statistics/tx_bytes").read_text())
-        for card in Path("/sys/class/net").iterdir()
-        if card.name != "lo"
-    )
-
-
-def on_the_cluster(args: argparse.Namespace, workers, nodes: list, number: int) -> dict:
-    import on_machines
-
-    sent = sum(on_machines.on_each(nodes, bytes_sent))
+def on_the_cluster(
+    args: argparse.Namespace, workers, used: usage.Usage, number: int
+) -> dict:
     try:
         with (
             warnings.catch_warnings(record=True) as warned,
             pd.option_context("compute.lazy.fallback_warnings", True),
         ):
             warnings.simplefilter("always", LazyFallbackWarning)
-            got, seconds = timed(
+            got, times = timed(
                 lambda: query(number, args.data).collect(workers=workers), args.repeat
             )
     except Exception as error:
@@ -134,14 +138,12 @@ def on_the_cluster(args: argparse.Namespace, workers, nodes: list, number: int) 
     if not workers.stage_runs:
         reasons = [str(w.message) for w in warned]
         return {"error": f"ran on this machine alone: {reasons}"}
-    sent = sum(on_machines.on_each(nodes, bytes_sent)) - sent
     tasks: dict[int, list[float]] = {}
     for stage in workers.stage_runs:
         tasks.setdefault(stage.stage, []).append(stage.seconds)
     return {
-        "seconds": seconds,
+        **took(times, used),
         "rows": len(got),
-        "sent_gb": round(sent / args.repeat / 1e9, 3),
         # of the last run: the tasks of each stage, and their seconds
         "stages": {
             stage: {
@@ -173,8 +175,7 @@ def show(number: int, run: dict) -> str:
     if "error" in run:
         return f"{line} FAILED: {run['error']}"
     line += f" {min(run['seconds']):8.2f} s"
-    if "sent_gb" in run:
-        line += f"  sent {run['sent_gb']:.2f} GB"
+    line += f"  {usage.line(run['usage'])}"
     if run.get("equal") is False:
         line += "  DIFFERENT RESULT"
     return line
@@ -204,18 +205,34 @@ def main() -> None:
         ray.init(address="auto", log_to_driver=False)
         workers = on_machines.workers(args.machines, args.threads, args.partitions)
         nodes = on_machines.machines(args.machines)
+        used = usage.Usage(nodes)
+    else:
+        used = usage.Usage()
 
-    report = files.joined(args.out, f"{args.on}-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    name = f"cluster{args.machines}" if args.on == "cluster" else args.on
+    report = files.joined(args.out, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     results: dict[int, dict] = {}
+
+    def save(**more) -> None:
+        kept = {"settings": vars(args), "queries": results, **more}
+        with files.create(report) as out:
+            out.write(json.dumps(kept).encode())
+
     for number in args.queries:
         if args.on == "cluster":
-            results[number] = on_the_cluster(args, workers, nodes, number)
+            results[number] = on_the_cluster(args, workers, used, number)
         else:
-            results[number] = on_this_machine(args, number)
+            results[number] = on_this_machine(args, used, number)
         print(show(number, results[number]), flush=True)
-        with files.create(report) as out:
-            out.write(json.dumps({"settings": vars(args), "queries": results}).encode())
+        save()
 
+    if args.on == "cluster":
+        windows = {n: (r["from"], r["to"]) for n, r in results.items() if "from" in r}
+        places = on_machines.places(nodes, args.threads)
+        for number, busy in usage.slots(windows, places).items():
+            results[number].update(busy)
+            print(f"q{number:<3} slots {busy['slots']:4.0%}, {busy['tasks']} tasks")
+    save(samples=used.machines())
     done = [run for run in results.values() if "seconds" in run]
     total = sum(min(run["seconds"]) for run in done)
     print(f"{len(done)} of {len(results)} queries: {total:.1f} s, {report}")

@@ -7,6 +7,9 @@ The daily orders job: raw files in, clean tables out.
 3. Checks: the two tables agree with each other and with the raw files. The job fails if
    they do not.
 
+How busy the machines were in each step is printed and kept in ``--report`` (see
+``usage.py``).
+
 It runs on a Ray cluster, on processes of this machine (``--local 4``) or with the
 engine alone (``--engine``), all with the same code. The tables are replaced only when
 their files are complete.
@@ -23,6 +26,7 @@ import time
 from typing import TYPE_CHECKING
 
 import make_raw
+import usage
 
 from pandas.lazy import (
     col,
@@ -183,14 +187,17 @@ def write(
 class Report:
     """What each step took, printed and kept."""
 
-    def __init__(self, workers: Workers | None) -> None:
+    def __init__(self, workers: Workers | None, used: usage.Usage) -> None:
         self.workers = workers
+        self.used = used
         self.steps: dict[str, dict] = {}
 
     def run(self, name: str, step) -> object:
-        start = time.perf_counter()
+        start = time.time()
         result = step()
-        took = {"seconds": round(time.perf_counter() - start, 2)}
+        end = time.time()
+        took = {"seconds": round(end - start, 2), "from": start, "to": end}
+        took["usage"] = self.used.of(start, end)
         tasks: dict[int, list] = {}
         for run in getattr(self.workers, "stage_runs", []):
             tasks.setdefault(run.stage, []).append(run)
@@ -204,7 +211,9 @@ class Report:
             for stage, runs in tasks.items()
         }
         self.steps[name] = took
-        print(f"{name}: {took['seconds']:.1f} s", flush=True)
+        print(
+            f"{name}: {took['seconds']:.1f} s, {usage.line(took['usage'])}", flush=True
+        )
         return result
 
 
@@ -219,8 +228,10 @@ def agree(found: dict[str, pd.DataFrame]) -> None:
     print(f"checked: {lines['raw']:,} order lines, revenue {a:,.2f}", flush=True)
 
 
-def run(raw: str, curated: str, workers: Workers | None, rows: int) -> dict:
-    report = Report(workers)
+def run(
+    raw: str, curated: str, workers: Workers | None, used: usage.Usage, rows: int
+) -> dict:
+    report = Report(workers, used)
     lines, daily = (files.joined(curated, n) for n in ("order_lines", "daily_revenue"))
     report.run("order_lines", lambda: write(order_lines(raw), lines, workers, rows))
     report.run(
@@ -236,18 +247,21 @@ def run(raw: str, curated: str, workers: Workers | None, rows: int) -> dict:
     return report.steps
 
 
-def workers_of(args: argparse.Namespace) -> Workers | None:
+def workers_of(args: argparse.Namespace) -> tuple[Workers | None, list | None]:
+    """What the job runs on, and the machines of the Ray cluster if it is that."""
     if args.engine:
-        return None
+        return None, None
     if args.local:
         from pandas.lazy.distributed import LocalWorkers
 
-        return LocalWorkers(args.local, args.threads, n_partitions=args.partitions)
+        local = LocalWorkers(args.local, args.threads, n_partitions=args.partitions)
+        return local, None
     import on_machines
     import ray
 
     ray.init(address="auto", log_to_driver=False)
-    return on_machines.workers(args.machines, args.threads, args.partitions)
+    workers = on_machines.workers(args.machines, args.threads, args.partitions)
+    return workers, on_machines.machines(args.machines)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -268,13 +282,23 @@ def main() -> None:
     add_arguments(parser)
     args = parser.parse_args()
     start = time.perf_counter()
-    workers = workers_of(args)
-    steps = run(args.raw, args.curated, workers, args.row_group_size)
+    workers, nodes = workers_of(args)
+    used = usage.Usage(nodes)
+    steps = run(args.raw, args.curated, workers, used, args.row_group_size)
     seconds = round(time.perf_counter() - start, 2)
     print(f"all: {seconds:.1f} s")
+    if nodes:
+        import on_machines
+
+        places = on_machines.places(nodes, workers.threads)
+        windows = {name: (step["from"], step["to"]) for name, step in steps.items()}
+        for name, busy in usage.slots(windows, places).items():
+            steps[name].update(busy)
+            print(f"{name}: slots {busy['slots']:.0%}, {busy['tasks']} tasks")
     if args.report:
+        report = {"seconds": seconds, "steps": steps, "samples": used.machines()}
         with files.create(args.report) as out:
-            out.write(json.dumps({"seconds": seconds, "steps": steps}).encode())
+            out.write(json.dumps(report).encode())
 
 
 if __name__ == "__main__":

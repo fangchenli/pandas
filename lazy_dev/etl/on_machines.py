@@ -51,13 +51,17 @@ def on_each(
     )
 
 
+def places(nodes: list[dict[str, Any]], threads: int) -> int:
+    """How many tasks run at a time."""
+    return sum(int(node["Resources"]["CPU"]) // threads for node in nodes)
+
+
 def workers(expected: int, threads: int | None, partitions: int | None) -> RayWorkers:
     """The engine on ``expected`` machines, with pandas imported in every process."""
     from pandas.lazy.distributed.on_ray import RayWorkers
 
     threads = threads or 4
-    nodes = machines(expected)
-    tasks = sum(int(node["Resources"]["CPU"]) // threads for node in nodes)
+    tasks = places(machines(expected), threads)
     ready = ray.remote(num_cpus=threads)(_ready)
     ray.get([ready.remote() for _ in range(tasks)])
     return RayWorkers(threads, partitions)
