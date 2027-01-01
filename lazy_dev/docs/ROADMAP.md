@@ -39,6 +39,10 @@ SQL: [SQL.md](SQL.md) lists what is refused.
   join, as in `pd.merge`, so whole numbers that share a float all match. With a nullable
   or an Arrow key on one side a semi or an anti join compares them exactly, while an
   inner join compares as floats or raises `ArrowInvalid`, as eager pandas does.
+- **Parquet files whose texts are views** (`string_view`, as `tpchgen-cli` writes them).
+  Arrow cannot filter them while it reads, so the scan filters after it has read, and a
+  group-by numbers each row's text instead of reading codes. TPC-H q1 over 7.5M such rows
+  takes about 210 ns of CPU a row, against 90 ns for the same files with plain strings.
 - **Small frames.** A query costs about half a millisecond to plan and start. A single
   filter is faster than eager pandas only from some hundred thousand rows on; a group-by
   or a join is about level at 1,000 rows.
