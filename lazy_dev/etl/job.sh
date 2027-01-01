@@ -6,7 +6,8 @@
 #     ./job.sh --alone engine 'python queries.py --on engine --data RAW/clean-100 --out CURATED/queries'
 #
 # --alone: on one of the workers' machines, without Ray. WORKERS and MINUTES are the
-# machines and the time limit. DRY=1 only prints what would be sent.
+# machines and the time limit. RETRIES is how often a failed job on the cluster runs again
+# (1). DRY=1 only prints what would be sent.
 source "$(dirname "$0")/names.sh"
 template=job.yaml kind=rayjob
 if [[ ${1:-} == --alone ]]; then
@@ -19,12 +20,12 @@ image=${IMAGE:-$(cat .image)} account=${ACCOUNT:-$(output account)}
 command=${command//RAW\//abfss://raw@$account.dfs.core.windows.net/}
 command=${command//CURATED\//abfss://curated@$account.dfs.core.windows.net/}
 
-filled=$(NAME=$name IMAGE=$image COMMAND=$command WORKERS=${WORKERS:-3} \
+filled=$(NAME=$name IMAGE=$image COMMAND=$command WORKERS=${WORKERS:-3} RETRIES=${RETRIES:-1} \
     SECONDS_MOST=$((${MINUTES:-60} * 60)) python3 - "$template" <<'PYTHON'
 import json, os, sys
 
 text = open(sys.argv[1]).read()
-for name in ("NAME", "IMAGE", "WORKERS"):
+for name in ("NAME", "IMAGE", "WORKERS", "RETRIES"):
     text = text.replace(f"@{name}@", os.environ[name])
 text = text.replace("@SECONDS@", os.environ["SECONDS_MOST"])
 print(text.replace("@COMMAND@", json.dumps(os.environ["COMMAND"])))
@@ -45,7 +46,15 @@ until pod=$(kubectl get pods -l "job-name=$name" -o name) && [[ -n $pod ]] \
     [[ $state == *Failed* ]] && { echo "$state"; exit 1; }
     sleep 5
 done
-kubectl logs -f "job/$name"
+# (the connection ends when nothing is printed for some minutes)
+since=()
+while true; do
+    at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    kubectl logs -f "job/$name" ${since[@]+"${since[@]}"} || true
+    running=$(kubectl get job "$name" -o jsonpath='{.status.active}' 2> /dev/null) || true
+    [[ -n $running && $running != 0 ]] || break
+    since=(--since-time "$at")
+done
 if [[ $kind == job ]]; then
     kubectl wait "job/$name" --for=condition=complete --timeout 60s
 else

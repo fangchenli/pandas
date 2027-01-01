@@ -12,8 +12,8 @@ spec:
   ttlSecondsAfterFinished: 60
   # of the whole job, with the start of the machines
   activeDeadlineSeconds: @SECONDS@
-  # once more, on new pods. The tables appear only when complete, so that is safe
-  backoffLimit: 1
+  # on new pods. The tables appear only when complete, so that is safe
+  backoffLimit: @RETRIES@
   submitterPodTemplate:
     spec:
       restartPolicy: Never

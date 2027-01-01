@@ -9,8 +9,7 @@ job took 28 s and its totals were those of local runs. The 22 queries gave the e
 results, in 15.1 s on the cluster, 9.3 s with the engine on one machine, and 7.2 s with
 DuckDB there: this data is too small to gain from more machines. `up.sh` took 22
 minutes, 12 of them for the image, and a worker was ready in about 100 s. All of it took
-42 minutes and about $1.60. Larger data, a machine lost during a job, and the pool
-shrinking have not been tried on Azure.
+42 minutes and about $1.60. Scale 100 is in [RESULTS.md](RESULTS.md).
 
 | File | What it does |
 |---|---|
