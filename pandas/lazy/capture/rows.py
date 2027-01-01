@@ -98,10 +98,10 @@ from pandas.lazy.ir import (
     Cast,
     FieldRef,
     Literal as Constant,
+    Total,
 )
 from pandas.lazy.optimize.shifted_sums import _shifted as shifted
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:

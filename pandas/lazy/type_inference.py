@@ -1584,6 +1584,8 @@ _CALL_DTYPE_RULES = {
     "clip": _dtype_clip,
     # a value of another table, which only ``sql_writer`` knows
     "lookup": lambda node, schema: node.kwargs["dtype"],
+    # the place of a total in a plan that is shown (``totals.with_names``)
+    "total_value": lambda node, schema: node.kwargs["dtype"],
     # functions that only ``sql_writer`` knows
     **_by_function(_dtype_of_part, "text_part", "text_group"),
     "as_category": lambda node, schema: TEXT_AS_CATEGORIES,

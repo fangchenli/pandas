@@ -97,6 +97,8 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+    Literal as Constant,
+    Total,
     unaliased,
 )
 from pandas.lazy.naming import renamed_column
@@ -135,6 +137,10 @@ from pandas.lazy.planning import (
     write_physical_plan,
 )
 from pandas.lazy.planning.first_groups import FirstGroups
+from pandas.lazy.totals import (
+    with_names,
+    with_values,
+)
 from pandas.lazy.type_inference import infer_expr_dtype
 from pandas.lazy.walk import each_node
 
@@ -1996,6 +2002,13 @@ class LazyDataFrame:
         if order == "relaxed" and not use_physical_planner:
             raise ValueError('order="relaxed" needs the physical planner')
 
+        self = self._with_totals(
+            optimize=optimize,
+            strict=strict,
+            use_physical_planner=use_physical_planner,
+            workers=workers,
+            memory_budget=memory_budget,
+        )
         if streaming:
             if not use_physical_planner:
                 raise ValueError("streaming=True needs the physical planner")
@@ -2052,6 +2065,18 @@ class LazyDataFrame:
             )
         else:
             return self._collect_eager(optimize=optimize, preserve_index=preserve_index)
+
+    def _with_totals(self, **options: Any) -> LazyDataFrame:
+        """The query with the values of other queries that it uses (``as_scalar``).
+        ``options``: how to ``collect`` them."""
+
+        def run(plan: LogicalPlan) -> DataFrame:
+            return LazyDataFrame(plan, plan.resolve_schema()).collect(**options)
+
+        plan = with_values(self._plan, run)
+        if plan is self._plan:
+            return self
+        return LazyDataFrame(plan, plan.resolve_schema())
 
     def _collect_on(
         self, workers: Workers, optimize: bool, strict: bool, ordered: bool
@@ -2241,6 +2266,41 @@ class LazyDataFrame:
         plan = WithTypes(error.key, error.types).optimize(self._plan)
         return LazyDataFrame(plan, plan.resolve_schema())
 
+    def as_scalar(self) -> Expr:
+        """
+        Use the one value of this query inside another query.
+
+        Nothing runs now. Before the other query runs, this one does, with others that
+        it uses, and its value takes the place of the expression.
+
+        Returns
+        -------
+        Expr
+            The value. It is missing if the query gives no row.
+
+        Raises
+        ------
+        ValueError
+            If the query has more than one column, or, when it runs, more than one row.
+
+        See Also
+        --------
+        LazyDataFrame.agg : Totals of all rows, which give such a query.
+
+        Examples
+        --------
+        >>> from pandas.lazy import col
+        >>> orders = pd.DataFrame({"price": [1.0, 2.0, 6.0]}).lazy()
+        >>> average = orders.agg(col("price").mean().alias("average")).as_scalar()
+        >>> orders.filter(col("price") > average).collect()
+           price
+        0    6.0
+        """
+        names = self._schema.names
+        if len(names) != 1:
+            raise ValueError(f"as_scalar needs a query of one column, not {len(names)}")
+        return Expr(Constant(Total(self._plan), self._schema[names[0]]))
+
     def sink_parquet(
         self,
         path: str | os.PathLike[str],
@@ -2311,6 +2371,12 @@ class LazyDataFrame:
         """
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
+        self = self._with_totals(
+            optimize=optimize,
+            strict=strict,
+            workers=workers,
+            memory_budget=memory_budget,
+        )
         if workers is None:
             if overwrite:
                 raise ValueError("overwrite needs workers, which write a folder")
@@ -2526,6 +2592,30 @@ class LazyDataFrame:
         >>> print(ldf.explain(physical=True))  # Show physical plan
         >>> print(ldf.explain(distributed=True))  # Show stages for workers
         """
+        plan, totals = with_names(self._plan)
+        if totals:
+            queries = [
+                LazyDataFrame(each, each.resolve_schema()) for each in (*totals, plan)
+            ]
+            texts = [
+                each.explain(
+                    optimized=optimized,
+                    physical=physical,
+                    distributed=distributed,
+                    format=format,
+                )
+                for each in queries
+            ]
+            if format == "json":
+                *first, last = map(json.loads, texts)
+                return json.dumps({"totals": first, **last}, indent=2)
+            return "\n\n".join(
+                [
+                    f"Total {n}, computed before the query:\n{text}"
+                    for n, text in enumerate(texts[:-1], 1)
+                ]
+                + texts[-1:]
+            )
         if distributed:
             if physical:
                 raise ValueError("physical and distributed cannot both be True")
@@ -2564,12 +2654,8 @@ class LazyDataFrame:
     ) -> tuple[LogicalPlan, Literal["optimized", "unoptimized"]]:
         """Get the plan to explain, optionally optimized."""
         if optimized:
-            plan = self._get_optimized_plan()
-            plan_type: Literal["optimized", "unoptimized"] = "optimized"
-        else:
-            plan = self._plan
-            plan_type = "unoptimized"
-        return plan, plan_type
+            return self._get_optimized_plan(), "optimized"
+        return self._plan, "unoptimized"
 
     def _explain_text(self, optimized: bool = True) -> str:
         """Text format explain output with simple indentation."""

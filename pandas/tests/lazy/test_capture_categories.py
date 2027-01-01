@@ -101,7 +101,7 @@ def test_categories_of_other_text(kind, name):
 @pytest.mark.parametrize("missing", [False, True])
 @pytest.mark.parametrize("different", [3, 300])
 def test_categories_in_parts(monkeypatch, different, missing):
-    monkeypatch.setattr("pandas.lazy.capture.parse._MIN_ROWS_OF_A_PART", 50)
+    monkeypatch.setattr("pandas.lazy.backends.text_reading._MIN_ROWS_OF_A_PART", 50)
     rng = np.random.default_rng(1)
     text = pd.Series([f"n{i}é" for i in rng.integers(0, different, 1000)], dtype="str")
     if missing:

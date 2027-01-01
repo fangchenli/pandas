@@ -63,7 +63,7 @@ from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.numbered import (
     holds_numbers,
 )
-from pandas.lazy.capture.parse import text_of_array
+from pandas.lazy.backends.text_reading import text_of_array
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,

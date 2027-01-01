@@ -28,6 +28,7 @@ from pandas.lazy.ir import (
     IRNode,
     Literal,
     unaliased,
+    Total,
 )
 from pandas.lazy.sql_writer.block import Column
 from pandas.lazy.sql_writer.errors import SQLWriteError
@@ -49,7 +50,6 @@ from pandas.lazy.sql_writer.pieces import (
     string,
     window,
 )
-from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.type_inference import (
     TEXT_AS_CATEGORIES,
     infer_expr_dtype,

@@ -27,9 +27,9 @@ from pandas import (
     Series,
     StringDtype,
 )
+from pandas.lazy.backends import text_reading as parse
 from pandas.lazy.capture import (
     kinds,
-    parse,
 )
 from pandas.lazy.capture.base import (
     CapturedClass,

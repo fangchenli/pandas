@@ -20,9 +20,9 @@ from pandas import (
     DatetimeTZDtype,
     Timedelta,
 )
+from pandas.lazy.backends import text_reading as parse
 from pandas.lazy.capture import (
     kinds,
-    parse,
 )
 from pandas.lazy.capture.base import (
     call_eager,

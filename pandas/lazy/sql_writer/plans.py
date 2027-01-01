@@ -27,6 +27,7 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
     unaliased,
+    Total,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
@@ -73,7 +74,6 @@ from pandas.lazy.sql_writer.pieces import (
     string,
     window,
 )
-from pandas.lazy.sql_writer.totals import Total
 from pandas.lazy.sql_writer.values import (
     Values,
     without_missing,

@@ -41,7 +41,7 @@ from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.joins import asof_unrun
 from pandas.lazy.capture.lines import Lines
-from pandas.lazy.capture.parse import (
+from pandas.lazy.backends.text_reading import (
     any_numbers,
     dates,
 )

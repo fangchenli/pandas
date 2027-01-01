@@ -76,6 +76,10 @@ from pandas.lazy.backends.numpy.slices import (
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
+from pandas.lazy.backends.text_reading import (
+    dates,
+    numbers,
+)
 from pandas.lazy.backends.times import held_by
 from pandas.lazy.backends.types import (
     is_arrow,
@@ -2236,16 +2240,21 @@ class ArrayEvaluator:
                 if kind in "iu" and not rounds:
                     return _to_plain_integers(arr, to)
                 return arr.cast(to, safe=not rounds)
-            numbers = arr.dtype.kind in "iufb" and kind in "iufb"
-            if numbers and isinstance(dtype, np.dtype):
+            of_numbers = arr.dtype.kind in "iufb" and kind in "iufb"
+            if of_numbers and isinstance(dtype, np.dtype):
                 return by_slices(len(arr), dtype, lambda lo, hi: arr[lo:hi])
             return arr.astype(resolved)
         to_arrow = _arrow_cast(arr, dtype)
         if to_arrow is not None:
             return to_arrow
 
-        record_fallback("cast", f"no kernel for a cast to {dtype}", "coverage")
         column = series_of_array(array_to_pandas(arr, source))
+        if kind and is_arrow(arr) and is_text_type(arr.type):
+            read = dates(column) if kind == "M" else numbers(column, dtype)
+            # (microseconds may not fit another unit, which pandas checks)
+            if read is not None and read.dtype == dtype:
+                return read.to_numpy()
+        record_fallback("cast", f"no kernel for a cast to {dtype}", "coverage")
         return extract_array(column.astype(dtype))
 
     def _dtype_to_arrow(self, dtype: Dtype) -> pa.DataType:

@@ -29,11 +29,11 @@ from pandas import (
     StringDtype,
 )
 from pandas.api.types import is_number
+from pandas.lazy.backends import text_reading as parse
 from pandas.lazy.capture import (
     bins,
     categories,
     kinds,
-    parse,
     rowwise,
     unrun_labels,
     unrun_tables,

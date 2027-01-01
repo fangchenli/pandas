@@ -8,7 +8,7 @@ from typing import (
     Any,
 )
 
-from pandas.lazy.capture.parse import SPECIAL
+from pandas.lazy.backends.text_reading import SPECIAL
 from pandas.lazy.capture.unrun import NeedsRows
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import Call

@@ -17,6 +17,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from pandas.lazy.plan import LogicalPlan
     from pandas.lazy.types import LazyDtype
 
 
@@ -46,6 +47,20 @@ class Literal(IRNode):
         if self.dtype is not None:
             return f"Literal({self.value!r}, dtype={self.dtype})"
         return f"Literal({self.value!r})"
+
+
+@dataclass(frozen=True, eq=False)
+class Total:
+    """The one value of a plan of one column and at most one row; missing without a row.
+
+    An expression has it as the value of a ``Literal``. It is computed before the query
+    runs (``pandas.lazy.totals``), and a subquery where the query is written as SQL.
+    """
+
+    plan: LogicalPlan
+
+    def __repr__(self) -> str:
+        return f"<the value of {self.plan!r}>"
 
 
 @dataclass(frozen=True, slots=True)
