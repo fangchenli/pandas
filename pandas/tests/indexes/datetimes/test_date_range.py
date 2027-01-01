@@ -1363,6 +1363,21 @@ class TestBusinessDateRange:
         expected = pd.DatetimeIndex(expected, dtype="M8[us]")
         tm.assert_index_equal(result, expected, check_freq=False)
 
+    @pytest.mark.parametrize("klass", [BDay, CDay])
+    def test_date_range_end_timedelta_offset_near_bounds(self, klass):
+        # GH#XXXXX the day after end is out of bounds
+        freq = klass(offset=timedelta(hours=-1))
+        result = pd.date_range(end="2262-04-11", periods=3, freq=freq, unit="ns")
+        expected = pd.DatetimeIndex(
+            ["2262-04-09 02:00", "2262-04-10 01:00", "2262-04-11 00:00"],
+            dtype="M8[ns]",
+            freq=freq,
+        )
+        tm.assert_index_equal(result, expected)
+
+        result = pd.date_range(end="2262-04-11", periods=1, freq=freq, unit="ns")
+        tm.assert_index_equal(result, expected[-1:])
+
     def test_date_range_start_periods_uneven_dateoffset(self):
         # GH#XXXXX 8 steps of freq go past start + 8 * freq
         freq = DateOffset(months=1, weekday=3)

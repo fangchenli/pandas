@@ -3308,7 +3308,8 @@ def _start_from_end(
     one at a time. The start's time of day is the one that leads to the time of
     day of ``end``.
     """
-    day = Timedelta(days=1 if freq.n > 0 else -1)
+    sign = 1 if freq.n > 0 else -1
+    day = Timedelta(days=sign)
     delta = Timedelta(freq.offset)
     if freq.normalize:
         # each step drops the time of day, so only whole days of delta count
@@ -3319,12 +3320,17 @@ def _start_from_end(
     kwds = {**freq.kwds, "offset": timedelta(0)}
     back = type(freq)(-freq.n, **kwds)
 
-    # Track the day after each value: n business days/months before it is the
-    #  day after the last date that steps to the value or earlier.
-    after = end + day
-    for _ in range(periods - 1):
-        after = after - delta + back
     roll = back.rollback if freq.n > 0 else back.rollforward
+    if periods <= 1:
+        return cast("Timestamp", roll(end)).as_unit(unit)
+
+    # Track the day after each value: n business days/months before it is the
+    #  day after the last date that steps to the value or earlier. The first
+    #  step back starts from end itself, as the day after may be out of bounds.
+    after = cast("Timestamp", roll(end - delta))
+    after = after + type(freq)(sign - freq.n, **kwds)
+    for _ in range(periods - 2):
+        after = after - delta + back
     return cast("Timestamp", roll(after - day)).as_unit(unit)
 
 
