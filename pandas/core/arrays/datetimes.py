@@ -3294,50 +3294,38 @@ def _range_endpoints(
     return start, end
 
 
-def _has_timedelta_offset(freq: BaseOffset) -> bool:
-    """
-    Whether each step of ``freq`` also adds a timedelta, its ``offset``.
-
-    BusinessHour accepts an ``offset`` too, but ignores it.
-    """
-    return isinstance(
-        freq, (BusinessDay, CustomBusinessMonthBegin, CustomBusinessMonthEnd)
-    ) and bool(freq.offset)  # type: ignore[union-attr]
-
-
 def _start_from_end(
-    end: Timestamp, periods: int, freq: BaseOffset, unit: TimeUnit
+    end: Timestamp,
+    periods: int,
+    freq: BusinessDay | CustomBusinessMonthBegin | CustomBusinessMonthEnd,
+    unit: TimeUnit,
 ) -> Timestamp:
     """
     Find the last start from which ``periods - 1`` steps don't go past ``end``.
 
-    For a ``freq`` where :func:`_has_timedelta_offset` holds. Its timedelta is
-    added on every step but only once by ``(periods - 1) * freq``, so the steps
-    have to be undone one at a time. The start's time of day is the one that
-    leads to the time of day of ``end``.
+    For a ``freq`` with a nonzero ``offset``, which every step adds, whereas
+    ``(periods - 1) * freq`` adds it only once. So the steps have to be undone
+    one at a time. The start's time of day is the one that leads to the time of
+    day of ``end``.
     """
-    delta = Timedelta(freq.offset)  # type: ignore[attr-defined]
+    day = Timedelta(days=1 if freq.n > 0 else -1)
+    delta = Timedelta(freq.offset)
     if freq.normalize:
         # each step drops the time of day, so only whole days of delta count
         delta = delta.floor("D")
-        # error: Incompatible types in assignment (expression has type
-        # "Timestamp | NaTType", variable has type "Timestamp")
-        end = end.floor("D") if freq.n >= 0 else end.ceil("D")  # type: ignore[assignment]
+        midnight = end.normalize()
+        end = midnight - day if freq.n < 0 and midnight < end else midnight
 
-    # A step is n business days/months, then delta. Any date after the
-    #  on-offset date n before a target steps to it, not just that date itself,
-    #  so undo n - 1 and one calendar day to get the last of them.
-    sign = (freq.n > 0) - (freq.n < 0)
     kwds = {**freq.kwds, "offset": timedelta(0)}
-    base = type(freq)(freq.n - sign, **kwds)
-    day = Timedelta(days=sign)
-    roll = base.rollback if freq.n >= 0 else base.rollforward
+    back = type(freq)(-freq.n, **kwds)
 
-    cur = end
+    # Track the day after each value: n business days/months before it is the
+    #  day after the last date that steps to the value or earlier.
+    after = end + day
     for _ in range(periods - 1):
-        prev = cast("Timestamp", cur - delta)
-        cur = cast("Timestamp", roll(prev)) - base - day
-    return cast("Timestamp", roll(cur)).as_unit(unit)
+        after = after - delta + back
+    roll = back.rollback if freq.n > 0 else back.rollforward
+    return cast("Timestamp", roll(after - day)).as_unit(unit)
 
 
 def _generate_range(
@@ -3373,10 +3361,18 @@ def _generate_range(
     dates : generator object
     """
     offset = to_offset(offset)
-    if start is None and periods is not None and _has_timedelta_offset(offset):
-        end = cast("Timestamp", end)
+    count: int | None
+    if (
+        end is not None
+        and periods is not None
+        and isinstance(
+            offset, (BusinessDay, CustomBusinessMonthBegin, CustomBusinessMonthEnd)
+        )
+        and offset.offset
+        and offset.n != 0
+    ):
         start = _start_from_end(end, periods, offset, unit)
-        count: int | None = periods
+        count = periods
     else:
         # With start and periods, count the steps: end is (periods - 1) * offset
         #  past start, which is not always where that many steps lead.
