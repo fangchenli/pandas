@@ -137,3 +137,19 @@ def test_groups_of_a_part_are_sampled_from_the_part(folder):
     expected = file.read_row_group(first.row_groups[0], ["b"])["b"].to_pylist()[:50]
     assert rows == 50
     assert sorted(groups["b"].to_pylist()) == expected
+
+
+def test_footers_are_read_once(tmp_path):
+    for i in range(3):
+        pq.write_table(pa.table({"a": [i, i + 1]}), tmp_path / f"f{i}.parquet")
+    path = str(tmp_path / "*.parquet")
+    parts = find_pieces(path).split(2)
+    again = pickle.loads(pickle.dumps(parts[0]))
+    assert [meta.num_rows for meta, _ in again.metadata()] == [2]
+    for file in tmp_path.iterdir():
+        file.unlink()
+    # what the files hold is known without them, in the parts too
+    for part in [*parts, again]:
+        assert sum(meta.num_rows for meta, _ in part.metadata()) == part.num_rows
+        for fragment in part.dataset().get_fragments():
+            assert fragment.metadata.row_group(0).column(0).statistics.has_min_max

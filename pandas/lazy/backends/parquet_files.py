@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 _Stamp = tuple[int, ...]
 
 # Files whose footers are kept, those of the latest queries
-_MOST_FILES = 512
+_MOST_FILES = 4096
 # A file that changed less than this many nanoseconds ago may change again without
 # another time of change: the clock of a file system has steps
 _SETTLED = 2_000_000_000

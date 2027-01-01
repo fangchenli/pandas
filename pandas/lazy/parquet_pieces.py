@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from dataclasses import (
     dataclass,
+    field,
     replace,
 )
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+from pyarrow.fs import LocalFileSystem
 import pyarrow.parquet as pq
 
 from pandas.lazy.files import (
@@ -58,11 +60,20 @@ class ParquetPieces:
         The schema every file is read as: the whole source's.
     filesystem : pyarrow.fs.FileSystem
         Where the files are.
+    opened : dict of str to pyarrow.dataset.ParquetFileFragment
+        The files that this process has read the footers of.
     """
 
     files: tuple[FilePiece, ...]
     schema: pa.Schema
     filesystem: pafs.FileSystem
+    opened: dict[str, ds.ParquetFileFragment] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    def __getstate__(self) -> dict[str, object]:
+        # (Arrow leaves the footers out)
+        return {**self.__dict__, "opened": {}}
 
     @property
     def num_rows(self) -> int:
@@ -71,12 +82,15 @@ class ParquetPieces:
     def dataset(self) -> ds.Dataset:
         """The row groups as a dataset."""
         parquet = ds.ParquetFileFormat()
+        if new := [p.file for p in self.files if p.file not in self.opened]:
+            fragments = [parquet.make_fragment(file, self.filesystem) for file in new]
+            if not isinstance(self.filesystem, LocalFileSystem):
+                _read_footers(fragments)
+            self.opened.update(zip(new, fragments, strict=True))
         fragments = [
             # not make_fragment(row_groups=...): pyarrow puts those in a set,
             # which can change their order
-            parquet.make_fragment(piece.file, self.filesystem).subset(
-                row_group_ids=list(piece.row_groups)
-            )
+            self.opened[piece.file].subset(row_group_ids=list(piece.row_groups))
             for piece in self.files
         ]
         return ds.FileSystemDataset(
@@ -88,9 +102,9 @@ class ParquetPieces:
 
     def metadata(self) -> Iterator[tuple[pq.FileMetaData, tuple[int, ...]]]:
         """Each file's footer, and which of its row groups are read."""
-        for piece in self.files:
-            with pq.ParquetFile(piece.file, filesystem=self.filesystem) as file:
-                yield file.metadata, piece.row_groups
+        fragments = self.dataset().get_fragments()
+        for piece, fragment in zip(self.files, fragments, strict=True):
+            yield fragment.metadata, piece.row_groups
 
     def split(self, n: int) -> list[ParquetPieces]:
         """``n`` parts of about equally many rows, each a run of consecutive
@@ -119,7 +133,7 @@ def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
         dataset = ds.dataset(
             inside, format="parquet", schema=schema, filesystem=filesystem
         )
-        _read_footers(dataset)
+        _read_footers(list(dataset.get_fragments()))
         return dataset
     # (a directory has to be given by itself)
     source = path if paths == [path] else paths
@@ -143,18 +157,18 @@ def check_kinds_agree(dataset: ds.Dataset, path: str) -> None:
         schema = fragment.physical_schema
         if schema.equals(first.physical_schema):
             continue
-        for field in schema:
-            at = whole.get_field_index(field.name)
+        for column in schema:
+            at = whole.get_field_index(column.name)
             if at < 0:
                 continue
-            ours, theirs = _kind(whole.field(at).type), _kind(field.type)
+            ours, theirs = _kind(whole.field(at).type), _kind(column.type)
             if ours != theirs and "null" not in (ours, theirs):
                 raise ValueError(
-                    f"The files at {path} hold the column {field.name!r} in types "
+                    f"The files at {path} hold the column {column.name!r} in types "
                     f"that do not go together: {whole.field(at).type} in "
-                    f"{first.path} and {field.type} in {fragment.path}. Read the "
+                    f"{first.path} and {column.type} in {fragment.path}. Read the "
                     "files one by one and cast the column, for example "
-                    f"concat([scan(file).cast({{{field.name!r}: ...}}) "
+                    f"concat([scan(file).cast({{{column.name!r}: ...}}) "
                     "for file in files])"
                 )
 
@@ -196,11 +210,10 @@ def _kind(kind: pa.DataType) -> str:
     return str(kind)
 
 
-def _read_footers(dataset: ds.Dataset) -> None:
+def _read_footers(fragments: list[ds.ParquetFileFragment]) -> None:
     """Read the footers of files in a store side by side, as whoever needs them
-    asks for one after the other. The dataset keeps them."""
+    asks for one after the other. The fragments keep them."""
     pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
-    fragments = list(dataset.get_fragments())
     for done in [pool.submit(f.ensure_complete_metadata) for f in fragments]:
         done.result()
 
@@ -225,21 +238,29 @@ def without_view_types(schema: pa.Schema) -> pa.Schema:
     if not has_view_types(schema):
         return schema
     fields = []
-    for field in schema:
-        if pa.types.is_string_view(field.type):
-            field = field.with_type(pa.large_string())
-        elif pa.types.is_binary_view(field.type):
-            field = field.with_type(pa.large_binary())
-        fields.append(field)
+    for column in schema:
+        if pa.types.is_string_view(column.type):
+            column = column.with_type(pa.large_string())
+        elif pa.types.is_binary_view(column.type):
+            column = column.with_type(pa.large_binary())
+        fields.append(column)
     return pa.schema(fields, metadata=schema.metadata)
 
 
 def find_pieces(path: str) -> ParquetPieces:
     """Every row group of the Parquet file, directory, glob or URL ``path``,
-    in the order a scan of ``path`` reads them."""
+    in the order a scan of ``path`` reads them. Known until the files change."""
+    from pandas.lazy.backends.parquet_files import kept
+
+    return kept("pieces", files_at(path), lambda: _find_pieces(path))
+
+
+def _find_pieces(path: str) -> ParquetPieces:
     dataset = open_dataset(path)
     files = []
+    opened = {}
     for fragment in dataset.get_fragments():
+        opened[fragment.path] = fragment
         groups = fragment.row_groups
         files.append(
             FilePiece(
@@ -248,4 +269,4 @@ def find_pieces(path: str) -> ParquetPieces:
                 tuple(group.num_rows for group in groups),
             )
         )
-    return ParquetPieces(tuple(files), dataset.schema, dataset.filesystem)
+    return ParquetPieces(tuple(files), dataset.schema, dataset.filesystem, opened)

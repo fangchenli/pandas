@@ -250,9 +250,12 @@ class PhysicalParquetScan(ParquetInfo):
         """The files opened one after the other, each with the row groups to
         read (None: all)."""
         if self.pieces is not None:
-            for piece in self.pieces.files:
-                file = pq.ParquetFile(piece.file, filesystem=self.pieces.filesystem)
-                yield file, list(piece.row_groups)
+            footers = self.pieces.metadata()
+            for piece, (known, groups) in zip(self.pieces.files, footers, strict=True):
+                file = pq.ParquetFile(
+                    piece.file, metadata=known, filesystem=self.pieces.filesystem
+                )
+                yield file, list(groups)
             return
         for path in files_at(self.path):
             yield parquet_file(path, footer(path)), None
