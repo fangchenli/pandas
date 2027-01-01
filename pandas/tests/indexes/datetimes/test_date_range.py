@@ -1378,6 +1378,22 @@ class TestBusinessDateRange:
         result = pd.date_range(end="2262-04-11", periods=1, freq=freq, unit="ns")
         tm.assert_index_equal(result, expected[-1:])
 
+    @pytest.mark.parametrize("n, millis", [(1, 500), (-1, 500), (1, -500)])
+    def test_date_range_end_timedelta_offset_finer_than_unit(self, n, millis):
+        # GH#XXXXX each step rounds down to unit
+        freq = BDay(n, offset=timedelta(milliseconds=millis))
+        result = pd.date_range(end="2020-01-09", periods=3, freq=freq, unit="s")
+        assert len(result) == 3
+        assert result[-1] == pd.Timestamp("2020-01-09")
+
+    def test_date_range_end_timedelta_offset_month_of_holidays(self):
+        # GH#XXXXX values don't go past end, even where steps can't be undone
+        holidays = list(pd.date_range("2020-02-01", "2020-02-29"))
+        freq = CBMonthBegin(offset=timedelta(hours=-5), holidays=holidays)
+        end = pd.Timestamp("2020-04-01 12:00")
+        result = pd.date_range(end=end, periods=5, freq=freq)
+        assert result.max() <= end
+
     def test_date_range_start_periods_uneven_dateoffset(self):
         # GH#XXXXX 8 steps of freq go past start + 8 * freq
         freq = DateOffset(months=1, weekday=3)

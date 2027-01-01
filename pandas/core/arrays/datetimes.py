@@ -3310,10 +3310,10 @@ def _start_from_end(
     """
     sign = 1 if freq.n > 0 else -1
     day = Timedelta(days=sign)
-    delta = Timedelta(freq.offset)
+    # each step rounds down to unit, or to midnight, so only that much of the
+    #  offset counts
+    delta = Timedelta(freq.offset).floor("D" if freq.normalize else unit)
     if freq.normalize:
-        # each step drops the time of day, so only whole days of delta count
-        delta = delta.floor("D")
         midnight = end.normalize()
         end = midnight - day if freq.n < 0 and midnight < end else midnight
 
@@ -3368,6 +3368,7 @@ def _generate_range(
     """
     offset = to_offset(offset)
     count: int | None
+    bound: Timestamp | None = None
     if (
         end is not None
         and periods is not None
@@ -3379,6 +3380,7 @@ def _generate_range(
     ):
         start = _start_from_end(end, periods, offset, unit)
         count = periods
+        bound = end
     else:
         # With start and periods, count the steps: end is (periods - 1) * offset
         #  past start, which is not always where that many steps lead.
@@ -3399,6 +3401,11 @@ def _generate_range(
                 raise ValueError(f"Offset {offset} did not increment date")
             if offset.n < 0 and next_date >= cur:
                 raise ValueError(f"Offset {offset} did not decrement date")
+            if bound is not None and (
+                next_date > bound if offset.n >= 0 else next_date < bound
+            ):
+                # steps can't be undone across a month without business days
+                break
             cur = next_date
     elif offset.n >= 0:
         while cur <= end:
