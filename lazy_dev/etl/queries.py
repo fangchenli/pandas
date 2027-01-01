@@ -18,6 +18,7 @@ from pathlib import Path
 import pickle
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 
@@ -60,6 +61,8 @@ def duckdb_query(number: int, data: str):
     import duckdb
 
     con = duckdb.connect()
+    # (by default the working folder, which pods cannot write to)
+    con.execute(f"SET temp_directory = '{tempfile.gettempdir()}/duckdb'")
     con.execute("SET parquet_metadata_cache = true")  # as the engine keeps footers
     if files.is_url(data) and not data.startswith("file://"):
         account = data.split("@")[1].split(".", maxsplit=1)[0]
