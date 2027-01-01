@@ -15,7 +15,8 @@ minutes, 12 of them for the image, and a worker was ready in about 100 s. All of
 |---|---|
 | `make_raw.py` | writes the raw files, TPC-H with repeated and incomplete order lines |
 | `pipeline.py` | the job: `order_lines`, `daily_revenue`, and checks that fail it |
-| `queries.py` | the 22 TPC-H queries, on the cluster, or on one machine with the engine or DuckDB |
+| `queries.py` | the 22 TPC-H queries, on the cluster, or on one machine with the engine |
+| `other_engines.py` | the job and the queries with DuckDB and Polars on one machine, and with Daft |
 | `usage.py` | how busy the machines are in each step and query: CPU, memory, network, disk, task slots |
 | `compare.py` | speedup, efficiency and cost of the cluster, from the reports |
 | `cluster.bicep` | the cluster, storage, image registry and identity |
@@ -44,6 +45,18 @@ data.
     ./job.sh --alone duckdb 'python queries.py --on duckdb --data RAW/clean-100 --out CURATED/queries'
     ./job.sh queries 'python queries.py --on cluster --data RAW/clean-100 --out CURATED/queries'
     ./down.sh
+
+To compare with other engines, all free and without an account, create the cluster with
+`DAFT=1 ./up.sh COMMIT`, and run before `down.sh`:
+
+    for other in duckdb polars; do
+        ./job.sh --alone $other "python pipeline.py --other $other --raw RAW/tpch-100 --curated CURATED/$other --report CURATED/daily-$other.json"
+        ./job.sh --alone $other-q "python queries.py --on $other --data RAW/clean-100 --out CURATED/queries"
+    done
+    ./job.sh --daft daft 'python pipeline.py --other daft --raw RAW/tpch-100 --curated CURATED/daft --report CURATED/daily-daft.json'
+    ./job.sh --daft daft-q 'python queries.py --on daft --data RAW/clean-100 --out CURATED/queries'
+
+The engine's queries come first: the others are checked against its results.
 
 - Pods reach the storage through a managed identity. There are no keys: the account
   does not accept them.

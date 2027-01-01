@@ -1,6 +1,9 @@
 # The image of the head and the workers: Ray, pandas built at COMMIT, and the pipeline.
 #
 #     az acr build --registry NAME --image pipeline:COMMIT --build-arg COMMIT=COMMIT .
+#
+# Daft needs older versions of Ray and Arrow, so up.sh makes an image of its own for it,
+# with the arguments RAY, ARROW and OTHERS.
 ARG BASE=ubuntu:24.04
 FROM ${BASE} AS build
 ARG COMMIT
@@ -20,10 +23,15 @@ FROM ${BASE}
 RUN apt-get update -q && apt-get install -qy --no-install-recommends \
         ca-certificates python3 python3-venv wget procps \
     && rm -rf /var/lib/apt/lists/*
-ENV PATH=/env/bin:$PATH RAY_USAGE_STATS_ENABLED=0 PYTHONUNBUFFERED=1
+ENV PATH=/env/bin:$PATH RAY_USAGE_STATS_ENABLED=0 PYTHONUNBUFFERED=1 \
+    DO_NOT_TRACK=1 DAFT_ANALYTICS_ENABLED=0 DAFT_PROGRESS_BAR=0
+ARG RAY=2.61.0
+ARG ARROW=27.0.0
+ARG OTHERS=""
 COPY --from=build /wheels /wheels
-RUN python3 -m venv /env && pip install --no-cache-dir "numpy==2.5.5" "pyarrow==27.0.0" \
-        "ray[default]==2.61.0" "tpchgen-cli==4.0.0" "duckdb==2.0.1" polars /wheels/*.whl \
+RUN python3 -m venv /env && pip install --no-cache-dir "numpy==2.5.5" "pyarrow==${ARROW}" \
+        "ray[default]==${RAY}" "tpchgen-cli==4.0.0" "duckdb==2.0.1" "polars==2.2.0" \
+        "azure-identity==1.27.1" ${OTHERS} /wheels/*.whl \
     && rm -r /wheels
 COPY --from=build /src/lazy_dev /app/lazy_dev
 RUN useradd --create-home --uid 1001 pipeline && mkdir /spill && chown pipeline /spill

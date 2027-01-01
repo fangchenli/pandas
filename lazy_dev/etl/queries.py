@@ -1,10 +1,11 @@
 """
 The 22 TPC-H queries from Parquet files in Blob storage.
 
-``--on cluster`` runs them on the Ray cluster. ``--on engine`` and ``--on duckdb`` run
-them on this machine alone, each in a process of its own, so that a query that runs out
-of memory does not end the rest. The engine's results are kept in ``--out``, and the
-cluster's are compared with them. The times go there too, after every query, with how
+``--on cluster`` runs them on the Ray cluster. ``--on engine`` runs them on this machine
+alone, each in a process of its own, so that a query that runs out of memory does not
+end the rest. So do ``duckdb`` and ``polars``, and ``daft`` with ``--machines 0``; else
+Daft is on the Ray cluster too. The engine's results are kept in ``--out``, and the
+others are compared with them. The times go there too, after every query, with how
 busy the machines were in the fastest run (see ``usage.py``).
 
     python queries.py --on engine --data abfss://raw@ACCOUNT.dfs.core.windows.net/c \\
@@ -19,7 +20,6 @@ from pathlib import Path
 import pickle
 import subprocess
 import sys
-import tempfile
 import time
 import warnings
 
@@ -28,6 +28,7 @@ sys.path.insert(0, str(BENCHMARKS))
 
 import bench_tpch
 from count_exchanges import ScanTable
+import other_engines
 import usage
 
 import pandas as pd
@@ -38,6 +39,9 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.convert import LazyFallbackWarning
+
+
+ENGINES = ["cluster", "engine", "duckdb", "polars", "daft"]
 
 
 def query(number: int, data: str):
@@ -70,31 +74,10 @@ def took(times: list[tuple[float, float]], used: usage.Usage) -> dict:
     }
 
 
-def duckdb_query(number: int, data: str):
-    import duckdb
-
-    con = duckdb.connect()
-    # (by default the working folder, which pods cannot write to)
-    con.execute(f"SET temp_directory = '{tempfile.gettempdir()}/duckdb'")
-    con.execute("SET parquet_metadata_cache = true")  # as the engine keeps footers
-    if files.is_url(data) and not data.startswith("file://"):
-        account = data.split("@")[1].split(".", maxsplit=1)[0]
-        con.execute("LOAD azure")
-        con.execute(
-            "CREATE SECRET (TYPE azure, PROVIDER credential_chain, "
-            f"CHAIN 'workload_identity', ACCOUNT_NAME '{account}')"
-        )
-    for name in bench_tpch.TABLES:
-        pattern = files.joined(data.removeprefix("file://"), f"{name}/*.parquet")
-        con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{pattern}')")
-    text = (BENCHMARKS / "tpch_sql" / f"q{number:02d}.sql").read_text()
-    return lambda: con.execute(text).df()
-
-
 def one_here(args: argparse.Namespace, number: int) -> None:
     """Run a query in this process, for ``on_this_machine`` in another."""
-    if args.on == "duckdb":
-        run = duckdb_query(number, args.data)
+    if args.on != "engine":
+        run = other_engines.engine(args.on, args.data).query(number, args.data)
     else:
 
         def run():
@@ -104,7 +87,8 @@ def one_here(args: argparse.Namespace, number: int) -> None:
     if args.on == "engine":
         with files.create(answer_of(args.out, number)) as out:
             out.write(pickle.dumps(result))
-    print(json.dumps({"times": times, "rows": len(result)}))
+    same = {} if args.on == "engine" else alike(result, answer_of(args.out, number))
+    print(json.dumps({"times": times, "rows": len(result), **same}))
 
 
 def on_this_machine(args: argparse.Namespace, used: usage.Usage, number: int) -> dict:
@@ -158,6 +142,27 @@ def on_the_cluster(
     }
 
 
+def daft_on_the_cluster(
+    args: argparse.Namespace, engine, used: usage.Usage, number: int
+) -> dict:
+    try:
+        got, times = timed(engine.query(number, args.data), args.repeat)
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"[:500]}
+    same = alike(got, answer_of(args.out, number))
+    return {**took(times, used), "rows": len(got), **same}
+
+
+def alike(got: pd.DataFrame, path: str) -> dict:
+    """Whether another engine has the engine's result, but for its types and the order
+    of equal rows."""
+    if not files.is_file(path):
+        return {}
+    with files.open_lines(path) as kept:
+        same, why = bench_tpch.validate(got, pickle.loads(kept.read()))
+    return {"equal": True} if same else {"equal": False, "difference": why}
+
+
 def compared(got: pd.DataFrame, path: str) -> dict:
     if not files.is_file(path):
         return {}
@@ -183,7 +188,7 @@ def show(number: int, run: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--on", choices=["cluster", "engine", "duckdb"], required=True)
+    parser.add_argument("--on", choices=ENGINES, required=True)
     parser.add_argument("--data", required=True, help="a folder or a URL")
     parser.add_argument("--out", required=True, help="a folder or a URL")
     parser.add_argument("--machines", type=int, default=3, help="to wait for")
@@ -198,18 +203,22 @@ def main() -> None:
         one_here(args, args.one)
         return
 
-    if args.on == "cluster":
+    on_cluster = args.on == "cluster" or (args.on == "daft" and args.machines > 0)
+    if on_cluster:
         import on_machines
         import ray
 
         ray.init(address="auto", log_to_driver=False)
-        workers = on_machines.workers(args.machines, args.threads, args.partitions)
         nodes = on_machines.machines(args.machines)
+        if args.on == "cluster":
+            workers = on_machines.workers(args.machines, args.threads, args.partitions)
+        else:
+            daft = other_engines.engine("daft", args.data, cluster=True)
         used = usage.Usage(nodes)
     else:
         used = usage.Usage()
 
-    name = f"cluster{args.machines}" if args.on == "cluster" else args.on
+    name = f"{args.on}{args.machines}" if on_cluster else args.on
     report = files.joined(args.out, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     results: dict[int, dict] = {}
 
@@ -221,6 +230,8 @@ def main() -> None:
     for number in args.queries:
         if args.on == "cluster":
             results[number] = on_the_cluster(args, workers, used, number)
+        elif on_cluster:
+            results[number] = daft_on_the_cluster(args, daft, used, number)
         else:
             results[number] = on_this_machine(args, used, number)
         print(show(number, results[number]), flush=True)

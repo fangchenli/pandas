@@ -11,8 +11,9 @@ How busy the machines were in each step is printed and kept in ``--report`` (see
 ``usage.py``).
 
 It runs on a Ray cluster, on processes of this machine (``--local 4``) or with the
-engine alone (``--engine``), all with the same code. The tables are replaced only when
-their files are complete.
+engine alone (``--engine``), all with the same code. ``--other`` runs the same steps
+with another engine, to compare with (``other_engines.py``). The engine's tables are
+replaced only when their files are complete.
 
     python pipeline.py --raw abfss://raw@ACCOUNT.dfs.core.windows.net/tpch-100 \\
         --curated abfss://curated@ACCOUNT.dfs.core.windows.net/tpch-100
@@ -35,6 +36,8 @@ from pandas.lazy import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.frame import LazyDataFrame
@@ -228,28 +231,37 @@ def agree(found: dict[str, pd.DataFrame]) -> None:
     print(f"checked: {lines['raw']:,} order lines, revenue {a:,.2f}", flush=True)
 
 
-def run(
-    raw: str, curated: str, workers: Workers | None, used: usage.Usage, rows: int
-) -> dict:
-    report = Report(workers, used)
+def steps_of(
+    raw: str, curated: str, workers: Workers | None, rows: int
+) -> dict[str, Callable[[], object]]:
+    """The steps of the job with the engine, in order."""
     lines, daily = (files.joined(curated, n) for n in ("order_lines", "daily_revenue"))
-    report.run("order_lines", lambda: write(order_lines(raw), lines, workers, rows))
-    report.run(
-        "daily_revenue", lambda: write(daily_revenue(curated), daily, workers, rows)
-    )
     how = {} if workers is None else {"workers": workers}
-    agree(
-        {
-            name: report.run(f"check {name}", lambda query=query: query.collect(**how))
+    return {
+        "order_lines": lambda: write(order_lines(raw), lines, workers, rows),
+        "daily_revenue": lambda: write(daily_revenue(curated), daily, workers, rows),
+        **{
+            f"check {name}": lambda query=query: query.collect(**how)
             for name, query in summaries(raw, curated).items()
-        }
-    )
+        },
+    }
+
+
+def run(steps: dict[str, Callable[[], object]], report: Report) -> dict[str, dict]:
+    found = {name: report.run(name, step) for name, step in steps.items()}
+    checks = {name.split()[1]: f for name, f in found.items() if " " in name}
+    agree(checks)
     return report.steps
+
+
+def on_cluster(args: argparse.Namespace) -> bool:
+    """Whether another engine runs on the Ray cluster, which only Daft can."""
+    return args.other == "daft" and args.machines > 0
 
 
 def workers_of(args: argparse.Namespace) -> tuple[Workers | None, list | None]:
     """What the job runs on, and the machines of the Ray cluster if it is that."""
-    if args.engine:
+    if args.engine or (args.other and not on_cluster(args)):
         return None, None
     if args.local:
         from pandas.lazy.distributed import LocalWorkers
@@ -260,6 +272,8 @@ def workers_of(args: argparse.Namespace) -> tuple[Workers | None, list | None]:
     import ray
 
     ray.init(address="auto", log_to_driver=False)
+    if args.other:
+        return None, on_machines.machines(args.machines)
     workers = on_machines.workers(args.machines, args.threads, args.partitions)
     return workers, on_machines.machines(args.machines)
 
@@ -267,6 +281,11 @@ def workers_of(args: argparse.Namespace) -> tuple[Workers | None, list | None]:
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--engine", action="store_true", help="the engine alone")
+    where.add_argument(
+        "--other",
+        choices=["duckdb", "polars", "daft"],
+        help="another engine, here. Daft on the cluster, unless --machines is 0",
+    )
     where.add_argument("--local", type=int, help="this many processes here")
     parser.add_argument("--machines", type=int, default=3, help="to wait for")
     parser.add_argument("--threads", type=int, help="of each task")
@@ -284,10 +303,17 @@ def main() -> None:
     start = time.perf_counter()
     workers, nodes = workers_of(args)
     used = usage.Usage(nodes)
-    steps = run(args.raw, args.curated, workers, used, args.row_group_size)
+    if args.other:
+        import other_engines
+
+        other = other_engines.engine(args.other, args.raw, on_cluster(args))
+        todo = other.steps(args.raw, args.curated, args.row_group_size)
+    else:
+        todo = steps_of(args.raw, args.curated, workers, args.row_group_size)
+    steps = run(todo, Report(workers, used))
     seconds = round(time.perf_counter() - start, 2)
     print(f"all: {seconds:.1f} s")
-    if nodes:
+    if nodes and workers:
         import on_machines
 
         places = on_machines.places(nodes, workers.threads)

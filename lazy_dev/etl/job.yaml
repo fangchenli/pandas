@@ -24,7 +24,7 @@ spec:
             requests: {cpu: 100m, memory: 512Mi}
             limits: {memory: 1Gi}
   rayClusterSpec:
-    rayVersion: "2.61.0"
+    rayVersion: "@RAY@"
     # KubeRay makes a token, without which this version of Ray does not start
     authOptions: {mode: token}
     headGroupSpec:
