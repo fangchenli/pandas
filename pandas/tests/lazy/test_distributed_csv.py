@@ -1,5 +1,6 @@
 """CSV files read in parts, and sorts on computed keys."""
 
+from dataclasses import replace
 import itertools
 import pickle
 
@@ -18,6 +19,7 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 from pyarrow import csv
 
+from pandas.lazy.backends import csv_reader
 from pandas.lazy.backends.csv_reader import OtherTypesInPart
 from pandas.lazy.csv_pieces import (
     CSVFormat,
@@ -29,6 +31,7 @@ from pandas.lazy.distributed import (
 )
 from pandas.lazy.distributed.run import collect_on
 from pandas.lazy.distributed.simulate import simulate
+from pandas.lazy.plan import CSVSource
 from pandas.tests.lazy.distributed_cases import Simulated
 
 
@@ -286,6 +289,13 @@ def late_nulls(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "pandas.lazy.distributed.csv_files.find_csv_pieces", with_small_blocks
     )
+    key = CSVSource.key
+
+    def with_few_rows(source):
+        found = key(source)
+        return found._replace(format=replace(found.format, block_size=512))
+
+    monkeypatch.setattr(CSVSource, "key", with_few_rows)
     return scan(tmp_path / "t.csv")
 
 
@@ -300,6 +310,28 @@ def late_nulls(tmp_path, monkeypatch):
 def test_starts_again_with_the_right_types(late_nulls, query):
     workers = check(query(late_nulls), 4)
     assert len(workers.plans) > 1
+
+
+def test_no_second_start_for_missing_values_seen(tmp_path):
+    # parts with and without one are both as planned
+    frame = pd.DataFrame({"i": np.arange(400.0), "k": np.arange(400) % 3})
+    frame.loc[3, "i"] = None
+    frame["i"] = frame["i"].astype("Int64")
+    frame.to_csv(tmp_path / "t.csv", index=False)
+    query = scan(tmp_path / "t.csv")
+    assert len(check(query, 4).plans) == 1
+    assert len(check(query.sort("i", descending=True), 4).plans) == 1
+
+
+def test_missing_values_in_other_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(csv_reader, "_LOOK_AT_MORE_BYTES", 1)
+    for i in range(20):
+        frame = pd.DataFrame({"i": range(50), "b": True, "t": "x"}).astype(object)
+        if i == 4:
+            frame.loc[7] = [None, None, None]
+        frame.to_csv(tmp_path / f"{i:02}.csv", index=False)
+    query = scan(f"{tmp_path}/*.csv")
+    assert len(check(query, 4).plans) == 1
 
 
 def test_says_which_types_the_columns_have(late_nulls):

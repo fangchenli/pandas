@@ -319,6 +319,12 @@ class _Refs:
         self._ray.wait([ref], fetch_local=True)
         return self._ray.get(ref)
 
+    def drop(self, prefix: str) -> None:
+        # (those that a lost machine had are made again all the same, as long as
+        # something later needs them)
+        for name in [name for name in list(self._refs) if name.startswith(prefix)]:
+            del self._refs[name]
+
 
 class _Pickler(pickle.Pickler):
     """Leaves out frames, and has references to them in ``frames``."""
@@ -363,6 +369,9 @@ class _Values:
     def get(self, name: str) -> Value:
         return self._given[name]
 
+    def drop(self, prefix: str) -> None:
+        raise NotImplementedError
+
 
 def _run_task(
     planned: tuple[str, int, list[Ref]],
@@ -397,6 +406,8 @@ def _run_task(
     tasks.store = store
     task, args, partition = work
     result = getattr(tasks, task)(*args, partition)
+    # (rows that this process can see stay in the memory of the machine)
+    tasks.store = _Values({})
     if not writes:
         return result
     return (result, *(store.put_there[name] for name in writes))

@@ -64,6 +64,9 @@ class Store(Protocol):
 
     def get(self, name: str) -> Value: ...
 
+    def drop(self, prefix: str) -> None:
+        """Free all whose name starts like that. Nothing reads them any more."""
+
 
 def cut_as(exchange: Exchange, unnumbered: bool = False) -> Cut:
     positions = exchange.with_positions

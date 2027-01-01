@@ -473,6 +473,19 @@ class Tasks:
             map(str, ("sent", self.version, self.number(exchange), *partitions))
         )
 
+    def sent_as(self, exchange: Exchange) -> str:
+        """What the names of the rows stored for ``exchange`` start with."""
+        return f"{self._name(exchange)}-"
+
+    def reads_in_place(self, reader: Stage, sender: Stage) -> bool:
+        """Whether ``reader`` reads rows of ``sender`` as it returned them."""
+        exchanges, in_place = self._inputs(reader)
+        return sender in in_place or any(
+            self.sender(exchange) is sender
+            and (exchange.kind not in ("hash", "range") or self.is_cut(exchange))
+            for exchange in exchanges
+        )
+
     def _reader(self, exchange: Exchange) -> Step:
         (step,) = (s for s in self.plan.steps if exchange in s.inputs)
         return step

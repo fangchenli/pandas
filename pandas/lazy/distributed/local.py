@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
-        Store,
         Stored,
         Value,
     )
@@ -197,11 +196,13 @@ class LocalWorkers:
             LazyPool(thread_name_prefix="distributed") as threads,
         ):
             directory = Path(d)
-            run = Run(plan, n, _OnWorkers(directory, self._pool, threads))
+            on_workers = _OnWorkers(directory, self._pool, threads)
+            run = Run(plan, n, on_workers)
             result = finish(run)
             self.stage_runs = run.stage_runs
             self.last_plan = run.plan
-            self.bytes_written = sum(f.stat().st_size for f in directory.iterdir())
+            left = sum(f.stat().st_size for f in directory.iterdir())
+            self.bytes_written = on_workers.store.dropped_bytes + left
         # the files stay mapped where the result still refers to them
         return result
 
@@ -212,7 +213,7 @@ class _OnWorkers:
     def __init__(
         self, directory: Path, workers: ProcessPoolExecutor, threads: LazyPool
     ) -> None:
-        self.store: Store = _Files(directory)
+        self.store = _Files(directory)
         self._directory = directory
         self._workers = workers
         self._threads = threads
@@ -330,12 +331,18 @@ class _Files:
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
+        self.dropped_bytes = 0
 
     def put(self, name: str, value: Value) -> None:
         _write(self.directory / name, value)
 
     def get(self, name: str) -> Value:
         return cast("Value", _read(self.directory / name))
+
+    def drop(self, prefix: str) -> None:
+        for path in self.directory.glob(f"{prefix}*"):
+            self.dropped_bytes += path.stat().st_size
+            path.unlink()
 
 
 class _Pickler(pickle.Pickler):

@@ -191,6 +191,9 @@ class Run:
         self.stage_runs: list[StageRun] = []
         self._output: Output | None = None
         self._written: list[Written] = []
+        self._finished_stages: set[int] = set()
+        # names of stored rows, by the stage they are from, that are not dropped yet
+        self._held: dict[int, set[str]] = {}
         for step in plan.steps:
             if isinstance(step.node, KeptSource):
                 kept = step.node.kept
@@ -229,7 +232,7 @@ class Run:
             self.plan = planner.plan()
         tasks = self._planned(None)
         started: set[int] = set()
-        finished: set[int] = set()
+        finished = self._finished_stages
         running: dict[Future[int], Stage] = {}
         while True:
             ready = [
@@ -260,6 +263,7 @@ class Run:
                 planner.finish(stage, rows)
                 self.plan = planner.plan()
                 tasks = self._planned(tasks)
+            self._drop_unread(tasks, finished)
 
     def _planned(self, before: Tasks | None) -> Tasks:
         version = 0 if before is None else before.version + 1
@@ -282,14 +286,52 @@ class Run:
         the number of its rows."""
         for exchange in tasks.exchanges_into(stage):
             self._prepare(tasks, exchange)
+        self._drop_cut(tasks, stage)
         partitions = tasks.partitions(stage)
         if self._output is not None and stage.root is tasks.plan.root:
             return self._write_stage(tasks, stage, self._output)
         work = (stage.number, tasks.cut_before(stage), cut_for)
         runs = self.runtime.on_all(tasks, "run_stage", work, partitions)
+        self._held[stage.number] = {f"stage-{stage.number}-"}
         done = cast("list[StageRun]", runs)
         self.stage_runs += done
         return sum(run.rows for run in done)
+
+    def _drop_unread(self, tasks: Tasks, finished: set[int]) -> None:
+        """Free the rows that no stage reads from now on."""
+        read = {tasks.stage_of(self.plan.root).number}
+        for stage in self.plan.stages:
+            if stage.number not in finished:
+                read |= {other.number for other in stage.reads}
+        for number in [n for n in list(self._held) if n in finished - read]:
+            for prefix in self._held.pop(number):
+                self.runtime.store.drop(prefix)
+
+    def _drop_cut(self, tasks: Tasks, reader: Stage) -> None:
+        """Free rows as a stage returned them, once they are stored again apart for
+        each partition of ``reader``, if nothing else reads them."""
+        apart = {
+            tasks.sender(exchange).number
+            for exchange in tasks.exchanges_into(reader)
+            if exchange.kind in ("hash", "range") and not tasks.is_cut(exchange)
+        }
+        for sent in reader.reads:
+            whole = f"stage-{sent.number}-"
+            others = [
+                stage
+                for stage in tasks.plan.stages
+                if sent in stage.reads
+                and stage is not reader
+                and stage.number not in self._finished_stages
+            ]
+            if (
+                sent.number in apart
+                and not others
+                and not tasks.reads_in_place(reader, sent)
+                and whole in self._held.get(sent.number, ())
+            ):
+                self._held[sent.number].remove(whole)
+                self.runtime.store.drop(whole)
 
     def _write_stage(self, tasks: Tasks, stage: Stage, output: Output) -> int:
         cut_before = tasks.cut_before(stage)
@@ -330,6 +372,7 @@ class Run:
             ends = tasks.decide(number, cast("list[Report]", reports))
         if exchange.kind != "summary":
             self.runtime.on_all(tasks, "cut", (number, ends), senders)
+        self._held[tasks.sender(exchange).number].add(tasks.sent_as(exchange))
 
 
 def _better_later(tasks: Tasks, finished: set[int]) -> set[int]:

@@ -157,9 +157,16 @@ def source_files(key: SourceKey) -> list[str]:
     return []
 
 
+# A start again costs more than a look at the starts of several files, where the source
+# has this many bytes
+_LOOK_AT_MORE_BYTES = 1 << 28
+_FILES_LOOKED_AT = 8
+
+
 def first_types(key: SourceKey) -> dict[str, ColumnType] | None:
     """The columns of a source, with the types that the first block of its first file
-    shows. None when only Arrow can read it, or say what is wrong with it."""
+    shows, and those of more files if there is much to read. None when only Arrow can
+    read it, or say what is wrong with it."""
     files = source_files(key)
     if not files or not (
         len(key.format.sep) == 1
@@ -187,7 +194,43 @@ def first_types(key: SourceKey) -> dict[str, ColumnType] | None:
             return None
         return types
 
-    return kept(f"first types {key.format}", files[:1], read)
+    types = kept(f"first types {key.format}", files[:1], read)
+    if (
+        types is None
+        or len(files) < 2
+        or sum(map(file_size, files)) < _LOOK_AT_MORE_BYTES
+    ):
+        return types
+    step = max(len(files) // _FILES_LOOKED_AT, 1)
+    more = files[step::step][: _FILES_LOOKED_AT - 1]
+    return kept(
+        f"types of more files {key.format}",
+        [files[0], *more],
+        lambda: _with_missing_in(types, key.format, more),
+    )
+
+
+def _with_missing_in(
+    types: dict[str, ColumnType], format: CSVFormat, files: list[str]
+) -> dict[str, ColumnType]:
+    """``types``, with numbers and bools that are missing at the start of ``files``."""
+
+    def first_rows(file: str) -> pa.Table | None:
+        try:
+            return format.first_rows(file)[1]
+        except (pa.ArrowInvalid, OSError):
+            return None
+
+    out = types.copy()
+    for rows in on_each(first_rows, files, is_url(files[0])):
+        for name in types.keys() & set(() if rows is None else rows.column_names):
+            planned, found = out[name], rows[name]
+            # (the rest of a file may be of another type all the same)
+            if found.type == planned.type and planned.type in _PLAIN[:3]:
+                out[name] = ColumnType(
+                    planned.type, planned.missing or bool(found.null_count)
+                )
+    return out
 
 
 def column_names(format: CSVFormat, file: str) -> list[str] | None:
@@ -698,7 +741,8 @@ def _numbers_as_planned(
     if wanted == pa.null() and not planned.missing and kind in "iu" and len(values):
         # (the first rows are of another file, which has none)
         return ColumnType(pa.int64())
-    if wanted in (pa.float64(), pa.null()):
+    if wanted in (pa.float64(), pa.null()) or planned.missing:
+        # (whole numbers with a missing one are floats too)
         return values.astype(np.float64, copy=False)
     return values if values.dtype == np.int64 else ColumnType(pa.float64())
 

@@ -111,3 +111,7 @@ class _Memory:
 
     def get(self, name: str) -> Value:
         return self._values[name]
+
+    def drop(self, prefix: str) -> None:
+        for name in [name for name in self._values if name.startswith(prefix)]:
+            del self._values[name]
