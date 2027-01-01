@@ -391,3 +391,26 @@ def test_week_of_month_apply_array_lands_on_nat_sentinel():
     msg = "Out of bounds nanosecond timestamp: 1677-09-21"
     with pytest.raises(OutOfBoundsDatetime, match=msg):
         dti + WeekOfMonth(-1, week=2, weekday=1)
+
+
+@pytest.mark.parametrize(
+    "start, offset, expected",
+    [
+        ("34424-11-24", WeekOfMonth(-2, week=0, weekday=0), "34424-10-07"),
+        ("34424-11-24", LastWeekOfMonth(-2, weekday=0), "34424-09-30"),
+        ("-2989-08-15", WeekOfMonth(-2, week=0, weekday=2), "-2989-07-03"),
+        ("-2989-08-15", LastWeekOfMonth(-2, weekday=2), "-2989-06-26"),
+        # crossing out of datetime.datetime's range
+        ("9999-12-31", WeekOfMonth(13, week=0, weekday=0), "10001-01-01"),
+    ],
+)
+def test_week_of_month_out_of_pydatetime_range(start, offset, expected):
+    # GH#53125 a Timestamp outside datetime.datetime's range keeps a placeholder
+    #  year in its C-level fields, which has different weekdays
+    dti = pd.DatetimeIndex(np.array([start], dtype="M8[s]"))
+    expected = pd.DatetimeIndex(np.array([expected], dtype="M8[s]"))
+
+    assert dti[0] + offset == expected[0]
+    assert offset.is_on_offset(expected[0])
+    assert not offset.is_on_offset(dti[0])
+    tm.assert_index_equal(dti + offset, expected)

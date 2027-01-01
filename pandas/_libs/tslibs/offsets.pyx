@@ -3683,6 +3683,23 @@ cdef class WeekOfMonthMixin(SingleConstructorOffset):
         if weekday < 0 or weekday > 6:
             raise ValueError(f"Day must be 0<=day<=6, got {weekday}")
 
+    def _get_offset_day(self, other: datetime) -> int:
+        """
+        Find the day in the same month as other on which this offset falls.
+
+        Parameters
+        ----------
+        other : datetime
+
+        Returns
+        -------
+        day : int
+        """
+        cdef:
+            npy_datetimestruct dts
+        _dt_to_dtstruct(other, &dts)
+        return _week_of_month_day(dts.year, dts.month, self._week, self._weekday)
+
     @apply_wraps
     def _add_datetime(self, other: datetime) -> datetime:
         compare_day = self._get_offset_day(other)
@@ -6002,24 +6019,6 @@ cdef class WeekOfMonth(WeekOfMonthMixin):
         self._weekday = state.pop("weekday")
         self._week = state.pop("week")
 
-    def _get_offset_day(self, other: datetime) -> int:
-        """
-        Find the day in the same month as other that has the same
-        weekday as self.weekday and is the self._week'th such day in the month.
-
-        Parameters
-        ----------
-        other : datetime
-
-        Returns
-        -------
-        day : int
-        """
-        mstart = datetime(other.year, other.month, 1)
-        wday = mstart.weekday()
-        shift_days = (self._weekday - wday) % 7
-        return 1 + shift_days + self._week * 7
-
     @classmethod
     def _from_name(cls, suffix=None):
         if not suffix:
@@ -6093,25 +6092,6 @@ cdef class LastWeekOfMonth(WeekOfMonthMixin):
         self._normalize = state.pop("normalize")
         self._weekday = state.pop("weekday")
         self._week = -1
-
-    def _get_offset_day(self, other: datetime) -> int:
-        """
-        Find the day in the same month as other that has the same
-        weekday as self.weekday and is the last such day in the month.
-
-        Parameters
-        ----------
-        other: datetime
-
-        Returns
-        -------
-        day: int
-        """
-        dim = get_days_in_month(other.year, other.month)
-        mend = datetime(other.year, other.month, dim)
-        wday = mend.weekday()
-        shift_days = (wday - self._weekday) % 7
-        return dim - shift_days
 
     @classmethod
     def _from_name(cls, suffix=None):
@@ -8354,7 +8334,7 @@ cdef int _week_of_month_day(
 ) noexcept nogil:
     """
     Day of the month on which WeekOfMonth (week 0-3) or LastWeekOfMonth
-    (week -1) falls, as their _get_offset_day.
+    (week -1) falls.
     """
     cdef:
         int days_in_month
