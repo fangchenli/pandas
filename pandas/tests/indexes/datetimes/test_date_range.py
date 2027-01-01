@@ -7,6 +7,7 @@ from datetime import (
     time,
     timedelta,
 )
+from itertools import pairwise
 import re
 
 import numpy as np
@@ -15,6 +16,8 @@ import pytest
 from pandas._libs.tslibs import timezones
 from pandas._libs.tslibs.offsets import (
     BDay,
+    CBMonthBegin,
+    CBMonthEnd,
     CDay,
     DateOffset,
     MonthEnd,
@@ -1304,6 +1307,87 @@ class TestBusinessDateRange:
         start = pd.Timestamp.max.floor("D").to_pydatetime()
         with pytest.raises(OutOfBoundsDatetime, match=msg):
             pd.date_range(start, periods=2, freq="B", unit="ns")
+
+    @pytest.mark.parametrize("klass", [BDay, CDay])
+    @pytest.mark.parametrize(
+        "n, hours, endpoint, expected",
+        [
+            (1, 1, {"start": "2020-01-02"}, ["01-02 00", "01-03 01", "01-06 02"]),
+            (1, 1, {"end": "2020-01-09"}, ["01-06 22", "01-07 23", "01-09 00"]),
+            # no business day plus 1h is Monday midnight
+            (1, 1, {"end": "2020-01-13"}, ["01-08 22", "01-09 23", "01-11 00"]),
+            (1, -1, {"start": "2020-01-02"}, ["01-02 00", "01-02 23", "01-03 22"]),
+            (1, -1, {"end": "2020-01-09"}, ["01-07 02", "01-08 01", "01-09 00"]),
+            (1, 24, {"start": "2020-01-02"}, ["01-02 00", "01-04 00", "01-07 00"]),
+            (1, 24, {"end": "2020-01-09"}, ["01-03 00", "01-07 00", "01-09 00"]),
+            (2, 1, {"end": "2020-01-09"}, ["01-02 22", "01-06 23", "01-09 00"]),
+            (-1, -1, {"start": "2020-01-09"}, ["01-09 00", "01-07 23", "01-06 22"]),
+            (-1, -1, {"end": "2020-01-07"}, ["01-09 02", "01-08 01", "01-07 00"]),
+            (-1, 1, {"end": "2020-01-07"}, ["01-08 22", "01-07 23", "01-07 00"]),
+        ],
+    )
+    def test_date_range_periods_timedelta_offset(
+        self, klass, n, hours, endpoint, expected
+    ):
+        # GH#XXXXX the timedelta is added on every step, not once per range
+        freq = klass(n, offset=timedelta(hours=hours))
+        result = pd.date_range(**endpoint, periods=3, freq=freq)
+        expected = pd.DatetimeIndex(
+            [f"2020-{val}:00" for val in expected], dtype="M8[us]", freq=freq
+        )
+        tm.assert_index_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        "freq, end, expected",
+        [
+            (
+                CBMonthEnd(offset=timedelta(days=1)),
+                "2020-07-01",
+                ["2020-04-30", "2020-05-30", "2020-07-01"],
+            ),
+            (
+                CBMonthBegin(offset=timedelta(days=1)),
+                "2020-06-02",
+                ["2020-04-01", "2020-05-02", "2020-06-02"],
+            ),
+            (
+                BDay(2, offset=timedelta(days=-1)),
+                "2020-01-13",
+                ["2020-01-09", "2020-01-12", "2020-01-13"],
+            ),
+        ],
+    )
+    def test_date_range_end_timedelta_offset_via_off_offset(self, freq, end, expected):
+        # GH#XXXXX end is only reached through dates that are not on offset
+        result = pd.date_range(end=end, periods=3, freq=freq)
+        expected = pd.DatetimeIndex(expected, dtype="M8[us]")
+        tm.assert_index_equal(result, expected, check_freq=False)
+
+    def test_date_range_start_periods_uneven_dateoffset(self):
+        # GH#XXXXX 8 steps of freq go past start + 8 * freq
+        freq = DateOffset(months=1, weekday=3)
+        result = pd.date_range("2020-01-11", periods=9, freq=freq)
+        assert len(result) == 9
+
+    @pytest.mark.parametrize("klass", [BDay, CDay, CBMonthBegin, CBMonthEnd])
+    @pytest.mark.parametrize("n", [2, -2])
+    @pytest.mark.parametrize("hours", [-5, 5, 30])
+    @pytest.mark.parametrize("normalize", [True, False])
+    @pytest.mark.parametrize("periods", [0, 1, 2, 10])
+    @pytest.mark.parametrize("side", ["start", "end"])
+    def test_date_range_periods_timedelta_offset_count(
+        self, klass, n, hours, normalize, periods, side
+    ):
+        # GH#XXXXX
+        freq = klass(n, normalize=normalize, offset=timedelta(hours=hours))
+        endpoint = pd.Timestamp("2020-01-11 03:00")  # a Saturday
+        result = pd.date_range(**{side: endpoint}, periods=periods, freq=freq)
+
+        assert len(result) == periods
+        assert all(prev + freq == val for prev, val in pairwise(result))
+        if side == "end" and periods:
+            last = result[-1]
+            assert last <= endpoint if n > 0 else last >= endpoint
 
     def test_bdate_range_end_weekend_periods(self):
         # GH#64834
