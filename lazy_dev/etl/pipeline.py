@@ -241,8 +241,11 @@ def steps_of(
         "order_lines": lambda: write(order_lines(raw), lines, workers, rows),
         "daily_revenue": lambda: write(daily_revenue(curated), daily, workers, rows),
         **{
-            f"check {name}": lambda query=query: query.collect(**how)
-            for name, query in summaries(raw, curated).items()
+            # (made when it runs: the tables have to be there)
+            f"check {name}": lambda name=name: summaries(raw, curated)[name].collect(
+                **how
+            )
+            for name in ("raw", "order_lines", "daily_revenue")
         },
     }
 
