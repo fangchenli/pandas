@@ -28,7 +28,11 @@ query.collect(workers=RayWorkers(threads=4))
 
 - The workers are an object because starting processes takes seconds; it runs
   any number of queries. It also has the number of partitions: more of them need
-  less memory at a time.
+  less memory at a time. `RayWorkers` takes one for each task that can run at a time,
+  and a multiple of that when more than about 2 GB of rows would move to each
+  (`parts.py`). In a CSV file nothing says how many rows a filter drops, so none are
+  taken to be. Small data does not get more: the 8 TPC-H queries tried at SF-10 were
+  20% slower with 16 partitions than with 4, on 4 workers.
 - Only the reading of Parquet and CSV files is divided. A query over DataFrames in
   memory alone runs in the calling process.
 - A query that cannot be distributed runs in the calling process too
@@ -53,7 +57,12 @@ them.
   come from its default chain, which has the identity of a Kubernetes pod in it.
   `AZURE_STORAGE_KEY` gives an account key instead.
 - Requests are few and large, because each waits for the store: the needed columns
-  of a row group are fetched together, and a CSV file in ranges of 32 MB.
+  of a row group are fetched together, and a CSV file in ranges of 16 MB.
+- Requests run ahead of the decoding, on threads of their own, up to 32 MB for each
+  thread of the engine (`pandas/lazy/fetch.py`). With a store that answers after 30 ms
+  and sends 30 MB/s a request, q1 at SF-10 takes 1.7 s instead of 7.9 on 4 threads.
+- A query asks for the sizes, footers and first rows of its files once, for many files at
+  the same time, also when it is planned again.
 - A listing is used for two seconds. Files that change in between are not seen.
 - Footers and rows of remote files are not kept from one query to the next.
 
@@ -146,6 +155,8 @@ own rows between those points.
 | `csv_files.py` | The types of CSV files, and reading again with others. |
 | `exchange.py` | Which worker each row goes to, and putting received rows together. |
 | `stored.py` | The rows that tasks leave for each other. |
+| `packed.py` | Rows in fewer bytes, for the way to other workers. |
+| `parts.py` | Into how many parts the rows of a query are divided. |
 | `tasks.py` | Everything a worker does for a stage or an exchange. Both runtimes use it. |
 | `run.py` | The order of the stages, and planning again when one has finished. Both runtimes use it. |
 | `simulate.py` | Runs the tasks in one process. Not used by `explain`. |
@@ -175,6 +186,18 @@ away from the scan, and all rows of the scan would move to find out that few mat
 whose keys are broadcast. It does so only when that input is expected to keep at most
 35% of the rows. TPC-H q9 at SF-10 stores 1.3 GB instead of 3.9 and takes 2.9 s
 instead of 7.0.
+
+## Fewer bytes to move
+
+- A text column with few distinct values moves as their numbers, whole numbers as the
+  distance to the smallest one in the smallest type, dates as days (`packed.py`). The
+  receiver writes them as they were while it puts the rows of all senders together.
+- Groups with several keys are made by those keys that a join right above reads them by,
+  when that join would move them again. Their other input has to be too large to be sent
+  to every worker.
+
+With both, the main step of `lazy_dev/etl/pipeline.py` stores 0.9 GB instead of 2.7 at
+SF-1, with the broadcast limits that SF-100 has.
 
 ## Row order
 
@@ -307,6 +330,11 @@ to reach the scanned files by the same path.
   of an actor. Losing the calling process or its machine ends the query.
 - What a task will read is known before it starts (`Tasks.reads`), so Ray brings
   it there first and the task does not wait while it holds its CPUs.
+- Rows are freed as soon as no later stage reads them. In a store of 0.8 GB a query of
+  SF-1 takes 6 s and did not end before.
+- `RAY_oom_grace_period_s=0` has to be set where Ray starts (`lazy_dev/etl/job.yaml`).
+  With Ray's default of 2 s a task waits that long each time before it may write to disk
+  when the store is full.
 - A partition goes to the same machine in every stage where possible, so rows
   that stay are read in place.
 - `test_distributed_ray.py` runs two nodes, and removes a third one after the

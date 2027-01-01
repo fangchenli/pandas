@@ -188,9 +188,7 @@ def main() -> None:
     parser.add_argument("--out", required=True, help="a folder or a URL")
     parser.add_argument("--machines", type=int, default=3, help="to wait for")
     parser.add_argument("--threads", type=int, default=4, help="of each task")
-    parser.add_argument(
-        "--partitions", type=int, help="by default from the size of the data"
-    )
+    parser.add_argument("--partitions", type=int, help="by default from the data")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, nargs="+", default=[*range(1, 23)])
     parser.add_argument("--one", type=int, help=argparse.SUPPRESS)

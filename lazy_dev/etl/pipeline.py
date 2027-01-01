@@ -270,9 +270,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     where.add_argument("--local", type=int, help="this many processes here")
     parser.add_argument("--machines", type=int, default=3, help="to wait for")
     parser.add_argument("--threads", type=int, help="of each task")
-    parser.add_argument(
-        "--partitions", type=int, help="by default from the size of the data"
-    )
+    parser.add_argument("--partitions", type=int, help="by default from the data")
     parser.add_argument("--report", help="a JSON file for the times, here or at a URL")
 
 

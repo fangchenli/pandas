@@ -59,17 +59,22 @@ Fastest runs in seconds, and the share of the time that Ray's task slots were in
 
 ## What held the machines back
 
+All but the last two are worked on since (`lazy_dev/docs/DISTRIBUTED.md`), and measured on
+one small machine with a slowed store only. The times above are from before.
+
 - **Reading from Blob storage.** In q1 the engine reads 0.4 GB/s on one machine, DuckDB
-  1.6 GB/s from the same files. Likely cause, not measured: a thread fetches a row group and
-  then decodes it, and only two tasks more than there are threads are started ahead, so
-  at most 18 small requests are open at a time.
+  1.6 GB/s from the same files. A thread fetched a row group and then decoded it, so
+  few requests were open at a time.
 - **Too few partitions.** One for each task slot is too few for 100 GB. 48 for 12 slots were 26%
   faster, and the most memory on a machine fell from 108 to 64 GB.
 - **Waiting.** In the first step with 12 partitions, no task ran for 165 of 728 s: 58 s before
-  the first one, and the first read started again because of missing quantities that the
-  sampled rows did not have.
+  the first one, and the first read started again. Planning looked at the start of each of
+  about 80 CSV files one after the other, again after every stage. The read started again
+  because a part with no missing number came back as integers, not because of the sample.
 - **Temporary files.** About 300 GB at 48 partitions and 381 GB at 12, for 104.5 GB of input.
-- **Ray on one machine** ran no task for most of the time in q16 and q22. Cause unknown.
+- **Ray's store**: when it was full, tasks waited in steps of 2 s before they wrote to disk.
+- **Ray on one machine** ran no task for most of the time in q16 and q22. Not looked at
+  separately; the two causes above fit.
 - **Memory of the engine alone** goes past its budget in this job.
 
 Work was even: in the queries the busiest machine did at most 7% more than the average.
