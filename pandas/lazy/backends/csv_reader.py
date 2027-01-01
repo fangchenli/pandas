@@ -223,7 +223,9 @@ def _with_missing_in(
 
     out = types.copy()
     for rows in on_each(first_rows, files, is_url(files[0])):
-        for name in types.keys() & set(() if rows is None else rows.column_names):
+        if rows is None:
+            continue
+        for name in types.keys() & set(rows.column_names):
             planned, found = out[name], rows[name]
             # (the rest of a file may be of another type all the same)
             if found.type == planned.type and planned.type in _PLAIN[:3]:
