@@ -869,7 +869,9 @@ class PhysicalHashAggregate(PhysicalUnary):
                 counted = hashed_text_distinct_count(arr)
                 if counted is not None:
                     return self._one_arrow_row(output_name, counted)
-                coded = _first_appearance_key_codes(arr, False)
+                # (in the order of first appearance: only then is the code space the
+                # number of values)
+                coded = _first_appearance_key_codes(arr, True)
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])
             if not given:

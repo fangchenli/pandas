@@ -89,6 +89,7 @@ from pandas.lazy.expr import (
 )
 from pandas.lazy.files import (
     files_at,
+    is_pattern,
     is_url,
 )
 from pandas.lazy.index_keys import with_group_keys_as_index
@@ -2892,7 +2893,7 @@ def _get_parquet_row_group_stats(path: str) -> DataFrame:
     # Resolve glob patterns
     if is_url(path):
         files = files_at(path)
-    elif "*" in path or "?" in path:
+    elif is_pattern(path):
         files = sorted(glob.glob(path))
     else:
         files = [path]

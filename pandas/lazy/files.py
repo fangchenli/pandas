@@ -119,13 +119,19 @@ def _connected(url: str, parts: SplitResult, path: str) -> tuple[pafs.FileSystem
     return filesystem, inside.rstrip("/").removesuffix(path)
 
 
+def is_pattern(path: str) -> bool:
+    """Whether a local ``path`` is a pattern of ``glob`` (``*``, ``?``, ``[ab]``) and
+    not a file or folder of that very name."""
+    return glob.has_magic(path) and not os.path.exists(path)
+
+
 def files_at(path: str) -> list[str]:
     """The files of a scan of ``path``, in the order it reads them: those that a
     pattern matches, and at a URL those of a folder. A local folder stays as it is,
     for Arrow to list."""
     if is_url(path):
         return _files_at_url(path)
-    if "*" not in path:
+    if not is_pattern(path):
         return [path]
     files = sorted(glob.glob(path))
     if not files:
@@ -135,7 +141,7 @@ def files_at(path: str) -> list[str]:
 
 def csv_files_at(path: str) -> list[str]:
     """``files_at`` for CSV files, which Arrow does not list."""
-    if is_url(path) or "*" in path or not os.path.isdir(path):
+    if is_url(path) or is_pattern(path) or not os.path.isdir(path):
         return files_at(path)
     if files := files_in(path):
         return files

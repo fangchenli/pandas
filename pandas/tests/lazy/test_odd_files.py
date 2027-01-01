@@ -9,6 +9,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
     col,
+    concat,
     scan,
 )
 
@@ -140,6 +141,19 @@ class TestFilesThatDiffer:
             got = lazy.filter(col("s").is_null()).agg(col("i").sum().alias("t"))
             assert got.collect(**mode)["t"].tolist() == [13]
 
+    def test_a_column_spelled_in_two_ways_is_refused(self, tmp_path):
+        # the later file's rows read as missing, and a sum left them out
+        pd.DataFrame({"n": [1], "fee": [1.25]}).to_parquet(tmp_path / "1.parquet")
+        pd.DataFrame({"n": [2], "Fee": [1.75]}).to_parquet(tmp_path / "2.parquet")
+        lazy = scan(str(tmp_path / "*.parquet"))
+        for mode in MODES:
+            for query in (lazy, lazy.agg(col("fee").sum().alias("t"))):
+                with pytest.raises(ValueError, match="spell a column in two ways"):
+                    query.collect(**mode)
+        files = sorted(glob.glob(str(tmp_path / "*.parquet")))
+        both = concat([scan(file).rename(str.lower) for file in files])
+        assert both.agg(col("fee").sum().alias("t")).collect()["t"].tolist() == [3.0]
+
 
 class TestWhatScanTakes:
     def test_folder(self, tmp_path):
@@ -147,6 +161,43 @@ class TestWhatScanTakes:
         _frame().to_parquet(tmp_path / "2.parquet")
         got = scan(str(tmp_path)).collect()
         tm.assert_frame_equal(got, pd.read_parquet(tmp_path))
+
+    @pytest.mark.parametrize("n", [1, 4, 5, 9])
+    def test_first_rows_of_a_folder(self, tmp_path, n):
+        # the folder itself was opened as a file
+        _frame().to_parquet(tmp_path / "1.parquet")
+        _frame().to_parquet(tmp_path / "2.parquet")
+        expected = pd.read_parquet(tmp_path).head(n)
+        for mode in MODES:
+            tm.assert_frame_equal(scan(str(tmp_path)).head(n).collect(**mode), expected)
+
+    @pytest.mark.parametrize("ending", ["parquet", "csv"])
+    @pytest.mark.parametrize(
+        "pattern, found",
+        [("f?", [1, 2, 3]), ("f[12]", [1, 2]), ("f[!1]", [2, 3]), ("f*", [1, 2, 3])],
+    )
+    def test_patterns(self, tmp_path, ending, pattern, found):
+        # only a pattern with a star was taken for one
+        for i in (1, 2, 3):
+            frame = pd.DataFrame({"n": [i]})
+            if ending == "csv":
+                frame.to_csv(tmp_path / f"f{i}.csv", index=False)
+            else:
+                frame.to_parquet(tmp_path / f"f{i}.parquet")
+        lazy = scan(str(tmp_path / f"{pattern}.{ending}"))
+        for mode in MODES:
+            assert lazy.collect(**mode)["n"].tolist() == found
+            total = lazy.agg(col("n").sum().alias("t")).collect(**mode)
+            assert total["t"].tolist() == [sum(found)]
+
+    def test_file_named_like_a_pattern(self, tmp_path):
+        pd.DataFrame({"n": [7]}).to_parquet(tmp_path / "f[1].parquet")
+        pd.DataFrame({"n": [1]}).to_parquet(tmp_path / "f1.parquet")
+        assert scan(str(tmp_path / "f[1].parquet")).collect()["n"].tolist() == [7]
+
+    def test_pattern_that_matches_nothing(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="f\\[89\\]"):
+            scan(str(tmp_path / "f[89].parquet"))
 
     def test_folder_of_csv_files(self, tmp_path):
         _frame().to_csv(tmp_path / "1.csv", index=False)
@@ -191,3 +242,67 @@ class TestWhatScanTakes:
             got = scan(str(path)).collect(**mode)
             tm.assert_frame_equal(got, expected, check_dtype=len(expected) > 0)
             assert np.array_equal(got.columns, ["a", "b"])
+
+
+class TestCSVText:
+    TEXT = "zip,n,day,b\n01001,1,2024-01-05,TRUE\n,2,2024-01-06,false\n00210,3,,\n"
+
+    @pytest.mark.parametrize("backend", [None, "numpy_nullable", "pyarrow"])
+    def test_columns_read_as_text(self, tmp_path, backend):
+        # codes with leading zeros were numbers before a query could cast them
+        path = tmp_path / "x.csv"
+        path.write_text(self.TEXT)
+        kinds = {"zip": str, "day": "str", "b": str}
+        options = {} if backend is None else {"dtype_backend": backend}
+        expected = pd.read_csv(path, dtype=kinds, **options)
+        lazy = scan(str(path), dtype=kinds, **options)
+        for mode in MODES:
+            # (under a backend the text is that backend's, as any text of the scan)
+            got = lazy.collect(**mode)
+            tm.assert_frame_equal(got, expected, check_dtype=backend is None)
+            kept = lazy.filter(col("zip").str.startswith("0")).select("n")
+            assert kept.collect(**mode)["n"].tolist() == [1, 3]
+
+    def test_text_of_many_rows_in_several_files(self, tmp_path):
+        rng = np.random.default_rng(0)
+        for i in range(3):
+            codes = [f"{k:05d}" for k in rng.integers(0, 99_999, 60_000)]
+            frame = pd.DataFrame({"zip": codes, "n": np.arange(60_000)})
+            frame.to_csv(tmp_path / f"{i}.csv", index=False)
+        expected = pd.concat(
+            [pd.read_csv(tmp_path / f"{i}.csv", dtype={"zip": str}) for i in range(3)],
+            ignore_index=True,
+        )
+        lazy = scan(str(tmp_path / "*.csv"), dtype={"zip": str})
+        for mode in MODES:
+            tm.assert_frame_equal(lazy.collect(**mode), expected)
+
+    @pytest.mark.parametrize(
+        "dtype, error, match",
+        [
+            ({"zip": "int64"}, ValueError, "cast the column after the scan"),
+            ({"nope": str}, ValueError, "does not have"),
+            (["zip"], TypeError, "mapping of column names"),
+        ],
+    )
+    def test_what_dtype_takes(self, tmp_path, dtype, error, match):
+        path = tmp_path / "x.csv"
+        path.write_text(self.TEXT)
+        with pytest.raises(error, match=match):
+            scan(str(path), dtype=dtype)
+
+    def test_dtype_is_for_csv(self, tmp_path):
+        _frame().to_parquet(tmp_path / "x.parquet")
+        with pytest.raises(ValueError, match="dtype is for CSV files"):
+            scan(str(tmp_path / "x.parquet"), dtype={"s": str})
+
+    @pytest.mark.parametrize("query", [lambda lf: lf, lambda lf: lf.select("a")])
+    def test_text_that_is_not_utf8_raises(self, tmp_path, query):
+        # as read_csv: it came back as bytes, which no text is equal to, so a
+        # filter found no rows
+        path = tmp_path / "x.csv"
+        path.write_bytes("a,b\n1,caf\xe9\n2,x\n".encode("latin1"))
+        with pytest.raises(UnicodeDecodeError, match="can't decode byte 0xe9"):
+            pd.read_csv(path)
+        with pytest.raises(UnicodeDecodeError, match="can't decode byte 0xe9"):
+            query(scan(str(path))).collect()

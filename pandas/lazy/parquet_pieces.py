@@ -142,7 +142,8 @@ def open_dataset(path: str, schema: pa.Schema | None = None) -> ds.Dataset:
 
 def check_kinds_agree(dataset: ds.Dataset, path: str) -> None:
     """Raise if a file of ``dataset`` holds a column as another kind of type
-    than the first file, whose types are the source's.
+    than the first file, whose types are the source's, or under a name that differs
+    from the first file's only in its capitals.
 
     Arrow casts such a file's column when it reads through the dataset, and
     the readers of one file do not, so a number in one file and a text or a
@@ -157,9 +158,20 @@ def check_kinds_agree(dataset: ds.Dataset, path: str) -> None:
         schema = fragment.physical_schema
         if schema.equals(first.physical_schema):
             continue
+        spelled = {name.lower(): name for name in whole.names}
         for column in schema:
             at = whole.get_field_index(column.name)
             if at < 0:
+                ours = spelled.get(column.name.lower())
+                if ours is not None and ours not in schema.names:
+                    # (its rows would read as missing, and a sum would leave them out)
+                    raise ValueError(
+                        f"The files at {path} spell a column in two ways: {ours!r} "
+                        f"in {first.path} and {column.name!r} in {fragment.path}. "
+                        "Read the files one by one under one spelling, for "
+                        "example concat([scan(file).rename(str.lower) for file in "
+                        "files])"
+                    )
                 continue
             ours, theirs = _kind(whole.field(at).type), _kind(column.type)
             if ours != theirs and "null" not in (ours, theirs):

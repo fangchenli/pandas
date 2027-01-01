@@ -7,6 +7,7 @@ from dataclasses import (
     field,
     replace,
 )
+import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -47,7 +48,10 @@ from pandas.lazy.expr_props import (
     child_nodes,
     split_conjuncts,
 )
-from pandas.lazy.files import files_at
+from pandas.lazy.files import (
+    files_at,
+    is_url,
+)
 from pandas.lazy.ir import (
     Call,
 )
@@ -257,7 +261,11 @@ class PhysicalParquetScan(ParquetInfo):
                 )
                 yield file, list(groups)
             return
-        for path in files_at(self.path):
+        paths = files_at(self.path)
+        if not is_url(self.path) and os.path.isdir(self.path):
+            # (a local folder is Arrow's to list)
+            paths = list(self.dataset().files)
+        for path in paths:
             yield parquet_file(path, footer(path)), None
 
     def sample_rows(

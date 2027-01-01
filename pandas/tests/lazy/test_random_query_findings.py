@@ -410,6 +410,18 @@ def test_n_unique_of_a_large_text_column(monkeypatch, dtype, kind):
     assert got["n"].iloc[0] == df["s"].nunique()
 
 
+@pytest.mark.parametrize("dtype", ["str", pd.ArrowDtype(pa.large_string())])
+@pytest.mark.parametrize("values", [["a", "b", None], ["aa", None, None], ["a", "b"]])
+@pytest.mark.parametrize("rows", [100_000, 150_000, 300_000])
+def test_n_unique_of_text_does_not_count_the_missing_value(dtype, values, rows):
+    # the codes of texts hashed on several threads leave a place for the missing
+    # value, so their space is not the number of values (3 for a, b and None)
+    repeated = (values * (rows // len(values) + 1))[:rows]
+    df = pd.DataFrame({"s": pd.array(repeated, dtype=dtype)})
+    got = df.lazy().agg(col("s").n_unique().alias("n")).collect()
+    assert got["n"].tolist() == [df["s"].nunique()]
+
+
 def test_text_values_of_when_keep_their_width():
     # NumPy took the text literal as weak: "positive" into the <U4 of "zero"
     # came back "posi" from the physical engine

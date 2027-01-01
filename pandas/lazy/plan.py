@@ -97,6 +97,7 @@ from pandas.lazy.files import (
     csv_files_at,
     file_size,
     files_at,
+    is_pattern,
     is_url,
     starts_of,
 )
@@ -728,6 +729,21 @@ def _parquet_statistics(
     return result
 
 
+def _check_text_is_utf8(schema: pa.Schema, first: pa.RecordBatch | None) -> None:
+    """Raise as ``read_csv`` does for text that is not UTF-8. (Arrow reads such a
+    column as bytes, which no text compares equal to.)"""
+    for i, field in enumerate(schema):
+        if not (pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)):
+            continue
+        for value in [] if first is None else first.column(i).to_pylist():
+            if value is not None:
+                value.decode("utf-8")
+        raise ValueError(
+            f"lazy: the text of CSV column {field.name!r} is not UTF-8; save the "
+            "file as UTF-8 first"
+        )
+
+
 def _no_name_twice(schema: pa.Schema, path: str, reader: str) -> None:
     """Raise if the file at ``path`` has two columns of one name."""
     names = schema.names
@@ -852,7 +868,7 @@ class ParquetSource(LogicalPlan):
             files = files_at(self.path)
             read_footers(files)
             return files
-        if "*" in self.path:
+        if is_pattern(self.path):
             # in the order of their names, whatever order the folder lists them in
             return sorted(glob.glob(self.path))
         if os.path.isdir(self.path):
@@ -868,7 +884,7 @@ class ParquetSource(LogicalPlan):
         """Read schema from Parquet file metadata without reading data."""
         path = self.path
         files = self._files()
-        if "*" in path or is_url(path):
+        if is_url(path) or is_pattern(path):
             # Glob pattern: all matching files share a schema; read the first.
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
@@ -905,7 +921,7 @@ class ParquetSource(LogicalPlan):
         """Estimate row count from Parquet metadata."""
         try:
             path = self.path
-            if self.pieces is None and ("*" in path or is_url(path)):
+            if self.pieces is None and (is_url(path) or is_pattern(path)):
                 files = self._files()
                 if not files:
                     return None
@@ -1155,6 +1171,7 @@ class CSVSource(LogicalPlan):
                 first = None
         except pa.ArrowInvalid as e:
             raise ValueError(f"Cannot read CSV schema from {path}: {e}") from e
+        _check_text_is_utf8(arrow_schema, first)
 
         from pandas.lazy.csv_pieces import columns_with_nulls
 

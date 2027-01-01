@@ -18,7 +18,7 @@ the plans and standings of 2026 are in the history of this file
 | column labels that are not text, or in two levels | raise with what to write (`df.rename(columns=str).lazy()`) |
 | an array or list as the constant of an expression | refused: its values would not follow the rows through a filter or a sort; put them into a column first. `isin` takes a list |
 | a parameter in SQL (`?`, `$1`) | refused: write the value |
-| CSV text that is not UTF-8 | comes back as bytes; `scan` takes no `encoding` |
+| CSV text that is not UTF-8 | raises `UnicodeDecodeError`, as `read_csv` without an `encoding`; `scan` takes none |
 
 SQL: [SQL.md](SQL.md) lists what is refused.
 

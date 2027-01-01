@@ -7,10 +7,14 @@ without immediately loading data into memory.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from typing import Literal
 from urllib.parse import urlsplit
 
+import pyarrow as pa
+
+from pandas.lazy.backends.csv_reader import ColumnType
 from pandas.lazy.files import (
     files_in,
     is_url,
@@ -31,6 +35,7 @@ def scan(
     header: bool = True,
     skip_rows: int = 0,
     n_rows: int | None = None,
+    dtype: Mapping[str, str | type] | None = None,
     dtype_backend: Literal["pyarrow"] | None = None,
 ) -> LazyDataFrame:
     """
@@ -66,6 +71,11 @@ def scan(
 
     n_rows : int, optional
         Maximum number of rows to read. Only used for CSV files.
+
+    dtype : mapping of column name to ``str``, optional
+        CSV columns to read as text whatever their values look like, such as codes
+        with leading zeros: ``dtype={{"zip": str}}``. For another type, cast the
+        column after the scan.
 
     dtype_backend : {{"pyarrow"}}, optional
         Storage of the scanned columns, as in ``read_parquet``. By default
@@ -147,6 +157,11 @@ def scan(
             "Please specify format='parquet', 'csv', or 'json'."
         )
 
+    if dtype is not None and format != "csv":
+        raise ValueError(
+            f"dtype is for CSV files: a {format} file says what its columns hold. "
+            "Cast a column after the scan instead."
+        )
     # Create appropriate source node
     if format == "parquet":
         return _scan_parquet(path, dtype_backend=dtype_backend)
@@ -157,6 +172,7 @@ def scan(
             header=header,
             skip_rows=skip_rows,
             n_rows=n_rows,
+            dtype=dtype,
             dtype_backend=dtype_backend,
         )
     elif format == "json":
@@ -201,6 +217,7 @@ def _scan_csv(
     header: bool = True,
     skip_rows: int = 0,
     n_rows: int | None = None,
+    dtype: Mapping[str, str | type] | None = None,
     dtype_backend: str | None = None,
 ) -> LazyDataFrame:
     """Create a lazy query from CSV file(s)."""
@@ -213,4 +230,36 @@ def _scan_csv(
         dtype_backend=dtype_backend,
     )
     schema = source.resolve_schema()
+    if dtype:
+        source = _with_text_columns(source, dtype)
+        schema = source.resolve_schema()
     return LazyDataFrame(source, schema)
+
+
+def _with_text_columns(source: CSVSource, dtype: Mapping[str, str | type]) -> CSVSource:
+    """``source`` with the columns of ``dtype`` read as text."""
+    if not isinstance(dtype, Mapping):
+        raise TypeError(
+            'dtype takes a mapping of column names to str, such as {"zip": str}; got '
+            f"{type(dtype).__name__}"
+        )
+    other = {name: kind for name, kind in dtype.items() if kind not in (str, "str")}
+    if other:
+        raise ValueError(
+            f"scan reads a CSV column as text with dtype=str; got {other}. For "
+            "another type, cast the column after the scan: "
+            f"scan(path).cast({{{next(iter(other))!r}: ...}})"
+        )
+    unknown = sorted(set(dtype) - set(source.resolve_schema().names))
+    if unknown:
+        raise ValueError(
+            f"dtype names columns that the file does not have: {unknown}. It has "
+            f"{source.resolve_schema().names}"
+        )
+    read = source.with_types(dict.fromkeys(dtype, ColumnType(pa.string())))
+    if read is source:
+        raise NotImplementedError(
+            "dtype is not supported for this CSV file: its separator or layout is "
+            "one that only Arrow's reader takes"
+        )
+    return read
