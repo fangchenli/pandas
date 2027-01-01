@@ -4,6 +4,10 @@
 """
 
 from pathlib import Path
+from urllib.parse import (
+    unquote,
+    urlsplit,
+)
 
 import numpy as np
 import pytest
@@ -19,6 +23,7 @@ import pyarrow.parquet as pq
 
 from pandas.lazy import (
     col,
+    csv_pieces,
     fetch,
     files,
     scan,
@@ -66,12 +71,16 @@ def _store(request, monkeypatch, tmp_path_factory):
     """What Arrow has for ``file://``, or a filesystem that it does not take for the
     local one: files there are fetched ahead."""
     if request.param == "store":
-        base = tmp_path_factory.mktemp("store")
-        (base / "container").symlink_to("/")
-        store = pafs.SubTreeFileSystem(str(base), pafs.LocalFileSystem())
-        found = store, "container"
-        monkeypatch.setattr(files, "_connected", lambda url, parts, path: found)
-        monkeypatch.setattr(files, "_filesystems", {})
+        drive = Path(tmp_path_factory.getbasetemp()).anchor
+        store = pafs.SubTreeFileSystem(Path(drive).as_posix(), pafs.LocalFileSystem())
+        before = f"/{drive[:-1]}" if drive[:-1] else ""  # (/C: of Windows)
+
+        def inside(url):
+            path = unquote(urlsplit(url, allow_fragments=False).path)
+            return store, path.removeprefix(before).strip("/")
+
+        for module in (files, csv_pieces, csv_reader, parquet_files):
+            monkeypatch.setattr(module, "filesystem_of", inside)
         parquet_files._kept.clear()
 
 
@@ -161,9 +170,7 @@ def test_files_listed_as_glob_lists_them(tmp_path):
             path for path in files.files_at(f"{tmp_path}/{pattern}") if ".csv" in path
         ]
         urls = files.files_at(f"{tmp_path.as_uri()}/{pattern}")
-        inside = [files.filesystem_of(url)[1] for url in urls]
-        paths = [Path(path.removeprefix("container")) for path in inside]
-        assert paths == [Path(path) for path in local]
+        assert urls == [Path(path).as_uri() for path in local]
 
 
 def test_long_ranges(tmp_path, monkeypatch):
