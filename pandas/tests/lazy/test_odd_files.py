@@ -154,6 +154,85 @@ class TestFilesThatDiffer:
         both = concat([scan(file).rename(str.lower) for file in files])
         assert both.agg(col("fee").sum().alias("t")).collect()["t"].tolist() == [3.0]
 
+    def test_a_query_that_reads_other_columns_runs(self, tmp_path):
+        frames = [
+            pd.DataFrame({"n": [1, 2], "v": [0.5, 1.5], "fee": [1.25, 1.0]}),
+            pd.DataFrame({"n": [3, 4], "v": [2.5, 3.5], "Fee": [1.75, 2.0]}),
+        ]
+        for i, frame in enumerate(frames):
+            frame.to_parquet(tmp_path / f"{i}.parquet")
+        lazy = scan(str(tmp_path / "*.parquet"))
+        expected = pd.concat(frames, ignore_index=True)[["n", "v"]]
+        reads_it = lazy.filter(col("fee") > 1).select("n")
+        for mode in MODES:
+            tm.assert_frame_equal(lazy.select("n", "v").collect(**mode), expected)
+            kept = lazy.filter(col("n") > 1).select("v").collect(**mode)
+            assert kept["v"].tolist() == [1.5, 2.5, 3.5]
+            total = lazy.agg(col("v").sum().alias("t")).collect(**mode)
+            assert total["t"].tolist() == [8.0]
+            with pytest.raises(ValueError, match="spell a column in two ways"):
+                reads_it.collect(**mode)
+            # in one query, a scan that reads it beside one that does not
+            joined = lazy.select("n", "v").join(lazy.select("n", "fee"), on="n")
+            with pytest.raises(ValueError, match="spell a column in two ways"):
+                joined.collect(**mode)
+
+
+class TestTimesComparedWithText:
+    """``col("t") >= "2023-03-01"``, which eager pandas reads as a time beside a
+    ``datetime64`` column. Arrow, which tests the row groups of a file, does not."""
+
+    TESTS = {
+        ">=": lambda c: c >= "2023-03-01",
+        "<": lambda c: c < "2023-02-01 12:30",
+        "==": lambda c: c == "2023-02-03 04:00:00",
+        "!=": lambda c: c != "2023-02-03",
+        "a month": lambda c: c >= "2023-03",
+        "not": lambda c: ~(c >= "2023-03-01"),
+        "or": lambda c: (c < "2023-01-05") | (c >= "2023-03-25"),
+        "no time": lambda c: c >= "soon",
+        "a zone in the text": lambda c: c >= "2023-03-01T00:00:00+02:00",
+    }
+
+    @staticmethod
+    def _file(tmp_path, kind):
+        times = pd.date_range("2023-01-01", periods=2_000, freq="h")
+        column = {
+            "zoned": lambda: times.tz_localize("UTC"),
+            "date": lambda: times.date,
+        }.get(kind, lambda: times.as_unit(kind))()
+        df = pd.DataFrame({"t": column, "v": np.arange(len(times))})
+        path = str(tmp_path / "times.parquet")
+        df.to_parquet(path, row_group_size=300)
+        return path
+
+    @pytest.mark.parametrize("test", TESTS)
+    @pytest.mark.parametrize("backend", [None, "pyarrow", "numpy_nullable"])
+    @pytest.mark.parametrize("kind", ["us", "ns", "s", "zoned", "date"])
+    def test_as_eager(self, tmp_path, kind, backend, test):
+        path = self._file(tmp_path, kind)
+        options = {} if backend is None else {"dtype_backend": backend}
+        df = pd.read_parquet(path, **options)
+        func = self.TESTS[test]
+        lazy = scan(path, **options).filter(func(col("t"))).select("v")
+        try:
+            expected = df[func(df["t"])][["v"]].reset_index(drop=True)
+        except TypeError:
+            for mode in MODES:
+                with pytest.raises(TypeError, match="omparison|not supported"):
+                    lazy.collect(**mode)
+            return
+        for mode in MODES:
+            tm.assert_frame_equal(lazy.collect(**mode), expected)
+
+    def test_the_row_groups_are_still_tested(self, tmp_path):
+        from pandas.lazy.physical.scan.arrow_filter import ArrowFilter
+
+        lazy = scan(self._file(tmp_path, "us"))
+        made = ArrowFilter(lazy.schema, None).of(col("t") >= "2023-03-01")
+        assert "2023-03-01 00:00:00" in str(made)
+        assert ArrowFilter(lazy.schema, None).of(col("v") >= "5") is None
+
 
 class TestWhatScanTakes:
     def test_folder(self, tmp_path):

@@ -21,6 +21,11 @@ import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
 
+from pandas._libs.tslibs import (
+    NaT,
+    Timestamp,
+)
+
 from pandas.core.dtypes.dtypes import DatetimeTZDtype
 
 from pandas.lazy.backends.arrow.core import (
@@ -115,6 +120,15 @@ class ArrowFilter:
         """A comparison, with the answer that eager gives for a missing value."""
         func = ir.function
         sides = [unaliased(arg) for arg in ir.args]
+        if any(_is_text(side) for side in sides):
+            read = self._text_as_time(sides)
+            if read is not None:
+                sides = read
+                ir = Call(func, tuple(sides), ir.kwargs, ir.is_aggregate)
+            elif not all(_is_text(side) or self._holds_text(side) for side in sides):
+                # Arrow has no such comparison: the engine's own gives eager's
+                # answer or its error
+                return None
         if any(map(_is_time, sides)):
             expr = self._time_test(ir, sides[0], sides[1])
         elif len({kind for kind in map(self._time_type, sides) if kind}) > 1:
@@ -225,6 +239,49 @@ class ArrowFilter:
             left = pc.scalar(left)  # (Arrow looks at the first one only)
         return _ARROW_COMPARISONS[func](left, right)
 
+    def _text_as_time(self, sides: list[IRNode]) -> list[IRNode] | None:
+        """``sides`` with a date written as text as the time that eager pandas
+        reads beside a ``datetime64`` column (``df["t"] >= "2023-03-01"``); None
+        if they are not that."""
+        column, text = sides if _is_text(sides[1]) else sides[::-1]
+        dt = (
+            self.schema.fields.get(column.name)
+            if isinstance(column, FieldRef)
+            else None
+        )
+        if (
+            dt is None
+            or dt.arrow_type is not None
+            or dt.pandas_dtype is not None
+            or dt.numpy_dtype is None
+            or dt.numpy_dtype.kind != "M"
+        ):
+            return None
+        assert isinstance(text, IRLiteral)
+        try:
+            time = Timestamp(text.value)
+        except ValueError:
+            return None
+        if time is NaT or time.tzinfo is not None:
+            return None
+        read = IRLiteral(time)
+        return [column, read] if _is_text(sides[1]) else [read, column]
+
+    def _holds_text(self, ir: IRNode) -> bool:
+        """Whether ``ir`` is a column that a text can be compared with."""
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        if dt is None:
+            return not isinstance(ir, FieldRef)  # (a call: as before)
+        kind = dt.arrow_type
+        if kind is None:
+            # (a column of objects is one of dates, decimals or lists in a file)
+            return dt.is_string()
+        return (
+            pa.types.is_string(kind)
+            or pa.types.is_large_string(kind)
+            or pa.types.is_dictionary(kind)
+        )
+
     def _is_masked_single(self, ir: IRNode) -> bool:
         dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
         kind = None if dt is None else masked_arrow_type(dt)
@@ -326,6 +383,10 @@ class ArrowFilter:
             and dt.numpy_dtype is not None
             and np.dtype(dt.numpy_dtype).kind == "f"
         )
+
+
+def _is_text(ir: IRNode) -> bool:
+    return isinstance(ir, IRLiteral) and isinstance(ir.value, str)
 
 
 def _is_time(ir: IRNode) -> bool:

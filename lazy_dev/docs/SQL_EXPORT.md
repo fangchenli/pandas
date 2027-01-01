@@ -111,6 +111,10 @@ would be wrong for other rows, so the code cannot depend on it:
   each label. They can be read by label, added up, or unpacked. Totals of the same
   rows are written as one query.
 - `len` of a frame or a column is a subquery too.
+- A True/False column from the side of a left join that may find no partner: `==`,
+  `!=`, `&` and `|` are written with eager's rule (`COALESCE(flag <> TRUE, TRUE)`).
+  `~flag` and `df[flag]` are NULL for the rows without a partner, which are then
+  left out; eager pandas raises an error if there is one.
 - `if`, `int`, `float` and `print` of such a value raise
   `SQLWriteError`, as does all that capture would leave to eager pandas. The error
   names the line of the code. `except` in the code does not catch it.

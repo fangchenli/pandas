@@ -77,6 +77,7 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
     free_names,
+    planned_dtype,
     reason,
     stored_names,
     with_new_numbers,
@@ -362,6 +363,15 @@ class CaptureFrame(Proxy):
         if self._eager is not None:
             return self._eager.dtypes
         assert self._rows is not None
+        gaps = [
+            expr.is_null().any()
+            for expr in self._columns.values()
+            if planned_dtype(self._rows, expr).object_in_eager
+            and planned_dtype(self._rows, expr).nullable
+        ]
+        if len(gaps) > 1 and not UNRUN.get():
+            # one query for all: each column then knows its answer
+            self._rows.aggregate(gaps)
         types = {
             name: CaptureSeries(self._session, name, self._rows, expr).dtype
             if is_object_boolean(self._rows, expr)

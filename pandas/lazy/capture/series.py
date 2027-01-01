@@ -276,6 +276,9 @@ class CaptureSeries(Proxy):
         rows, expr = self._plan()
         if not is_object_boolean(rows, expr):
             return self
+        if UNRUN.get():
+            # nothing can be asked: NULL then, where eager raises an error
+            return self._as_masked()
         if self._has_gaps(step):
             raise Unsupported("True, False and NaN in a column of objects")
         return self._with(expr.fill_null(False).cast(bool), self.name)
@@ -377,8 +380,9 @@ class CaptureSeries(Proxy):
     def dtype(self) -> Any:
         if self._eager is not None:
             return self._eager.dtype
-        if is_object_boolean(*self._plan()) and not self._has_gaps("Series.dtype"):
-            return np.dtype(bool)  # as eager: objects only beside a missing value
+        if is_object_boolean(*self._plan()) and not UNRUN.get():
+            if not self._has_gaps("Series.dtype"):
+                return np.dtype(bool)  # objects only beside a missing value
         return stored_type(self._dtype())
 
     def __iter__(self) -> Iterator[object]:

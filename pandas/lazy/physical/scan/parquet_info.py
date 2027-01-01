@@ -131,6 +131,11 @@ class ParquetInfo(PhysicalPlan):
     opened: dict[tuple[str, int], ds.Dataset] = field(
         default_factory=dict, compare=False, repr=False
     )
+    # The columns that the files spell in two ways, with the error for a scan
+    # that reads one (``check_kinds_agree``); shared as ``opened`` is.
+    spelled_twice: dict[str, str] = field(
+        default_factory=dict, compare=False, repr=False
+    )
 
     @property
     def read_schema(self) -> Schema:
@@ -144,22 +149,28 @@ class ParquetInfo(PhysicalPlan):
         dataset = self.opened.get(key)
         if dataset is None:
             dataset = self.opened[key] = self._open()
+        if self.spelled_twice:
+            for name in self.read_schema.names:
+                if name in self.spelled_twice:
+                    raise ValueError(self.spelled_twice[name])
         return dataset
 
     def _open(self) -> ds.Dataset:
         if self.pieces is not None:
             return self.pieces.dataset()
 
-        def opened() -> ds.Dataset:
+        def opened() -> tuple[ds.Dataset, dict[str, str]]:
             dataset = open_dataset(self.path)
-            check_kinds_agree(dataset, self.path)
+            twice = check_kinds_agree(dataset, self.path)
             if has_view_types(dataset.schema):
                 # read view columns as plain large strings (see without_view_types)
                 schema = without_view_types(dataset.schema)
                 dataset = open_dataset(self.path, schema)
-            return dataset
+            return dataset, twice
 
-        return kept("dataset", files_at(self.path), opened)
+        dataset, twice = kept("dataset", files_at(self.path), opened)
+        self.spelled_twice.update(twice)
+        return dataset
 
     def _row_groups(self) -> Iterator[tuple[pq.FileMetaData, list[int]]]:
         """Each file's footer with the row groups of it that are scanned."""
