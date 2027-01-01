@@ -75,7 +75,8 @@ nearest row, windows by time, medians of moving windows, quantiles other than li
 times with a zone or nanoseconds, and the less common functions of texts and times.
 Regular expressions are written for
 DuckDB and PostgreSQL only, without look-around, `\b` or back references.
-PostgreSQL has no `//` and `%` of fractions here.
+PostgreSQL has no `//` and `%` of fractions here. Infinity as a constant is not written,
+so neither is `replace([np.inf, -np.inf], np.nan)`.
 
 ## Eager code
 

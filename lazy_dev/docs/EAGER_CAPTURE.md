@@ -323,6 +323,12 @@ or aligned if their labels are unique.
 - Categories of several types, which run in the reference evaluator, more than
   10,000 categories that are not text or numbers, and aggregates of a categorical
   other than counts, at which the engine is slower than eager.
+- `read_parquet` of a file with a saved row index other than the default, or of a
+  folder with keys in its names (`b=0/`): eager pandas reads the whole of it.
+- A frame with a column of a type that no plan holds, such as periods: every step on
+  the frame runs in eager pandas, also those that do not read the column (a group-by of
+  400,000 rows: 45 ms against 18). `apply(axis=1)` does so for a categorical column
+  that the function does not read (950 ms against 2 for 200,000 rows).
 
 - The order of the inner labels in an `unstack` after `concat(keys=...)`: they are
   sorted here, and in order of appearance in eager if all parts have the same index.

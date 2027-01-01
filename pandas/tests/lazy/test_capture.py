@@ -847,6 +847,21 @@ def test_repr(frames):
     assert repr(cap[cap["w"] > 0]) == repr(df[df["w"] > 0])
 
 
+def test_shown_in_a_notebook(frames):
+    # a Series had no table, and no column was offered for completion
+    df, _ = frames
+    session, cap = captured_frame(df)
+    kept = cap[cap["w"] > 0]
+    names = dir(kept)
+    assert {"w", "k", "groupby", "merge"} <= set(names)
+    assert not any(name.startswith("_") for name in names)
+    assert kept._ipython_key_completions_() == list(df.columns)
+    assert "str" in dir(kept["w"]) and "w" not in dir(kept["w"])
+    assert str(session.report()) == "nothing was run"
+    assert kept._repr_html_() == df[df["w"] > 0]._repr_html_()
+    assert kept["w"]._repr_html_() == df[df["w"] > 0]["w"]._repr_html_()
+
+
 def test_the_source_may_change_after_capture():
     df = example("plain")
     expected = df[df["w"] > 0]

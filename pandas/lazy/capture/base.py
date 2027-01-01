@@ -919,7 +919,27 @@ class Proxy:
 
     def _repr_html_(self) -> str | None:
         eager = self.to_pandas()
-        return eager._repr_html_() if kinds.is_real_frame(eager) else None
+        show = getattr(eager, "_repr_html_", None)
+        return None if show is None else show()
+
+    def __dir__(self) -> list[str]:
+        """What eager pandas offers for completion: its own names and, for a frame,
+        the columns that can be written as attributes. Nothing is run."""
+        cls = {"DataFrame": DataFrame, "Series": Series}[self._kind]
+        names = {name for name in dir(cls) if not name.startswith("_")}
+        if self._kind == "DataFrame":
+            names.update(
+                label
+                for label in self.columns
+                if isinstance(label, str) and label.isidentifier()
+            )
+        return sorted(names)
+
+    def _ipython_key_completions_(self) -> list[str]:
+        """The columns, offered inside ``frame[``."""
+        if self._kind != "DataFrame":
+            return []
+        return [label for label in self.columns if isinstance(label, str)]
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
         self._compute_rows()
