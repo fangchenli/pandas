@@ -1,0 +1,84 @@
+# Temporary: builds the Swiss table branch where its author could not
+name: Swisstable platforms
+on:
+  push:
+    branches: [feature/swisstable-prototype]
+    paths:
+      - ".github/workflows/swisstable-platforms.yml"
+      - "pandas/_libs/swisstable**"
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash -euxo pipefail {0}
+jobs:
+  pixi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025-vs2026, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pixi
+        with:
+          environment: py313
+      - run: rm /c/Program\ Files/Git/usr/bin/link.EXE
+        if: startsWith(matrix.os, 'windows')
+      - run: pixi run --environment py313 build-pandas
+      - name: Prepare
+        run: |
+          mkdir ../t
+          printf 'import pandas as pd\npd.set_option("compute.use_swisstable", True)\n' > ../t/swisson.py
+          cat > ../t/timing.py <<'PY'
+          import numpy as np, time
+          from pandas.core import algorithms as al
+          r = np.random.default_rng(0); N = 10**6
+          u = np.unique(r.integers(0, 2**52, 1_100_000)); r.shuffle(u)
+          D = {"consecutive": np.arange(N), "random distinct": u[:N]}
+          for c in (100_000, 10_000, 100):
+              D[f"random {c}"] = u[r.integers(0, c, N)]
+          for k, x in D.items():
+              v = np.unique(x)[::2].copy(); r.shuffle(v); row = ""
+              for f in (lambda: al.duplicated(x), lambda: al.factorize_array(x), lambda: al.isin(x, v), lambda: al.value_counts_arraylike(x, True)):
+                  t = [9, 9]
+                  for _ in range(7):
+                      for i in (0, 1):
+                          al.set_use_swisstable(bool(i)); a = time.perf_counter(); f(); t[i] = min(t[i], time.perf_counter() - a)
+                  row += f"{t[0]*1e3:9.1f}/{t[1]*1e3:<6.1f}"
+              print(f"TIMING {k:18}{row}")
+          PY
+      - run: pixi run --environment py313 python ../t/timing.py
+      - run: pixi run --environment py313 python -m pytest pandas/tests/libs pandas/tests/test_algos.py -q -n auto
+      - name: Tests with the option on
+        if: success() || failure()
+        env:
+          PYTHONPATH: ${{ github.workspace }}/../t
+        run: >-
+          pixi run --environment py313 python -m pytest -p swisson -q -n auto
+          -m "not slow and not db and not network and not single_cpu"
+          --deselect pandas/tests/test_algos.py::TestIsin::test_isin_uint64_vs_int64_keeps_numeric_path
+          pandas/tests/test_algos.py pandas/tests/base pandas/tests/series pandas/tests/frame/methods
+          pandas/tests/groupby pandas/tests/arrays pandas/tests/indexes pandas/tests/reshape pandas/tests/test_sorting.py pandas/tests/indexing
+  linux-32-bit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: quay.io/pypa/manylinux_2_28_i686
+      options: --platform linux/386
+    steps:
+      - name: Checkout, build, test
+        run: |
+          git config --global --add safe.directory $PWD
+          git clone --branch=$GITHUB_REF_NAME https://github.com/${GITHUB_REPOSITORY}.git $GITHUB_WORKSPACE
+          git reset --hard $GITHUB_SHA
+          /opt/python/cp313-cp313/bin/python -m venv ~/v
+          . ~/v/bin/activate
+          python -m pip install -q -U pip wheel "meson[ninja]" meson-python "versioneer[toml]" cython python-dateutil "pytest>=8.3.4" pytest-xdist hypothesis
+          python -m pip install -q numpy -Csetup-args="-Dallow-noblas=true"
+          python -m pip install -v --no-build-isolation -e . -Csetup-args="--werror" -Csetup-args=-Dc_args="-Wno-overflow -Wno-type-limits -Wno-shift-count-overflow -Wno-sign-compare" > /tmp/build.log 2>&1 || { grep -n -B2 -A12 "error" /tmp/build.log | tail -150; exit 1; }
+          python -m pytest pandas/tests/libs pandas/tests/test_algos.py -q -n 4
