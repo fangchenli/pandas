@@ -3,7 +3,8 @@
 #     az acr build --registry NAME --image pipeline:COMMIT --build-arg COMMIT=COMMIT .
 #
 # Daft needs older versions of Ray and Arrow, so up.sh makes an image of its own for it,
-# with the arguments RAY, ARROW and OTHERS.
+# with the arguments RAY, ARROW and OTHERS (packages with commas in between: Azure's
+# builder splits an argument at spaces).
 ARG BASE=ubuntu:24.04
 FROM ${BASE} AS build
 ARG COMMIT
@@ -31,7 +32,7 @@ ARG OTHERS=""
 COPY --from=build /wheels /wheels
 RUN python3 -m venv /env && pip install --no-cache-dir "numpy==2.5.5" "pyarrow==${ARROW}" \
         "ray[default]==${RAY}" "tpchgen-cli==4.0.0" "duckdb==2.0.1" "polars==2.2.0" \
-        "azure-identity==1.27.1" ${OTHERS} /wheels/*.whl \
+        "azure-identity==1.27.1" $(echo "${OTHERS}" | tr , " ") /wheels/*.whl \
     && rm -r /wheels
 COPY --from=build /src/lazy_dev /app/lazy_dev
 RUN useradd --create-home --uid 1001 pipeline && mkdir /spill && chown pipeline /spill

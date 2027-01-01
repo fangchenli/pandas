@@ -21,7 +21,7 @@ build() {
 if [[ -n ${DAFT:-} ]]; then
     # (Daft writes to Blob storage with adlfs, and imports pyiceberg for it)
     build "$COMMIT-daft" --build-arg RAY="$DAFT_RAY" --build-arg ARROW=25.0.1 \
-        --build-arg OTHERS="daft==0.7.26 adlfs==2026.8.0 pyiceberg==0.12.0" &
+        --build-arg OTHERS="daft==0.7.26,adlfs==2026.8.0,pyiceberg==0.12.0" &
     daft=$!
 fi
 build "$COMMIT"
