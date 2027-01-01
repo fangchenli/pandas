@@ -498,7 +498,7 @@ def test_equal_keys_of_any_type_go_to_one_worker():
         where.add(tuple(worker))
         for i, part in enumerate(parts):
             tm.assert_frame_equal(part, frame[worker == i].reset_index(drop=True))
-        tm.assert_frame_equal(before_hash(parts, worker), frame)
+        tm.assert_frame_equal(before_hash(together(parts), worker), frame)
     assert len(where) == 1
 
 

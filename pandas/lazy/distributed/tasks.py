@@ -45,6 +45,10 @@ from pandas.lazy.distributed.exchange import (
 )
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.output import Written
+from pandas.lazy.distributed.packed import (
+    packed,
+    unpacked,
+)
 from pandas.lazy.distributed.plan import (
     ROW_POSITION,
     Exchange,
@@ -88,6 +92,7 @@ if TYPE_CHECKING:
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.distributed.kept import Kept
     from pandas.lazy.distributed.output import Output
+    from pandas.lazy.distributed.packed import Packing
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
         Store,
@@ -423,8 +428,9 @@ class Tasks:
         if exchange.with_positions or exchange.keys == (ROW_POSITION,):
             sent = numbered(sent, partition)
         assert ends is not None
-        for to, share in enumerate(self._by_range(exchange, sent, ends)):
-            stored = Stored(share, sent.positions)
+        shares, packing = self._by_range(exchange, sent, ends)
+        for to, share in enumerate(shares):
+            stored = Stored(share, sent.positions, packing)
             self.store.put(self._name(exchange, partition, to), stored)
 
     def received(self, exchange: Exchange, partition: int) -> Stored:
@@ -434,7 +440,7 @@ class Tasks:
         if exchange.kind in ("hash", "range"):
             parts = [self._share(exchange, i, partition) for i in senders]
             positions = parts[0].positions
-            whole = in_order([part.frame for part in parts], positions)
+            whole = unpacked(parts, positions)
             if exchange.keys != (ROW_POSITION,):
                 return Stored(whole, positions)
             # a run of rows: their order is that of the frame
@@ -509,7 +515,7 @@ class Tasks:
         positions = shares[0].positions
         worker = self.store.get(f"{name}-worker")
         assert isinstance(worker, np.ndarray)
-        frame = before_hash([share.frame for share in shares], worker)
+        frame = before_hash(unpacked(shares, ()), worker)
         if stored.numbered:
             return Stored(frame.drop(columns=list(positions)))
         return Stored(frame, positions)
@@ -525,7 +531,13 @@ class Tasks:
         assert isinstance(cut, Cut)
         share = self._stored(f"{name}-{partition}")
         if cut.numbered and not exchange.with_positions:
-            return Stored(share.frame.drop(columns=list(share.positions)))
+            packing = {
+                name: how
+                for name, how in share.packing.items()
+                if name not in share.positions
+            }
+            frame = share.frame.drop(columns=list(share.positions))
+            return Stored(frame, packing=packing)
         return share
 
     def _put_cut(
@@ -536,21 +548,22 @@ class Tasks:
         cut = cut_as(exchange, not sent.positions)
         if cut.numbered:
             sent = numbered(sent, partition)
-        shares, worker = by_hash(sent.frame, exchange.keys, self.n)
+        moved, packing = packed(sent.frame, self.n)
+        shares, worker = by_hash(sent.frame, exchange.keys, self.n, moved)
         for to, share in enumerate(shares):
-            self.store.put(f"{name}-{to}", Stored(share, sent.positions))
+            self.store.put(f"{name}-{to}", Stored(share, sent.positions, packing))
         self.store.put(f"{name}-worker", worker)
         self.store.put(name, cut)
 
     def _by_range(
         self, exchange: Exchange, sent: Stored, ends: DataFrame
-    ) -> list[DataFrame]:
+    ) -> tuple[list[DataFrame], Packing]:
         if exchange.keys == (ROW_POSITION,):
-            return by_position(sent.frame, sent.positions, ends, self.n)
+            return by_position(sent.frame, sent.positions, ends, self.n), {}
         key = self._sort_key(exchange, sent)[_SORT_KEY]
-        return by_range(
-            sent.frame, key, exchange.descending[0], ends[_SORT_KEY], self.n
-        )
+        moved, packing = packed(sent.frame, self.n)
+        descending = exchange.descending[0]
+        return by_range(moved, key, descending, ends[_SORT_KEY], self.n), packing
 
     # -- a stage as a logical plan -----------------------------------------
 

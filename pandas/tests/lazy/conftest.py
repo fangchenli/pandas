@@ -61,6 +61,16 @@ def _threaded_inputs(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _packed_rows(monkeypatch):
+    """The few rows that the partitions of a test send each other are packed, as
+    many rows are."""
+    from pandas.lazy.distributed import packed
+
+    monkeypatch.setattr(packed, "MIN_ROWS", 0)
+    monkeypatch.setattr(packed, "_ROWS_PER_TEXT", 0)
+
+
+@pytest.fixture(autouse=True)
 def _plans_of_small_tables(monkeypatch):
     """Captured code leaves small tables to eager pandas, which would be all of the
     tests. ``CAPTURE_SMALL_ROWS=10000`` runs them as users get it."""

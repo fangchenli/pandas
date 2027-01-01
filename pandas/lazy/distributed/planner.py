@@ -71,6 +71,7 @@ from pandas.lazy.plan import (
     TimeRolling,
     TopK,
 )
+from pandas.lazy.walk import each_node
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -157,6 +158,9 @@ class Planner:
         # of finished stages, by the last step
         self._rows: dict[Step, int] = {}
         self._sizes = Sizes(self._given)
+        # by the node that groups rows, what its result is joined to, and the columns
+        # it is joined by
+        self._joined_by = _joined_by(root)
         # steps whose size decides whether another input has to move
         self._apart: set[Step] = set()
 
@@ -300,13 +304,29 @@ class Planner:
         if partial is None:
             partial = self._whole(node, (source,), placement, "partial", ordered)
             self._partials[id(node)] = partial
-        keys = tuple(keys)
+        keys = self._keys_for_join(node, tuple(keys))
         small = self._size(partial) <= cost.MERGE_ON_ONE_MAX_ROWS
         if not keys or small:
             moved = self.move(partial, "gather")
             return self._whole(node, (moved,), ONE_WORKER, "merge")
         moved = self.move(partial, "hash", keys)
         return self._whole(node, (moved,), moved.placement, "merge")
+
+    def _keys_for_join(
+        self, node: LogicalPlan, keys: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        """Those of ``keys``, which groups are made by, that a join above reads the
+        result by, if there are some for all keys of the join: rows with one of them
+        on one worker have their groups there too, and need not move again."""
+        other, wanted = self._joined_by.get(id(node), (None, ()))
+        # (the join may send a smaller input everywhere, and few keys would leave
+        # workers without any)
+        if other is None or not wanted or not set(wanted) < set(keys):
+            return keys
+        rows = self._sizes.rows(other)
+        if rows is None or rows <= cost.BROADCAST_MAX_ROWS:
+            return keys
+        return wanted
 
     def _computed(
         self,
@@ -558,6 +578,31 @@ class Planner:
         # the by columns are in the output under their names
         kept = [(name, name) for name in by]
         return self._whole(node, (source,), renamed(source.placement, kept))
+
+
+def _joined_by(
+    root: LogicalPlan,
+) -> dict[int, tuple[LogicalPlan, tuple[str, ...]]]:
+    """For each node that groups rows right below a join, by its ``id``, the other
+    input of the join and the columns of the node that the join compares."""
+    found: dict[int, tuple[LogicalPlan, tuple[str, ...]]] = {}
+
+    def look(node: LogicalPlan, other: LogicalPlan, columns: tuple[str, ...]) -> None:
+        if isinstance(node, (Aggregate, Distinct, GroupByHead)):
+            found.setdefault(id(node), (other, columns))
+        elif isinstance(node, Filter):
+            look(node.input, other, columns)
+        elif isinstance(node, Project):
+            names = {name: column for column, name in plain_columns(node.exprs)}
+            if names.keys() >= set(columns):
+                look(node.input, other, tuple(names[c] for c in columns))
+
+    for node in each_node(root):
+        if isinstance(node, Join) and (pairs := node.key_pairs()):
+            ours, theirs = zip(*pairs, strict=True)
+            look(node.left, node.right, ours)
+            look(node.right, node.left, theirs)
+    return found
 
 
 def _equal_scans(root: LogicalPlan) -> dict[int, list[LogicalPlan]]:

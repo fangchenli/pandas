@@ -40,6 +40,7 @@ from pandas.lazy.distributed.kept import (
     Kept,
     kept_names,
 )
+from pandas.lazy.distributed.parts import parts_for
 from pandas.lazy.distributed.run import Run
 from pandas.lazy.distributed.tasks import (
     StageRun,
@@ -83,9 +84,10 @@ class RayWorkers:
         Threads of the engine in each task, and the CPUs that Ray reserves for
         it. A machine runs as many tasks at a time as it has CPUs for.
     n_partitions : int, optional
-        Into how many parts the rows of a query are divided, by default as
-        many as tasks can run at a time. More of them need less memory at a
-        time.
+        Into how many parts the rows of a query are divided. By default as
+        many as tasks can run at a time, or a multiple of that when more than
+        about 2 GB of rows would move to each. More parts need less memory at
+        a time.
     memory_budget : int or str, optional
         The memory that the operators of all tasks on a machine together may
         hold, in bytes or as a size such as ``"64GB"``. By default the option
@@ -157,7 +159,8 @@ class RayWorkers:
     def keep(self, plan: DistributedPlan) -> DataFrame | Kept:
         """The result of ``plan``, in the store of Ray if it is on several
         machines. Later queries read it there."""
-        return self._run(plan, None, Run.kept)
+        # divided as the other queries are whose rows are kept
+        return self._run(plan, self.steady().n_partitions, Run.kept)
 
     def write(self, plan: DistributedPlan, output: Output) -> list[Written]:
         """Write the result of ``plan``, each task the rows it has."""
@@ -172,7 +175,7 @@ class RayWorkers:
         places = self._places()
         n = self.n_partitions if n_partitions is None else n_partitions
         if n is None:
-            n = len(places)
+            n = parts_for(plan, len(places))
         with LazyPool(thread_name_prefix="distributed") as threads:
             run = Run(
                 plan, n, _OnRay(places, self.threads, self.memory_budget, threads)

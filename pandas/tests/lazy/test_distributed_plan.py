@@ -16,7 +16,10 @@ from pandas.lazy import (
     cost,
     scan,
 )
-from pandas.lazy.distributed import plan_distributed
+from pandas.lazy.distributed import (
+    parts,
+    plan_distributed,
+)
 from pandas.lazy.distributed.placement import (
     ONE_WORKER,
     Placement,
@@ -198,6 +201,40 @@ def test_second_join_on_the_same_key_moves_one_input(tables, all_large):
         other.select(col("k").alias("k3"), "y"), left_on="k2", right_on="k3"
     )
     assert moves(frame) == ["hash", "hash", "hash"]
+
+
+def test_groups_are_made_where_the_next_join_reads_them(tables, all_large):
+    big, other = tables["big"], tables["other"]
+    right = other.select("k", "y")
+    once = big.distinct("k", "g", "x")
+    assert moves(once.join(right, on="k")) == ["hash", "hash"]
+    grouped = big.group_by("g", "k").agg(col("x").sum().alias("x"))
+    renamed = grouped.filter(col("x") > 1).select(col("k").alias("q"), "x")
+    joined = renamed.join(right, left_on="q", right_on="k")
+    assert moves(joined) == ["hash", "hash"]
+    # a join by something else that the groups have
+    assert moves(grouped.join(right, left_on="x", right_on="y")) == ["hash"] * 3
+
+
+def test_groups_move_by_all_keys_before_a_small_join(tables, monkeypatch):
+    monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 10)
+    monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
+    once = tables["big"].distinct("k", "g", "x")
+    plan = staged(once.join(tables["small"].select("k", "t"), on="k"))
+    (moved,) = (e for e in plan.exchanges if e.kind == "hash")
+    assert moved.keys == ("k", "g", "x")
+
+
+def test_number_of_parts(tables, all_large, monkeypatch):
+    big, other = tables["big"], tables["other"]
+    joined = staged(big.join(other.select("k", "y"), on="k"))
+    # four columns of eight bytes in the larger input
+    for part_bytes, expected in ((1 << 30, 12), (60 * 32 // 36, 36), (1, 120)):
+        monkeypatch.setattr(parts, "PART_BYTES", part_bytes)
+        assert parts.parts_for(joined, 12) == expected
+    assert parts.parts_for(joined, 500) == 500
+    # no rows move but those of the groups
+    assert parts.parts_for(staged(big.filter(col("x") > 1)), 12) == 12
 
 
 def test_sort_and_top_k(tables, all_large):

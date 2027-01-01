@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import (
     TYPE_CHECKING,
     Protocol,
@@ -20,6 +23,7 @@ from pandas.lazy.plan import DataFrameSource
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.distributed.packed import Packing
     from pandas.lazy.distributed.plan import Exchange
     from pandas.lazy.distributed.summary import Received
 
@@ -48,12 +52,15 @@ class Cut:
 
 @dataclass(frozen=True)
 class Stored:
-    """A partition's rows, and the columns that are row positions."""
+    """A partition's rows, and the columns that are row positions. Those on
+    the way to another partition can be packed (``packed.py``)."""
 
     frame: DataFrame
     positions: tuple[str, ...] = ()
+    packing: Packing = field(default_factory=dict)
 
     def rows(self) -> Rows:
+        assert not self.packing
         return Rows(DataFrameSource(self.frame), self.positions)
 
 

@@ -27,6 +27,7 @@ from pandas.lazy.csv_pieces import (
 )
 from pandas.lazy.distributed import (
     LocalWorkers,
+    parts,
     plan_distributed,
 )
 from pandas.lazy.distributed.run import collect_on
@@ -388,3 +389,15 @@ def test_sort(tmp_path, table, name, descending, n):
     plan = plan_distributed(query._get_optimized_plan())
     assert next(e.kind for e in plan.exchanges) == "range"
     check(query, n)
+
+
+def test_number_of_parts_of_filtered_files(tmp_path, monkeypatch):
+    frame = pd.DataFrame({"k": np.arange(500), "x": np.arange(500) % 10})
+    for i in range(4):
+        frame.to_csv(tmp_path / f"{i}.csv", index=False)
+    rows = scan(str(tmp_path / "*.csv")).filter(col("x") > 3)
+    monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
+    plan = plan_distributed(rows.join(rows, on="k")._get_optimized_plan())
+    # as if the filter dropped no row: 2,000 of two values, about
+    monkeypatch.setattr(parts, "PART_BYTES", 2_000 * 16 / 40)
+    assert 30 <= parts.parts_for(plan, 2) <= 50

@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.stored import (
+        Store,
         Stored,
         Value,
     )
@@ -202,7 +203,7 @@ class LocalWorkers:
             self.stage_runs = run.stage_runs
             self.last_plan = run.plan
             left = sum(f.stat().st_size for f in directory.iterdir())
-            self.bytes_written = on_workers.store.dropped_bytes + left
+            self.bytes_written = on_workers.files.dropped_bytes + left
         # the files stay mapped where the result still refers to them
         return result
 
@@ -213,7 +214,8 @@ class _OnWorkers:
     def __init__(
         self, directory: Path, workers: ProcessPoolExecutor, threads: LazyPool
     ) -> None:
-        self.store = _Files(directory)
+        self.files = _Files(directory)
+        self.store: Store = self.files
         self._directory = directory
         self._workers = workers
         self._threads = threads

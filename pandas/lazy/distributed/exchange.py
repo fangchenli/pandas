@@ -55,17 +55,23 @@ def in_order(frames: list[DataFrame], positions: tuple[str, ...]) -> DataFrame:
     whole = together(frames)
     if not positions:
         return whole
-    # stable, for the rows that share a position: they are on one worker
-    order = np.lexsort([whole[name].to_numpy() for name in reversed(positions)])
+    order = order_of([whole[name].to_numpy() for name in positions])
     return whole.take(order).reset_index(drop=True)
 
 
+def order_of(positions: list[np.ndarray]) -> np.ndarray:
+    """Which rows come one after the other, by their positions."""
+    # stable, for the rows that share a position: they are on one worker
+    return np.lexsort(positions[::-1])
+
+
 def by_hash(
-    frame: DataFrame, keys: tuple[str, ...], n: int
+    frame: DataFrame, keys: tuple[str, ...], n: int, moved: DataFrame | None = None
 ) -> tuple[list[DataFrame], np.ndarray]:
     """The rows for each of ``n`` workers, in their order, and the worker that
     each row of ``frame`` goes to. Keys that a join or a group-by takes as
-    equal go to the same one, whatever their types."""
+    equal go to the same one, whatever their types. With ``moved``, the same
+    rows of it."""
     combined = np.zeros(len(frame), dtype=np.uint64)
     for key in keys:
         combined = combined * np.uint64(1_000_003) + _hash_key(frame[key])
@@ -74,7 +80,8 @@ def by_hash(
     order = np.argsort(worker, kind="stable")
     ends = np.bincount(worker, minlength=n).cumsum()
     shares = np.split(order, ends[:-1])
-    return [frame.take(share).reset_index(drop=True) for share in shares], worker
+    rows = frame if moved is None else moved
+    return [rows.take(share).reset_index(drop=True) for share in shares], worker
 
 
 def _hash_key(column: Series) -> np.ndarray:
@@ -143,12 +150,13 @@ def _hash_text(values: pa.Array | pa.ChunkedArray) -> np.ndarray:
     return hashes
 
 
-def before_hash(shares: list[DataFrame], worker: np.ndarray) -> DataFrame:
-    """The frame that ``by_hash`` made ``shares`` and ``worker`` from."""
+def before_hash(rows: DataFrame, worker: np.ndarray) -> DataFrame:
+    """The frame that ``by_hash`` made ``worker`` from, whose shares one after
+    the other are ``rows``."""
     order = np.argsort(worker, kind="stable")
     place = np.empty_like(order)
     place[order] = np.arange(len(order))
-    return together(shares).take(place).reset_index(drop=True)
+    return rows.take(place).reset_index(drop=True)
 
 
 # -- ranges ------------------------------------------------------------------
