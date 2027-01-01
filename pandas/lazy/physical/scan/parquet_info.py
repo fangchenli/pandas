@@ -379,10 +379,8 @@ class ParquetInfo(PhysicalPlan):
         for the last. None when a key is not a column of the file, or there is
         nothing to sample."""
         dataset = self.dataset()
-        if (
-            not set(keys) <= set(dataset.schema.names)
-            or self.pieces is not None
-            or not isinstance(dataset, ds.FileSystemDataset)
+        if not set(keys) <= set(dataset.schema.names) or not isinstance(
+            dataset, ds.FileSystemDataset
         ):
             return None
         if place:

@@ -14,6 +14,7 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from pandas.lazy.parquet_pieces import find_pieces
+from pandas.lazy.physical import PhysicalParquetScan
 from pandas.lazy.plan import ParquetSource
 
 N_PER_FILE = 1000
@@ -120,3 +121,19 @@ def test_every_part_is_read_as_the_first_file(tmp_path):
     parts = [run(frame(source.part(p))) for p in find_pieces(source.path).split(2)]
     assert [part["a"].dtype for part in parts] == ["int64", "int64"]
     assert [part["a"].tolist() for part in parts] == [[0, 1], [1, 2]]
+
+
+def test_groups_of_a_part_are_sampled_from_the_part(folder):
+    # a group-by over a worker's part judges by them whether to take batches, as one
+    # over the whole files does
+    source = ParquetSource(str(folder / "*.parquet"))
+    part = find_pieces(source.path).split(2)[1]
+    scan = PhysicalParquetScan(
+        path=source.path, schema=source.resolve_schema(), pieces=part
+    )
+    groups, rows = scan.group_sample(["b"], 50)
+    first = part.files[0]
+    file = pq.ParquetFile(first.file)
+    expected = file.read_row_group(first.row_groups[0], ["b"])["b"].to_pylist()[:50]
+    assert rows == 50
+    assert sorted(groups["b"].to_pylist()) == expected
