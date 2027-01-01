@@ -10,7 +10,7 @@ the averages and the highest values between two times:
 - ``memory_gb``: what programs and Ray's store hold, without the system's file cache.
 - ``received_gb``, ``sent_gb``: over the network. Between workers, a byte is sent once
   and received once; what comes from or goes to Blob storage is only in one of the two.
-- ``disk_read_gb``, ``disk_written_gb``: mostly temporary files and Ray's spilled values.
+- ``disk_read_gb``, ``disk_written_gb``: temporary files and Ray's spilled values.
 - ``uneven``: the busiest machine's work over the average one's. 1 is perfect.
 - ``slots``: the share of the time that Ray's places for tasks had one (cluster only).
 """
@@ -119,7 +119,7 @@ class Usage:
         self.machines()
 
     def machines(self) -> list[tuple[int, list[dict[str, float]]]]:
-        """The cores and the samples of each. Of one that is gone, those it gave last."""
+        """The cores and the samples of each. Of one that is gone, its last ones."""
         if self._nodes is None:
             return [self._here.samples()]
         import ray
@@ -167,9 +167,14 @@ def slots(
 
     # (Ray's processes report what they ran every second or so)
     time.sleep(3)
+    try:
+        events = ray.timeline()
+    except Exception as error:
+        print(f"no record of the tasks: {type(error).__name__}: {error}", flush=True)
+        return {}
     ran = [
         (event["ts"] / 1e6, event["dur"] / 1e6)
-        for event in ray.timeline()
+        for event in events
         if event.get("cat") == "task:execute"
     ]
     found = {}

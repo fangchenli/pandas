@@ -17,6 +17,8 @@ shrinking have not been tried on Azure.
 | `make_raw.py` | writes the raw files, TPC-H with repeated and incomplete order lines |
 | `pipeline.py` | the job: `order_lines`, `daily_revenue`, and checks that fail it |
 | `queries.py` | the 22 TPC-H queries, on the cluster, or on one machine with the engine or DuckDB |
+| `usage.py` | how busy the machines are in each step and query: CPU, memory, network, disk, task slots |
+| `compare.py` | speedup, efficiency and cost of the cluster, from the reports |
 | `cluster.bicep` | the cluster, storage, image registry and identity |
 | `Dockerfile` | the image, with pandas built from a commit of the fork |
 | `job.yaml`, `alone.yaml` | a run on the cluster, and on one machine |
