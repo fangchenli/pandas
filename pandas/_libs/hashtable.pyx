@@ -222,7 +222,7 @@ def factorize_range(
     """
     cdef:
         Py_ssize_t i, n = len(values), count = 0
-        range_int_t low = 0, na_val = 0
+        range_int_t val, low = 0, na_val = 0
         uint64_t size
         uint64_t slot, base
         bint use_mask = mask is not None and ignore_na
@@ -245,22 +245,25 @@ def factorize_range(
         uniques = np.empty(min(<uint64_t>n, size), dtype=np.asarray(values).dtype)
         codes = np.empty(n, dtype=np.intp)
     except (MemoryError, ValueError):
-        # the hash table needs less for few distinct values
+        # The hash table needs less for few distinct values. NumPy raises
+        # ValueError for an array too large for a 32-bit platform.
         return None
     base = <uint64_t>low
 
     with nogil:
         for i in range(n):
-            if (use_mask and mask[i]) or (use_na_value and values[i] == na_val):
+            # read once: another thread may write to the values
+            val = values[i]
+            if (use_mask and mask[i]) or (use_na_value and val == na_val):
                 codes[i] = -1
                 continue
-            slot = <uint64_t>values[i] - base
+            slot = <uint64_t>val - base
             if slot >= size:
                 changed = True
                 break
             position = table[slot]
             if position == 0:
-                uniques[count] = values[i]
+                uniques[count] = val
                 count += 1
                 position = <uint32_t>count
                 table[slot] = position
@@ -279,7 +282,7 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
     """
     cdef:
         Py_ssize_t i, n = len(values), count = 0, na_pos = -1
-        range_int_t low = 0
+        range_int_t val, low = 0
         uint64_t size
         uint64_t slot, base
         bint use_mask = mask is not None
@@ -298,25 +301,28 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
             min(<uint64_t>n, size + 1), dtype=np.asarray(values).dtype
         )
     except (MemoryError, ValueError):
-        # the hash table needs less for few distinct values
+        # The hash table needs less for few distinct values. NumPy raises
+        # ValueError for an array too large for a 32-bit platform.
         return None
     base = <uint64_t>low
 
     with nogil:
         for i in range(n):
+            # read once: another thread may write to the values
+            val = values[i]
             if use_mask and mask[i]:
                 if na_pos < 0:
                     na_pos = count
-                    uniques[count] = values[i]
+                    uniques[count] = val
                     count += 1
                 continue
-            slot = <uint64_t>values[i] - base
+            slot = <uint64_t>val - base
             if slot >= size:
                 changed = True
                 break
             if not seen[slot]:
                 seen[slot] = True
-                uniques[count] = values[i]
+                uniques[count] = val
                 count += 1
 
     if changed:
@@ -332,7 +338,8 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
 
 cdef ndarray _shrink(ndarray arr, Py_ssize_t size):
     """
-    Cut arr, which nothing else refers to, in place.
+    Cut arr in place. Nothing else may refer to arr, and the caller must not
+    use its memoryview of arr afterwards: the data can move.
     """
     if size < len(arr):
         arr.resize(size, refcheck=False)

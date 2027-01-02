@@ -939,9 +939,11 @@ class TestSmallIntegerRange:
 
     def test_factorize_na_value(self, values):
         na_value = values[5]
-        uniques, codes = ht.factorize_range(values, na_value=na_value)
-        tm.assert_numpy_array_equal(codes == -1, values == na_value)
-        tm.assert_numpy_array_equal(uniques[codes[codes >= 0]], values[codes >= 0])
+        result = ht.factorize_range(values, na_value=na_value)
+        table = type_to_table(values.dtype)(len(values))
+        expected = table.factorize(values, na_value=na_value)
+        for res, exp in zip(result, expected, strict=True):
+            tm.assert_numpy_array_equal(res, exp)
 
     def test_unique(self, values, mask):
         result = ht.unique_range(values, mask)
