@@ -53,31 +53,31 @@ q7 4.6. q18 takes 3.6 s against 6.4, and sends 0.04 GB instead of 10.6 since fil
 order of a key are cut where its values end (`DISTRIBUTED.md`, "Parts of a file"). q21 takes
 8.8 s against 15.2, and sends 1.8 GB instead of 7.5.
 
-## Files kept in memory
+## One machine with files kept in memory
 
 The engine on one machine keeps the parts of files that it downloaded
-(`pandas/lazy/file_cache.py`), measured at commit 41bee3101c, all runs one after the other
-on the same machine. Every query runs three times in a process of its own.
+(`pandas/lazy/file_cache.py`). Measured at commit 5f074c9944, all runs one after the other on
+the same machine (16 hardware threads, 8 cores). Every query runs three times in a process
+of its own. Two runs of the engine with each number of threads.
 
-| | First runs | Fastest runs | CPU used | Most memory | Read in the fastest runs |
-|---|---|---|---|---|---|
-| DuckDB | 103 | 52 | 83% | 30 GB | 1.3 GB |
-| Lazy pandas | 196 | 99 | 42% | 47 GB | 1.4 GB |
-| Lazy pandas once more | 180 | 99 | 42% | 47 GB | 1.6 GB |
-| Lazy pandas, no files kept | 201 | 147 | 60% | 35 GB | 158 GB |
+| | First runs | Fastest runs | CPU used | Most memory |
+|---|---|---|---|---|
+| DuckDB | 104 | 51 | 82% | 31 GB |
+| Lazy pandas, 16 threads (default) | 184, 171 | 80, 80 | 66% | 48 GB |
+| Lazy pandas, 8 threads | 173, 178 | 88, 88 | 42% | 49 GB |
 
-All answers are equal. The first runs download as much as before.
+All answers are equal. Without files kept, at commit 41bee3101c, with 8 threads and worse plans
+for five queries, the fastest runs took 147 s, and 99 s with them kept. Lazy pandas is faster
+than DuckDB in q2, q11 and q18.
 
 ## What is left
 
 - **q2 and q16** take 1.8 and 1.6 s on three machines against 1.5 and 1.4 s alone.
 - **Workers download files again for every query.** The engine on one machine keeps them.
-- **Two causes of the distance to DuckDB are fixed since** and not measured on Azure yet. The
-  engine used at most 8 threads, and the machine has 16 hardware threads. And for files at
-  URLs the planner left filters out when it estimated how large a table is, so q2, q4, q9,
-  q17 and q20 got other plans than from local files (at scale 10 on 4 cores q17 takes 0.7 s
-  instead of 1.4, q20 0.7 instead of 1.2). The processor time was about that of DuckDB before
-  (660 and 690 core-seconds for the fastest runs).
+- **DuckDB is 1.55 times as fast** with the files in memory. q6, which only reads, filters and
+  adds up, takes 2.0 s against 0.9; q3, q5, q10, q12, q19 and q21 also take 1.7 to 2.3 times as
+  long.
+- **q10 downloads 1.1 GB again** in each run, the other queries 0.4 GB or less.
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after
@@ -85,5 +85,5 @@ All answers are equal. The first runs download as much as before.
   A machine that dies at once has not been tried.
 
 The cluster existed for 53 minutes for lazy pandas, about $2.50, and for about 2 hours 45
-minutes with all engines, about $9. The runs with files kept took 59 minutes with one
-worker machine, about $1.20 (estimates, not the bill).
+minutes with all engines, about $9. Each of the two runs with files kept took about an
+hour with one worker machine, about $1.20 (estimates, not the bill).
