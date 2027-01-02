@@ -1,4 +1,4 @@
-"""Date columns of files held as Arrow dates inside the engine (optimize/arrow_dates)
+"""Date columns of files held as Arrow dates inside the engine (optimize/held_in_arrow)
 and given as ``datetime.date`` objects, as eager pandas reads them."""
 
 import datetime
@@ -19,7 +19,7 @@ from pandas.lazy import (
     when,
 )
 from pandas.lazy.backends.convert import date_objects
-from pandas.lazy.optimize.arrow_dates import with_arrow_dates
+from pandas.lazy.optimize.held_in_arrow import held_in_arrow
 from pandas.lazy.physical.sort import order
 
 DAY = datetime.date(1970, 2, 1)
@@ -55,7 +55,7 @@ def files(request, tmp_path):
 
 def _held(lazy):
     """The date columns that the scans of a query leave in Arrow."""
-    plan, _ = with_arrow_dates(lazy._get_optimized_plan())
+    plan, _ = held_in_arrow(lazy._get_optimized_plan())
     held = []
 
     def visit(node):

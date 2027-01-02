@@ -1707,7 +1707,7 @@ A date column of a file gives `datetime.date` objects, as in eager pandas. They 
 made as the file was read. Casting the text of 8M dates takes 0.04 s on 4 cores, making
 the objects 0.26 s, and each filter, group-by and sort then compares objects. Now the
 engine holds the column as Arrow dates and makes the objects for the result only
-(`optimize/arrow_dates.py`, see [OPTIMIZER.md](../OPTIMIZER.md#dates-of-files)), or none
+(`optimize/held_in_arrow.py`, see [OPTIMIZER.md](../OPTIMIZER.md#dates-and-decimals-of-files)), or none
 at all in `sink_parquet`.
 
 The same 8M rows, best of three runs, old and new in turn, seconds:

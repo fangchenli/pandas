@@ -114,6 +114,15 @@ decision.
   that an outer join did not match and in running extremes (eager: `NaN`), and the maximum of nothing but
   missing dates is `None` in an object column (eager: `NaN`, `float64`). The dates are
   Arrow dates until the result is made.
+- Decimal columns of Parquet files follow the same rule where the engine holds them as
+  Arrow decimals (comparisons, casts to floats, smallest and largest, keys; see
+  OPTIMIZER.md): a missing one is `None` in the result, also where eager computes `NaN`.
+  A sum, a mean or arithmetic works on the `Decimal` objects, as before.
+- `sink_parquet` writes a decimal column in the type of the file it was read from
+  (`decimal128(15, 2)`), and `Decimal` objects that a query computed in the type of
+  their first rows; if later rows have more digits the file is written once more with
+  38 digits. Eager's `to_parquet` has all values and takes the fewest digits that hold
+  them. Both read back as the same objects.
 - A function of a whole-column aggregate or of a literal is that of a column of one row:
   `col("a").max().fill_null(0)`, `(col("a").max() > 1).sum()` (1 or 0, not the number of
   rows). Eager has a scalar there, without such methods.

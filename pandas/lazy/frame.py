@@ -103,8 +103,8 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
-from pandas.lazy.optimize.arrow_dates import with_arrow_dates
 from pandas.lazy.optimize.find_missing import WithTypes
+from pandas.lazy.optimize.held_in_arrow import held_in_arrow
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical import PhysicalMaterialize
 from pandas.lazy.physical.batching import given_by
@@ -2232,7 +2232,7 @@ class LazyDataFrame:
         if preserve_index:
             plan = self._plan_with_index(optimize)
         elif optimize:
-            plan, types = with_arrow_dates(self._get_optimized_plan())
+            plan, types = held_in_arrow(self._get_optimized_plan())
             plan = FirstGroups().optimize(plan)
         # Convert logical plan to physical plan
         planner = PhysicalPlanner(
@@ -2512,7 +2512,7 @@ class LazyDataFrame:
         if preserve_index:
             plan = self._plan_with_index(optimize)
         elif optimize:
-            plan, types = with_arrow_dates(self._get_optimized_plan())
+            plan, types = held_in_arrow(self._get_optimized_plan())
             plan = FirstGroups().optimize(plan)
         budget = MemoryBudget.from_setting(memory_budget)
         planner = PhysicalPlanner(memory_budget=budget, preserve_index=preserve_index)
@@ -2931,7 +2931,7 @@ def _write_parquet(
         with_types_of,
     )
 
-    plan, eager_types = with_arrow_dates(plan)
+    plan, eager_types = held_in_arrow(plan)
     physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
     with ParquetSink(
         path,
@@ -2949,7 +2949,13 @@ def _write_parquet(
                 table = pa.Table.from_pandas(rows, preserve_index=False)
                 if whole is not None:
                     schema = pa.Schema.from_pandas(whole, preserve_index=False)
-                    schema = with_types_of(table.schema, schema, eager_types.keys())
+                    held = {
+                        name: arr.type
+                        for name, arr in coded.items()
+                        if name in eager_types
+                        and isinstance(arr, (pa.Array, pa.ChunkedArray))
+                    }
+                    schema = with_types_of(table.schema, schema, held)
                     table = pa.table(
                         {
                             name: coded[name][start : start + row_group_size]

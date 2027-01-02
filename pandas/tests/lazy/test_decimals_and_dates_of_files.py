@@ -427,6 +427,9 @@ def test_row_groups_are_tested_where_arrow_answers_as_the_objects(
 def test_arrow_decimals_take_what_arrow_compares(paths):
     for predicate in (p > 2, p > np.int64(2), q < 0.1, q.isin([0.1]), p > i, p > f):
         assert _arrow_filter(paths[0], predicate, "pyarrow") is not None
+    # (more places than the column has: Arrow before 22 leaves out rows that pass)
+    for predicate in (p > Decimal("2.501"), q.isin([Decimal("0.051")])):
+        assert _arrow_filter(paths[0], predicate, "pyarrow") is None
 
 
 def test_decimals_of_two_types_that_arrow_cannot_compare(tmp_path):
@@ -459,6 +462,48 @@ def test_decimals_of_two_types_that_arrow_cannot_compare(tmp_path):
             assert query.collect(**mode)["i"].tolist() == expected
             first = query.head(2).collect(**mode)["i"].tolist()
             assert first == expected[:2]
+
+
+@pytest.mark.parametrize("backend", [None, "pyarrow"])
+def test_decimals_of_two_types_with_other_places(tmp_path, backend):
+    # (the dataset filter of Arrow before 22 compares them as whole numbers)
+    table = pa.table(
+        {
+            "i": [0, 1, 2, 3, 4],
+            "a": pa.array(
+                [Decimal(v) for v in ("21.47", "206.29", "2.50", "555.11", "3.00")],
+                pa.decimal128(15, 2),
+            ),
+            "b": pa.array(
+                [Decimal(v) for v in ("2.5", "300.123456", "2.5", "555.11", "2.9")],
+                pa.decimal128(38, 6),
+            ),
+            "c": pa.array(
+                [Decimal(v) for v in (21, 207, 2, 555, 3)], pa.decimal128(9, 0)
+            ),
+            "e": pa.array(
+                [Decimal(v) for v in (21, 207, 2, 555, 4)], pa.decimal128(5, 0)
+            ),
+        }
+    )
+    path = str(tmp_path / "places.parquet")
+    pq.write_table(table, path)
+    a, b, c, e = col("a"), col("b"), col("c"), col("e")
+    kwargs = {} if backend is None else {"dtype_backend": backend}
+    eager = pd.read_parquet(path, **kwargs)
+    cases = [
+        (a > b, lambda df: df.a > df.b, False),
+        (a > c, lambda df: df.a > df.c, False),
+        (a == b, lambda df: df.a == df.b, False),
+        (c != e, lambda df: df.c != df.e, True),
+    ]
+    for predicate, test, made in cases:
+        assert (_arrow_filter(path, predicate, backend) is not None) == made
+        expected = eager[test(eager)]["i"].tolist()
+        for mode in MODES:
+            query = scan(path, **kwargs).filter(predicate).select("i")
+            assert query.collect(**mode)["i"].tolist() == expected
+            assert query.head(2).collect(**mode)["i"].tolist() == expected[:2]
 
 
 def test_row_groups_are_left_out(paths):

@@ -45,6 +45,7 @@ from pandas.lazy.backends.arrow.core import (
     arrow_nan_to_null,
     parallel_elementwise,
 )
+from pandas.lazy.backends.arrow.decimals import decimals_as_floats
 from pandas.lazy.backends.arrow.gaps import (
     if_else,
     value_where,
@@ -2243,6 +2244,10 @@ class ArrayEvaluator:
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype
             if is_arrow_backed(arr):
+                if isinstance(dtype, np.dtype) and kind == "f":
+                    if pa.types.is_decimal(arr.type):
+                        floats = decimals_as_floats(getattr(arr, "_pa_array", arr))
+                        return floats.astype(dtype, copy=False)
                 to = self._dtype_to_arrow(resolved)
                 if kind in "iu" and not rounds:
                     return _to_plain_integers(arr, to)

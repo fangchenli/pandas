@@ -142,33 +142,46 @@ of the dependency DAG, where:
 - successive producers of the **same** output name are chained, preserving
   overwrite order (last-write-wins must stay observable).
 
-### Dates of Files
+### Dates and Decimals of Files
 
-After the passes, `with_arrow_dates` (`optimize/arrow_dates.py`) looks for date columns of
-CSV and Parquet files that can stay Arrow dates in the engine. A column can when every
-use of it gives the same as for `datetime.date` objects:
+After the passes, `held_in_arrow` (`optimize/held_in_arrow.py`) looks for date columns of
+CSV and Parquet files, and decimal columns of Parquet files, that can stay Arrow columns
+in the engine. A column can when every use of it gives the same as for `datetime.date`
+or `decimal.Decimal` objects:
 
 - passed on or renamed; keys of a sort, group-by, distinct or window; join keys and
   concats if the columns on all sides can;
-- expressions that give dates again: `shift`, `fill_null`, `coalesce`, `when`, the
-  smallest, largest, first and last, also running or over a window. Other values among
-  them must be plain `datetime.date` constants or such columns;
+- expressions that give such values again: `shift`, `fill_null`, `coalesce`, `when`, the
+  smallest, largest, first and last, also over a window (of dates also running). Other
+  values among them must be such columns or plain constants: a `datetime.date`, or a
+  `Decimal` with the digits after the point that the column has (`Decimal("0.00")`
+  among hundredths, not `Decimal(0)` or `Decimal("-0.00")`, which would show);
 - comparisons, `between`, `isin`, `is_null` and `is_not_null` with such values, `count`,
-  `n_unique`, `rank`, and casts to timestamps or text;
+  `n_unique` and `rank`. A decimal column is also compared with a whole number or a
+  `Decimal` of other digits, if the column's type holds the value;
+- casts: of dates to timestamps or text, of decimals to NumPy floats
+  (`backends/arrow/decimals.py`: the nearest float, as `float(Decimal)`; Arrow's own
+  cast is off in the last bit for 13% of values);
 - the functions under `.dt`: `dt.date` gives the dates, any other works on a cast to
   `datetime64[s]`, the timestamp at midnight.
 
-**A missing date** is where the two differ: `missing != day` is True for objects and
+Two decimal columns meet (a comparison, `coalesce`, a join key, a concat) only if their
+Arrow types are equal: Arrow has no type for both in every case.
+
+**A missing value** is where the two differ: `missing != day` is True for objects and
 missing for Arrow. A filter takes a missing result for False, so `==`, `<`, `<=`, `>`, `>=`
 under "and" and "or" stay as they are there. Any other condition is completed on the spot
 (`fill_null`, with True for `!=`, and a cast to a NumPy bool), so what follows, such as a
 negation or a sum, is the same as for objects. A rank becomes `float64` in the same way.
 
-Any other use (a difference of dates, a comparison with text, an index) makes the column
-objects from the read on. The analysis runs twice: first to find the columns, then to
-rewrite the expressions. `with_arrow_dates` also returns the declared types, to which the
-result is converted. It does nothing if another column's type would change, for
-`optimize=False`, a `dtype_backend`, `preserve_index` and distributed runs.
+Any other use makes the column objects from the read on: a difference of dates, a
+comparison with text, an index; for decimals a sum, a mean, any arithmetic, a comparison
+with a float, a cast to text. The analysis runs for dates and then for decimals, each
+twice: first to find the columns, then to rewrite the expressions. `held_in_arrow` also
+returns the declared types, to which the result is converted. It does nothing if another
+column's type would change, for `optimize=False`, a `dtype_backend`, `preserve_index`
+and distributed runs. `sink_parquet` writes the held columns as they are, so a decimal
+column keeps the type it has in the file read.
 
 ### First Groups Under a Limit
 

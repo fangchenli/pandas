@@ -33,7 +33,7 @@ from pandas.lazy.files import create
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
-    from collections.abc import Set as AbstractSet
+    from collections.abc import Mapping
     from concurrent.futures import Future
     from types import TracebackType
 
@@ -288,23 +288,29 @@ class WiderTypes(Exception):
     """Raised by ``ParquetSink.write`` for floats in a column that the file has
     as whole numbers: a division is floats from the first batch on that has a
     divisor of zero. Also for the first values of a column of objects, which
-    has no type before. ``schema``: that of the file with room for both, to
-    write it again from the start."""
+    has no type before, and for ``Decimal`` objects with more digits than the
+    first had. ``schema``: that of the file with room for both, to write it
+    again from the start."""
 
     def __init__(self, schema: pa.Schema) -> None:
         super().__init__(
-            "a column of whole numbers has floats in a later batch, or one without a "
-            "value has the first"
+            "a column of whole numbers has floats in a later batch, one without a "
+            "value has the first, or one of decimals has more digits"
         )
         self.schema = schema
 
 
+# the most digits of a ``decimal128``
+_MOST_DIGITS = 38
+
+
 def with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
     """``schema`` with the columns of whole numbers that ``later`` has as
-    floats in a type for both, and those without a value in the type of
-    ``later``."""
+    floats in a type for both, those without a value in the type of ``later``,
+    and those of decimals with all the digits that a decimal may have (so only
+    more places after the point write the file once more)."""
     fields = list(schema)
-    changed = {}
+    changed: dict[str, dict[str, Any]] = {}
     known = {}
     if b"pandas" in (later.metadata or {}):
         about = json.loads(later.metadata[b"pandas"])
@@ -319,6 +325,12 @@ def with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
         elif pa.types.is_null(field.type) and not pa.types.is_null(other.type):
             fields[i] = other
             changed[field.name] = known.get(field.name, {})
+        elif pa.types.is_decimal128(field.type) and pa.types.is_decimal128(other.type):
+            scale = max(field.type.scale, other.type.scale)
+            fields[i] = field.with_type(pa.decimal128(_MOST_DIGITS, scale))
+            changed[field.name] = {
+                "metadata": {"precision": _MOST_DIGITS, "scale": scale}
+            }
     metadata = dict(schema.metadata or {})
     if changed and b"pandas" in metadata:
         about = json.loads(metadata[b"pandas"])
@@ -329,11 +341,11 @@ def with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
 
 
 def with_types_of(
-    rows: pa.Schema, schema: pa.Schema, dates: AbstractSet[str]
+    rows: pa.Schema, schema: pa.Schema, held: Mapping[str, pa.DataType]
 ) -> pa.Schema:
     """``schema``, made from a frame without rows, with the types of the columns that
-    ``rows`` has. (Objects have a type by their values.) The others among ``dates`` are
-    dates."""
+    ``rows`` has. (Objects have a type by their values.) The others among ``held`` are
+    dates or decimals of those types."""
     metadata = dict(schema.metadata or {})
     pandas_types = json.loads(metadata[b"pandas"])
     found = json.loads((rows.metadata or {})[b"pandas"])["columns"]
@@ -342,17 +354,25 @@ def with_types_of(
     for i, column in enumerate(columns):
         if column["name"] in of_rows:
             columns[i] = of_rows[column["name"]]
-        elif column["name"] in dates:
-            column["pandas_type"] = "date"
+        elif column["name"] in held:
+            column.update(_of_objects(held[column["name"]]))
     metadata[b"pandas"] = json.dumps(pandas_types).encode()
     fields = []
     for field in schema:
         if field.name in of_rows:
             field = rows.field(field.name)
-        elif field.name in dates:
-            field = field.with_type(pa.date32())
+        elif field.name in held:
+            field = field.with_type(held[field.name])
         fields.append(field)
     return pa.schema(fields, metadata)
+
+
+def _of_objects(kind: pa.DataType) -> dict[str, object]:
+    """What Arrow notes for pandas about a column of dates or of decimals."""
+    if pa.types.is_decimal(kind):
+        digits = {"precision": kind.precision, "scale": kind.scale}
+        return {"pandas_type": "decimal", "numpy_type": "object", "metadata": digits}
+    return {"pandas_type": "date", "numpy_type": "object"}
 
 
 def _in_types(table: pa.Table, schema: pa.Schema) -> pa.Table:

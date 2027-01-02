@@ -1443,9 +1443,12 @@ def _contract_arrow(
         record_conversion("output", "arrow->numpy", len(chunked))
         return pd.arrays.ArrowExtensionArray(chunked).astype(object)
     if pa.types.is_date32(atype):
-        # (optimize/arrow_dates.py)
+        # (optimize/held_in_arrow.py)
         record_conversion("output", "arrow->numpy", len(chunked))
         return date_objects(chunked)
+    if pa.types.is_decimal(atype):
+        record_conversion("output", "arrow->numpy", len(chunked))
+        return chunked.to_numpy(zero_copy_only=False)
     # Otherwise the Arrow backing is an internal kernel artifact
     # (acero groupby/join); return the NumPy dtype eager would.
     # Int columns with nulls widen to float64 (eager semantics);

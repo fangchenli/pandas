@@ -111,8 +111,10 @@ def _read_directly(column: pa.ChunkedArray, dt: LazyDtype | None) -> ArrayLike |
     if dt is None:
         return None
     if dt.arrow_type == pa.date32():
-        # (optimize/arrow_dates.py)
+        # (optimize/held_in_arrow.py)
         return column.cast(pa.date32())
+    if dt.arrow_type is not None and pa.types.is_decimal(dt.arrow_type):
+        return column.cast(dt.arrow_type)
     if dt.arrow_type == pa.large_string() and is_text_type(kind):
         return column.cast(pa.large_string())
     return None

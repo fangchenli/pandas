@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         Callable,
         Hashable,
         Iterable,
+        Mapping,
     )
 
     from pandas._typing import DtypeObj
@@ -644,9 +645,9 @@ def _holds_objects(schema: Schema, name: str) -> bool:
     return name in schema and schema[name].to_pandas_dtype() == np.dtype(object)
 
 
-def _with_arrow_dates(schema: Schema, names: Iterable[str]) -> Schema:
-    dates = dict.fromkeys(names, LazyDtype.from_arrow_type(pa.date32()))
-    return Schema({**schema.fields, **dates}, index_fields=schema.index_fields)
+def _held_in_arrow(schema: Schema, types: Mapping[str, pa.DataType]) -> Schema:
+    held = {name: LazyDtype.from_arrow_type(kind) for name, kind in types.items()}
+    return Schema({**schema.fields, **held}, index_fields=schema.index_fields)
 
 
 def _parquet_date_columns(files: list[str]) -> frozenset[str]:
@@ -661,6 +662,21 @@ def _parquet_date_columns(files: list[str]) -> frozenset[str]:
             for schema in schemas
         )
     )
+
+
+def _parquet_decimal_columns(files: list[str]) -> dict[str, pa.DataType]:
+    """The columns that are decimals of one type in every one of ``files``."""
+    schemas = [arrow_schema_of(path) for path in files]
+    return {
+        name: kind
+        for name, kind in zip(schemas[0].names, schemas[0].types, strict=True)
+        if pa.types.is_decimal128(kind)
+        and kind.scale >= 0
+        and all(
+            schema.get_all_field_indices(name) and schema.field(name).type == kind
+            for schema in schemas
+        )
+    }
 
 
 def _parquet_null_columns(files: list[str]) -> tuple[frozenset[str], frozenset[str]]:
@@ -911,9 +927,22 @@ class ParquetSource(LogicalPlan):
         names = kept("dates", files, lambda: _parquet_date_columns(files))
         return frozenset(name for name in names if _holds_objects(schema, name))
 
-    def with_arrow_dates(self, names: Iterable[str]) -> ParquetSource:
-        """This source with the dates of some of its columns left in Arrow."""
-        schema = _with_arrow_dates(self.file_schema(), names)
+    def decimal_columns(self) -> dict[str, pa.DataType]:
+        """The columns that hold decimals of one type in each file and are read as
+        objects, with that type."""
+        if self.dtype_backend is not None or self.pieces is not None:
+            return {}
+        schema = self.resolve_schema()
+        files = self._files()
+        if not files:
+            return {}
+        kinds = kept("decimals", files, lambda: _parquet_decimal_columns(files))
+        return {n: kind for n, kind in kinds.items() if _holds_objects(schema, n)}
+
+    def held_in_arrow(self, types: Mapping[str, pa.DataType]) -> ParquetSource:
+        """This source with the dates or decimals of some of its columns left in
+        Arrow, in ``types``."""
+        schema = _held_in_arrow(self.file_schema(), types)
         return replace(self, _parquet_schema=schema)
 
     def _files(self) -> list[str]:
@@ -1181,11 +1210,15 @@ class CSVSource(LogicalPlan):
             if kind == pa.date32() and _holds_objects(schema, name)
         )
 
-    def with_arrow_dates(self, names: Iterable[str]) -> CSVSource:
+    def decimal_columns(self) -> dict[str, pa.DataType]:
+        """None: a number of a CSV file is a float."""
+        return {}
+
+    def held_in_arrow(self, types: Mapping[str, pa.DataType]) -> CSVSource:
         """This source with the dates of some of its columns left in Arrow."""
         self.resolve_schema()
         assert self._csv_schema is not None
-        return replace(self, _csv_schema=_with_arrow_dates(self._csv_schema, names))
+        return replace(self, _csv_schema=_held_in_arrow(self._csv_schema, types))
 
     def _read_csv_schema(self) -> Schema:
         """Read schema from CSV file by scanning first rows."""

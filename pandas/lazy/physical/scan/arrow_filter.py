@@ -190,7 +190,7 @@ class ArrowFilter:
             exact = [_as_decimal(value, objects, held) for value in values]
             if None not in exact:
                 values = exact
-            elif objects:
+            elif objects or any(isinstance(value, Decimal) for value in values):
                 return None
         stored = self._time_type(target)
         value_set = None if stored is None else time_set(list(values), stored)
@@ -278,7 +278,8 @@ class ArrowFilter:
     def _beside_decimals(self, sides: list[IRNode]) -> list[IRNode] | None:
         """``sides`` with a constant as Arrow compares it exactly with the column of
         decimals beside it. None where Arrow would not answer as the Decimal objects
-        of eager pandas do: it rounds a decimal beside a float."""
+        of eager pandas do: it rounds a decimal beside a float. None too for a Decimal
+        that the column's type does not hold."""
         objects = any(map(self._of_objects, sides))
         stored = [
             self._decimal_type(side) if self._holds_decimals(side) else None
@@ -290,14 +291,18 @@ class ArrowFilter:
                 value = _as_decimal(side.value, objects, other)
                 if value is not None:
                     side = IRLiteral(value)
-                elif objects:
+                elif objects or isinstance(side.value, Decimal):
+                    # (digits that the column does not hold: the dataset filter of
+                    # Arrow before 22 compares as if the places were the same)
                     return None
             elif objects and not self._of_objects(side):
                 return None
             out.append(side)
-        if objects and stored[0] != stored[1]:
-            if None not in stored and not _compare_in_arrow(*stored):
-                return None
+        left, right = stored
+        if left is not None and right is not None and left.scale != right.scale:
+            # (Arrow may have no type for both, and the dataset filter of Arrow
+            # before 22 compares them as if the places were the same)
+            return None
         return out
 
     def _decimal_type(self, ir: IRNode) -> pa.DataType | None:
@@ -473,13 +478,6 @@ def _as_decimal(value: object, objects: bool, stored: pa.DataType | None) -> obj
         # digits that the column does not hold: Arrow may have no type for both
         return None
     return pa.scalar(value, stored)
-
-
-def _compare_in_arrow(left: pa.DataType, right: pa.DataType) -> bool:
-    """Whether Arrow has a type that holds the decimals of both types."""
-    whole = max(left.precision - left.scale, right.precision - right.scale)
-    widest = 38 if max(left.bit_width, right.bit_width) <= 128 else 76
-    return whole + max(left.scale, right.scale) <= widest
 
 
 def _is_text(ir: IRNode) -> bool:

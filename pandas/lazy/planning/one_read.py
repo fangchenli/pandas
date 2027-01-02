@@ -98,7 +98,7 @@ def _read_for_all(sources: list[ParquetSource]) -> ParquetSource | None:
     names = tuple(name for name in schemas[0].names if name in together)
     one = with_fields(sources[0], columns=names, predicate=None)
     # (a scan's filter compares such objects faster, and with text too)
-    return None if one.date_columns() else one
+    return None if one.date_columns() or one.decimal_columns() else one
 
 
 def _columns_read(schema: Schema, predicate: Expr | None) -> frozenset[str]:

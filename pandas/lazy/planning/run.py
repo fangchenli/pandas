@@ -79,7 +79,7 @@ def execute_physical_plan(
         The bytes the query's operators may hold (see ``collect``).
     types : dict of str to LazyDtype or None, default None
         The types that the result has for columns that the plan holds in others
-        (``with_arrow_dates``).
+        (``held_in_arrow``).
 
     Returns
     -------
@@ -126,7 +126,8 @@ def write_physical_plan(
     Text columns that a sort carried as codes (physical/text_codes.py) are
     left out of the frame and handed over beside it, as Arrow dictionaries,
     with a frame of no rows that has all columns in their order and types.
-    So are the dates that ``types`` has as objects (see ``execute_physical_plan``)."""
+    So are the dates and decimals that ``types`` has as objects (see
+    ``execute_physical_plan``)."""
     budget = MemoryBudget.from_setting(memory_budget)
     context = ExecutionContext(
         strict=strict,
@@ -155,7 +156,7 @@ def write_physical_plan(
                 types
                 and name in types
                 and not isinstance(arr, np.ndarray)
-                and pa.types.is_date32(arr.type)
+                and (pa.types.is_date32(arr.type) or pa.types.is_decimal(arr.type))
             )
         }
         if not coded:
