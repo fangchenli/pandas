@@ -3,6 +3,7 @@
 reads them."""
 
 from decimal import Decimal
+import operator
 import random
 
 import numpy as np
@@ -20,7 +21,10 @@ from pandas.lazy import (
     when,
 )
 from pandas.lazy.backends.arrow.decimals import decimals_as_floats
-from pandas.lazy.optimize.held_in_arrow import held_in_arrow
+from pandas.lazy.optimize.held_in_arrow import (
+    _beside_float,
+    held_in_arrow,
+)
 
 MODES = {
     "engine": {},
@@ -195,7 +199,13 @@ QUERIES = {
     "head": (lambda s, o: s.head(7), ["c", "p", "q", "w"]),
     "n_unique": (lambda s, o: s.agg(q.n_unique().alias("u")), ["q"]),
     # Python objects, where Arrow answers otherwise or not at all
-    "float": (lambda s, o: s.filter(p > 0.5).select("i", "p", "q"), ["q"]),
+    "float equal": (lambda s, o: s.filter(p == 0.5).select("i", "p", "q"), ["q"]),
+    "float that is not a number": (
+        lambda s, o: s.select((p < float("inf")).alias("x"), "q"),
+        ["q"],
+    ),
+    "float of more digits": (lambda s, o: s.select((p < 1e15).alias("x"), "q"), ["q"]),
+    "among floats": (lambda s, o: s.filter(q.isin([0.25, 0.5])).select("i", "q"), []),
     "numpy integer": (lambda s, o: s.filter(q == np.int64(3)).select("i"), []),
     "more places": (lambda s, o: s.filter(p > D("2.505")).select("i"), []),
     "more digits": (lambda s, o: s.filter(c < D(10) ** 12).select("i"), []),
@@ -217,6 +227,43 @@ QUERIES = {
     "times a column of whole numbers": (
         lambda s, o: s.select((p * i).alias("x"), "c"),
         ["c"],
+    ),
+    # a float is compared exactly: 0.05 as a float is a little more than 0.05
+    "float": (lambda s, o: s.filter(p > 0.5).select("i", "p", "q"), ["p", "q"]),
+    "floats": (
+        lambda s, o: s.select(
+            (q >= 0.05).alias("a"),
+            (q > 0.05).alias("b"),
+            (q <= 0.07).alias("c"),
+            (q < 0.07).alias("d"),
+            (0.25 > q).alias("e"),
+            (-0.001 <= q).alias("f"),
+            (p >= -0.0).alias("g"),
+            (p * (1 - q) < 2.5).alias("h"),
+        ),
+        ["p", "q"],
+    ),
+    "between floats": (
+        lambda s, o: s.filter(q.between(0.05, 0.07)).select("i", "q"),
+        ["q"],
+    ),
+    "between floats, open": (
+        lambda s, o: s.select(
+            q.between(0.25, 0.5, inclusive="neither").alias("a"),
+            q.between(0.25, 0.5, inclusive="left").alias("b"),
+            q.between(0.03, 0.5, inclusive="right").alias("c"),
+            q.between(0.0, 1, inclusive="left").alias("d"),
+        ),
+        ["q"],
+    ),
+    # (a NumPy bool, which compares with the objects of the column not held)
+    "known, beside objects": (
+        lambda s, o: (
+            s.with_columns(q.is_null().alias("b"), (p / 1).alias("v"))
+            .filter(col("b") <= col("v"))
+            .select("i", "b", q.is_not_null().alias("n"))
+        ),
+        ["q"],
     ),
     # sums, differences and products
     "sum": (lambda s, o: s.group_by("k").agg(p.sum().alias("x")).sort("k"), ["p"]),
@@ -441,6 +488,31 @@ def test_a_value_filled_in_counts_for_the_digits(tmp_path):
         D("987654321.25") ** 2,
         D("5.0625"),
     ]
+
+
+@pytest.mark.parametrize("how", ["greater", "greater_equal", "less", "less_equal"])
+def test_decimal_beside_a_float(how):
+    compare = getattr(operator, {"greater": "gt", "less": "lt"}.get(how, how[0] + "e"))
+    floats = [0.05, 0.07, 0.5, -0.001, 0.1 + 0.2, 2.675, -1.005, 1e-300, 3.0, -0.0]
+    for number in floats:
+        for scale in (0, 2, 5):
+            bound = _beside_float(number, scale, how)
+            assert bound is not None
+            assert bound.as_tuple().exponent == -scale
+            near = int(D(number).scaleb(scale))
+            for whole in range(near - 2, near + 3):
+                value = D(whole).scaleb(-scale)
+                assert compare(value, number) == compare(value, bound)
+    assert _beside_float(float("nan"), 2, how) is None
+    assert _beside_float(float("-inf"), 2, how) is None
+
+
+def test_constant_of_more_digits_than_the_context(paths):
+    # (30 digits: rounded to 28 it would be a value of the column)
+    constant = D("2.50000000000000000000000000001")
+    lazy = scan(paths[0]).filter(p <= constant).select("i", "q")
+    assert _held(lazy) == ["q"]
+    _same(lazy.collect(), lazy.collect(optimize=False))
 
 
 def test_same_as_eager(paths):

@@ -5,15 +5,34 @@ Arrow decimals as the numbers that eager pandas makes of ``Decimal`` objects.
 from __future__ import annotations
 
 import sys
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+if TYPE_CHECKING:
+    from decimal import Decimal
+
 # Whole numbers up to here are floats, and so are the powers of ten up to 10**22: one
 # division of two such numbers is rounded once, as ``float(Decimal)`` is
 _EXACT = 2**53
 _EXACT_POWER = 22
+
+
+def held_by(value: Decimal, kind: pa.DataType) -> bool:
+    """Whether a decimal type holds a value with all its digits."""
+    if not value.is_finite():
+        return False
+    # (not ``normalize``, which rounds to the 28 digits of the context)
+    _, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    number = int("".join(map(str, digits)) or "0")
+    while number and number % 10 == 0:
+        number //= 10
+        exponent += 1
+    whole = len(str(number)) + exponent if number else 0
+    return -exponent <= kind.scale and whole <= kind.precision - kind.scale
 
 
 def decimals_as_floats(decimals: pa.ChunkedArray | pa.Array) -> np.ndarray:
