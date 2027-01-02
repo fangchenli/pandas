@@ -150,6 +150,7 @@ cdef class ObjectFactorizer(Factorizer):
 # but one for few distinct values does not.
 cdef enum:
     RANGE_LIMIT = 4
+    RANGE_FIRST_BLOCK = 64
 
 
 ctypedef fused range_int_t:
@@ -171,12 +172,11 @@ cdef uint64_t find_range(
     """
     Number of integers from the smallest to the largest value, 0 if over limit.
 
-    low is set to the smallest value. Returns after a few values if they are
-    scattered.
+    low is set to the smallest value. Returns after RANGE_FIRST_BLOCK values
+    if they are scattered. The values must be contiguous.
     """
     cdef:
-        Py_ssize_t i, start = 0, stop, block = 64, n = len(values)
-        bint is_contiguous
+        Py_ssize_t i, start = 0, stop, block = RANGE_FIRST_BLOCK, n = len(values)
         const range_int_t *data
         range_int_t val, lo, hi
         uint64_t width = 0
@@ -184,22 +184,14 @@ cdef uint64_t find_range(
     # The slots hold positions as uint32
     if n == 0 or n >= UINT32_MAX:
         return 0
-    # The compiler makes a faster loop for values next to each other
-    is_contiguous = values.strides[0] == sizeof(range_int_t)
     data = &values[0]
-    lo = hi = values[0]
+    lo = hi = data[0]
     while start < n:
         stop = min(start + block, n)
-        if is_contiguous:
-            for i in range(start, stop):
-                val = data[i]
-                lo = val if val < lo else lo
-                hi = val if val > hi else hi
-        else:
-            for i in range(start, stop):
-                val = values[i]
-                lo = val if val < lo else lo
-                hi = val if val > hi else hi
+        for i in range(start, stop):
+            val = data[i]
+            lo = val if val < lo else lo
+            hi = val if val > hi else hi
         width = <uint64_t>hi - <uint64_t>lo
         if width >= limit:
             return 0
@@ -223,6 +215,7 @@ def factorize_range(
     cdef:
         Py_ssize_t i, n = len(values), count = 0
         range_int_t val, low = 0, na_val = 0
+        const range_int_t[:] head
         uint64_t size
         uint64_t slot, base
         bint use_mask = mask is not None and ignore_na
@@ -234,6 +227,13 @@ def factorize_range(
         range_int_t[::1] uniques
         intp_t[::1] codes
 
+    if values.strides[0] != sizeof(range_int_t):
+        # One copy is faster than reading the values twice through their
+        # stride. Scattered values show in the first few, without the copy.
+        head = np.ascontiguousarray(values[:RANGE_FIRST_BLOCK])
+        if find_range(head, RANGE_LIMIT * <uint64_t>n, &low) == 0:
+            return None
+        values = np.ascontiguousarray(values)
     with nogil:
         size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
@@ -283,6 +283,7 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
     cdef:
         Py_ssize_t i, n = len(values), count = 0, na_pos = -1
         range_int_t val, low = 0
+        const range_int_t[:] head
         uint64_t size
         uint64_t slot, base
         bint use_mask = mask is not None
@@ -290,6 +291,13 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
         uint8_t[::1] seen
         range_int_t[::1] uniques
 
+    if values.strides[0] != sizeof(range_int_t):
+        # One copy is faster than reading the values twice through their
+        # stride. Scattered values show in the first few, without the copy.
+        head = np.ascontiguousarray(values[:RANGE_FIRST_BLOCK])
+        if find_range(head, RANGE_LIMIT * <uint64_t>n, &low) == 0:
+            return None
+        values = np.ascontiguousarray(values)
     with nogil:
         size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
