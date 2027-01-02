@@ -25,6 +25,7 @@ from pandas.lazy.plan import (
 from pandas.lazy.sql_frontend.tables import may_miss
 from pandas.lazy.sql_writer.errors import UnnamedTable
 
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -60,13 +61,24 @@ def _is_source(node: Source, table: LogicalPlan | DataFrame) -> bool:
 
 
 def _columns(
-    given: Mapping[str, str | list[str]] | None, names: set[str], what: str
+    given: Mapping[str, str | list[str]] | None, names: set[str] | None, what: str
 ) -> dict[str, list[str]]:
     given = given or {}
-    unknown = set(given) - names
+    unknown = set() if names is None else set(given) - names
     if unknown:
         raise ValueError(f"{what} names unknown tables: {sorted(unknown)}")
     return {k: [v] if isinstance(v, str) else list(v) for k, v in given.items()}
+
+
+def _named_sources(query: LogicalPlan) -> dict[str, Source]:
+    """The tables that ``capture`` named, also those that only a value reads."""
+    from pandas.lazy.sql_writer.plans import plans_read_by
+
+    found: dict[str, Source] = {}
+    for node in plans_read_by(query):
+        if isinstance(node, Source) and node.table is not None:
+            found.setdefault(node.table, node)
+    return found
 
 
 class Tables:
@@ -74,6 +86,7 @@ class Tables:
 
     def __init__(
         self,
+        query: LogicalPlan,
         given: Mapping[str, DataFrame | LazyDataFrame],
         dialect: str,
         not_null: Literal["data"] | Mapping[str, str | list[str]] | None,
@@ -82,8 +95,12 @@ class Tables:
         self.dialect = dialect
         self.keywords = set(Dialect.get_or_raise(dialect).tokenizer_class.KEYWORDS)
         self.plans = {name: _plan_of(name, table) for name, table in given.items()}
+        # those that ``capture`` named, which the caller may name in another way
+        self.named = _named_sources(query)
         # (``self`` is the one table without a name, as in ``LazyDataFrame.sql``)
-        names = {*given, "self"}
+        # (the arguments of a captured function that only other results read have
+        # names too, which are not known here)
+        names = None if self.named else {*given, "self"}
         if isinstance(not_null, str) and not_null != "data":
             raise ValueError(f"not_null must be 'data' or a mapping, got {not_null!r}")
         self.look = not_null == "data"
@@ -97,6 +114,13 @@ class Tables:
         for name, table in self.plans.items():
             if _is_source(node, table):
                 return name, None
+        if node.table is not None:
+            if not _is_source(node, self.named[node.table]):
+                raise UnnamedTable(
+                    f"the query reads two tables that are both called {node.table!r}: "
+                    "name each one, as in to_query(orders=orders, customers=customers)"
+                )
+            return node.table, None
         if isinstance(node, ParquetSource) and self.dialect == "duckdb":
             path = os.fspath(node.path)
             if not os.path.isdir(path):
@@ -105,13 +129,13 @@ class Tables:
                     this="read_parquet", expressions=[exp.Literal.string(path)]
                 )
                 return name, call
-        if isinstance(node, DataFrameSource) and not self.plans:
+        if isinstance(node, DataFrameSource) and not self.plans and not self.named:
             self.plans["self"] = node.df
             return "self", None
         columns = ", ".join(node.resolve_schema().names[:4])
         raise UnnamedTable(
-            f"the query reads a table that has no name (columns {columns}, ...). "
-            "Name each one: to_query(orders=orders, customers=customers)"
+            "the query reads a table that has no name, or that the code made itself "
+            f"(columns {columns}, ...). Name each one: to_query(orders=orders, customers=customers)"
         )
 
     def may_miss(self, node: Source, table: str, column: str) -> bool:

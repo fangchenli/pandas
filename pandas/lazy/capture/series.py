@@ -154,7 +154,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pandas.lazy.capture.frame import CaptureFrame
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.types import LazyDtype
 
 
@@ -183,7 +183,7 @@ class CaptureSeries(Proxy):
 
     def __init__(
         self,
-        session: Capture,
+        session: Session,
         name: Hashable,
         rows: Rows | None = None,
         expr: Expr | None = None,
@@ -733,7 +733,7 @@ class CaptureSeries(Proxy):
         return self._with(self._plan()[1].clip(lower, upper), self.name)
 
     def _clipped(self, lower: Any, upper: Any) -> Any:
-        """``clip``, where only the database knows a bound."""
+        """``clip``, where only the rows can tell a bound."""
         if lower is not None and upper is not None:
             raise Unsupported("two bounds, of which either may be the lower one")
         value = self._plan()[1]

@@ -6,7 +6,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     capture,
 )
 from pandas.lazy.capture.later import (
@@ -31,7 +31,7 @@ def _frame():
 def _run(monkeypatch, program, *frames):
     """The result, checked against eager's, and the plans that ran."""
     queries = count_queries(monkeypatch)
-    got = capture(program)(*frames)
+    got = Session().run(program, *frames)
     tm.assert_equal(got, program(*frames), check_dtype=False)
     return [query.explain(optimized=False) for query in queries]
 
@@ -75,7 +75,7 @@ def test_rows_of_one_total_are_not_kept(monkeypatch):
 
     queries = count_queries(monkeypatch)
     df = _frame()
-    assert capture(program)(df) == pytest.approx(program(df))
+    assert Session().run(program, df) == pytest.approx(program(df))
     assert len(queries) == 1
 
 
@@ -87,7 +87,7 @@ def test_rows_that_nothing_reads_again_are_not_kept(monkeypatch):
 
     queries = count_queries(monkeypatch)
     df = _frame()
-    assert capture(program)(df) == program(df)
+    assert Session().run(program, df) == program(df)
     assert len(queries) == 1
 
 
@@ -190,7 +190,7 @@ def _at(func):
 
 
 def test_variables_of_all_callers():
-    cap = Capture()
+    cap = Session()
     known = []
 
     def inner(rows):
@@ -205,7 +205,7 @@ def test_variables_of_all_callers():
         return first["later"]
 
     df = _frame().assign(later=1)
-    capture(program)(df)
+    Session().run(program, df)
     first, second, state = known
     assert [id(p) for p in state.live] == [id(first), id(second)]
     assert len(state.done) == 1  # the argument

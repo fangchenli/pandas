@@ -23,7 +23,7 @@ from pandas.lazy.expr import (
     lit,
 )
 from pandas.lazy.frame import LazyDataFrame
-from pandas.lazy.sql_writer.all_bins import AllBins
+from pandas.lazy.plan import AllBins
 
 if TYPE_CHECKING:
     from collections.abc import Hashable

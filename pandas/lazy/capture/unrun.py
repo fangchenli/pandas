@@ -1,5 +1,5 @@
 """
-Captured code that is not run, but written as SQL (see ``writing``).
+Values and tables in captured code that is not run (see ``one_plan``).
 
 Nothing in it may look at the rows: what it saw would end up in the text as a
 constant, or decide which text it is, and be wrong for other rows. So whatever
@@ -48,6 +48,8 @@ class NeedsRows(BaseException):
     Not an ``Exception``: neither capture nor the code itself is to go on from it
     by another way.
     """
+
+    line: tuple[str, int] | None = None  # if it is not where this was raised
 
 
 def check_may_run(what: str) -> None:
@@ -134,22 +136,30 @@ class Unknown:
         _refuse(f"``.{name}``")
 
     def __repr__(self) -> str:
-        return "<a value that only the database knows>"
+        return "<a value that only the rows can tell>"
 
     __hash__ = object.__hash__
 
 
 class RowOfTotals:
-    """Several values that only the database knows, by their labels.
+    """Several values that only the rows can tell, by their labels.
 
-    What the total of each column is, or ``agg`` with several names, and
-    ``pd.DataFrame({"total": [x]})``. As a result it is a table of one row. The code
-    can take a value out, and compute with all of them.
+    A Series, such as the total of each column, or ``agg`` with several names. Or a
+    DataFrame of one row, ``pd.DataFrame({"total": [x]})``. The code can take a value
+    out, and compute with all of them.
     """
 
-    def __init__(self, values: dict[Hashable, object], name: Hashable = None) -> None:
+    def __init__(
+        self,
+        values: dict[Hashable, object],
+        name: Hashable = None,
+        is_frame: bool = False,
+        index_name: Hashable = None,
+    ) -> None:
         self.by_label = values
         self.name = name
+        self.is_frame = is_frame  # a DataFrame of one row, else a Series
+        self.index_name = index_name
 
     @classmethod
     def of(cls, data: object) -> RowOfTotals | None:
@@ -160,8 +170,9 @@ class RowOfTotals:
         if not any(isinstance(item, Unknown) for items in lists for item in items):
             return None
         if any(len(items) != 1 for items in lists):
-            raise NeedsRows("a table of several rows of totals is not written as SQL")
-        return cls({name: items[0] for name, items in zip(data, lists, strict=True)})
+            raise NeedsRows("a table of several rows of totals has no plan")
+        values = {name: items[0] for name, items in zip(data, lists, strict=True)}
+        return cls(values, is_frame=True)
 
     @classmethod
     def of_series(cls, data: object, labels: object) -> RowOfTotals | None:
@@ -176,13 +187,13 @@ class RowOfTotals:
         """A label that is not there gets a missing value."""
         if type(labels) not in (list, tuple):
             raise NeedsRows("reindex of totals by something other than a list")
-        return RowOfTotals({k: self.by_label.get(k, np.nan) for k in labels}, self.name)
+        return self._like({k: self.by_label.get(k, np.nan) for k in labels})
 
     def __getitem__(self, label: Hashable) -> object:
         if isinstance(label, list):
-            return RowOfTotals({k: self.by_label[k] for k in label}, self.name)
+            return self._like({k: self.by_label[k] for k in label})
         if isinstance(label, slice):
-            raise NeedsRows("part of several totals is not written as SQL")
+            raise NeedsRows("part of several totals has no plan")
         return self.by_label[label]
 
     @property
@@ -221,7 +232,7 @@ class RowOfTotals:
     def to_frame(self, name: Hashable = None) -> TableOfTotals:
         name = self.name if name is None else name
         column = {0 if name is None else name: [*self.by_label.values()]}
-        return TableOfTotals(self.index, column)
+        return TableOfTotals(self.index, column, index_name=self.index_name)
 
     def sort_values(
         self, *, ascending: bool = True, kind: str = "quicksort"
@@ -231,18 +242,20 @@ class RowOfTotals:
         return out.sort_values(*out.columns, ascending=ascending)
 
     def _each(self, func: Callable[[Any], object]) -> RowOfTotals:
-        values = {label: func(v) for label, v in self.by_label.items()}
-        return RowOfTotals(values, self.name)
+        return self._like({label: func(v) for label, v in self.by_label.items()})
+
+    def _like(self, values: dict[Hashable, object]) -> RowOfTotals:
+        return RowOfTotals(values, self.name, self.is_frame, self.index_name)
 
     def _with(self, op: Callable[..., object], other: Any, swapped: bool) -> object:
         others = dict.fromkeys(self.by_label, other)
         if isinstance(other, RowOfTotals):
             others = other.by_label
             if others.keys() != self.by_label.keys():
-                raise NeedsRows("totals of other columns side by side are no SQL")
+                raise NeedsRows("totals of other columns side by side have no plan")
         elif not isinstance(other, Unknown) and np.ndim(other) != 0:
             raise NeedsRows("totals beside something that is not a single value")
-        return RowOfTotals(
+        return self._like(
             {
                 label: op(others[label], value) if swapped else op(value, others[label])
                 for label, value in self.by_label.items()
@@ -254,11 +267,11 @@ class RowOfTotals:
             raise AttributeError(name)
         if name in self.by_label:
             return self.by_label[name]
-        raise NeedsRows(f"``.{name}`` of totals is not written as SQL")
+        raise NeedsRows(f"``.{name}`` of totals has no plan")
 
 
 class NotWritten:
-    """In the place of a value that has no SQL. Reading it raises."""
+    """In the place of a value that has no plan. Reading it raises."""
 
     def __init__(self, what: str) -> None:
         self.what = what
@@ -276,10 +289,12 @@ class TableOfTotals:
         labels: list[Hashable],
         columns: dict[Hashable, list[object]],
         sort: tuple[Hashable, bool] | None = None,
+        index_name: Hashable = None,
     ) -> None:
         self.labels = labels
         self.columns = columns
         self.sort = sort  # a column, and whether it goes down
+        self.index_name = index_name
 
     @classmethod
     def of(cls, data: object) -> TableOfTotals | None:
@@ -289,25 +304,33 @@ class TableOfTotals:
         ):
             return None
         labels: list[Hashable] | None = None
+        index_name: Hashable = None
         columns: dict[Hashable, list[object]] = {}
         for name, value in data.items():
             if isinstance(value, RowOfTotals):
                 if labels not in (None, value.index):
-                    raise NeedsRows("totals of other columns side by side are no SQL")
-                labels = value.index
+                    raise NeedsRows("totals of other columns side by side have no plan")
+                labels, index_name = value.index, value.index_name
                 columns[name] = [*value]
             elif np.ndim(value) != 0:
                 raise NeedsRows("totals beside something that is not a single value")
         assert labels is not None
         for name, value in data.items():
             columns.setdefault(name, [value] * len(labels))
-        return cls(labels, {name: columns[name] for name in data})
+        columns = {name: columns[name] for name in data}
+        return cls(labels, columns, index_name=index_name)
 
     def __getitem__(self, key: Hashable | list[Hashable]) -> object:
         if isinstance(key, list):
-            return TableOfTotals(self.labels, {k: self.columns[k] for k in key})
+            return TableOfTotals(
+                self.labels,
+                {k: self.columns[k] for k in key},
+                index_name=self.index_name,
+            )
         return RowOfTotals(
-            dict(zip(self.labels, self.columns[key], strict=True)), name=key
+            dict(zip(self.labels, self.columns[key], strict=True)),
+            name=key,
+            index_name=self.index_name,
         )
 
     @property
@@ -339,6 +362,7 @@ class TableOfTotals:
                 for name, values in self.columns.items()
             },
             self.sort,
+            self.index_name,
         )
 
     def sort_values(
@@ -346,15 +370,17 @@ class TableOfTotals:
     ) -> TableOfTotals:
         """Rows that tie keep their order, whatever ``kind`` says."""
         if type(ascending) is not bool or by not in self.columns:
-            raise NeedsRows("totals sorted by several columns are not written as SQL")
-        return TableOfTotals(self.labels, self.columns, (by, not ascending))
+            raise NeedsRows("totals sorted by several columns have no plan")
+        return TableOfTotals(
+            self.labels, self.columns, (by, not ascending), self.index_name
+        )
 
     def __getattr__(self, name: str) -> object:
         if name.startswith("__"):
             raise AttributeError(name)
         if name in self.columns:
             return self[name]
-        raise NeedsRows(f"``.{name}`` of a table of totals is not written as SQL")
+        raise NeedsRows(f"``.{name}`` of a table of totals has no plan")
 
 
 class RowsOfTotals:
@@ -373,7 +399,7 @@ class RowsOfTotals:
             return picked if column == slice(None) else picked[column]
         if isinstance(key, slice):
             if key != slice(None):
-                raise NeedsRows("part of several totals is not written as SQL")
+                raise NeedsRows("part of several totals has no plan")
             return self._table
         out = rows[key]
         return out.T if isinstance(out, TableOfTotals) else out
@@ -401,17 +427,17 @@ class ByPosition:
 
     def beside(self, rows: Rows) -> Any:
         if self._series._rows is not rows:
-            raise NeedsRows("an array for other rows, by position, is no SQL")
+            raise NeedsRows("an array for other rows, by position, has no plan")
         return self._series
 
     def __getattr__(self, name: str) -> object:
         if name.startswith("__"):
             raise AttributeError(name)
-        raise NeedsRows(f"``.{name}`` of an array is not written as SQL")
+        raise NeedsRows(f"``.{name}`` of an array has no plan")
 
 
 def _refuse(what: str) -> NoReturn:
-    raise NeedsRows(f"{what} needs a value that only the database knows")
+    raise NeedsRows(f"{what} needs a value that only the rows can tell")
 
 
 def _dtype_of(expr: Expr) -> LazyDtype:

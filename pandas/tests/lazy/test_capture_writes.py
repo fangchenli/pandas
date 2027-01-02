@@ -3,7 +3,7 @@
 import pytest
 
 import pandas as pd
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (
     KINDS,
@@ -36,7 +36,7 @@ WRITTEN = {
 def test_values_written_after_grouping(kind, name):
     df = example(kind)
     expected = WRITTEN[name](df.copy())
-    got = unwrap(WRITTEN[name](Capture().frame(df)))
+    got = unwrap(WRITTEN[name](Session().frame(df)))
     assert_same(got, expected)
 
 
@@ -46,7 +46,7 @@ def test_bins_keep_the_rows_they_were_made_of(of, ordered):
     # eager sees the new values of some bins, if the times were in order
     df = example("plain")
     df = df if ordered else df.sample(frac=1, random_state=0)
-    captured = Capture().frame(df)
+    captured = Session().frame(df)
     if of == "Grouper":
         made = captured.groupby(pd.Grouper(key="t", freq="W"))
     else:
@@ -76,7 +76,7 @@ def test_groups_of_a_column_keep_it(change):
 
     df = example("missing")
     expected = program(df.copy())
-    for got, one in zip(program(Capture().frame(df)), expected, strict=True):
+    for got, one in zip(program(Session().frame(df)), expected, strict=True):
         assert_same(unwrap(got), one)
 
 
@@ -93,7 +93,7 @@ QUERIED = {
 @pytest.mark.parametrize("kind", ["plain", "labels"])
 def test_names_of_the_caller_where_eager_reads_the_text(kind, name):
     df = example(kind)
-    session = Capture()
+    session = Session()
     got = unwrap(QUERIED[name](session.frame(df), 5))
     assert_same(got, QUERIED[name](df, 5))
     assert session.fallbacks
@@ -102,4 +102,4 @@ def test_names_of_the_caller_where_eager_reads_the_text(kind, name):
 @pytest.mark.parametrize("text", ["w + 1", "w * 2 > 4", "w + k", "-w"])
 def test_eval_names_its_result_as_eager_does(text):
     df = example("plain")
-    assert_same(unwrap(Capture().frame(df).eval(text)), df.eval(text))
+    assert_same(unwrap(Session().frame(df).eval(text)), df.eval(text))

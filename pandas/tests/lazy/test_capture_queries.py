@@ -8,7 +8,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     capture,
 )
 from pandas.lazy.plan import Join
@@ -134,7 +134,7 @@ def test_corr(change):
         df["v"] = 1.35951 + (df["k"] > 1) * 7e-16
     elif change == "one value":
         df["v"] = 0.1
-    session = Capture()
+    session = Session()
     got = session.frame(df).corr().to_pandas()
     tm.assert_frame_equal(got, df.corr())
     assert left_the_plan(session) == left
@@ -201,7 +201,7 @@ def test_shifted_sums(monkeypatch, dtype, extreme):
         x[2] = pd.NA
     df = pd.DataFrame({"x": x, "k": [1, 0, 1, 1]})
     queries = count_queries(monkeypatch)
-    cap = Capture()
+    cap = Session()
     frame = cap.frame(df)
     shifts = [0, 1, 7, 120, -3] if dtype != "uint64" else [0, 1, 7]
 
@@ -226,7 +226,7 @@ def test_shifted_sums(monkeypatch, dtype, extreme):
 def test_values_are_kept_by_what_they_compute(monkeypatch):
     df = pd.DataFrame({"x": [1.0, -0.0, np.nan], "b": [True, False, True]})
     queries = count_queries(monkeypatch)
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     for _ in range(3):
         assert frame["x"].sum() == 1.0
         assert frame["x"].count() == 2
@@ -247,7 +247,7 @@ def test_values_are_kept_by_what_they_compute(monkeypatch):
 
 def test_values_of_a_changed_source():
     df = pd.DataFrame({"x": [1, 2]})
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     assert frame["x"].sum() == 3
     df.loc[0, "x"] = 10
     assert frame["x"].sum() == 3
@@ -257,7 +257,7 @@ def test_values_of_a_changed_source():
 
 def test_membership_values_are_not_confused():
     df = pd.DataFrame({"x": np.arange(3000)})
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     one, two = list(range(2000)), [*range(1000), -1, *range(1001, 2000)]
     assert frame["x"].isin(one).sum() == 2000
     assert frame["x"].isin(two).sum() == 1999
@@ -307,7 +307,7 @@ def test_groups_too_few_to_rank_are_computed_once(monkeypatch):
         sizes = d.groupby("a").size().reset_index(name="n")
         return sizes.sort_values("n", ascending=False, kind="stable").head(2)
 
-    got = program(Capture().frame(df)).to_pandas()
+    got = program(Session().frame(df)).to_pandas()
     tm.assert_frame_equal(got, program(df))
     grouped = [q for q in queries if "Aggregate" in q.explain()]
     assert len(grouped) == 1
@@ -320,7 +320,7 @@ def test_between(inclusive, dtype):
     if dtype != "int64":
         x[3] = pd.NA if dtype != "float64" else np.nan
     df = pd.DataFrame({"x": x})
-    cap = Capture()
+    cap = Session()
     got = cap.frame(df)["x"].between(2, 4, inclusive=inclusive)
     expected = df["x"].between(2, 4, inclusive=inclusive)
     assert not cap.fallbacks
@@ -334,7 +334,7 @@ def test_merges_select_plain_columns():
     from pandas.lazy.ir import FieldRef
     from pandas.lazy.plan import Project
 
-    cap = Capture()
+    cap = Session()
     a = cap.frame(pd.DataFrame({"k": [1, 2], "s": [1, 2]}))
     b = cap.frame(pd.DataFrame({"k": [1, 2], "o": [1, 2]}))
     c = cap.frame(pd.DataFrame({"o": [1, 2], "p": [1.0, 2.0]}))
@@ -359,7 +359,7 @@ def test_isin_a_column_of_the_same_name(inverted, missing):
         flagged = a.assign(flag=test, v=a["v"] + 1)
         return kept, own, flagged
 
-    cap = Capture()
+    cap = Session()
     got = program(cap.frame(a), cap.frame(b))
     for left, right in zip(got, program(a, b), strict=True):
         tm.assert_frame_equal(left.to_pandas(), right)
@@ -606,7 +606,7 @@ def test_results_numbered_anew(kind):
             "named": named[named["w"] > 0],
         }
 
-    got = capture(ignore_index=True)(program)(df, dated, named)
+    got = Session(ignore_index=True).run(program, df, dated, named)
     expected = program(df, dated, named)
     for name in ("rows", "column", "numbered"):
         expected[name] = expected[name].reset_index(drop=True)
@@ -629,11 +629,11 @@ def test_no_query_looks_for_labels_that_are_ignored(monkeypatch):
         return sizes.sort_values("n", ascending=False, kind="stable").head(10)
 
     queries = count_queries(monkeypatch)
-    got = capture(ignore_index=True)(program)(df)
+    got = Session(ignore_index=True).run(program, df)
     assert len(queries) == 1
     tm.assert_frame_equal(got, program(df).reset_index(drop=True))
     # the result itself keeps them, for whoever asks without the option
-    top = program(Capture().frame(df))
+    top = program(Session().frame(df))
     tm.assert_frame_equal(top.to_pandas(ignore_index=True), got)
     tm.assert_frame_equal(top.to_pandas(), program(df))
     tm.assert_frame_equal(top.to_pandas(ignore_index=True), got)

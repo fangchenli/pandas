@@ -11,8 +11,9 @@ import pytest
 
 import pandas as pd
 from pandas.lazy import SQLWriteError
-from pandas.lazy.capture import to_query
+from pandas.lazy.capture import CaptureError
 from pandas.tests.lazy import sql_cases
+from pandas.tests.lazy.capture_cases import sql_of
 from pandas.tests.lazy.plan_cases import rows
 
 pa = pytest.importorskip("pyarrow")
@@ -33,14 +34,11 @@ def run(text, tables):
         return con.execute(text).df()
 
 
-def as_table(result, in_rows=False):
+def as_table(result):
     """What ``to_query`` promises for a result of eager code."""
     if not isinstance(result, (pd.DataFrame, pd.Series)):
         return pd.DataFrame({"value": [result]})
     if isinstance(result, pd.Series):
-        labelled = result.index.names == [None] and result.index.dtype == "str"
-        if labelled and not in_rows:
-            return pd.DataFrame([result.to_dict()])  # a row of totals
         result = result.to_frame("value" if result.name is None else result.name)
     # (the rows of a table of totals have names)
     if result.index.names != [None] or result.index.dtype == "str":
@@ -415,8 +413,8 @@ def write(code, *args, **options):
     values = {}
     while True:
         try:
-            return to_query(code, *args, column_values=values, **options)
-        except SQLWriteError as err:
+            return sql_of(code, *args, column_values=values, **options)
+        except CaptureError as err:
             named = re.search("values of '(.+?)' become columns", str(err))
             if named is None or named[1] in values:
                 raise
@@ -467,7 +465,7 @@ def test_random_code(seed, ordered):
             row_order=order,
             not_null="data" if seed % 2 else None,
         )
-    except SQLWriteError as err:
+    except (CaptureError, SQLWriteError) as err:
         pytest.skip(str(err).replace("\n", " "))
     try:
         result = code(df, other)
@@ -479,7 +477,7 @@ def test_random_code(seed, ordered):
     if isinstance(result, dict):
         result = pd.DataFrame({name: [value] for name, value in result.items()})
     got = run(text, {"df": df, "other": other})
-    expected = as_table(result, in_rows="index" in got.columns)
+    expected = as_table(result)
     got = without_unseen_values(got, expected)
     if len(got) == len(expected) == 0:
         return  # (eager's index of no groups may have lost its levels)

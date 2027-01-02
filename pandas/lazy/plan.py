@@ -11,6 +11,7 @@ from contextlib import nullcontext
 import copy
 from dataclasses import (
     dataclass,
+    field,
     replace,
 )
 from typing import (
@@ -429,6 +430,8 @@ class DataFrameSource(LogicalPlan):
 
     df: DataFrame
     columns: tuple[str, ...] | None = None
+    # what ``to_query`` calls it, if the caller gives it no name
+    table: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         # Duplicate labels make column lookup return a DataFrame instead of a
@@ -535,6 +538,33 @@ class DataFrameSource(LogicalPlan):
     def __repr__(self) -> str:
         cols = list(self.df.columns if self.columns is None else self.columns)
         return f"DataFrameSource(columns={cols}, rows={len(self.df)})"
+
+
+ONE_ROW = "__one_row"
+
+
+def one_row_source() -> DataFrameSource:
+    """A table of one row and nothing of interest, for values that are of no table."""
+    from pandas import DataFrame
+
+    return DataFrameSource(DataFrame({ONE_ROW: [0]}))
+
+
+def is_one_row_source(node: LogicalPlan) -> bool:
+    return isinstance(node, DataFrameSource) and ONE_ROW in node.df.columns
+
+
+def with_table_name(plan: LogicalPlan, name: str) -> LogicalPlan:
+    """``plan``, if it only reads a table, with that one's name for ``to_query``."""
+    if isinstance(plan, Project) and all(isinstance(e._ir, FieldRef) for e in plan.exprs):
+        return with_inputs(plan, lambda node: with_table_name(node, name))
+    if (
+        isinstance(plan, (DataFrameSource, ParquetSource, CSVSource))
+        and plan.table is None
+    ):
+        plan = copy.copy(plan)
+        plan.table = name
+    return plan
 
 
 def _eager_scan_schema(
@@ -800,6 +830,8 @@ class ParquetSource(LogicalPlan):
     # whole source's either way, because a column's type depends on whether
     # any file has a null in it (``part``).
     pieces: ParquetPieces | None = None
+    # what ``to_query`` calls it, if the caller gives it no name
+    table: str | None = field(default=None, compare=False)
 
     # Cached schema from Parquet metadata
     _parquet_schema: Schema | None = None
@@ -1053,6 +1085,8 @@ class CSVSource(LogicalPlan):
     dtype_backend: str | None = None
     # The parts of the files to read; None reads all of ``path``.
     pieces: CSVPieces | None = None
+    # what ``to_query`` calls it, if the caller gives it no name
+    table: str | None = field(default=None, compare=False)
 
     # Cached schema from CSV header/inference
     _csv_schema: Schema | None = None
@@ -1908,6 +1942,36 @@ class TimeRolling(LogicalPlan):
         spec = self.spec
         by = f", by={list(spec.by)}" if spec.by else ""
         return f"TimeRolling({spec.index_column}, {spec.length}{by})"
+
+
+@dataclass
+class AllBins(LogicalPlan):
+    """Each bin between the first and the last one of each row of ``input``.
+
+    ``input`` has the bins in its columns ``first`` and ``last``. Those become one,
+    ``time``, and the row is there once for each of its values. ``step`` says how far
+    apart they are: a number and a unit, such as ``(15, "MINUTE")``. A row without
+    bins has none. ``lowering`` has the rows of it.
+    """
+
+    input: LogicalPlan
+    first: str
+    last: str
+    time: str
+    step: tuple[int, str]
+
+    def _resolve_schema_impl(self) -> Schema:
+        schema = self.input.resolve_schema()
+        ends = (self.first, self.last)
+        columns = {name: schema[name] for name in schema.names if name not in ends}
+        return Schema({**columns, self.time: schema[self.first]})
+
+    def _estimate_row_count_impl(self) -> int | None:
+        return None
+
+    def __repr__(self) -> str:
+        number, unit = self.step
+        return f"AllBins({self.first} to {self.last} by {number} {unit})"
 
 
 @dataclass

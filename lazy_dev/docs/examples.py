@@ -224,13 +224,12 @@ def example_sql() -> None:
 def example_capture() -> None:
     header("10. Ordinary pandas code, run by the engine")
 
-    @capture
     def report(events: pd.DataFrame) -> pd.DataFrame:
         paid = events[events["status"] == "ok"]
         totals = paid.groupby("region", as_index=False)["value"].sum()
         return totals.sort_values("value", ascending=False)
 
-    print(report(make_events(1_000)))
+    print(capture(report, make_events(1_000)).collect())
 
 
 def main() -> None:

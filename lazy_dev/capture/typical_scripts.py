@@ -3,7 +3,7 @@ Typical scripts, written as people write pandas and not for capture.
 
     cd /tmp && python <repo>/lazy_dev/capture/typical_scripts.py [--rows N] [NAME ...]
 
-Each runs with pandas and with ``Capture().pandas``. The answers are compared,
+Each runs with pandas and with ``Session().pandas``. The answers are compared,
 and every line that left the plan is listed with the time it took.
 """
 
@@ -20,7 +20,7 @@ import numpy as np
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 
 # --- data ---
@@ -424,7 +424,7 @@ SCRIPTS = [
 ]
 
 
-class Timed(Capture):
+class Timed(Session):
     """Also notes the script's line of each event, and how long lines take."""
 
     def __init__(self):

@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.series import CaptureSeries
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
 
 # more different texts than this are for eager's one hash table
 _MANY_CATEGORIES = 10_000
@@ -196,7 +196,7 @@ class CapturedCategorical(CapturedClass):
 
 
 def get_dummies(
-    session: Capture,
+    session: Session,
     data: Any,
     prefix: Any = None,
     prefix_sep: Any = "_",
@@ -232,7 +232,7 @@ def get_dummies(
 
 
 def _of_frame(
-    session: Capture, data: CaptureFrame, columns: Any, how: dict[str, Any]
+    session: Session, data: CaptureFrame, columns: Any, how: dict[str, Any]
 ) -> CaptureFrame:
     rows, mine = data._plan()
     coded = _replaced(data, mine, columns)

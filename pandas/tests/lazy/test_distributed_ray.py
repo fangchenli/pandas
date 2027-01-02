@@ -19,7 +19,7 @@ pytest.importorskip("pyarrow")
 ray = pytest.importorskip("ray")
 cluster_utils = pytest.importorskip("ray.cluster_utils")
 
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed import (
     on_ray,
@@ -189,7 +189,7 @@ def test_captured_code_loses_a_machine(cluster, tmp_path, monkeypatch):
     path = tmp_path / "data.parquet"
     data.to_parquet(path, row_group_size=100)
     machine = cluster.add_node(num_cpus=1, object_store_memory=100_000_000)
-    session = Capture(workers=RayWorkers(threads=1))
+    session = Session(workers=RayWorkers(threads=1))
     parts = []
     run = Run.__init__
 

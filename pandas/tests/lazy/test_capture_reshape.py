@@ -8,7 +8,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     reshape,
 )
 from pandas.tests.lazy.capture_cases import (
@@ -29,7 +29,7 @@ def _plain(value):
 
 def _check(program, df, *, planned=True):
     """``program(pd, df)``, which eager may refuse."""
-    session = Capture()
+    session = Session()
     try:
         expected = program(pd, df)
     except (TypeError, ValueError, KeyError, AssertionError, IndexError) as err:
@@ -135,7 +135,7 @@ def test_tables(kind, name):
 @pytest.mark.parametrize("name", TABLES)
 def test_tables_by_eager(name):
     df = example("missing")
-    session = Capture()
+    session = Session()
     TABLES[name](session.pandas, session.frame(df))
 
 
@@ -262,7 +262,7 @@ def test_groups_of_a_series_without_a_name(name):
 
 def test_parts_of_a_series_without_a_name():
     df = pd.DataFrame({"v": [1, 2, 3], "k": [0, 0, 1]})
-    session = Capture()
+    session = Session()
     grouped = session.frame(df)["v"].rename(None).groupby(np.array([0, 0, 1]))
     assert [part.name for _, part in grouped] == [None, None]
     assert len(grouped) == 2

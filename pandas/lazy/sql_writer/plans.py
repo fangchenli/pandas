@@ -32,6 +32,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
     Aggregate,
+    AllBins,
     AsofJoin,
     Concat,
     CSVSource,
@@ -47,9 +48,10 @@ from pandas.lazy.plan import (
     ResetIndex,
     Sort,
     TopK,
+    is_one_row_source,
     join_merged_keys,
+    with_inputs,
 )
-from pandas.lazy.sql_writer.all_bins import AllBins
 from pandas.lazy.sql_writer.block import (
     Block,
     Column,
@@ -111,7 +113,7 @@ class PlanWriter:
         self.dialect = tables.dialect
         self._ctes: list[tuple[str, exp.Expr]] = []
         # (in lower case, as most databases do not tell names apart by case)
-        self._taken = {name.lower() for name in tables.plans}
+        self._taken = {name.lower() for name in (*tables.plans, *tables.named)}
         self._read: set[str] = set()  # names that stand in a FROM already
         self._uses: Counter[int] = Counter()
         self._hidden = 0  # columns made that only hold an order
@@ -119,7 +121,10 @@ class PlanWriter:
         self._shared: dict[int, tuple[str, Block]] = {}
 
     def write(self, plan: LogicalPlan) -> exp.Expr:
+        plan = _with_totals_together(plan)
         self._count(plan)
+        if isinstance(plan, Project) and is_one_row_source(plan.input):
+            return self._with_ctes(self._one_row(plan))
         return self._with_ctes(self._select(self._visit(plan), last=True))
 
     def _with_ctes(self, query: exp.Select) -> exp.Expr:
@@ -132,62 +137,16 @@ class PlanWriter:
             query.set("with_", exp.With(expressions=ctes))
         return query
 
-    def write_row(self, values: dict[str, IRNode]) -> exp.Expr:
-        """A query of one row, for expressions of ``Total``s."""
-        return self._with_ctes(self._row(values))
-
-    def write_rows(
-        self,
-        label: str,
-        labels: list[str],
-        columns: dict[str, list[IRNode]],
-        sort: tuple[str, bool] | None,
-    ) -> exp.Expr:
-        """Rows of ``Total``s: all in one row first, then one below the other."""
-        cells = itertools.product(columns, range(len(labels)))
-        names = {cell: f"total_{n}" for n, cell in enumerate(cells)}
-        row = self._row({name: columns[c][i] for (c, i), name in names.items()})
-        totals, rows = self._fresh("totals"), self._fresh("table_rows")
-        self._ctes.append((totals, row))
-        body: exp.Expr | None = None
-        for i, text in enumerate(labels):
-            shown = [
-                exp.Alias(this=sql, alias=self._name(name))
-                for name, sql in [
-                    (label, string(text)),
-                    *((c, self._column(totals, names[c, i])) for c in columns),
-                    ("row_number", number(i)),
-                ]
-            ]
-            part = exp.Select(expressions=shown).from_(self._name(totals))
-            body = part if body is None else exp.Union(
-                this=body, expression=part, distinct=False
-            )  # fmt: skip
-        assert body is not None
-        self._ctes.append((rows, body))
-        order: Order = [(self._column(rows, "row_number"), False)]
-        if sort is not None:
-            order.insert(0, (self._column(rows, sort[0]), sort[1]))
-        out = exp.Select(expressions=[self._column(rows, c) for c in (label, *columns)])
-        out.set("from_", exp.From(this=exp.Table(this=self._name(rows))))
-        out.set("order", order_by(order))
-        return self._with_ctes(out)
-
-    def _row(self, values: dict[str, IRNode]) -> exp.Select:
-        together = _in_one_query(values)
-        if together is not None:
-            self._count(together)
-            return self._select(self._visit(together), last=True)
+    def _one_row(self, node: Project) -> exp.Select:
+        """A SELECT of values that are of no table, such as ``Total``s."""
+        values = {extract_output_name(e): unaliased(e._ir) for e in node.exprs}
         if len(values) == 1:
             ((name, ir),) = values.items()
             if isinstance(ir, Literal) and isinstance(ir.value, Total):
-                self._count(ir.value.plan)
                 block = self._visit(ir.value.plan)
                 (column,) = block.columns.values()
                 block.columns = {name: column}
                 return self._select(block, last=True)
-        for ir in values.values():
-            self._count_in(ir)
         read = Values(self, Block({}, exp.Null()), Schema({}))
         shown = [
             exp.Alias(this=read.column(ir).sql, alias=self._name(name))
@@ -404,6 +363,11 @@ class PlanWriter:
         return Block(columns, source, order=order)
 
     def _project(self, node: Project) -> Block:
+        if is_one_row_source(node.input):
+            select, name = self._one_row(node), self._fresh("totals")
+            self._ctes.append((name, select))
+            columns = {extract_output_name(e): Column(exp.null()) for e in node.exprs}
+            return self._over(name, Block(columns, exp.Null(), one_row=True))
         irs = {extract_output_name(e): unaliased(e._ir) for e in node.exprs}
         below, exprs = self._apart(node.input, [*irs.values()])
         if below is not node.input:
@@ -810,6 +774,8 @@ def _tables_in(e: exp.Expr) -> set[str]:
 def _computes(node: LogicalPlan) -> bool:
     if isinstance(node, Project):
         return _computes(node.input)
+    if is_one_row_source(node):
+        return True
     return not isinstance(node, (DataFrameSource, ParquetSource, CSVSource))
 
 
@@ -854,6 +820,39 @@ _RULES: dict[type[LogicalPlan], Callable[[PlanWriter, Any], Block]] = {
     AsofJoin: PlanWriter._asof_join,
     AllBins: PlanWriter._all_bins,
 }
+
+
+def plans_read_by(query: LogicalPlan) -> Iterator[LogicalPlan]:
+    """Each node of ``query``, and of the plans that its expressions have."""
+    seen: dict[int, LogicalPlan] = {}
+    stack = [query]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen[id(node)] = node
+        yield node
+        stack.extend(node.children())
+        for value in vars(node).values():
+            for item in value if isinstance(value, (list, tuple)) else (value,):
+                if isinstance(item, Expr):
+                    stack.extend(_plans_in(item._ir))
+
+
+def _with_totals_together(plan: LogicalPlan) -> LogicalPlan:
+    """``plan``, with one aggregate for values of one row that are of the same rows."""
+    done: dict[int, LogicalPlan] = {}
+
+    def visit(node: LogicalPlan) -> LogicalPlan:
+        if id(node) not in done:
+            new = None
+            if isinstance(node, Project) and is_one_row_source(node.input):
+                values = {extract_output_name(e): unaliased(e._ir) for e in node.exprs}
+                new = _in_one_query(values)
+            done[id(node)] = with_inputs(node, visit) if new is None else new
+        return done[id(node)]
+
+    return visit(plan)
 
 
 def _in_one_query(values: dict[str, IRNode]) -> LogicalPlan | None:

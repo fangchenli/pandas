@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.groupby import CaptureGroupBy
     from pandas.lazy.capture.series import CaptureSeries
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import LazyDtype
 
@@ -100,7 +100,7 @@ class CaptureBins:
     sorted: bool = True
 
     @property
-    def _session(self) -> Capture:
+    def _session(self) -> Session:
         return self.frame._session
 
     def __getitem__(self, key: Any) -> Any:

@@ -294,7 +294,7 @@ def _by_labels(owner: Any, labels: Any) -> Any:
 def _one_unrun(owner: Any, place: int) -> Any:
     """``series.iloc[0]`` in code that is not run."""
     if not isinstance(owner, kinds.series):
-        raise NeedsRows("one row of a frame, by position, is not written as SQL")
+        raise NeedsRows("one row of a frame, by position, has no plan")
     frame = owner.to_frame("value")
     one = frame._slice(place, 1) if place >= 0 else frame.tail(-place).head(1)
     rows, columns = one._plan()

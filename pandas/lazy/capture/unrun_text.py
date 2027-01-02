@@ -46,7 +46,7 @@ class Parts:
             return self
         if name.startswith("__"):
             raise AttributeError(name)
-        raise NeedsRows(f"``.{name}`` of the parts of texts is not written as SQL")
+        raise NeedsRows(f"``.{name}`` of the parts of texts has no plan")
 
 
 def split_unrun(

@@ -49,7 +49,7 @@ def cut_unrun(
     if not np.iterable(bins) or isinstance(bins, pd.IntervalIndex):
         raise NeedsRows("the edges that pandas.cut finds")
     if any(isinstance(edge, Unknown) for edge in bins):
-        raise NeedsRows("pandas.cut at edges that only the database knows")
+        raise NeedsRows("pandas.cut at edges that only the rows can tell")
     # eager says what the labels are, and what is wrong with the arguments
     options |= {"right": right, "labels": labels, "include_lowest": include_lowest}
     like, edges = pd.cut(pd.Series([0.0]), bins, retbins=True, **options)
@@ -66,7 +66,7 @@ def cut_unrun(
         expr = out.otherwise(lit(None))
         binned = x._with(expr if dtype is None else expr.cast(dtype), x.name)
     except REFUSALS as err:
-        raise NeedsRows(f"pandas.cut is not written as SQL: {reason(err)}") from None
+        raise NeedsRows(f"pandas.cut has no plan: {reason(err)}") from None
     return (binned, edges) if retbins else binned
 
 
@@ -109,7 +109,7 @@ def qcut_unrun(
         expr = out.otherwise(lit(None))
         return x._with(expr if dtype is None else expr.cast(dtype), x.name)
     except REFUSALS as err:
-        raise NeedsRows(f"pandas.qcut is not written as SQL: {reason(err)}") from None
+        raise NeedsRows(f"pandas.qcut has no plan: {reason(err)}") from None
 
 
 def _between(value: Expr, low: Any, high: Any, right: bool, lowest: bool) -> Expr:

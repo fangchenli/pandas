@@ -175,7 +175,7 @@ def asof_unrun(
             suffix=suffixes,
         )
     except Unsupported as err:
-        raise NeedsRows(f"merge_asof is not written as SQL: {err}") from None
+        raise NeedsRows(f"merge_asof has no plan: {err}") from None
     columns: dict[Hashable, Expr] = {name: col(name) for name in out.columns}
     return kinds.frame(left._session, Rows.unlabelled(out), columns)
 

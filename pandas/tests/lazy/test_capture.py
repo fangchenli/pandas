@@ -16,7 +16,7 @@ from pandas.errors import Pandas4Warning
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     capture,
 )
 from pandas.lazy.capture.base import unwrap
@@ -723,9 +723,9 @@ def test_tables_in_a_dict_are_captured():
     def program(t):
         return t["a"].merge(t["b"][0], on="k")["w_x"].sum()
 
-    captured = capture(program)
-    assert captured(tables) == program(tables)
-    assert captured.last_capture.fallbacks == []
+    session = Session()
+    assert session.run(program, tables) == program(tables)
+    assert session.fallbacks == []
 
 
 @pytest.mark.parametrize("kind", ["plain", "missing"])
@@ -838,7 +838,7 @@ def test_len_after_other_steps(frames, op):
             return len(df.drop_duplicates(subset=["g"]))
         return len(df[df["w"] > 0].tail(3))
 
-    assert capture(program)(*frames) == program(*frames)
+    assert Session().run(program, *frames) == program(*frames)
 
 
 def test_repr(frames):
@@ -890,7 +890,7 @@ def test_group_keys_and_row_labels_do_not_share_a_name():
         out = df.groupby("k", as_index=False)["w"].sum()
         return out[out["w"] > 0]
 
-    tm.assert_frame_equal(capture(program)(df), program(df))
+    tm.assert_frame_equal(Session().run(program, df), program(df))
 
 
 def test_pandas_namespace(tmp_path):
@@ -904,7 +904,7 @@ def test_pandas_namespace(tmp_path):
         right = pd.DataFrame({"k": [1, 3], "name": ["a", "b"]})
         return pd.merge(both, right, on="k").groupby("name")["v"].sum()
 
-    session = Capture()
+    session = Session()
     tm.assert_series_equal(program(session.pandas).to_pandas(), program(pd))
     assert session.fallbacks == []
 
@@ -912,14 +912,14 @@ def test_pandas_namespace(tmp_path):
 def test_tied_rows_keep_their_order():
     # eager's default sort is not stable; captured code sorts stably
     df = pd.DataFrame({"a": np.arange(5000) % 3, "b": np.arange(5000)})
-    got = capture(lambda df: df.sort_values("a"))(df)
+    got = Session().run(lambda df: df.sort_values("a"), df)
     tm.assert_frame_equal(got, df.sort_values("a", kind="stable"))
 
 
 def test_types_of_a_left_join_do_not_depend_on_the_rows():
     left = pd.DataFrame({"k": [1, 2]})
     right = pd.DataFrame({"k": [1, 2], "n": [5, 6]})
-    got = capture(lambda a, b: a.merge(b, on="k", how="left"))(left, right)
+    got = Session().run(lambda a, b: a.merge(b, on="k", how="left"), left, right)
     assert got["n"].dtype == "float64"
     tm.assert_frame_equal(got, left.merge(right, on="k", how="left"), check_dtype=False)
 
@@ -931,7 +931,7 @@ def test_filter_on_a_constant_column():
         df["one"] = 1
         return df[df["one"] > 5]
 
-    tm.assert_frame_equal(capture(program)(df), program(df.copy()))
+    tm.assert_frame_equal(Session().run(program, df), program(df.copy()))
 
 
 @pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]"])
@@ -960,7 +960,7 @@ def test_plan_goes_on_after_a_fallback(monkeypatch):
         df["late"] = df["t"].dt.strftime("%Y") + df["g"]
         return df[df["root"] > 2].groupby("k")["place"].sum()
 
-    session = Capture()
+    session = Session()
     frame = session.frame(df)
     computed = []
     collect = LazyDataFrame.collect
@@ -989,7 +989,7 @@ def test_column_from_eager_leaves_older_objects_alone():
         part["k"] = part["k"].map(lambda value: -value)
         return [part, other, twice]
 
-    for got, expected in zip(capture(program)(df), program(df.copy()), strict=True):
+    for got, expected in zip(Session().run(program, df), program(df.copy()), strict=True):
         tm.assert_equal(got, expected)
 
 
@@ -1005,9 +1005,9 @@ def test_column_that_eager_refuses(value):
         expected = program(df.copy())
     except Exception as err:
         with pytest.raises(type(err)):
-            capture(program)(df)
+            Session().run(program, df)
     else:
-        tm.assert_frame_equal(capture(program)(df), expected)
+        tm.assert_frame_equal(Session().run(program, df), expected)
 
 
 @pytest.mark.parametrize("func", ["count", "nunique", "any", "all"])
@@ -1017,7 +1017,7 @@ def test_numeric_only_where_eager_has_none(func):
         getattr(df.groupby("k"), func)(numeric_only=True)
     except TypeError:
         with pytest.raises(TypeError, match="numeric_only"):
-            capture(lambda df: getattr(df.groupby("k"), func)(numeric_only=True))(df)
+            Session().run(lambda df: getattr(df.groupby("k"), func)(numeric_only=True), df)
 
 
 # --- text that is read, and times as text ---
@@ -1043,7 +1043,7 @@ def test_dates_of_text(name, missing):
     text, is_read = READ[name]
     text = pd.Series([*text, None] if missing else text, name="t", dtype="str")
     df = pd.DataFrame({"t": text, "n": 1})[::-1]
-    session = Capture()
+    session = Session()
 
     def program(pd, df):
         return df.assign(d=pd.to_datetime(df["t"].str.strip()))
@@ -1076,7 +1076,7 @@ def test_numbers_of_text(text, func):
             return pd.to_numeric(text)
         return text.astype(func)
 
-    session = Capture()
+    session = Session()
     captured = session.frame(text.to_frame("t"))["t"].rename(None)
     try:
         expected = program(pd, text)
@@ -1091,7 +1091,7 @@ def test_numbers_of_text(text, func):
 def test_times_as_text(n):
     times = pd.Series(pd.date_range("2024-01-31", periods=n, freq="7h"), name="t")
     times[1] = pd.NaT
-    session = Capture()
+    session = Session()
     captured = session.frame(times.to_frame())["t"]
     for func in (
         lambda t: t.dt.strftime("%Y-%m"),
@@ -1170,7 +1170,7 @@ NAMED = {
 @pytest.mark.parametrize("name", NAMED)
 def test_columns_with_a_name(name, is_ready):
     other = pd.DataFrame({"k": [5, 6, 6], "z": [1, 2, 3]})
-    session = Capture()
+    session = Session()
 
     def program(pd, other):
         df = _wide(pd)
@@ -1190,7 +1190,7 @@ def test_columns_with_a_name(name, is_ready):
 
 
 def test_concat_of_columns_with_a_name():
-    session = Capture()
+    session = Session()
     for axis in (0, 1):
         for name in ("m", "z", None):
 
@@ -1256,9 +1256,9 @@ def test_report_names_the_lines():
     def inner(df, value):
         return value + df["w"].max()  # part of the line that calls it
 
-    capture_program = capture(program)
-    capture_program(example("plain"))
-    report = capture_program.last_capture.report().splitlines()
+    session = Session()
+    session.run(program, example("plain"))
+    report = session.report().splitlines()
     assert "in all: fallback 2, run " in report[0]
     *timed, rest = [line for line in report[1:] if " ms " in line]
     assert any("leaves the plan" in line for line in timed)
@@ -1272,7 +1272,7 @@ def test_report_names_the_lines():
 
 
 def test_report_of_functions_of_pandas():
-    session = Capture()
+    session = Session()
     pd_ = session.pandas
     df = session.frame(pd.DataFrame({"t": ["01/01/2024", "01/02/2024"]}))
     pd_.to_datetime("2024-01-01")

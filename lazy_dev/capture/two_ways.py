@@ -26,7 +26,7 @@ import numpy as np
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.series import CaptureSeries
 
@@ -123,7 +123,7 @@ class TwoWays:
     """
 
     def __init__(self, folders=None, timed=False):
-        self.session = Capture()
+        self.session = Session()
         self.eager = {"np": np, "pd": pd, "__name__": "doc"}
         self.ours = {"np": np, "pd": self.session.pandas, "__name__": "doc"}
         self.folders = folders or [tempfile.mkdtemp(), tempfile.mkdtemp()]

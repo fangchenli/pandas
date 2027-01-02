@@ -9,7 +9,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     small,
 )
 from pandas.lazy.capture.base import unwrap
@@ -92,7 +92,7 @@ PLANNED = {
 
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_as_eager(df, name):
-    session, program = Capture(), PROGRAMS[name]
+    session, program = Session(), PROGRAMS[name]
     got = unwrap(program(session.pandas, session.frame(df)))
     tm.assert_equal(got, program(pd, df))
     assert name in PLANNED or "run" not in kinds_of(session)
@@ -114,20 +114,20 @@ def test_name_of_the_column_of_a_series(name, given):
 
     df = pd.DataFrame({"a": [3.0, 1.0]})
     for left, right in zip(
-        unwrap(program(Capture().frame(df))), program(df), strict=True
+        unwrap(program(Session().frame(df))), program(df), strict=True
     ):
         tm.assert_frame_equal(left, right)
 
 
 def test_a_missing_column(df):
     with pytest.raises(KeyError, match="nope"):
-        Capture().frame(df)["nope"]
+        Session().frame(df)["nope"]
 
 
 def test_beside_a_table_that_is_not_small(df, monkeypatch):
     large = pd.concat([df] * 3, ignore_index=True)
     monkeypatch.setattr(small, "SMALL_ROWS", 100)
-    session = Capture()
+    session = Session()
     names = session.frame(df[["k"]].drop_duplicates().assign(n=1))
     got = session.frame(large).merge(names, on="k")
     assert kinds_of(session) <= {"direct"}
@@ -139,14 +139,14 @@ def test_beside_a_table_that_is_not_small(df, monkeypatch):
 
 def test_a_join_that_may_be_large():
     df = pd.DataFrame({"k": 1, "v": range(2_000)})
-    joined = Capture().frame(df).merge(Capture().frame(df), on="k")
+    joined = Session().frame(df).merge(Session().frame(df), on="k")
     assert joined._eager is None
     assert len(joined) == 4_000_000
 
 
 def test_a_function_of_each_row():
     df = pd.DataFrame({"a": range(60), "b": 2.0})
-    got = Capture().frame(df).apply(lambda r: r["a"] * r["b"], axis=1)
+    got = Session().frame(df).apply(lambda r: r["a"] * r["b"], axis=1)
     assert got._eager is None
     tm.assert_series_equal(got.to_pandas(), df["a"] * df["b"])
 
@@ -162,7 +162,7 @@ class TestGroups:
 
     def test_a_function_of_each_group(self, groups):
         for column in (operator.itemgetter("v"), operator.attrgetter("v")):
-            got = column(Capture().frame(groups).groupby("k")).agg(spread)
+            got = column(Session().frame(groups).groupby("k")).agg(spread)
             assert got._eager is None
             expected = column(groups.groupby("k")).agg(spread)
             tm.assert_series_equal(got.to_pandas(), expected)
@@ -179,7 +179,7 @@ class TestGroups:
             df["k"] = 0
             return [first, before.agg(func), grouped["v"].agg(func), grouped.agg(func)]
 
-        got = unwrap(program(Capture().frame(groups)))
+        got = unwrap(program(Session().frame(groups)))
         for left, right in zip(got, program(groups), strict=True):
             tm.assert_equal(left, right)
 
@@ -207,13 +207,13 @@ class TestGroups:
                 self.WRITES[name](df)
             return [before.agg(func), grouped["v"].agg(func), df]
 
-        got = unwrap(program(Capture().frame(groups)))
+        got = unwrap(program(Session().frame(groups)))
         for left, right in zip(got, program(groups.copy()), strict=True):
             tm.assert_equal(left, right)
 
 
 def test_later_writes_change_no_earlier_result(df):
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     column, part = frame["v"], frame.head(3)
     frame.loc[0, "v"] = 9.0
     column[1] = 8.0
@@ -224,7 +224,7 @@ def test_later_writes_change_no_earlier_result(df):
 
 def test_a_plan_reads_the_table_as_it_was(df):
     df = df.astype({"k": "int16"})  # which eager pandas may give another type
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     ordered = frame.sort_values("v")
     assert ordered._eager is None
     frame["v"] = 0.0
@@ -251,10 +251,10 @@ class TestTypesDoNotDependOnTheNumberOfRows:
     @pytest.mark.parametrize("name", STEPS)
     def test_as_planned(self, df, name, monkeypatch):
         df["i"] = df["k"].astype("int8")
-        step, small_way = self.STEPS[name], Capture()
+        step, small_way = self.STEPS[name], Session()
         got = unwrap(step(small_way.frame(df)))
         monkeypatch.setattr(small, "SMALL_ROWS", 0)
-        planned = unwrap(step(Capture().frame(df)))
+        planned = unwrap(step(Session().frame(df)))
         assert type(got) is type(planned)
         if isinstance(planned, (pd.DataFrame, pd.Series)):
             tm.assert_equal(got, planned)
@@ -369,7 +369,7 @@ def test_as_with_many_rows(name, kind, monkeypatch):
 
     def result(column, rows):
         monkeypatch.setattr(small, "SMALL_ROWS", rows)
-        session = Capture()
+        session = Session()
         try:
             return unwrap(_STEPS[name](session.pandas, session.frame(df), column))
         except Exception as err:
@@ -388,7 +388,7 @@ def test_as_with_many_rows(name, kind, monkeypatch):
 
 def test_windows_and_bins_keep_the_rows_they_were_made_of():
     df = _frames()["plain"]
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     bins, windows = frame.resample("D", on="d"), frame["f"].rolling(2)
     frame["f"] = 1.0
     frame.loc[0, "f"] = 5.0
@@ -399,7 +399,7 @@ def test_windows_and_bins_keep_the_rows_they_were_made_of():
 
 def test_functions_of_the_caller_are_planned_for_small_tables():
     df = _frames()["plain"]
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     got = frame.resample("D", on="d")["f"].agg(lambda s: s.max() - s.min())
     expected = df.resample("D", on="d")["f"].agg(lambda s: s.max() - s.min())
     tm.assert_series_equal(unwrap(got), expected)

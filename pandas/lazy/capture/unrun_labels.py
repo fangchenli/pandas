@@ -80,7 +80,7 @@ class Labels:
             raise AttributeError(name)
         if name in _OF_TIMES:
             return getattr(self.series.dt, name)
-        raise NeedsRows(f"``.{name}`` of row labels is not written as SQL")
+        raise NeedsRows(f"``.{name}`` of row labels has no plan")
 
 
 def _refusal(name: str) -> Any:
@@ -109,12 +109,12 @@ def _plan_of(owner: Any) -> tuple[Rows, Any]:
     try:
         return owner._plan()
     except REFUSALS as err:
-        raise NeedsRows(f"the index is not written as SQL: {reason(err)}") from None
+        raise NeedsRows(f"the index has no plan: {reason(err)}") from None
 
 
 def _label_of(rows: Rows) -> Expr:
     if rows.n_levels != 1:
-        raise NeedsRows("labels of several levels are not written as SQL")
+        raise NeedsRows("labels of several levels have no plan")
     return rows.label_column()
 
 
@@ -155,7 +155,7 @@ def without(frame: CaptureFrame, labels: Any) -> CaptureFrame:
         return frame._filtered(~rows.member(label, plan))
     given = [*labels] if is_list_like(labels) else [labels]
     if any(isinstance(item, Unknown) for item in given):
-        raise NeedsRows("drop of a label that only the database knows")
+        raise NeedsRows("drop of a label that only the rows can tell")
     return frame._filtered(~label.isin(given))
 
 

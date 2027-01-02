@@ -2067,13 +2067,16 @@ class LazyDataFrame:
             return self._collect_eager(optimize=optimize, preserve_index=preserve_index)
 
     def _with_totals(self, **options: Any) -> LazyDataFrame:
-        """The query with the values of other queries that it uses (``as_scalar``).
+        """The query with the values of other queries that it uses (``as_scalar``),
+        and without the steps that only ``to_query`` knows.
         ``options``: how to ``collect`` them."""
 
         def run(plan: LogicalPlan) -> DataFrame:
             return LazyDataFrame(plan, plan.resolve_schema()).collect(**options)
 
-        plan = with_values(self._plan, run)
+        from pandas.lazy.lowering import lowered
+
+        plan = lowered(with_values(self._plan, run))
         if plan is self._plan:
             return self
         return LazyDataFrame(plan, plan.resolve_schema())
@@ -2592,6 +2595,8 @@ class LazyDataFrame:
         >>> print(ldf.explain(physical=True))  # Show physical plan
         >>> print(ldf.explain(distributed=True))  # Show stages for workers
         """
+        from pandas.lazy.lowering import lowered
+
         plan, totals = with_names(self._plan)
         if totals:
             queries = [
@@ -2615,6 +2620,15 @@ class LazyDataFrame:
                     for n, text in enumerate(texts[:-1], 1)
                 ]
                 + texts[-1:]
+            )
+        known = lowered(plan)
+        if known is not plan:
+            query = LazyDataFrame(known, known.resolve_schema())
+            return query.explain(
+                optimized=optimized,
+                physical=physical,
+                distributed=distributed,
+                format=format,
             )
         if distributed:
             if physical:

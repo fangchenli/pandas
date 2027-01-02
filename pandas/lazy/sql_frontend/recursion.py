@@ -47,6 +47,11 @@ from pandas.lazy.sql_frontend.values import (
     Values,
 )
 from pandas.lazy.sql_frontend.zones import zone_of
+from pandas.lazy.when_run import (
+    RowsWhenRun,
+    SourceWhenRun,
+    collected,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -56,35 +61,11 @@ if TYPE_CHECKING:
 
     from pandas._typing import DtypeObj
 
-    from pandas.lazy.optimize.cardinality import ColumnStats
-    from pandas.lazy.schema import Schema
     from pandas.lazy.sql_frontend.binder import Statement
     from pandas.lazy.sql_frontend.names import Names
     from pandas.lazy.types import LazyDtype
 
     RunQuery = Callable[[Statement, exp.Expr, Mapping[str, Output]], Output]
-
-
-class RowsWhenRun:
-    """Rows that are computed when they are read, once in each run of a plan."""
-
-    name: str
-    _rows: DataFrame | None = None
-
-    def rows(self) -> DataFrame:
-        if self._rows is None:
-            self._rows = self._run()
-        return self._rows
-
-    @property
-    def has_run(self) -> bool:
-        return self._rows is not None
-
-    def forget(self) -> None:
-        self._rows = None
-
-    def _run(self) -> DataFrame:
-        raise NotImplementedError
 
 
 @dataclass
@@ -122,56 +103,6 @@ class Recursion(RowsWhenRun):
             self.last.df = empty
             self.last._stats_cache.clear()
         return concat(parts, ignore_index=True)
-
-
-def collected(frame: LazyDataFrame) -> DataFrame:
-    # (a plan of its own each time: an optimized one holds for the rows it read)
-    rows = LazyDataFrame(frame._plan, frame.schema).collect()
-    assert isinstance(rows, DataFrame)
-    return rows
-
-
-class SourceWhenRun(DataFrameSource):
-    """Rows that are computed when a plan that reads them runs, such as those of a
-    recursive query."""
-
-    def __init__(self, computed: RowsWhenRun, schema: Schema) -> None:
-        self.computed = computed
-        # (named, so that no pass looks at the rows for them)
-        self.columns = tuple(schema.names)
-        self._cached_schema = None
-        self._stats_cache = {}
-        self._frame_schema = [schema]
-        self._read_from = schema
-
-    @property
-    def df(self) -> DataFrame:  # type: ignore[override]
-        return self.computed.rows()
-
-    def frame(self) -> DataFrame:
-        rows = super().frame()
-        # (the first rows of a table are read without an optimization before)
-        self.computed.forget()
-        return rows
-
-    def refresh_schema_cache(self, seen: dict[int, bool] | None = None) -> bool:
-        # before each optimization: the tables it reads may have changed since
-        self.computed.forget()
-        self._stats_cache.clear()
-        return False
-
-    def invalidate_schema_cache(self) -> None:
-        self.refresh_schema_cache()
-
-    def _estimate_row_count_impl(self) -> int | None:
-        return len(self.df) if self.computed.has_run else None
-
-    def column_statistics(self, name: str) -> ColumnStats | None:
-        return super().column_statistics(name) if self.computed.has_run else None
-
-    def __repr__(self) -> str:
-        columns = list(self.columns or ())
-        return f"SourceWhenRun({self.computed.name!r}, columns={columns})"
 
 
 @dataclass

@@ -5,7 +5,7 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 
 
@@ -15,7 +15,7 @@ def sales():
 
 
 def _same(func, df):
-    session = Capture()
+    session = Session()
     got = unwrap(func(session.pandas, session.frame(df.copy())))
     tm.assert_equal(got, func(pd, df.copy()))
     return session
@@ -40,7 +40,7 @@ def test_arrays_in_a_loop(sales, step):
 
 
 def test_rows_keep_few_columns_of_a_loop(sales):
-    session = Capture()
+    session = Session()
     df = session.frame(sales)
     column = df["n"] / 10
     for k in range(100):
@@ -73,13 +73,13 @@ def test_column_with_an_underscore(sales):
 
     _same(program, sales)
     with pytest.raises(AttributeError, match="_nothing"):
-        Capture().frame(sales)._nothing
+        Session().frame(sales)._nothing
 
 
 @pytest.mark.parametrize("keys", [["y"], [[1, 2, 1]]])
 def test_class_of_groups(sales, keys):
     frame, series = pd.api.typing.DataFrameGroupBy, pd.api.typing.SeriesGroupBy
-    groups = Capture().frame(sales).groupby(*keys)
+    groups = Session().frame(sales).groupby(*keys)
     assert isinstance(groups, frame)
     assert not isinstance(groups, series)
     assert isinstance(groups[["n"]], frame)
@@ -95,7 +95,7 @@ def test_functions_of_the_real_pandas(sales):
 def test_finalize_passes_attrs_on(sales):
     given = sales.copy()
     given.attrs["source"] = "a file"
-    out = Capture().frame(sales).__finalize__(given)
+    out = Session().frame(sales).__finalize__(given)
     assert unwrap(out).attrs == {"source": "a file"}
 
 

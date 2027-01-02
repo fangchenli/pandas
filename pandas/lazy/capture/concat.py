@@ -47,13 +47,13 @@ from pandas.lazy.frame import concat
 if TYPE_CHECKING:
     from collections.abc import Hashable
 
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
 
 
 def stack_rows(
-    session: Capture,
+    session: Session,
     objs: Any,
     *,
     axis: Any = 0,
@@ -84,7 +84,7 @@ def stack_rows(
 
 
 def _stacked(
-    session: Capture,
+    session: Session,
     items: list[Any],
     axis: Any,
     join: str,
@@ -115,7 +115,7 @@ def _stacked(
     return CaptureSeries(session, name, out._rows, out._columns["value"])
 
 
-def _side_by_side(session: Capture, items: list[Any]) -> CaptureFrame:
+def _side_by_side(session: Session, items: list[Any]) -> CaptureFrame:
     frames = []
     for item in items:
         if isinstance(item, CaptureSeries):
@@ -143,7 +143,7 @@ def _side_by_side(session: Capture, items: list[Any]) -> CaptureFrame:
 
 
 def _above_each_other(
-    session: Capture,
+    session: Session,
     frames: list[CaptureFrame],
     join: str,
     sort: bool,

@@ -43,7 +43,7 @@ from pandas.lazy.capture.values import (
 if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.rows import Rows
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
 
 
@@ -89,7 +89,7 @@ class Keys:
 
     def _read(
         self,
-        session: Capture,
+        session: Session,
         rows: Rows,
         columns: dict[Hashable, Expr],
         item: Any,

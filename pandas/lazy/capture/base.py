@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.indexing import Indexer
     from pandas.lazy.capture.rows import Rows
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
 
 
@@ -265,7 +265,7 @@ def _returning_pandas(func: Callable[..., object]) -> Callable[..., object]:
 
 
 def call_eager(
-    session: Capture,
+    session: Session,
     func: Callable[..., Any],
     args: tuple[object, ...],
     kwargs: dict[str, Any],
@@ -281,7 +281,7 @@ def call_eager(
 
 
 def _called(
-    session: Capture,
+    session: Session,
     func: Callable[..., Any],
     args: tuple[object, ...],
     kwargs: dict[str, Any],
@@ -310,7 +310,7 @@ def _proxies_in(value: object) -> Iterator[Proxy]:
 
 
 def note_eager(
-    session: Capture, name: str, args: tuple[object, ...], kwargs: dict[str, Any]
+    session: Session, name: str, args: tuple[object, ...], kwargs: dict[str, Any]
 ) -> None:
     """Record a function of pandas that is called with captured objects."""
     given = [*_proxies_in([args, kwargs])]
@@ -327,7 +327,7 @@ class CapturedClass:
     objects. ``isinstance`` accepts those too.
     """
 
-    def __init__(self, session: Capture, real: type) -> None:
+    def __init__(self, session: Session, real: type) -> None:
         self._session = session
         self.real = real
         self.__name__ = real.__name__
@@ -395,7 +395,7 @@ class CapturedClass:
         return repr(self.real)
 
 
-def wrap(session: Capture, value: Any, given: Iterable[Proxy] = ()) -> Any:
+def wrap(session: Session, value: Any, given: Iterable[Proxy] = ()) -> Any:
     """``value`` captured. ``given``: what eager pandas made it of."""
     if type(value) is DataFrame:
         return kinds.frame(session, eager=value)
@@ -456,7 +456,7 @@ class EagerObject:
     Its results are captured again, so that they combine with captured frames.
     """
 
-    def __init__(self, session: Capture, eager: Any) -> None:
+    def __init__(self, session: Session, eager: Any) -> None:
         self._session = session
         self._eager = eager
 
@@ -679,7 +679,7 @@ class Proxy:
     # a real frame leaves operators with a stand-in to the stand-in
     __pandas_priority__ = 5000
 
-    _session: Capture
+    _session: Session
     _kind: str
     _eager: Any
     copy: Callable[..., Any]

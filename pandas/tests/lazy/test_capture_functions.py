@@ -10,7 +10,7 @@ from pandas.compat import PY314
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*encountered:RuntimeWarning")
 
@@ -45,7 +45,7 @@ def df():
 def check(run, df, planned=True):
     """``run`` gives the same captured; ``planned``: without eager pandas."""
     expected = run(df.copy())
-    session = Capture()
+    session = Session()
     result = run(session.frame(df.copy())).to_pandas()
     if isinstance(expected, pd.DataFrame):
         tm.assert_frame_equal(result, expected, check_exact=True)
@@ -217,7 +217,7 @@ def test_map_in_eager(df, column, func):
     ],
 )
 def test_map_raises(df, column, func, error):
-    captured = Capture().frame(df)
+    captured = Session().frame(df)
     for frame in (df, captured):
         with pytest.raises(error):
             frame[column].map(func)
@@ -225,7 +225,7 @@ def test_map_raises(df, column, func, error):
 
 def test_function_runs_as_often_as_in_eager(df):
     seen.clear()
-    Capture().frame(df)["i"].map(remembered)
+    Session().frame(df)["i"].map(remembered)
     assert seen == df["i"].tolist()
 
 
@@ -311,7 +311,7 @@ def test_apply_to_no_rows(df):
 def test_apply_to_columns(df, func):
     run = lambda df: df[["i", "j", "gaps"]].apply(func)
     expected = run(df)
-    result = run(Capture().frame(df)).to_pandas()
+    result = run(Session().frame(df)).to_pandas()
     tm.assert_equal(result, expected)
 
 
@@ -381,7 +381,7 @@ def test_parts_of_text_in_eager(text, run):
 
 @pytest.mark.parametrize("at", [0, 1, -1, -2, 9])
 def test_one_part_of_text(text, at):
-    session = Capture()
+    session = Session()
     result = session.frame(text)["t"].str.split("-").str[at].to_pandas()
     # eager gives objects, or floats if every value is missing
     expected = text["t"].str.split("-").str[at].astype("str")

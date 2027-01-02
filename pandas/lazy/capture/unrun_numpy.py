@@ -96,7 +96,7 @@ def planned_ufunc(
 ) -> Any:
     """A universal function of columns."""
     name = ufunc.__name__
-    what = f"numpy.{name} is not written as SQL"
+    what = f"numpy.{name} has no plan"
     if method != "__call__" or kwargs:
         raise NeedsRows(what)
     if name.startswith("logical") and not all(
@@ -136,7 +136,7 @@ def planned_ufunc(
             return first * first
         if name == "rint":
             return first.round()
-        raise Unsupported("no SQL is known for it")
+        raise Unsupported("no plan is known for it")
     except REFUSALS as err:
         raise NeedsRows(f"{what}: {reason(err)}") from None
 
@@ -181,7 +181,7 @@ def _choose(
             raise Unsupported("choices of several types, or only missing ones")
         return ByPosition(first._with(expr, None))
     except REFUSALS as err:
-        raise NeedsRows(f"numpy.{name} is not written as SQL: {reason(err)}") from None
+        raise NeedsRows(f"numpy.{name} has no plan: {reason(err)}") from None
 
 
 def _test(rows: Rows, test: Any) -> Expr:

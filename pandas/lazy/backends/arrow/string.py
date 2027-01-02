@@ -37,10 +37,32 @@ from pandas.lazy.threads import (
     threads_for,
 )
 
+from pandas.core.arrays import ArrowExtensionArray
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pandas import Series
     from pandas.lazy.backends.types import PyArrowArray
+
+
+def part_of_text(text: Series, by: str, at: int, limit: int | None) -> Series:
+    """The part number ``at`` of each text, split at ``by`` at most ``limit`` times;
+    missing where there are fewer."""
+    from pandas import Series
+
+    def part(arr: pa.Array) -> pa.Array:
+        parts = pc.split_pattern(arr, by, max_splits=limit)
+        there = pc.greater(pc.list_value_length(parts), at)
+        place = pc.add(parts.offsets[:-1], at)
+        return parts.values.take(pc.if_else(there, place, None))
+
+    given = pa.chunked_array(pa.array(text, from_pandas=True))
+    if not is_text_type(given.type):  # of no values
+        given = given.cast(pa.large_string())
+    out = pa.chunked_array(map(part, given.chunks), type=given.type)
+    found = ArrowExtensionArray(out)
+    return Series(found, index=text.index, name=text.name).astype(text.dtype)
 
 
 def _on_all_threads(kernel: Callable[..., Any]) -> Callable[..., PyArrowArray]:

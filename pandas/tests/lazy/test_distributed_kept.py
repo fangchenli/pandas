@@ -18,7 +18,7 @@ from pandas.lazy import (
 
 pytest.importorskip("pyarrow")
 
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.distributed import (
     LocalWorkers,
     plan_distributed,
@@ -164,7 +164,7 @@ def _running(df):
 def test_values_of_two_queries_are_the_same(path, rows, first_refused):
     # computed in this process a sum adds in another order than on workers
     workers = Simulated()
-    session = Capture(workers=workers)
+    session = Session(workers=workers)
     df = rows(session.pandas.read_parquet(path))
     workers.refuses = first_refused
     largest = df["x"].max()
@@ -185,7 +185,7 @@ def test_only_what_rounds_is_kept(path, monkeypatch):
     monkeypatch.setattr(
         workers, "keep", lambda plan: kept.append(plan) or keep(plan), raising=False
     )
-    df = Capture(workers=workers).pandas.read_parquet(path)
+    df = Session(workers=workers).pandas.read_parquet(path)
     df[df["x"] > 0.1].to_pandas()
     df.groupby("k")[["x", "id"]].max().to_pandas()
     df.groupby("k")["id"].sum().to_pandas()

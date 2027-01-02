@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     capture,
 )
 
@@ -79,13 +79,26 @@ def left_the_plan(session):
 
 
 def run_captured(program, df, other):
-    captured = capture(program)
-    got = captured(df, other)
-    return got, captured.last_capture
+    session = Session()
+    return session.run(program, df, other), session
+
+
+def sql_of(func, *args, dialect="duckdb", not_null=None, row_order=None, **kwargs):
+    """What ``to_query`` writes for a captured function, or for each of its results."""
+    queries = capture(func, *args, **kwargs)
+
+    def text(query):
+        return query.to_query(dialect=dialect, not_null=not_null, row_order=row_order)
+
+    if isinstance(queries, (list, tuple)):
+        return [text(query) for query in queries]
+    if isinstance(queries, dict):
+        return {name: text(query) for name, query in queries.items()}
+    return text(queries)
 
 
 def captured_frame(df):
-    session = Capture()
+    session = Session()
     return session, session.frame(df)
 
 

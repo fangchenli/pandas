@@ -5,7 +5,7 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.tests.lazy.capture_cases import (
     KINDS,
     example,
@@ -121,14 +121,14 @@ def test_drop_rows_in_eager(kind, name):
 
 
 def test_a_cast_fails_at_its_line():
-    session = Capture()
+    session = Session()
     df = session.frame(pd.DataFrame({"x": [1.5, np.nan]}))
     with pytest.raises(pd.errors.IntCastingNaNError, match="non-finite"):
         df["x"].astype(int)
 
 
 def test_the_plan_goes_on_from_a_step():
-    session = Capture()
+    session = Session()
     df = example("plain")
 
     def program(df):
@@ -163,4 +163,4 @@ def test_any_and_all_of_missing_values(kind, name, func):
     if isinstance(program(df, func), (pd.DataFrame, pd.Series)):
         _check(lambda pd_, df: program(df, func), df)
     else:
-        assert bool(program(Capture().frame(df), func)) is bool(program(df, func))
+        assert bool(program(Session().frame(df), func)) is bool(program(df, func))

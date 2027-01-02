@@ -21,7 +21,7 @@ import duckdb
 
 import pandas._testing as tm
 
-from pandas.lazy.capture import capture
+from pandas.lazy.capture import Session
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "benchmarks"))
 
@@ -88,9 +88,11 @@ def main():
     times = []
     for n in which:
         expected, eager_ms = best_of(eager[n], data, args.runs)
-        captured = capture(eager[n])
+        session = Session()
         try:
-            got, captured_ms = best_of(captured, data, args.runs)
+            got, captured_ms = best_of(
+                lambda t, n=n: session.run(eager[n], t), data, args.runs
+            )
             answer = same(args.suite, n, got, expected)
         except Exception as err:
             captured_ms, answer = math.nan, f"{type(err).__name__}: {str(err)[:150]}"
@@ -106,11 +108,9 @@ def main():
             f"q{n:<3} {eager_ms:8.1f} {captured_ms:9.1f} {hand_ms:8.1f}  {answer}",
             flush=True,
         )
-        session = captured.last_capture
-        if session is not None:
-            for kind, what, why in dict.fromkeys(session.events):
-                if kind == "fallback":
-                    print(f"        eager: {what} ({why})")
+        for kind, what, why in dict.fromkeys(session.events):
+            if kind == "fallback":
+                print(f"        eager: {what} ({why})")
     done = [t for t in times if not math.isnan(t[1])]
     for i, name in enumerate(("eager", "captured", "by hand")):
         column = [t[i] for t in done]

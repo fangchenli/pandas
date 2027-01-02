@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import Hashable
 
     from pandas.lazy.capture.rows import Rows
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
 
 _TEXT = Series(["a"]).dtype
@@ -175,7 +175,7 @@ def pivot_table(
 
 
 def crosstab(
-    session: Capture,
+    session: Session,
     index: Any,
     columns: Any,
     values: Any = None,

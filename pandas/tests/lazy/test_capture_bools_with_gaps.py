@@ -17,7 +17,7 @@ from pandas.lazy import (
     concat,
     when,
 )
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 
 LEFT = pd.DataFrame(
@@ -172,7 +172,7 @@ def _values(result):
 
 
 def _captured(make, step):
-    session = Capture()
+    session = Session()
     frame = make(session.frame(LEFT), session.frame(RIGHT))
     return session, unwrap(step(frame))
 
@@ -222,7 +222,7 @@ def test_every_row_has_a_partner():
     # eager has a bool column then, and so ``~`` and a mask of it mean something
     right = pd.DataFrame({"m": LEFT["m"], "flag": LEFT["m"] % 2 == 0})
     expected = merged(LEFT, right)
-    session = Capture()
+    session = Session()
     frame = merged(session.frame(LEFT), session.frame(right))
     assert frame["flag"].dtype == bool
     assert list(frame.dtypes) == list(expected.dtypes)
@@ -261,7 +261,7 @@ def test_a_result_with_gaps_is_of_objects():
 def test_a_masked_column_stays_masked():
     right = RIGHT.astype({"flag": "boolean"})
     expected = merged(LEFT, right)
-    session = Capture()
+    session = Session()
     frame = merged(session.frame(LEFT), session.frame(right))
     assert frame["flag"].dtype == "boolean"
     tm.assert_series_equal(

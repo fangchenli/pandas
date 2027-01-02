@@ -11,7 +11,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
 )
 from pandas.lazy.capture.base import unwrap
 
@@ -32,7 +32,7 @@ class TestObjectsLikePandas:
     @staticmethod
     def check(program, df):
         """Both run the same program: ``program(pd, df)``."""
-        session = Capture()
+        session = Session()
         got = unwrap(program(session.pandas, session.frame(df)))
         expected = program(pd, df.copy())
         if isinstance(expected, pd.DataFrame):
@@ -83,7 +83,7 @@ class TestObjectsLikePandas:
         self.check(program, df)
 
     def test_a_popped_column_does_not_run_the_plan(self, df):
-        session = Capture()
+        session = Session()
         frame = session.frame(df)[["a", "c"]]
         del frame["a"]
         frame.insert(0, "d", frame["c"] + 1)
@@ -122,7 +122,7 @@ class TestObjectsLikePandas:
         self.check(program, df)
 
     def test_flags_and_attrs_are_kept(self, df):
-        session = Capture()
+        session = Session()
         frame = session.frame(df)
         frame.flags.allows_duplicate_labels = False
         frame.attrs["unit"] = "m"
@@ -207,7 +207,7 @@ class TestObjectsLikePandas:
         self.check(program, df)
 
     def test_a_missing_label_raises(self, df):
-        frame = Capture().frame(df)
+        frame = Session().frame(df)
         for planned in (frame, frame[frame["a"] > 0]):
             for key in ("x2", ["w", "x2"]):
                 with pytest.raises(KeyError, match="x2"):
@@ -218,7 +218,7 @@ class TestObjectsLikePandas:
                 planned["a"].iloc[-9]
 
     def test_one_row_does_not_run_the_whole_plan(self, df):
-        session = Capture()
+        session = Session()
         frame = session.frame(df)
         sums = frame.groupby("c")["a"].sum()
         assert sums.loc[7] == 5
@@ -228,7 +228,7 @@ class TestObjectsLikePandas:
         assert session.fallbacks == []
 
     def test_what_is_direct_and_what_stops_a_plan(self, df):
-        session = Capture()
+        session = Session()
         frame = session.frame(df)
         frame.loc["w", "a"] = 5
         assert {kind for kind, *_ in session.events} == {"direct"}
@@ -243,7 +243,7 @@ class TestObjectsLikePandas:
 )
 def test_one_value_of_a_frame(labels, planned):
     df = pd.DataFrame({"a": range(4), "b": [0.5, 1, 2, 3]}, index=labels)
-    frame = Capture().frame(df)
+    frame = Session().frame(df)
     frame = frame * 1 if planned else frame
     assert frame.at[df.index[1], "b"] == 1
     assert frame.iat[2, 1] == 2

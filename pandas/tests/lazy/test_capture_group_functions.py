@@ -8,7 +8,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.core import nanops
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (
     KINDS,
@@ -455,7 +455,7 @@ def _spread(s):
 )
 def test_names_of_several_functions(funcs):
     df = example("plain")
-    got = unwrap(Capture().frame(df).groupby("g")["v"].agg(funcs))
+    got = unwrap(Session().frame(df).groupby("g")["v"].agg(funcs))
     assert_same(got, df.groupby("g")["v"].agg(funcs))
 
 
@@ -481,6 +481,6 @@ def test_functions_of_booleans(dtype, func):
         expected = program(df)
     except TypeError:
         with pytest.raises(TypeError):
-            unwrap(program(Capture().frame(df)))
+            unwrap(program(Session().frame(df)))
         return
-    assert_same(unwrap(program(Capture().frame(df))), expected)
+    assert_same(unwrap(program(Session().frame(df))), expected)

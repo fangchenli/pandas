@@ -34,7 +34,7 @@ from pandas.core.groupby import (
 )
 from pandas.core.resample import Resampler
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     small,
 )
 from pandas.lazy.capture.base import unwrap
@@ -54,7 +54,7 @@ class Fallback(BaseException):
     """Capture would run eager pandas here. Not an Exception: not caught."""
 
 
-class ShadowCapture(Capture):
+class ShadowCapture(Session):
     def _record(self, kind, what, why):
         if kind == "fallback":
             raise Fallback(why)

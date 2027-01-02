@@ -11,7 +11,7 @@ import pandas._testing as tm
 pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy import cost
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed import LocalWorkers
 from pandas.tests.lazy.distributed_cases import Simulated
@@ -100,7 +100,7 @@ PROGRAMS = {
 
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_program_gives_what_eager_gives(data, path, workers, name):
-    session = Capture(workers=workers)
+    session = Session(workers=workers)
     df = session.pandas.read_parquet(path)
     result = PROGRAMS[name](df)
     result = getattr(result, "to_pandas", lambda: result)()
@@ -119,14 +119,14 @@ def test_program_gives_what_eager_gives(data, path, workers, name):
 def test_on_processes(path):
     expected = PROGRAMS["groups"](pd.read_parquet(path))
     with LocalWorkers(2) as workers:
-        df = Capture(workers=workers).pandas.read_parquet(path)
+        df = Session(workers=workers).pandas.read_parquet(path)
         result = PROGRAMS["groups"](df).to_pandas()
     tm.assert_frame_equal(result, expected, rtol=1e-9)
 
 
 def test_reads_what_is_needed(path):
     workers = Simulated()
-    df = Capture(workers=workers).pandas.read_parquet(path)
+    df = Session(workers=workers).pandas.read_parquet(path)
     assert list(df.columns) == ["k", "t", "x", "d", "s"]
     assert df.dtypes["s"] == "int16"
     assert not workers.plans
@@ -136,7 +136,7 @@ def test_reads_what_is_needed(path):
 
 def test_rows_stay_with_the_workers(path):
     workers = Simulated()
-    df = Capture(workers=workers).pandas.read_parquet(path)
+    df = Session(workers=workers).pandas.read_parquet(path)
     big = df[df["x"] > 0]
     totals = [big["x"].max(), big["s"].max(), big["k"].nunique()]
     expected = pd.read_parquet(path).query("x > 0")
@@ -157,14 +157,14 @@ def test_rows_stay_with_the_workers(path):
 
 
 def test_columns(path):
-    df = Capture().pandas.read_parquet(path, columns=["x", "k"])
+    df = Session().pandas.read_parquet(path, columns=["x", "k"])
     tm.assert_frame_equal(df.to_pandas(), pd.read_parquet(path, columns=["x", "k"]))
 
 
 def test_directory(data, tmp_path):
     data[:200].to_parquet(tmp_path / "0.parquet")
     data[200:].reset_index(drop=True).to_parquet(tmp_path / "1.parquet")
-    session = Capture(workers=Simulated())
+    session = Session(workers=Simulated())
     df = session.pandas.read_parquet(tmp_path)
     assert not session.fallbacks
     tm.assert_frame_equal(df.to_pandas(), pd.read_parquet(tmp_path))
@@ -183,14 +183,14 @@ def test_directory(data, tmp_path):
 )
 def test_files_that_eager_reads(data, tmp_path, change):
     change(data).to_parquet(tmp_path / "f.parquet")
-    session = Capture()
+    session = Session()
     df = session.pandas.read_parquet(tmp_path / "f.parquet")
     assert session.fallbacks == ["read_parquet"]
     tm.assert_frame_equal(df.to_pandas(), pd.read_parquet(tmp_path / "f.parquet"))
 
 
 def test_calls_that_eager_runs(data, path, tmp_path):
-    session = Capture()
+    session = Session()
     filtered = session.pandas.read_parquet(path, filters=[("k", "==", 3)])
     assert set(filtered["k"].to_pandas()) == {3}
     data.to_parquet(tmp_path / "keys", partition_cols=["k"])
@@ -206,9 +206,9 @@ def test_calls_that_eager_runs(data, path, tmp_path):
 def test_file_that_changes(data, tmp_path):
     path = tmp_path / "f.parquet"
     data.to_parquet(path)
-    df = Capture().pandas.read_parquet(path)
+    df = Session().pandas.read_parquet(path)
     before = df.to_pandas()
-    other = Capture().pandas.read_parquet(path)
+    other = Session().pandas.read_parquet(path)
     data[:10].to_parquet(path)
     os.utime(path, ns=(1, 1))
     with pytest.raises(RuntimeError, match="has changed since it was read"):
@@ -226,7 +226,7 @@ def test_column_that_eager_computed(path, by):
         return df.groupby("k")["y"].max(), df[df["x"] > 0][["k", "x", "y"]]
 
     workers = Simulated()
-    session = Capture(workers=workers)
+    session = Session(workers=workers)
     for result, expected in zip(program(session.pandas), program(pd), strict=True):
         tm.assert_equal(unwrap(result), expected)
     assert workers.plans
@@ -238,7 +238,7 @@ def test_why_workers_do_not_run_a_query(path):
         def run(self, plan):
             raise NotImplementedError("today")
 
-    session = Capture(workers=Refusing())
+    session = Session(workers=Refusing())
     df = session.pandas.read_parquet(path)
     with tm.assert_produces_warning(None):
         assert df["x"].sum() == pd.read_parquet(path)["x"].sum()

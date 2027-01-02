@@ -246,7 +246,7 @@ def _periods_unrun(series: CaptureSeries, freq: Any = None) -> CaptureSeries:
     elif freq in ("M", "Y", "D"):
         text = times.strftime({"M": "%Y-%m", "Y": "%Y", "D": "%Y-%m-%d"}[freq])
     else:
-        raise NeedsRows(f"periods of freq {freq!r} are not written as SQL")
+        raise NeedsRows(f"periods of freq {freq!r} have no plan")
     out = series._with(text, series.name)
     out._periods = series, freq
     return out
@@ -265,13 +265,13 @@ def _of_periods(periods: CaptureSeries, name: str) -> Any:
 
         def to_timestamp(freq: Any = None, how: Any = "start") -> CaptureSeries:
             if freq is not None or how not in ("s", "start"):
-                raise NeedsRows("the ends of periods are not written as SQL")
+                raise NeedsRows("the ends of periods have no plan")
             return starts
 
         return to_timestamp
     if name in ("year", "quarter", "month", "day") and freq != "Q":
         return getattr(Accessor(starts, "dt"), name)
-    raise NeedsRows(f"``dt.{name}`` of periods is not written as SQL")
+    raise NeedsRows(f"``dt.{name}`` of periods has no plan")
 
 
 _LENGTHS_OF_TIME = ("days", "total_seconds")

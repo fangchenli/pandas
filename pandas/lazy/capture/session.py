@@ -9,7 +9,6 @@ import types
 from typing import (
     TYPE_CHECKING,
     Any,
-    overload,
 )
 
 import numpy as np
@@ -72,7 +71,7 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.run import Workers
 
 
-class Capture:
+class Session:
     """
     Run code written for eager pandas on lazy plans.
 
@@ -88,16 +87,27 @@ class Capture:
     Parameters
     ----------
     workers : LocalWorkers or RayWorkers, optional
-        What queries over files read with ``Capture().pandas.read_parquet``
+        What queries over files read with ``Session().pandas.read_parquet``
         run on (see ``pandas.lazy.distributed``). By default they run in this
         process, as everything else does. A query that the workers cannot run
         does too, and :meth:`report` tells why.
+    ignore_index : bool, default False
+        What :meth:`run` does with row numbers. By default a result has the index
+        that eager pandas gives it. Rows that were filtered or sorted keep the
+        numbers they had, and to find those can take longer than the query itself.
+        True numbers the rows of each result ``0, 1, ..., n - 1`` instead. Only an
+        index of integers without a name is replaced: the keys of a group-by, dates
+        and text stay.
+
+    See Also
+    --------
+    pandas.lazy.capture.capture : Make one lazy query of a function, and run nothing.
 
     Examples
     --------
-    >>> from pandas.lazy.capture import Capture
-    >>> cap = Capture()
-    >>> df = cap.frame(pd.DataFrame({"g": ["b", "a", "b"], "v": [1, 2, 3]}))
+    >>> from pandas.lazy.capture import Session
+    >>> session = Session()
+    >>> df = session.frame(pd.DataFrame({"g": ["b", "a", "b"], "v": [1, 2, 3]}))
     >>> df[df["v"] > 1].groupby("g")["v"].sum()
     g
     a    2
@@ -105,7 +115,10 @@ class Capture:
     Name: v, dtype: int64
     """
 
-    def __init__(self, workers: Workers | None = None) -> None:
+    def __init__(
+        self, workers: Workers | None = None, *, ignore_index: bool = False
+    ) -> None:
+        self.ignore_index = ignore_index
         # results of two queries are compared with each other in captured code
         self.workers = None if workers is None else workers.steady()
         self.events: Counter[tuple[str, str, str]] = Counter()
@@ -138,6 +151,31 @@ class Capture:
         listed = ", ".join(f"{kind} {count}" for kind, count in counts.items())
         return f"{total * 1e3:8.1f} ms  in all: {listed}\n{self._lines.report()}"
 
+    def run(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """
+        Call ``func`` with its DataFrames captured, and give what pandas would.
+
+        That includes DataFrames in a dict, list or tuple, such as named tables. The
+        result is an ordinary DataFrame, Series or value.
+
+        Examples
+        --------
+        >>> from pandas.lazy.capture import Session
+        >>> def total(df):
+        ...     return df[df["v"] > 1]["v"].sum()
+        >>> int(Session().run(total, pd.DataFrame({"v": [1, 2, 3]})))
+        5
+        >>> def largest(df):
+        ...     return df.sort_values("v", ascending=False).head(2)
+        >>> Session(ignore_index=True).run(largest, pd.DataFrame({"v": [1, 2, 3]}))
+           v
+        0  3
+        1  2
+        """
+        args = tuple(_captured(self, arg) for arg in args)
+        kwargs = {name: _captured(self, arg) for name, arg in kwargs.items()}
+        return _result(func(*args, **kwargs), ignore_index=self.ignore_index)
+
     def frame(self, df: pd.DataFrame) -> CaptureFrame:
         """A frame that stands for ``df`` as it is now."""
         return CaptureFrame(self, eager=df)
@@ -146,7 +184,7 @@ class Capture:
     def pandas(self) -> CapturedPandas:
         """The pandas module with captured inputs and outputs.
 
-        ``pd = Capture().pandas`` replaces ``import pandas as pd``.
+        ``pd = Session().pandas`` replaces ``import pandas as pd``.
         """
         return CapturedPandas(self)
 
@@ -154,7 +192,7 @@ class Capture:
 class _CapturedModule:
     """A module of pandas, such as ``pd.api.types``."""
 
-    def __init__(self, session: Capture, module: types.ModuleType = pd) -> None:
+    def __init__(self, session: Session, module: types.ModuleType = pd) -> None:
         self._session = session
         self._module = module
 
@@ -371,7 +409,7 @@ def _dates_unrun(
     return text._with(text._plan()[1].cast("datetime64[us]"), text.name)
 
 
-def _captured(session: Capture, value: Any) -> Any:
+def _captured(session: Session, value: Any) -> Any:
     if type(value) in (list, tuple):
         return type(value)(_captured(session, item) for item in value)
     if type(value) is dict:
@@ -393,61 +431,3 @@ def _result(value: Any, *, ignore_index: bool) -> Any:
         if type(value) is dict:
             return {k: _result(item, ignore_index=True) for k, item in value.items()}
     return unwrap(value)
-
-
-@overload
-def capture(func: Callable[..., Any]) -> Callable[..., Any]: ...
-@overload
-def capture(
-    *, ignore_index: bool = ...
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
-def capture(
-    func: Callable[..., Any] | None = None, *, ignore_index: bool = False
-) -> Callable[..., Any]:
-    """
-    Decorator: run ``func`` with its DataFrame arguments captured.
-
-    That includes DataFrames in a dict, list or tuple, such as named tables.
-
-    The result is an ordinary DataFrame, Series or scalar. The ``Capture`` of
-    the last call is left on ``func.last_capture``.
-
-    Parameters
-    ----------
-    func : callable
-        A function written for eager pandas.
-    ignore_index : bool, default False
-        By default a result has the index that eager pandas gives it. Rows that
-        were filtered or sorted keep the numbers they had, and to find those
-        can take longer than the query itself. True numbers the rows of each
-        result ``0, 1, ..., n - 1`` instead. Only an index of integers without a
-        name is replaced: the keys of a group-by, dates and text stay.
-
-    Examples
-    --------
-    >>> from pandas.lazy.capture import capture
-    >>> @capture
-    ... def total(df):
-    ...     return df[df["v"] > 1]["v"].sum()
-    >>> int(total(pd.DataFrame({"v": [1, 2, 3]})))
-    5
-    >>> @capture(ignore_index=True)
-    ... def largest(df):
-    ...     return df.sort_values("v", ascending=False).head(2)
-    >>> largest(pd.DataFrame({"v": [1, 2, 3]}))
-       v
-    0  3
-    1  2
-    """
-    if func is None:
-        return functools.partial(capture, ignore_index=ignore_index)
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        session = Capture()
-        wrapper.last_capture = session  # type: ignore[attr-defined]
-        args = tuple(_captured(session, arg) for arg in args)
-        kwargs = {name: _captured(session, arg) for name, arg in kwargs.items()}
-        return _result(func(*args, **kwargs), ignore_index=ignore_index)
-
-    return wrapper

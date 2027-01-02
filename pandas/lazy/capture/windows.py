@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.groupby import CaptureGroupBy
     from pandas.lazy.capture.series import CaptureSeries
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
 
 ROLLED = frozenset({"sum", "mean", "min", "max", "std", "var", "median", "count"})
 
@@ -155,7 +155,7 @@ class CaptureRolling:
         return self.source if isinstance(self.source, kinds.groupby) else None
 
     @property
-    def _session(self) -> Capture:
+    def _session(self) -> Session:
         return self.source._session
 
     def _columns(self) -> tuple[Rows, dict[Hashable, Expr], bool]:

@@ -119,6 +119,8 @@ ROW_WISE_FUNCTIONS = frozenset(
         "str_title",
         "str_upper",
         "str_zfill",
+        "text_group",
+        "text_part",
         # datetimes
         "dt_ceil",
         "dt_date",

@@ -1053,6 +1053,23 @@ def _call_str_pad(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return args[0].str.pad(width, side=side, fillchar=fillchar)
 
 
+def _call_text_part(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    """The part ``at`` of a text that is split, missing if there are fewer."""
+    from pandas.lazy.backends.arrow.string import part_of_text
+
+    text, how = args[0], node.kwargs
+    limit = 1 if how["in_two"] else None
+    return part_of_text(text, how["by"], how["at"], limit)
+
+
+def _call_text_group(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    """What a group of a regular expression matches, missing without a match."""
+    text, how = args[0], node.kwargs
+    groups = text.astype("str").str.extract(how["pattern"], expand=True)
+    found = groups.iloc[:, how["at"]]
+    return found.astype(text.dtype).rename(text.name)
+
+
 def _call_str_zfill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     width = args[1]
     return args[0].str.zfill(width)
@@ -1416,6 +1433,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "str_normalize": lambda ev, node, args: args[0].str.normalize(args[1]),
     "str_pad": _call_str_pad,
     "str_zfill": _call_str_zfill,
+    "text_part": _call_text_part,
+    "text_group": _call_text_group,
     "str_count": _call_str_count,
     "str_find": _call_str_find,
     "str_match": _call_str_match,

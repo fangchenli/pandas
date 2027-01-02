@@ -6,7 +6,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    Capture,
+    Session,
     capture,
 )
 from pandas.lazy.capture.base import unwrap
@@ -231,7 +231,7 @@ BINNED = {
 )
 def test_bins_of_time(kind, name, freq):
     df = timed(kind)
-    session = Capture()
+    session = Session()
     got = unwrap(BINNED[name](session.frame(df), freq))
     # eager's index has no freq where some times are missing
     tm.assert_equal(got, BINNED[name](df, freq), check_freq=False)
@@ -271,7 +271,7 @@ def test_where_bins_are(zone, freq, where):
             df.set_index("t").groupby([pd.Grouper(freq=freq, **where), "k"]).size(),
         ]
 
-    session = Capture()
+    session = Session()
     for got, expected in zip(program(session.frame(df)), program(df), strict=True):
         tm.assert_equal(unwrap(got), expected, check_freq=False)
     ignored = where.get("origin") == "end" and freq not in ("h", "5h")
@@ -292,7 +292,7 @@ def test_rows_at_the_labels_of_bins(name, freq):
             some.asfreq(freq, method="ffill"),
         ]
 
-    session = Capture()
+    session = Session()
     for got, expected in zip(program(session.frame(df)), program(df), strict=True):
         tm.assert_equal(unwrap(got), expected)
     assert session.fallbacks == []
@@ -307,7 +307,7 @@ def test_bins_go_on_with_the_rows():
         some = some.assign(n=some["n"] * 2, t=some["t"] + pd.Timedelta(days=40))
         return months, some.resample("ME", on="t")["n"].sum(), some
 
-    session = Capture()
+    session = Session()
     for got, expected in zip(program(session.frame(df)), program(df), strict=True):
         tm.assert_equal(unwrap(got), expected)
     assert not left_the_plan(session)
@@ -337,7 +337,7 @@ def test_bins_go_on_with_the_rows():
 )
 def test_bins_by_eager(program):
     df = timed("plain")
-    session = Capture()
+    session = Session()
     tm.assert_equal(unwrap(program(session.frame(df))), program(df))
     assert left_the_plan(session)
 
@@ -350,7 +350,7 @@ def test_bins_with_a_sum_that_is_missing():
     def program(df):
         return df.resample("D", on="t")["v"].sum()
 
-    tm.assert_series_equal(capture(program)(df), program(df))
+    tm.assert_series_equal(Session().run(program, df), program(df))
 
 
 def test_key_changed_after_grouping_by_time():
@@ -361,7 +361,7 @@ def test_key_changed_after_grouping_by_time():
         df["k"] = 0
         return grouped["n"].agg(lambda s: s.iloc[0])
 
-    tm.assert_series_equal(capture(program)(df), program(df.copy()))
+    tm.assert_series_equal(Session().run(program, df), program(df.copy()))
 
 
 # --- windows of a number of rows ---
@@ -408,7 +408,7 @@ ROLLED = {
 @pytest.mark.parametrize("name", ROLLED)
 def test_rolling(kind, name):
     df = timed(kind).drop(columns="t")
-    session = Capture()
+    session = Session()
     got = unwrap(ROLLED[name](session.frame(df)))
     tm.assert_equal(got, ROLLED[name](df.copy()))
     assert not session.fallbacks
@@ -429,7 +429,7 @@ def test_rolling(kind, name):
 )
 def test_rolling_by_eager(program):
     df = timed("plain")
-    session = Capture()
+    session = Session()
     tm.assert_equal(unwrap(program(session.frame(df))), program(df))
     assert left_the_plan(session)
 
@@ -437,7 +437,7 @@ def test_rolling_by_eager(program):
 def test_windows_beside_rows_with_repeated_labels():
     df = timed("plain").set_index("k", drop=False).rename_axis(None)
     with pytest.raises(ValueError, match="duplicate labels"):
-        unwrap(_back_beside(Capture().frame(df)))
+        unwrap(_back_beside(Session().frame(df)))
 
 
 # --- windows, ranks, counts and joins with missing values ---
@@ -617,14 +617,14 @@ def test_a_column_assigned_after_grouping_by_an_array():
         df["u"] = 1
         return grouped["v"].sum(), grouped["u"].sum()
 
-    for a, b in zip(capture(program)(df), program(df.copy()), strict=True):
+    for a, b in zip(Session().run(program, df), program(df.copy()), strict=True):
         tm.assert_series_equal(a, b)
 
 
 def test_group_by_a_series_with_other_labels():
     df = pd.DataFrame({"v": [1, 2, 3]})
     by = pd.Series(["a", "b", "b"], index=[2, 1, 0], name="by")
-    got = capture(lambda df: df.groupby(by)["v"].sum())(df)
+    got = Session().run(lambda df: df.groupby(by)["v"].sum(), df)
     tm.assert_series_equal(got, df.groupby(by)["v"].sum())
 
 
@@ -654,7 +654,7 @@ def test_window_of_integers_for_rows_without_a_group(func):
         df = df.assign(x=df.groupby([days, "k"])["w"].transform(func))
         return df[~df.duplicated(["k", "x"], keep="last")]
 
-    result = program(Capture().frame(df)).to_pandas()
+    result = program(Session().frame(df)).to_pandas()
     tm.assert_frame_equal(result, program(df))
 
 
@@ -688,4 +688,4 @@ def test_largest_objects_of_bins():
     def program(df):
         return df.resample("W", on="t")["g"].max()
 
-    assert_same(unwrap(program(Capture().frame(df))), program(df))
+    assert_same(unwrap(program(Session().frame(df))), program(df))

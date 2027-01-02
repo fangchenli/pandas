@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Hashable
 
     from pandas import DataFrame
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
 
 
@@ -63,7 +63,7 @@ class TimeBins:
 
     def __init__(
         self,
-        session: Capture,
+        session: Session,
         rows: Rows,
         time: Expr,
         name: Hashable,
@@ -180,7 +180,7 @@ def search(ends: Index, numbers: np.ndarray, side: Any) -> np.ndarray:
 
 
 def _by_edges(
-    session: Capture, rows: Rows, time: Expr, grouper: TimeGrouper
+    session: Session, rows: Rows, time: Expr, grouper: TimeGrouper
 ) -> tuple[Expr, DatetimeIndex]:
     """The label of each row's bin as a column of the rows, and all labels."""
     how = (grouper.freq, *(getattr(grouper, key) for key in DEFAULTS))

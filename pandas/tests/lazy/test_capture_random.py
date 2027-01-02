@@ -409,7 +409,7 @@ def test_random_programs(monkeypatch, kind, seed):
     expected = program(df, other)
     # every other pair of programs without the numbers that rows had
     renumber = seed % 4 > 1
-    got = capture(ignore_index=renumber)(program)(df, other)
+    got = Session(ignore_index=renumber).run(program, df, other)
     if renumber:
         expected = [
             with_new_numbers(b) if isinstance(b, (pd.DataFrame, pd.Series)) else b

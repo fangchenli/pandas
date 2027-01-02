@@ -142,7 +142,7 @@ if TYPE_CHECKING:
     )
     from typing import Any
 
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.plan import JoinHow
@@ -166,7 +166,7 @@ class CaptureFrame(Proxy):
 
     def __init__(
         self,
-        session: Capture,
+        session: Session,
         rows: Rows | None = None,
         columns: dict[Hashable, Expr] | None = None,
         eager: DataFrame | None = None,
@@ -951,7 +951,8 @@ class CaptureFrame(Proxy):
                 {
                     label: rows.unknown(reduce_by(rows, expr, func))
                     for label, expr in columns.items()
-                }
+                },
+                index_name=self._columns_name,
             )
         (values,) = self._totals([name], columns)
         index = index_of(columns, self._columns_name)

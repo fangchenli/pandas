@@ -1,7 +1,5 @@
 """SQL for eager code: what the text is, and what is refused."""
 
-import inspect
-
 import numpy as np
 import pytest
 
@@ -12,9 +10,12 @@ from pandas.lazy import (
     col,
 )
 from pandas.lazy.capture import (
+    CaptureError,
+    Session,
     capture,
-    to_query,
 )
+from pandas.lazy.sql_writer.errors import UnnamedTable
+from pandas.tests.lazy.capture_cases import sql_of
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
@@ -35,7 +36,7 @@ def orders():
 
 def flat(func, *args, **kwargs):
     kwargs.setdefault("not_null", "data")
-    return " ".join(to_query(func, *args, **kwargs).split())
+    return " ".join(sql_of(func, *args, **kwargs).split())
 
 
 def test_a_total_is_a_subquery(orders):
@@ -78,9 +79,9 @@ def test_rows_are_not_looked_at(orders):
         orders = orders.assign(day=pd.to_datetime(orders["city"]))
         return orders.groupby("customer").agg(n=("id", "nunique")).reset_index()
 
-    text = to_query(code, orders)
-    assert to_query(code, orders.iloc[:0]) == text
-    assert to_query(code, orders.lazy()) == text
+    text = sql_of(code, orders)
+    assert sql_of(code, orders.iloc[:0]) == text
+    assert sql_of(code, orders.lazy()) == text
 
 
 def test_names_of_the_tables(orders):
@@ -117,7 +118,7 @@ STEPS = [_of_another_function]
     ],
 )
 def test_functions_that_the_code_calls(orders, code):
-    assert "UNION ALL" in to_query(code, orders)
+    assert "UNION ALL" in sql_of(code, orders)
     # the functions themselves stay as they are
     assert len(STEPS[0](orders)) == 6
 
@@ -142,7 +143,7 @@ def test_pandas_as_an_argument(orders):
     def code(library, orders):
         return library.concat([orders, orders])
 
-    assert "UNION ALL" in to_query(code, pd, orders)
+    assert "UNION ALL" in sql_of(code, pd, orders)
 
 
 def test_numpy_choices(orders):
@@ -163,7 +164,7 @@ def test_isin_values_of_a_column(orders):
         known = orders[orders["price"] > 3]["customer"].unique().tolist()
         return orders[orders["customer"].isin(known)]
 
-    assert "EXISTS(" in to_query(code, orders)
+    assert "EXISTS(" in sql_of(code, orders)
 
 
 def test_functions_of_numpy(orders):
@@ -214,11 +215,11 @@ def test_bins_sort_by_their_order(orders):
     assert "WHEN 'small' THEN 0 WHEN 'large' THEN 1 END ASC" in text
 
     with pytest.raises(SQLWriteError, match="< or > of categories"):
-        to_query(
+        sql_of(
             lambda t: t[pd.cut(t["price"], [0, 3, 9], labels=["s", "l"]) > "s"], orders
         )
-    with pytest.raises(SQLWriteError, match="each category"):
-        to_query(
+    with pytest.raises(UnnamedTable, match="that the code made itself"):
+        sql_of(
             lambda t: t.groupby(pd.cut(t["price"], [0, 3]), observed=False).size(),
             orders,
         )
@@ -244,8 +245,8 @@ def test_values_that_become_columns(orders):
     text = flat(code, orders, column_values={"city": ["Rome", "Oslo"]})
     assert 'MAX(step.v0) AS "Oslo", MAX(step.v1) AS "Rome" FROM step' in text
     # it asks for them, and says for which column
-    with pytest.raises(SQLWriteError, match=r"column_values=\{'city': \[...\]\}"):
-        to_query(code, orders)
+    with pytest.raises(CaptureError, match=r"column_values=\{'city': \[...\]\}"):
+        sql_of(code, orders)
 
 
 @pytest.mark.parametrize(
@@ -292,17 +293,16 @@ def _pivoted(orders, **options):
             lambda orders: orders.set_index(["id", "city"])["price"].unstack(),
             "may be there twice",
         ),
-        (lambda orders: orders[["price"]].mean().to_frame(""), 'named ""'),
         (
             lambda orders: orders.assign(n=np.arange(1, len(orders) + 1)),
-            "only the database knows",
+            "only the rows can tell",
         ),
         (lambda orders: orders[["price", "city"]].stack(), "several types"),
     ],
 )
 def test_tables_that_are_not_written(orders, code, message):
-    with pytest.raises(SQLWriteError, match=message):
-        to_query(code, orders, column_values={"city": CITIES})
+    with pytest.raises(CaptureError, match=message):
+        sql_of(code, orders, column_values={"city": CITIES})
 
 
 def test_wrong_column_values(orders):
@@ -314,12 +314,12 @@ def test_wrong_column_values(orders):
         ([], ValueError, "none"),
         (["Oslo", None], ValueError, "missing"),
         (["Oslo", "Oslo"], ValueError, "twice"),
-        ([1, 2], SQLWriteError, "not of the type"),
+        ([1, 2], CaptureError, "not of the type"),
     ]:
         with pytest.raises(error, match=message):
-            to_query(code, orders, column_values={"city": values})
+            sql_of(code, orders, column_values={"city": values})
     with pytest.raises(ValueError, match="'town': the code makes no columns"):
-        to_query(code, orders, column_values={"city": CITIES, "town": ["Oslo"]})
+        sql_of(code, orders, column_values={"city": CITIES, "town": ["Oslo"]})
 
 
 def test_a_table_of_totals(orders):
@@ -327,12 +327,12 @@ def test_a_table_of_totals(orders):
         return orders[["price"]].agg(["min", "max"])
 
     assert flat(spread, orders) == (
-        "WITH totals AS ( SELECT MIN(orders.price) AS total_0, MAX(orders.price) AS "
-        "total_1 FROM orders ), table_rows AS ( SELECT 'min' AS \"index\", "
-        "totals.total_0 AS price, 0 AS row_number FROM totals UNION ALL SELECT 'max' "
-        'AS "index", totals.total_1 AS price, 1 AS row_number FROM totals ) SELECT '
-        'table_rows."index", table_rows.price FROM table_rows ORDER BY '
-        "table_rows.row_number ASC"
+        "WITH shared AS ( SELECT MIN(orders.price) AS price_0, MAX(orders.price) AS "
+        "price_1 FROM orders ), stacked AS ( SELECT 'min' AS \"index\", "
+        "shared.price_0 AS price, 0 AS row_number FROM shared UNION ALL SELECT 'max' "
+        'AS "index", shared_2.price_1 AS price, 1 AS row_number FROM shared AS '
+        'shared_2 ) SELECT stacked."index", stacked.price FROM stacked ORDER BY '
+        "stacked.row_number ASC"
     )
 
 
@@ -340,8 +340,8 @@ def test_describe_reads_only_what_is_used(orders):
     text = flat(lambda orders: orders.describe()["price"], orders)
     assert "QUANTILE_CONT(CAST(orders.price AS DOUBLE), 0.25" in text
     assert "customer" not in text
-    with pytest.raises(SQLWriteError, match="describe of a column of times"):
-        to_query(lambda orders: orders.describe(), orders)
+    with pytest.raises(CaptureError, match="describe of a column of times"):
+        sql_of(lambda orders: orders.describe(), orders)
 
 
 def test_the_last_row_before(orders):
@@ -377,7 +377,7 @@ def test_every_bin_of_time(orders):
     text = flat(by_day, orders, dialect="postgres")
     assert "UNNEST" not in text and "GENERATE_SERIES(" in text
     with pytest.raises(SQLWriteError, match="in this dialect"):
-        to_query(by_day, orders, dialect="snowflake")
+        sql_of(by_day, orders, dialect="snowflake")
 
 
 def test_a_window_by_time(orders):
@@ -389,7 +389,7 @@ def test_a_window_by_time(orders):
     assert "PRECEDING AND INTERVAL '0.000001' SECOND PRECEDING" in text
     assert "PARTITION BY orders.day ORDER BY orders.day ASC, orders.id ASC" in text
     with pytest.raises(SQLWriteError, match="not sorted by that time first"):
-        to_query(
+        sql_of(
             lambda orders: orders.set_index("day")["price"].rolling("7D").sum(),
             orders,
             row_order={"orders": "id"},
@@ -400,7 +400,7 @@ def test_filled_values_without_ignore_nulls(orders):
     def filled(orders):
         return orders.sort_values("id").assign(price=lambda d: d["price"].ffill())
 
-    assert "IGNORE NULLS" in to_query(filled, orders)
+    assert "IGNORE NULLS" in sql_of(filled, orders)
     text = flat(filled, orders, dialect="postgres", not_null=None)
     assert "IGNORE NULLS" not in text and "MAX(step.price) OVER" in text
 
@@ -410,7 +410,7 @@ def test_labels_of_rows(orders):
         return orders.drop(orders[orders["price"] > 4].index)[["id"]]
 
     with pytest.raises(SQLWriteError, match="has no row order"):
-        to_query(others, orders)
+        sql_of(others, orders)
     text = flat(others, orders, row_order={"orders": "id"})
     assert "NOT EXISTS(" in text
     # labels that are data need no order
@@ -427,10 +427,10 @@ def test_several_results(orders):
     def both(orders):
         return orders["price"].sum(), orders[["id"]]
 
-    total, ids = to_query(both, orders)
-    assert total == to_query(lambda orders: both(orders)[0], orders)
-    assert ids == to_query(lambda orders: both(orders)[1], orders)
-    named = to_query(lambda t: {"total": both(t)[0], "ids": both(t)[1]}, orders)
+    total, ids = sql_of(both, orders)
+    assert total == sql_of(lambda orders: both(orders)[0], orders)
+    assert ids == sql_of(lambda orders: both(orders)[1], orders)
+    named = sql_of(lambda t: {"total": both(t)[0], "ids": both(t)[1]}, orders)
     assert named == {
         "total": total.replace("orders", "t"),
         "ids": ids.replace("orders", "t"),
@@ -450,24 +450,22 @@ def test_row_order(orders):
         return orders.head(2)[["id"]]
 
     with pytest.raises(SQLWriteError, match="has no row order"):
-        to_query(code, orders)
+        sql_of(code, orders)
     text = flat(code, orders, row_order={"orders": "id"})
     assert text.endswith("ORDER BY orders.id ASC LIMIT 2")
 
 
 def test_dialect(orders):
-    text = to_query(lambda t: t["price"].round(1), orders, dialect="postgres")
+    text = sql_of(lambda t: t["price"].round(1), orders, dialect="postgres")
     assert "DOUBLE PRECISION" in text
 
 
-@capture
-def _captured(orders):
-    return orders[orders["price"] > orders["price"].mean()]
+def test_the_same_function_in_a_session(orders):
+    def code(orders):
+        return orders[orders["price"] > orders["price"].mean()]
 
-
-def test_a_captured_function(orders):
-    assert "AVG(" in to_query(inspect.unwrap(_captured), orders)
-    tm.assert_frame_equal(_captured(orders), orders.iloc[[1]])
+    assert "AVG(" in sql_of(code, orders)
+    tm.assert_frame_equal(Session().run(code, orders), orders.iloc[[1]])
 
 
 def _if_on_a_total(orders):
@@ -570,30 +568,31 @@ def _to_another_frame(orders):
     ],
 )
 def test_code_that_needs_rows(orders, code, message, line):
-    with pytest.raises(SQLWriteError, match=message) as err:
-        to_query(code, orders)
+    with pytest.raises(CaptureError, match=message) as err:
+        sql_of(code, orders)
     text = str(err.value)
     assert "test_capture_to_query.py:" in text and line in text
 
 
-def test_wrong_calls(orders):
-    with pytest.raises(TypeError, match="no argument is a DataFrame"):
-        to_query(lambda: 1)
-    with pytest.raises(TypeError, match="give a dict"):
-        to_query(lambda *t: t[0], orders)
-    with pytest.raises(TypeError, match="give a dict"):
-        to_query(lambda t: t[0], [orders])
-    with pytest.raises(ValueError, match="make them one with reset_index"):
-        to_query(lambda t: t, orders.set_index("id"))
-    with pytest.raises(SQLWriteError, match="returns a int"):
-        to_query(lambda t: 1, orders)
-    with pytest.raises(SQLWriteError, match="that the code makes itself"):
-        to_query(lambda t: t.merge(pd.DataFrame({"id": [1]}), on="id"), orders)
+def test_a_table_that_the_code_makes_itself(orders):
+    query = capture(lambda t: t.merge(pd.DataFrame({"id": [1]}), on="id"), orders)
+    assert len(query.collect()) == 1
+    with pytest.raises(UnnamedTable, match="reads a table that has no name"):
+        query.to_query()
+
+
+def test_two_tables_of_one_name(orders):
+    def first(orders):
+        return orders[["id"]]
+
+    both = capture(first, orders).join(capture(first, orders[:2]), on="id")
+    with pytest.raises(UnnamedTable, match="both called 'orders'"):
+        both.to_query()
 
 
 def test_an_error_of_the_code_is_raised(orders):
     with pytest.raises(KeyError, match="prize"):
-        to_query(lambda t: t["prize"], orders)
+        sql_of(lambda t: t["prize"], orders)
 
 
 @pytest.mark.parametrize("physical", [True, False])
@@ -625,5 +624,5 @@ def test_round_in_a_lazy_query(orders):
 )
 def test_arrays_beside_totals(orders, code):
     # (a value for each row, which the text would take for one of all)
-    with pytest.raises(SQLWriteError):
-        to_query(code, orders)
+    with pytest.raises(CaptureError):
+        sql_of(code, orders)

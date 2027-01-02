@@ -108,7 +108,7 @@ if TYPE_CHECKING:
     )
     from typing import Any
 
-    from pandas.lazy.capture.session import Capture
+    from pandas.lazy.capture.session import Session
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import FieldRef
     from pandas.lazy.types import LazyDtype
@@ -216,7 +216,7 @@ class CaptureGroupBy:
         return as_names(self._selection)
 
     @property
-    def _session(self) -> Capture:
+    def _session(self) -> Session:
         return self._frame._session
 
     @timed

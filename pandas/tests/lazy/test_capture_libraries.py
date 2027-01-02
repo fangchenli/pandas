@@ -13,7 +13,7 @@ from pandas.errors import Pandas4Warning
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def df():
 
 @pytest.fixture
 def session():
-    return Capture()
+    return Session()
 
 
 def test_is_an_instance_of_what_it_stands_for(session, df):

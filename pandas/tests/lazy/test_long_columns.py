@@ -17,7 +17,7 @@ pc = pytest.importorskip("pyarrow.compute")
 from pandas.lazy import col
 from pandas.lazy.backends.arrow import text_sort
 import pandas.lazy.backends.numpy.sort as nsort
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 
 N = 3_000
@@ -52,7 +52,7 @@ def frame():
 
 
 def captured(frame, step):
-    session = Capture()
+    session = Session()
     return unwrap(step(session.frame(frame)))
 
 

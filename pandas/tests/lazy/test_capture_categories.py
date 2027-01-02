@@ -7,7 +7,7 @@ from pandas.errors import Pandas4Warning
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (
     KINDS,
@@ -88,7 +88,7 @@ def test_text_that_is_no_category(categories):
     with tm.assert_produces_warning(
         Pandas4Warning, match="not in that dtype", check_stacklevel=False
     ):
-        got = Capture().frame(df)["g"].astype(dtype)
+        got = Session().frame(df)["g"].astype(dtype)
     assert_same(got.to_pandas(), expected)
 
 
@@ -107,7 +107,7 @@ def test_categories_in_parts(monkeypatch, different, missing):
     if missing:
         text[rng.random(1000) < 0.3] = np.nan
     dtype = pd.CategoricalDtype([f"n{i}é" for i in range(different, -1, -1)])
-    session = Capture()
+    session = Session()
     captured = session.frame(pd.DataFrame({"a": text}))["a"]
     for to in ("category", dtype):
         made = captured.astype(to)
@@ -119,7 +119,7 @@ def test_categories_in_parts(monkeypatch, different, missing):
 
 
 def test_a_categorical_is_a_real_one():
-    pd_ = Capture()
+    pd_ = Session()
     made = pd_.pandas.Categorical(pd_.frame(example("plain"))["g"])
     assert type(made) is pd.Categorical
     assert isinstance(made, pd_.pandas.Categorical)
@@ -127,8 +127,8 @@ def test_a_categorical_is_a_real_one():
 
 def test_no_categories_of_text():
     with pytest.raises(AttributeError, match="cat"):
-        Capture().frame(example("plain"))["g"].cat
-    assert not hasattr(Capture().frame(example("plain"))["g"], "cat")
+        Session().frame(example("plain"))["g"].cat
+    assert not hasattr(Session().frame(example("plain"))["g"], "cat")
 
 
 DUMMIES = {
@@ -233,7 +233,7 @@ def test_idxmax_of_ties_and_missing_groups(func):
 
 
 def test_rows_of_idxmax_are_one_query():
-    session = Capture()
+    session = Session()
     df = session.frame(example("plain"))
     part = df[df["w"] > -20]
     best = part.loc[part.groupby("k")["w"].idxmax()].reset_index(drop=True)
@@ -247,7 +247,7 @@ def test_labels_changed_in_place_pick_other_rows():
     expected = df[df["w"] > -20]
     labels = expected.groupby("k")["w"].idxmax()
     labels[:] = expected.index[:1][0]
-    part = Capture().frame(df)
+    part = Session().frame(df)
     part = part[part["w"] > -20]
     mine = part.groupby("k")["w"].idxmax()
     mine[:] = expected.index[:1][0]
@@ -375,7 +375,7 @@ def test_a_missing_category_is_a_group(dtype, keys, func):
     def program(df):
         return df.groupby(keys, dropna=False, observed=True)["w"].agg(func)
 
-    assert_same(unwrap(program(Capture().frame(df))), program(df))
+    assert_same(unwrap(program(Session().frame(df))), program(df))
 
 
 WRITES = {
@@ -390,7 +390,7 @@ WRITES = {
 @pytest.mark.parametrize("new", ["y", "none"])
 def test_only_categories_are_written(name, new):
     df = _categorical(example("missing"))
-    captured = Capture().frame(df)
+    captured = Session().frame(df)
     if new == "none":
         with pytest.raises(TypeError, match="new category"):
             unwrap(WRITES[name](captured["c"], captured["w"], new))
@@ -402,5 +402,5 @@ def test_only_categories_are_written(name, new):
 @pytest.mark.parametrize("method", ["upper", "len"])
 def test_text_methods_of_categories(method):
     df = _categorical(example("missing"))
-    got = unwrap(getattr(Capture().frame(df)["c"].str, method)())
+    got = unwrap(getattr(Session().frame(df)["c"].str, method)())
     tm.assert_series_equal(got, getattr(df["c"].str, method)())
