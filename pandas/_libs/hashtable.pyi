@@ -247,6 +247,16 @@ class StringHashTable(HashTable): ...
 class PyObjectHashTable(HashTable): ...
 class IntpHashTable(HashTable): ...
 
+def factorize_range(
+    values: np.ndarray,  # np.ndarray[integer]
+    na_value: object = ...,
+    mask: npt.NDArray[np.bool_] | None = ...,
+    ignore_na: bool = ...,
+) -> tuple[np.ndarray, npt.NDArray[np.intp]] | None: ...
+def unique_range(
+    values: np.ndarray,  # np.ndarray[integer]
+    mask: npt.NDArray[np.bool_] | None = ...,
+) -> np.ndarray | tuple[np.ndarray, npt.NDArray[np.uint8]] | None: ...
 def duplicated(
     values: np.ndarray,
     keep: Literal["last", "first", False] = ...,

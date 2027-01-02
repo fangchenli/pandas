@@ -520,14 +520,18 @@ def unique_with_mask(values, mask: npt.NDArray[np.bool_] | None = None):
     original = values
     hashtable, values = _get_hashtable_algo(values)
 
-    table = hashtable(len(values))
+    result = None
+    if values.dtype.kind in "iu":
+        result = htable.unique_range(values, mask)
+    if result is None:
+        result = hashtable(len(values)).unique(values, mask=mask)
     if mask is None:
-        uniques = table.unique(values)
+        uniques = result
         uniques = _reconstruct_data(uniques, original.dtype, original)
         return uniques
 
     else:
-        uniques, mask = table.unique(values, mask=mask)
+        uniques, mask = result
         uniques = _reconstruct_data(uniques, original.dtype, original)
         assert mask is not None  # for mypy
         return uniques, mask.astype("bool")
@@ -816,14 +820,21 @@ def factorize_array(
 
     hash_klass, values = _get_hashtable_algo(values)
 
-    table = hash_klass(size_hint or len(values))
-    uniques, codes = table.factorize(
-        values,
-        na_sentinel=-1,
-        na_value=na_value,
-        mask=mask,
-        ignore_na=use_na_sentinel,
-    )
+    result = None
+    if values.dtype.kind in "iu":
+        result = htable.factorize_range(
+            values, na_value=na_value, mask=mask, ignore_na=use_na_sentinel
+        )
+    if result is None:
+        table = hash_klass(size_hint or len(values))
+        result = table.factorize(
+            values,
+            na_sentinel=-1,
+            na_value=na_value,
+            mask=mask,
+            ignore_na=use_na_sentinel,
+        )
+    uniques, codes = result
 
     # re-cast e.g. i8->dt64/td64, uint8->bool
     uniques = _reconstruct_data(uniques, original.dtype, original)

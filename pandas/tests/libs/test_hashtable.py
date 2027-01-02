@@ -899,6 +899,59 @@ def test_unique_label_indices():
     tm.assert_numpy_array_equal(left, right, check_dtype=False)
 
 
+class TestSmallIntegerRange:
+    # integers that cover a small range are looked up in an array, without hashing
+
+    @pytest.fixture(params=["min", "zero", "max"])
+    def values(self, any_int_numpy_dtype, request):
+        # 60 distinct values of a range of 100, also at the limits of the dtype
+        info = np.iinfo(any_int_numpy_dtype)
+        rng = np.random.default_rng(2)
+        positions = rng.permutation(100)[:60][rng.integers(0, 60, 300)]
+        low = {"min": info.min, "zero": 0, "max": info.max - 99}[request.param]
+        return np.array([low + int(i) for i in positions], dtype=any_int_numpy_dtype)
+
+    @pytest.fixture(params=[True, False])
+    def mask(self, values, request):
+        if request.param:
+            return np.random.default_rng(3).random(len(values)) < 0.1
+        return None
+
+    def test_factorize(self, values, mask):
+        uniques, codes = ht.factorize_range(values, mask=mask)
+        table = type_to_table(values.dtype)(len(values))
+        expected_uniques, expected_codes = table.factorize(values, mask=mask)
+        tm.assert_numpy_array_equal(uniques, expected_uniques)
+        tm.assert_numpy_array_equal(codes, expected_codes)
+
+    def test_factorize_na_value(self, values):
+        na_value = values[5]
+        uniques, codes = ht.factorize_range(values, na_value=na_value)
+        tm.assert_numpy_array_equal(codes == -1, values == na_value)
+        tm.assert_numpy_array_equal(uniques[codes[codes >= 0]], values[codes >= 0])
+
+    def test_unique(self, values, mask):
+        result = ht.unique_range(values, mask)
+        table = type_to_table(values.dtype)(len(values))
+        expected = table.unique(values, mask=mask)
+        if mask is None:
+            result, expected = (result,), (expected,)
+        for res, exp in zip(result, expected, strict=True):
+            tm.assert_numpy_array_equal(res, exp)
+
+    def test_not_a_small_range(self, any_int_numpy_dtype):
+        info = np.iinfo(any_int_numpy_dtype)
+        values = np.array([info.min, info.max, 1], dtype=any_int_numpy_dtype)
+        assert ht.factorize_range(values) is None
+        assert ht.unique_range(values) is None
+        assert ht.unique_range(values[:0]) is None
+
+
+def type_to_table(dtype):
+    name = dtype.name.replace("uint", "UInt").replace("int", "Int")
+    return getattr(ht, f"{name}HashTable")
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -1271,10 +1324,11 @@ def test_base_exception_from_eq_propagates_from_public_api():
 
 
 # Keys occur twice, so an insert that failed unnoticed shows up in the result
-_INTS = np.tile(np.arange(1000, dtype=np.int64), 2)
+# Scattered: a small range of integers would be looked up without a hash table
+_INTS = np.tile(np.arange(1000, dtype=np.int64) * 1009, 2)
 _OBJS = np.tile(np.array([f"s{num}" for num in range(1000)], dtype=object), 2)
 # More than kh_resize(table, len(keys)) holds at its load factor, so inserts grow it
-_DISTINCT_INTS = np.arange(2000, dtype=np.int64)
+_DISTINCT_INTS = np.arange(2000, dtype=np.int64) * 1009
 # In the map methods a second occurrence would redo a failed insert
 _DISTINCT_OBJS = _OBJS[:1000]
 _CSV = "a\n" + "\n".join(_OBJS) + "\n"
@@ -1294,7 +1348,7 @@ _N_PAST_SIZE_HINT = 1_700_000
 
 
 def _many_ints():
-    return np.arange(_N_PAST_SIZE_HINT, dtype=np.int64)
+    return np.arange(_N_PAST_SIZE_HINT, dtype=np.int64) * 1009
 
 
 def _map_locations(table, keys):

@@ -253,6 +253,7 @@ Performance improvements
 - Performance improvement in :attr:`Series.dt` properties such as :attr:`Series.dt.year` for PyArrow-backed timestamp, duration and date data (:issue:`72891`)
 - Performance improvement in :func:`date_range` with a month, quarter, half-year, year, semi-month or week frequency (:issue:`72904`)
 - Performance improvement in :func:`eval`, :meth:`DataFrame.eval` and :meth:`DataFrame.query` with ``engine="numexpr"`` (:issue:`71806`)
+- Performance improvement in :func:`factorize`, :func:`unique`, :meth:`Series.unique` and :meth:`DataFrame.groupby` for integers and booleans that cover a small range, such as ids (:issue:`XXXXX`)
 - Performance improvement in :func:`infer_freq` and :meth:`DatetimeIndex.union` for values with no regular frequency (:issue:`70884`)
 - Performance improvement in :func:`read_csv` with a dict ``dtype`` on wide files or with a small ``chunksize`` (:issue:`70769`)
 - Performance improvement in :func:`read_csv` with many duplicate column names (:issue:`73173`)
