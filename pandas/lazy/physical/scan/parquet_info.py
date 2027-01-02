@@ -172,8 +172,9 @@ class ParquetInfo(PhysicalPlan):
             twice = check_kinds_agree(dataset, self.path)
             views = has_view_types(dataset.schema)
             if views:
-                # read view columns as plain large strings (see without_view_types)
-                dataset = dataset.replace_schema(without_view_types(dataset.schema))
+                # read view columns as plain large strings (see without_view_types;
+                # ``replace_schema`` refuses another type for a column)
+                dataset = open_dataset(self.path, without_view_types(dataset.schema))
             return dataset, twice, views
 
         return kept("dataset", files_at(self.path), opened)
