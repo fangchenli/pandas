@@ -961,6 +961,20 @@ class TestSmallIntegerRange:
         assert ht.unique_range(values) is None
         assert ht.unique_range(values[:0]) is None
 
+    @pytest.mark.parametrize("position", [1, -1])
+    def test_not_a_small_range_with_stride(self, any_int_numpy_dtype, position):
+        # far values at the start are found before the values are copied
+        info = np.iinfo(any_int_numpy_dtype)
+        values = np.zeros(1200, dtype=any_int_numpy_dtype)
+        values[::2] = np.arange(600) % 50
+        values[0] = info.min
+        values[2 * position] = info.max
+        values = values[::2]
+        # all 8-bit integers are a small range for 600 values
+        is_small = values.dtype.itemsize == 1
+        assert (ht.factorize_range(values) is not None) == is_small
+        assert (ht.unique_range(values) is not None) == is_small
+
     @pytest.mark.parametrize("func", [pd.unique, pd.factorize])
     def test_two_dimensions_raise(self, func):
         values = np.zeros((2, 2), dtype=np.int64)
