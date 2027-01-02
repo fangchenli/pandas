@@ -12,8 +12,10 @@ from __future__ import annotations
 import os
 import threading
 from typing import (
+    IO,
     TYPE_CHECKING,
 )
+import weakref
 
 import numpy as np
 
@@ -35,6 +37,8 @@ class RawFile:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._file = path.open("w+b", buffering=0)
+        # (a query that ends early leaves rows behind: the file goes with its owner)
+        self._remove = weakref.finalize(self, _remove, self._file, path)
         self._lock = threading.Lock()
         self._end = 0
 
@@ -76,8 +80,12 @@ class RawFile:
         return out
 
     def remove(self) -> None:
-        self._file.close()
-        self.path.unlink(missing_ok=True)
+        self._remove()
+
+
+def _remove(file: IO[bytes], path: Path) -> None:
+    file.close()
+    path.unlink(missing_ok=True)
 
 
 def as_bytes(arr: np.ndarray) -> np.ndarray:
