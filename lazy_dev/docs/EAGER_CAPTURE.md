@@ -107,6 +107,10 @@ rows, so leaving the test out without a word would lose it. Test such a table on
 `str.contains(case=False)` takes patterns of ASCII letters, as the engine and eager have
 other rules for the case of `ß` or `İ`.
 
+`a.floordiv(b)` and `a.mod(b)` are `a // b` and `a % b`. In eager pandas they differ for
+whole numbers where `b` is a column with a 0: the methods give 0, the operators `inf` or
+`NaN`.
+
 **How totals run.** A total is a node of an expression (`ir.Total`) with a plan of its
 own. Before the query runs, the engine computes its totals, those over the same rows
 in one query, and puts the values in (`totals.py`). A step that has no kernel, such as
