@@ -79,6 +79,7 @@ def one_here(args: argparse.Namespace, number: int) -> None:
     if args.on != "engine":
         run = other_engines.engine(args.on, args.data).query(number, args.data)
     else:
+        pd.set_option("compute.lazy.threads", args.engine_threads)
         if args.keep_no_files:
             pd.set_option("compute.lazy.file_cache", 0)
 
@@ -97,6 +98,8 @@ def on_this_machine(args: argparse.Namespace, used: usage.Usage, number: int) ->
     command = [sys.executable, __file__, "--one", str(number), "--on", args.on]
     command += ["--data", args.data, "--out", args.out, "--repeat", str(args.repeat)]
     command += ["--keep-no-files"] * args.keep_no_files
+    if args.engine_threads:
+        command += ["--engine-threads", str(args.engine_threads)]
     done = subprocess.run(command, check=False, capture_output=True, text=True)
     if done.returncode:
         return {"error": f"exit {done.returncode}: {done.stderr[-500:]}"}
@@ -202,6 +205,7 @@ def main() -> None:
     parser.add_argument(
         "--keep-no-files", action="store_true", help="the engine downloads them again"
     )
+    parser.add_argument("--engine-threads", type=int, help="by default all CPUs")
     parser.add_argument("--one", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     files.make_folder(args.out)
@@ -226,6 +230,7 @@ def main() -> None:
 
     name = f"{args.on}{args.machines}" if on_cluster else args.on
     name += "-no-files-kept" * args.keep_no_files
+    name += f"-{args.engine_threads}-threads" if args.engine_threads else ""
     report = files.joined(args.out, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     results: dict[int, dict] = {}
 
