@@ -138,8 +138,7 @@ cdef class ObjectFactorizer(Factorizer):
 # Integers that cover a small range
 #
 # Each integer of the range has a slot in an array: there is nothing to hash, and
-# no other key to compare with. The callers try these functions first, for values
-# that are contiguous.
+# no other key to compare with. The callers try these functions first.
 #
 # The values are read again after their range was found, without the GIL. Another
 # thread may have written to them in between, so each slot is checked: the
@@ -165,7 +164,7 @@ ctypedef fused range_int_t:
 @cython.wraparound(False)
 @cython.boundscheck(False)
 cdef uint64_t find_range(
-    const range_int_t[::1] values, uint64_t limit, range_int_t *low
+    const range_int_t[:] values, uint64_t limit, range_int_t *low
 ) noexcept nogil:
     """
     Number of integers from the smallest to the largest value, 0 if over limit.
@@ -175,6 +174,7 @@ cdef uint64_t find_range(
     """
     cdef:
         Py_ssize_t i, start = 0, stop, block = 64, n = len(values)
+        bint is_contiguous
         const range_int_t *data
         range_int_t val, lo, hi
         uint64_t width = 0
@@ -182,14 +182,22 @@ cdef uint64_t find_range(
     # The slots hold positions as uint32
     if n == 0 or n >= UINT32_MAX:
         return 0
+    # The compiler makes a faster loop for values next to each other
+    is_contiguous = values.strides[0] == sizeof(range_int_t)
     data = &values[0]
-    lo = hi = data[0]
+    lo = hi = values[0]
     while start < n:
         stop = min(start + block, n)
-        for i in range(start, stop):
-            val = data[i]
-            lo = val if val < lo else lo
-            hi = val if val > hi else hi
+        if is_contiguous:
+            for i in range(start, stop):
+                val = data[i]
+                lo = val if val < lo else lo
+                hi = val if val > hi else hi
+        else:
+            for i in range(start, stop):
+                val = values[i]
+                lo = val if val < lo else lo
+                hi = val if val > hi else hi
         width = <uint64_t>hi - <uint64_t>lo
         if width >= limit:
             return 0
@@ -202,7 +210,7 @@ cdef uint64_t find_range(
 @cython.wraparound(False)
 @cython.boundscheck(False)
 def factorize_range(
-    const range_int_t[::1] values,
+    const range_int_t[:] values,
     object na_value=None,
     const uint8_t[:] mask=None,
     bint ignore_na=True,
@@ -215,7 +223,6 @@ def factorize_range(
         range_int_t low = 0, na_val = 0
         uint64_t size
         uint64_t slot, base
-        const range_int_t *data
         bint use_mask = mask is not None and ignore_na
         bint use_na_value = na_value is not None and ignore_na and mask is None
         bint changed = False
@@ -237,21 +244,20 @@ def factorize_range(
         # the hash table needs less for few distinct values
         return None
     codes = np.empty(n, dtype=np.intp)
-    data = &values[0]
     base = <uint64_t>low
 
     with nogil:
         for i in range(n):
-            if (use_mask and mask[i]) or (use_na_value and data[i] == na_val):
+            if (use_mask and mask[i]) or (use_na_value and values[i] == na_val):
                 codes[i] = -1
                 continue
-            slot = <uint64_t>data[i] - base
+            slot = <uint64_t>values[i] - base
             if slot >= size:
                 changed = True
                 break
             position = table[slot]
             if position == 0:
-                uniques[count] = data[i]
+                uniques[count] = values[i]
                 count += 1
                 position = <uint32_t>count
                 table[slot] = position
@@ -264,7 +270,7 @@ def factorize_range(
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-def unique_range(const range_int_t[::1] values, const uint8_t[:] mask=None):
+def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
     """
     Uniques as of HashTable.unique, None if the range is not small.
     """
@@ -273,7 +279,6 @@ def unique_range(const range_int_t[::1] values, const uint8_t[:] mask=None):
         range_int_t low = 0
         uint64_t size
         uint64_t slot, base
-        const range_int_t *data
         bint use_mask = mask is not None
         bint changed = False
         uint8_t[::1] seen
@@ -291,7 +296,6 @@ def unique_range(const range_int_t[::1] values, const uint8_t[:] mask=None):
     except MemoryError:
         # the hash table needs less for few distinct values
         return None
-    data = &values[0]
     base = <uint64_t>low
 
     with nogil:
@@ -299,16 +303,16 @@ def unique_range(const range_int_t[::1] values, const uint8_t[:] mask=None):
             if use_mask and mask[i]:
                 if na_pos < 0:
                     na_pos = count
-                    uniques[count] = data[i]
+                    uniques[count] = values[i]
                     count += 1
                 continue
-            slot = <uint64_t>data[i] - base
+            slot = <uint64_t>values[i] - base
             if slot >= size:
                 changed = True
                 break
             if not seen[slot]:
                 seen[slot] = True
-                uniques[count] = data[i]
+                uniques[count] = values[i]
                 count += 1
 
     if changed:
