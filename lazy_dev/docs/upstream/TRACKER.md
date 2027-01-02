@@ -56,6 +56,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | Note | Problem | Kind |
 |---|---|---|
 | A21 | Arrow: a grouped aggregate given another function's options returns only nulls | wrong values |
+| AG35 | Arrow (16.0.0 to 27.0.0), and through it `str.count` and `str.replace(n=2)` of pandas on all Arrow texts, and `str.split` on `ArrowDtype`: after a match the rest is searched as if the text began there, so `^` and `\b` hold again. `"aaab"` has three matches of `^a`, and two replacements give `--ab`; Python, and pandas on object columns, find one. The code: `RE2::FindAndConsume` in `scalar_string_ascii.cc`; `RE2::Match` with a start position keeps the text before it. arrow #56398 (open) changes the same loop for another error (arrow #56396 (open)). Reproducers: `upstream-fixes/arrow-count-regex-anchor` (searched 2027-01-02) | wrong values |
 | AG24 | Arrow: products of decimals do not fit their type and wrap (the half of arrow #35166 (closed) that was left) | wrong values |
 | A24 | Arrow: `make_fragment(row_groups=...)` loses the order | wrong order |
 | P25 | pandas: two groups for `0.0` and `-0.0` of an Arrow key | wrong values |
