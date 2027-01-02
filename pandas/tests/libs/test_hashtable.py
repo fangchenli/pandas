@@ -903,7 +903,7 @@ class TestSmallIntegerRange:
     # integers that cover a small range are looked up in an array, without hashing
 
     @pytest.fixture(params=["min", "zero", "max"])
-    def contiguous_values(self, any_int_numpy_dtype, request):
+    def writeable_values(self, any_int_numpy_dtype, request):
         # 60 distinct values of a range of 100, also at the limits of the dtype
         info = np.iinfo(any_int_numpy_dtype)
         rng = np.random.default_rng(2)
@@ -911,15 +911,10 @@ class TestSmallIntegerRange:
         low = {"min": info.min, "zero": 0, "max": info.max - 99}[request.param]
         return np.array([low + int(i) for i in positions], dtype=any_int_numpy_dtype)
 
-    @pytest.fixture(params=["contiguous", "reversed", "every second", "read-only"])
-    def values(self, contiguous_values, request):
-        if request.param == "reversed":
-            return contiguous_values[::-1]
-        if request.param == "every second":
-            return contiguous_values[::2]
-        if request.param == "read-only":
-            contiguous_values.flags.writeable = False
-        return contiguous_values
+    @pytest.fixture(params=[True, False])
+    def values(self, writeable_values, request):
+        writeable_values.flags.writeable = request.param
+        return writeable_values
 
     @pytest.fixture(params=[True, False])
     def mask(self, values, request):
@@ -959,18 +954,15 @@ class TestSmallIntegerRange:
         assert ht.unique_range(values) is None
         assert ht.unique_range(values[:0]) is None
 
-    def test_not_a_small_range_not_contiguous(self):
-        # found out from the first values, without a copy of all of them
-        values = (np.arange(20_000, dtype=np.int64) * 1009)[::2]
-        assert ht.factorize_range(values) is None
-        assert ht.unique_range(values) is None
-
-    def test_small_range_after_the_first_values(self):
-        values = np.arange(20_000, dtype=np.int64)[::-2].copy()
-        values[-1] = 10**9
-        values = values[::-1][::2]
-        assert ht.factorize_range(values) is None
-        assert ht.unique_range(values) is None
+    @pytest.mark.parametrize("step", [-1, 2])
+    def test_not_contiguous(self, writeable_values, step):
+        # only contiguous values are looked up in an array
+        values = writeable_values[::step]
+        expected = pd.unique(values.copy())
+        tm.assert_numpy_array_equal(pd.unique(values), expected)
+        codes, uniques = pd.factorize(values)
+        tm.assert_numpy_array_equal(uniques, expected)
+        tm.assert_numpy_array_equal(uniques[codes], values)
 
     @pytest.mark.parametrize("func", [pd.unique, pd.factorize])
     def test_two_dimensions_raise(self, func):

@@ -138,7 +138,8 @@ cdef class ObjectFactorizer(Factorizer):
 # Integers that cover a small range
 #
 # Each integer of the range has a slot in an array: there is nothing to hash, and
-# no other key to compare with. The callers try these functions first.
+# no other key to compare with. The callers try these functions first, for values
+# that are contiguous.
 #
 # The values are read again after their range was found, without the GIL. Another
 # thread may have written to them in between, so each slot is checked: the
@@ -148,11 +149,6 @@ cdef class ObjectFactorizer(Factorizer):
 # times the number of values
 cdef enum:
     RANGE_LIMIT = 4
-
-# Number of values that are looked at before values that are not contiguous
-# are copied
-cdef enum:
-    RANGE_PEEK = 4096
 
 
 ctypedef fused range_int_t:
@@ -169,13 +165,13 @@ ctypedef fused range_int_t:
 @cython.wraparound(False)
 @cython.boundscheck(False)
 cdef uint64_t find_range(
-    const range_int_t[:] values, uint64_t limit, range_int_t *low
+    const range_int_t[::1] values, uint64_t limit, range_int_t *low
 ) noexcept nogil:
     """
     Number of integers from the smallest to the largest value, 0 if over limit.
 
     low is set to the smallest value. Returns after a few values if they are
-    scattered. values must be contiguous.
+    scattered.
     """
     cdef:
         Py_ssize_t i, start = 0, stop, block = 64, n = len(values)
@@ -203,30 +199,10 @@ cdef uint64_t find_range(
     return width + 1
 
 
-cdef const range_int_t[:] as_contiguous(const range_int_t[:] values):
-    """
-    The values, copied if they are not contiguous, None if their range is not small.
-
-    Only for values that are not contiguous: a copy of all of them would cost more
-    than to find out from the first ones that their range is not small.
-    """
-    cdef:
-        Py_ssize_t n = len(values)
-        range_int_t low = 0
-
-    if n == 0 or values.strides[0] == sizeof(range_int_t):
-        return values
-    if n > RANGE_PEEK and find_range[range_int_t](
-        np.ascontiguousarray(values[:RANGE_PEEK]), RANGE_LIMIT * <uint64_t>n, &low
-    ) == 0:
-        return None
-    return np.ascontiguousarray(values)
-
-
 @cython.wraparound(False)
 @cython.boundscheck(False)
 def factorize_range(
-    const range_int_t[:] values,
+    const range_int_t[::1] values,
     object na_value=None,
     const uint8_t[:] mask=None,
     bint ignore_na=True,
@@ -249,9 +225,6 @@ def factorize_range(
         range_int_t[::1] uniques
         intp_t[::1] codes
 
-    values = as_contiguous(values)
-    if values is None:
-        return None
     size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
         return None
@@ -291,7 +264,7 @@ def factorize_range(
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
+def unique_range(const range_int_t[::1] values, const uint8_t[:] mask=None):
     """
     Uniques as of HashTable.unique, None if the range is not small.
     """
@@ -306,9 +279,6 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
         uint8_t[::1] seen
         range_int_t[::1] uniques
 
-    values = as_contiguous(values)
-    if values is None:
-        return None
     size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
         return None
