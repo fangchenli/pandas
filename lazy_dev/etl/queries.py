@@ -79,6 +79,8 @@ def one_here(args: argparse.Namespace, number: int) -> None:
     if args.on != "engine":
         run = other_engines.engine(args.on, args.data).query(number, args.data)
     else:
+        if args.keep_no_files:
+            pd.set_option("compute.lazy.file_cache", 0)
 
         def run():
             return query(number, args.data).collect(use_physical_planner=True)
@@ -94,6 +96,7 @@ def one_here(args: argparse.Namespace, number: int) -> None:
 def on_this_machine(args: argparse.Namespace, used: usage.Usage, number: int) -> dict:
     command = [sys.executable, __file__, "--one", str(number), "--on", args.on]
     command += ["--data", args.data, "--out", args.out, "--repeat", str(args.repeat)]
+    command += ["--keep-no-files"] * args.keep_no_files
     done = subprocess.run(command, check=False, capture_output=True, text=True)
     if done.returncode:
         return {"error": f"exit {done.returncode}: {done.stderr[-500:]}"}
@@ -196,6 +199,9 @@ def main() -> None:
     parser.add_argument("--partitions", type=int, help="by default from the data")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, nargs="+", default=[*range(1, 23)])
+    parser.add_argument(
+        "--keep-no-files", action="store_true", help="the engine downloads them again"
+    )
     parser.add_argument("--one", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     files.make_folder(args.out)
@@ -219,6 +225,7 @@ def main() -> None:
         used = usage.Usage()
 
     name = f"{args.on}{args.machines}" if on_cluster else args.on
+    name += "-no-files-kept" * args.keep_no_files
     report = files.joined(args.out, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     results: dict[int, dict] = {}
 
