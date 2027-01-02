@@ -9,6 +9,7 @@ from datetime import (
     datetime,
     timedelta,
 )
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -44,6 +45,8 @@ from pandas.lazy.physical.scan.arrays import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import (
@@ -68,6 +71,9 @@ class ArrowFilter:
 
     schema: Schema
     dtype_backend: str | None
+    # The types in the files, for a constant beside a column of Decimal objects
+    # (without them, such a comparison gets no filter)
+    file_schema: Callable[[], pa.Schema] | None = None
 
     def of(self, predicate: Expr) -> pc.Expression | None:
         """The filter for ``predicate``; None if Arrow has none, or it reads no
@@ -129,7 +135,13 @@ class ArrowFilter:
                 # Arrow has no such comparison: the engine's own gives eager's
                 # answer or its error
                 return None
-        if any(map(_is_time, sides)):
+        if any(map(self._holds_decimals, sides)):
+            exact = self._beside_decimals(sides)
+            if exact is None:
+                return None
+            ir = Call(func, tuple(exact), ir.kwargs, ir.is_aggregate)
+            expr = self._comparison(func, *ir.args)
+        elif any(map(_is_time, sides)):
             expr = self._time_test(ir, sides[0], sides[1])
         elif len({kind for kind in map(self._time_type, sides) if kind}) > 1:
             return None  # (Arrow may not hold one in the unit of the other)
@@ -172,6 +184,14 @@ class ArrowFilter:
         if col is None or values is None:
             return None
         target = ir.args[0]
+        if self._holds_decimals(target):
+            objects = self._of_objects(target)
+            held = self._decimal_type(target)
+            exact = [_as_decimal(value, objects, held) for value in values]
+            if None not in exact:
+                values = exact
+            elif objects:
+                return None
         stored = self._time_type(target)
         value_set = None if stored is None else time_set(list(values), stored)
         if value_set is None:
@@ -238,6 +258,58 @@ class ArrowFilter:
                 return None
             left = pc.scalar(left)  # (Arrow looks at the first one only)
         return _ARROW_COMPARISONS[func](left, right)
+
+    def _holds_decimals(self, ir: IRNode) -> bool:
+        """Whether ``ir`` is a column of decimals: Arrow's, or Decimal objects."""
+        dtype = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        if dtype is None:
+            return False
+        if dtype.arrow_type is not None:
+            return pa.types.is_decimal(dtype.arrow_type)
+        return dtype.objects == "decimal"
+
+    def _of_objects(self, ir: IRNode) -> bool:
+        """Whether ``ir`` is a column of Decimal objects in eager pandas, which
+        compare exactly, and not with every number."""
+        if not isinstance(ir, FieldRef):
+            return False
+        return self._holds_decimals(ir) and self.schema[ir.name].arrow_type is None
+
+    def _beside_decimals(self, sides: list[IRNode]) -> list[IRNode] | None:
+        """``sides`` with a constant as Arrow compares it exactly with the column of
+        decimals beside it. None where Arrow would not answer as the Decimal objects
+        of eager pandas do: it rounds a decimal beside a float."""
+        objects = any(map(self._of_objects, sides))
+        stored = [
+            self._decimal_type(side) if self._holds_decimals(side) else None
+            for side in sides
+        ]
+        out = []
+        for side, other in zip(sides, stored[::-1], strict=True):
+            if isinstance(side, IRLiteral):
+                value = _as_decimal(side.value, objects, other)
+                if value is not None:
+                    side = IRLiteral(value)
+                elif objects:
+                    return None
+            elif objects and not self._of_objects(side):
+                return None
+            out.append(side)
+        if objects and stored[0] != stored[1]:
+            if None not in stored and not _compare_in_arrow(*stored):
+                return None
+        return out
+
+    def _decimal_type(self, ir: IRNode) -> pa.DataType | None:
+        """The Arrow type of a column of decimals, if it is known."""
+        assert isinstance(ir, FieldRef)
+        held = self.schema[ir.name].arrow_type
+        if held is not None or self.file_schema is None:
+            return held
+        types = self.file_schema()
+        at = types.get_field_index(ir.name)
+        kind = types.field(at).type if at >= 0 else None
+        return kind if kind is not None and pa.types.is_decimal(kind) else None
 
     def _text_as_time(self, sides: list[IRNode]) -> list[IRNode] | None:
         """``sides`` with a date written as text as the time that eager pandas
@@ -338,12 +410,12 @@ class ArrowFilter:
         where the comparison is False. The Arrow filter sees those rows as
         null instead. A masked or Arrow column compares as Kleene null, which
         a pandas boolean filter also treats as False, so Arrow's semantics are
-        eager's there.
+        eager's there. (``numpy_nullable`` leaves times and objects in NumPy.)
         """
-        if self.dtype_backend is not None:
-            return False
         dt = self.schema.fields.get(name)
-        return dt is None or dt.na_semantics == "nan"
+        if dt is None or self.dtype_backend == "pyarrow":
+            return self.dtype_backend is None
+        return dt.na_semantics == "nan"
 
     def _is_categorical(self, ir: IRNode) -> bool:
         """Whether ``ir`` is a column read as an Arrow dictionary."""
@@ -383,6 +455,31 @@ class ArrowFilter:
             and dt.numpy_dtype is not None
             and np.dtype(dt.numpy_dtype).kind == "f"
         )
+
+
+def _as_decimal(value: object, objects: bool, stored: pa.DataType | None) -> object:
+    """``value`` as Arrow takes it beside a column of decimals of type ``stored``;
+    None for a value that Arrow would compare otherwise than Decimal objects do.
+    ``objects``: the column is one of objects in eager pandas."""
+    # (a Decimal does not compare with a NumPy integer)
+    if isinstance(value, (int, bool) if objects else (int, bool, np.integer)):
+        value = Decimal(int(value))
+    if not isinstance(value, Decimal) or not value.is_finite() or stored is None:
+        return None
+    _, digits, exponent = value.normalize().as_tuple()
+    assert isinstance(exponent, int)
+    whole = len(digits) + exponent if value else 0
+    if -exponent > stored.scale or whole > stored.precision - stored.scale:
+        # digits that the column does not hold: Arrow may have no type for both
+        return None
+    return pa.scalar(value, stored)
+
+
+def _compare_in_arrow(left: pa.DataType, right: pa.DataType) -> bool:
+    """Whether Arrow has a type that holds the decimals of both types."""
+    whole = max(left.precision - left.scale, right.precision - right.scale)
+    widest = 38 if max(left.bit_width, right.bit_width) <= 128 else 76
+    return whole + max(left.scale, right.scale) <= widest
 
 
 def _is_text(ir: IRNode) -> bool:

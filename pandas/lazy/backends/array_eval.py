@@ -2706,6 +2706,6 @@ class ArrayEvaluator:
 
         try:
             return _parallel_ufunc(ufunc, numpy_args, out)
-        except (TypeError, ValueError):
-            # Some edge cases may fail
+        except (TypeError, ValueError, ArithmeticError):
+            # Some edge cases may fail (ArithmeticError: a Decimal beside NaN)
             return None

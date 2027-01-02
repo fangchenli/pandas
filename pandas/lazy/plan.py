@@ -116,6 +116,7 @@ from pandas.lazy.type_inference import (
 )
 from pandas.lazy.types import (
     LazyDtype,
+    ObjectKind,
     Schema,
     column_names,
 )
@@ -153,6 +154,8 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
         return replace(out, object_in_eager=True) if masked else out
     first = dtypes[0]
     nullable = any(d.nullable for d in dtypes)
+    if any(d.objects != first.objects for d in dtypes):
+        return _unify_concat_dtypes([replace(d, objects=None) for d in dtypes])
 
     def _npdt(d: LazyDtype) -> Any:
         # ``numpy_dtype`` may be a numpy scalar *type* (from Arrow's
@@ -595,8 +598,17 @@ def _eager_scan_schema(
         if field.categorical is not None and field.arrow_type is not None:
             # the categories are in the data, which is not read here
             field = replace(field, categorical=None)
+        if dtype == object and name in arrow_schema.names:
+            field = replace(field, objects=_kind_of_objects(arrow_schema.field(name)))
         fields[name] = field
     return Schema(fields)
+
+
+def _kind_of_objects(column: pa.Field) -> ObjectKind | None:
+    """What Python objects pandas makes of the values of a file's column."""
+    if pa.types.is_decimal(column.type):
+        return "decimal"
+    return "date" if pa.types.is_date(column.type) else None
 
 
 def _csv_types_schema(

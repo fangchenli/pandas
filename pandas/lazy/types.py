@@ -27,6 +27,7 @@ from pandas.lazy.naming import extract_output_name
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
     )
     import weakref
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from pandas.lazy.ir import Call
 
 NASemantics = Literal["nan", "na", "arrow"]
+ObjectKind = Literal["decimal", "date"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,10 @@ class LazyDtype:
     # False and NaN), in which a missing value compares False (``!=``: True).
     # The engine does not read this; capture does, which promises eager's values.
     object_in_eager: bool = field(default=False, compare=False)
+    # What the values of a column of Python objects are, where the plan knows it:
+    # ``decimal.Decimal`` or ``datetime.date``, as for the DECIMAL and DATE columns of
+    # a file. As in eager pandas, a sum over no values is the whole number 0.
+    objects: ObjectKind | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.na_semantics is None:
@@ -404,7 +410,14 @@ class LazyDtype:
             parts.append(f"na={self.na_semantics}")
         if self.object_in_eager:
             parts.append("objects in eager")
+        if self.objects is not None:
+            parts.append(f"objects={self.objects}")
         return f"LazyDtype({', '.join(parts)})"
+
+
+def _not_compared(dtypes: Iterable[LazyDtype]) -> list[tuple[bool, str | None]]:
+    """What ``==`` of two types leaves out."""
+    return [(d.object_in_eager, d.objects) for d in dtypes]
 
 
 # LazyDtype by dtype object and nulls, across frames: a query reads its
@@ -596,8 +609,8 @@ class Schema:
             and self.index_fields == other.index_fields
             and [*self.index_fields] == [*other.index_fields]
             # (which the comparison of the types leaves out)
-            and [d.object_in_eager for d in self.fields.values()]
-            == [d.object_in_eager for d in other.fields.values()]
+            and _not_compared(self.fields.values())
+            == _not_compared(other.fields.values())
         )
 
     @property
@@ -657,7 +670,10 @@ class Schema:
                 )
             dtype = infer_expr_dtype(expr._ir, input_schema)
             fields[name] = dtype
-        if [*fields.items()] == [*input_schema.fields.items()]:
+        given = input_schema.fields
+        if [*fields.items()] == [*given.items()] and _not_compared(
+            fields.values()
+        ) == _not_compared(given.values()):
             return input_schema
         # A projection preserves the row index, so carry it through.
         return cls(fields, index_fields=dict(input_schema.index_fields))
