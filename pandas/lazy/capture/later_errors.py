@@ -39,7 +39,7 @@ def cast_here(expr: Expr, dtype: Dtype, what: str) -> Expr:
                     f"``{what}`` in a ``try``: an error would come when the query "
                     "runs, too late for its ``except``"
                 )
-        elif code.co_name == "capture":
+        elif code.co_name in ("capture", "_run"):  # (``_run`` is that of ``check``)
             break  # what called this is not the code
         frame = frame.f_back
     made = expr.cast(dtype)._ir

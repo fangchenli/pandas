@@ -160,15 +160,21 @@ def ranks_over(
     na_option: object,
     pct: object,
 ) -> Expr:
-    """``Series.rank`` of ``value`` within the rows of equal ``keys``."""
+    """``Series.rank`` of ``value`` within the rows of equal ``keys``.
+
+    ``value`` is a plain column if the ``method`` is "first".
+    """
     if (
-        method not in ("average", "min", "max", "dense")
+        method not in ("average", "min", "max", "dense", "first")
         or na_option != "keep"
         or not isinstance(ascending, bool)
         or not isinstance(pct, bool)
     ):
-        raise Unsupported("a rank by order of appearance, or of missing values")
-    rank = _over(value.rank(str(method), descending=not ascending), keys)
+        raise Unsupported("a rank of missing values")
+    shared = "min" if method == "first" else str(method)
+    rank = _over(value.rank(shared, descending=not ascending), keys)
+    if method == "first":  # equal values in the order of the rows
+        rank = rank + value.row_number().over([*keys, value]) - 1
     if not pct:
         return rank
     return rank / _over(rank.max() if method == "dense" else value.count(), keys)

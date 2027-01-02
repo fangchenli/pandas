@@ -1043,6 +1043,8 @@ class CaptureSeries(Proxy):
     ) -> Any:
         rows, value = self._plan()
         refuse_unranked(dtype_of(rows, value))
+        if method == "first":
+            value = rows.as_column("ranked", value)
         ranks = ranks_over(value, [], method, ascending, na_option, pct)
         return self._with(ranks, self.name)
 

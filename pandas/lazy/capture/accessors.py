@@ -380,6 +380,13 @@ class _StrMethods:
         return text.str.contains(pat, regex=regex)
 
     @staticmethod
+    def match(text: Expr, pat: str) -> Expr:
+        if not isinstance(pat, str) or re.match(r"\(\?[a-zA-Z]", pat):
+            raise Unsupported("a compiled pattern, or one with flags")
+        re.compile(pat)  # raises as eager does
+        return text.str.contains(f"^(?:{pat})", regex=True)
+
+    @staticmethod
     def startswith(text: Expr, pat: str) -> Expr:
         return text.str.startswith(pat)
 
