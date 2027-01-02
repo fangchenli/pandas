@@ -60,6 +60,10 @@ from pandas.lazy.capture.base import (
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import table
+from pandas.lazy.capture.file_objects import (
+    holds_dates,
+    holds_decimals,
+)
 from pandas.lazy.capture.later_errors import cast_here
 from pandas.lazy.capture.numbered import (
     holds_numbers,
@@ -127,6 +131,7 @@ from pandas.lazy.capture.values import (
     may_miss,
     missing_value,
     refuse_numbered,
+    stored_literal,
     replacements,
     share_dtype,
     split_missing,
@@ -724,7 +729,9 @@ class CaptureSeries(Proxy):
             )
         if not can_store(self._dtype(), value):
             raise Unsupported("a value of another type")
-        return self._with(expr.fill_null(literal(value)), self.name)
+        return self._with(
+            expr.fill_null(stored_literal(self._dtype(), value)), self.name
+        )
 
     @captured
     def clip(self, lower: Any = None, upper: Any = None) -> Any:
@@ -782,17 +789,21 @@ class CaptureSeries(Proxy):
             raise Unsupported("a condition from other rows")
         if not cond._dtype().is_boolean() or cond._dtype().nullable:
             raise Unsupported("a condition that is not true or false")
-        if not (dtype.is_numeric() or dtype.is_string()):
+        if not (dtype.is_numeric() or dtype.is_string() or dtype.objects):
             raise Unsupported("a column that is not numbers or text")
         test = cond._plan()[1]
         stored = dtype.to_pandas_dtype()
         if isinstance(other, CaptureSeries):
             if other._plan()[0] is not rows or (
                 other._dtype().to_pandas_dtype() != dtype.to_pandas_dtype()
+                or other._dtype().objects != dtype.objects
             ):
                 raise Unsupported("replacements of other rows or another type")
             value = other._plan()[1]
         elif is_missing(other):
+            if dtype.objects is not None:
+                chosen = when(test if keep else ~test).then(expr).otherwise(None)
+                return self._with(chosen, self.name)
             if UNRUN.get() and isinstance(stored, np.dtype) and stored.kind in "iu":
                 # (eager pandas keeps the type if no row is left out)
                 expr, stored = expr.cast(FLOAT64), FLOAT64
@@ -800,7 +811,12 @@ class CaptureSeries(Proxy):
                 raise Unsupported("a type without missing values")
             value = missing_value(stored)
         elif can_store(dtype, other):
-            value = literal(other)
+            value = stored_literal(dtype, other)
+        elif holds_decimals(dtype):
+            raise Unsupported(
+                "a replacement beside decimals that is none: use a whole number or a "
+                "Decimal, or column.astype(float) first"
+            )
         else:
             raise Unsupported("a replacement of another type")
         first, second = (expr, value) if keep else (value, expr)
@@ -808,6 +824,8 @@ class CaptureSeries(Proxy):
         if dtype.is_string():
             schema = rows.reading([chosen]).schema
             return self._with(stored_as(chosen, stored, schema), self.name)
+        if dtype.objects is not None:
+            return self._with(chosen, self.name)
         return self._with(chosen.cast(stored), self.name)
 
     @captured
@@ -932,6 +950,8 @@ class CaptureSeries(Proxy):
         old = have.to_pandas_dtype()
         if not isinstance(dtype, type) and dtype == old:
             return self
+        if have.objects is not None:
+            return self._objects_as(have, dtype)
         numbers = have.categorical is None and (have.is_numeric() or have.is_boolean())
         whole = numbers and np.dtype(have.numpy_dtype).kind in "iu"
         if dtype is str or (isinstance(dtype, str) and dtype == "str"):
@@ -964,6 +984,21 @@ class CaptureSeries(Proxy):
         ) or not (numbers or have.is_string()):
             raise Unsupported(f"astype({dtype!r}) from {old}")
         return self._with(cast_here(self._plan()[1], want, "astype"), self.name)
+
+    def _objects_as(self, have: LazyDtype, dtype: Any) -> CaptureSeries:
+        """``astype`` of decimals or dates, as a plan."""
+        try:
+            want = pandas_dtype(dtype)
+        except TypeError as err:
+            raise Unsupported(f"astype({dtype!r}): {err}") from None
+        number = want.kind in "iuf" and isinstance(want, (np.dtype, BaseMaskedDtype))
+        if holds_decimals(have) and number:
+            return self._with(cast_here(self._plan()[1], want, "astype"), self.name)
+        if holds_dates(have) and (
+            (isinstance(want, np.dtype) and want.kind == "M") or want == "str"
+        ):
+            return self._with(self._plan()[1].cast(want), self.name)
+        raise Unsupported(f"astype({dtype!r}) of a column of {have.objects} objects")
 
     def rename(self, index: Any = None, **kwargs: Any) -> Any:
         if kwargs or not (index is None or isinstance(index, str)):

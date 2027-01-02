@@ -79,6 +79,17 @@ def check_may_run(what: str) -> None:
         raise NeedsRows(f"{what} needs the rows")
 
 
+def _check_objects(op: Callable[..., Expr], left: LazyDtype, right: LazyDtype) -> None:
+    """Refuse what pandas does not do with Decimal and date objects."""
+    from pandas.lazy.capture.file_objects import check_operator
+    from pandas.lazy.capture.rows import Unsupported
+
+    try:
+        check_operator(f"__{op.__name__}__", left, right)
+    except Unsupported as err:
+        raise NeedsRows(str(err)) from None
+
+
 class Unknown:
     """A number, time or text that a query gives: the total of a column, or what
     was computed from such totals.
@@ -107,6 +118,9 @@ class Unknown:
             right = lit(other)
         else:
             _refuse("arithmetic with an array")
+        beside = _dtype_of(right)
+        if self.dtype.objects or beside.objects:
+            _check_objects(op, self.dtype, beside)
         expr = op(right, self.expr) if swapped else op(self.expr, right)
         return Unknown(expr._ir, _dtype_of(expr))
 

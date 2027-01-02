@@ -39,6 +39,10 @@ from pandas.lazy.capture.categories import (
 )
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.concat import stack_rows
+from pandas.lazy.capture.file_objects import (
+    holds_dates,
+    holds_decimals,
+)
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.joins import asof_unrun
@@ -256,6 +260,10 @@ class CapturedPandas(_CapturedModule):
         return self._read("to_datetime", read, arg, args, kwargs)
 
     def to_numeric(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
+        if UNRUN.get() and isinstance(arg, CaptureSeries):
+            if holds_decimals(arg._dtype()) and not args and not kwargs:
+                return arg._cast_unrun(arg._dtype(), float)
+
         def read(values: pd.Series) -> pd.Series | None:
             if args or not _reads(kwargs):
                 return None
@@ -420,6 +428,9 @@ def _dates_unrun(
         raise NeedsRows("pandas.to_datetime with options, or not of ISO dates")
     if dtype.is_datetime():
         return text
+    if holds_dates(dtype):
+        # (the seconds are what pandas makes of datetime.date)
+        return text._with(text._plan()[1].cast("datetime64[s]"), text.name)
     if not dtype.is_string():
         raise NeedsRows("pandas.to_datetime of something that is not text")
     return text._with(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
+import math
 import re
 from typing import (
     TYPE_CHECKING,
@@ -182,6 +184,30 @@ def _texts_of(ir: IRNode) -> set[object]:
     return {None}
 
 
+def _floats(width: int) -> str:
+    return "REAL" if width == 4 else "DOUBLE"
+
+
+def _check_decimals(ir: Call, kinds: list[str]) -> None:
+    """Refuse a float constant that a database would read as another number.
+
+    Python compares a Decimal with the float 0.05 exactly, and that float is a little
+    more than 0.05. To a database it is 0.05.
+    """
+    if "decimal" not in kinds:
+        return
+    for arg in ir.args:
+        value = unaliased(arg)
+        if not isinstance(value, Literal) or not isinstance(value.value, float):
+            continue
+        given = float(value.value)
+        if math.isfinite(given) and Decimal(given) != Decimal(repr(given)):
+            raise SQLWriteError(
+                f"a Decimal beside the float {given!r}, which is not exactly "
+                f"{given!r}: use Decimal({str(given)!r})"
+            )
+
+
 class Values:
     """Expressions over the columns of a block."""
 
@@ -199,9 +225,12 @@ class Values:
     def _kind(self, ir: IRNode) -> str:
         """The NumPy kind of a value ("i", "u", "f", "b", "M", "m", "O") or "text".
 
-        "c" is text of known categories, which sorts by their order.
+        "c" is text of known categories, which sorts by their order. "decimal" and
+        "date" are columns of Python's objects, from DECIMAL and DATE.
         """
         dtype = self._dtype(ir)
+        if dtype.objects is not None:
+            return dtype.objects
         if dtype.categorical is not None:
             if not isinstance(dtype.categorical.categories.dtype, StringDtype):
                 raise SQLWriteError("categories that are not text")
@@ -313,6 +342,11 @@ class Values:
             if ir.function != "add" or kinds != ["text", "text"]:
                 raise SQLWriteError(f"{ir.function} of text")
             return Column(both(exp.DPipe, a.sql, b.sql), missing)
+        _check_decimals(ir, kinds)
+        if "date" in kinds:
+            raise SQLWriteError(
+                "arithmetic with a DATE: pandas.to_datetime(column) gives times"
+            )
         if ir.function == "subtract" and kinds == ["M", "M"]:
             # (DATE values give a number of days)
             a, b = _as_time(a), _as_time(b)
@@ -350,6 +384,7 @@ class Values:
             (a, b), _ = self._numbers(ir)
         if "c" in kinds and ir.function not in ("equal", "not_equal"):
             raise SQLWriteError("< or > of categories")
+        _check_decimals(ir, kinds)
         test = both(_COMPARE[ir.function], a.sql, b.sql)
         return self._answer(ir, test, a.missing or b.missing)
 
@@ -840,7 +875,14 @@ class Values:
             return c
         if after == "f" and before in ("i", "u", "f", "b", "text"):
             sql = cast(c.sql, "INT") if before == "b" else c.sql
-            return Column(cast(sql, "REAL" if width == 4 else "DOUBLE"), c.missing)
+            return Column(cast(sql, _floats(width)), c.missing)
+        if before == "decimal" and after in ("f", "i"):
+            sql = exp.Trunc(this=c.sql) if after == "i" else c.sql
+            to = _INTEGERS[width] if after == "i" else _floats(width)
+            return Column(cast(sql, to), c.missing)
+        if before == "date" and after in ("M", "text"):
+            to = "TIMESTAMP" if after == "M" else "TEXT"
+            return Column(cast(c.sql, to), c.missing)
         if after == "M" and before == "text":
             return Column(cast(c.sql, "TIMESTAMP"), c.missing)
         if after == "i" and before in ("i", "u", "b", "text"):
@@ -899,10 +941,10 @@ class Values:
         if kind == "b":
             x = cast(x, "INT")
         if f == "sum":
-            if kind not in ("i", "u", "f", "b"):
+            if kind not in ("i", "u", "f", "b", "decimal"):
                 raise SQLWriteError("sum() of values that are not numbers")
             out = make(exp.Sum(this=x))
-            if kind != "f":  # (databases give a wider type)
+            if kind not in ("f", "decimal"):  # (databases give a wider type)
                 out = cast(out, "BIGINT")
             return Column(coalesce(out, number(0)) if empty else out, False)
         if f in ("std", "var"):
@@ -921,7 +963,7 @@ class Values:
                 raise SQLWriteError("a quantile that is one of the values")
             if kind == "M" and (over is not None or self.dialect != "duckdb"):
                 raise SQLWriteError("a quantile of times (written for DuckDB only)")
-            if kind == "f" and self.dialect == "duckdb":
+            if kind in ("f", "decimal") and self.dialect == "duckdb":
                 # (of a DECIMAL, such as w * 1.5, it has no more digits than that)
                 x = cast(x, "DOUBLE")
             share = exp.PercentileCont(this=number(ir.kwargs.get("q", 0.5)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 import math
 from typing import (
     TYPE_CHECKING,
@@ -186,6 +187,11 @@ def constant(value: object) -> exp.Expr:
         if math.isinf(value):
             raise SQLWriteError("infinity as a constant")
         text = number(repr(abs(value)))
+        return text if value >= 0 else exp.Neg(this=text)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise SQLWriteError(f"{value} as a constant")
+        text = number(format(abs(value), "f"))
         return text if value >= 0 else exp.Neg(this=text)
     if isinstance(value, str):
         return string(value)

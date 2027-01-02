@@ -17,6 +17,7 @@ from pandas.lazy.capture.base import (
     captured,
     unwrap,
 )
+from pandas.lazy.capture.file_objects import check_operator
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.numbered import (
     holds_numbers,
@@ -129,6 +130,7 @@ def _binary(name: str) -> Callable[..., Any]:
         if name in _NOT_OF_BOOLEANS and all(kind.is_boolean() for kind in given):
             raise Unsupported("a division or power of booleans, an error in eager")
         _refuse_categories(name, *given)
+        check_operator(name, *given)
         expr = op(rhs, lhs) if name in _REFLECTED else op(lhs, rhs)
         return self._with(expr, label)
 

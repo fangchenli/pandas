@@ -29,6 +29,10 @@ from pandas.lazy.capture.base import (
     columns_beside,
     wrap,
 )
+from pandas.lazy.capture.file_objects import (
+    AS_TIMES,
+    holds_dates,
+)
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.unrun import (
     UNRUN,
@@ -68,6 +72,10 @@ class Accessor:
 
     def __getattr__(self, name: str) -> Any:
         series = self._series
+        if self._kind == "dt" and series._expr is not None:
+            assert series._rows is not None
+            if holds_dates(dtype_of(series._rows, series._expr)):
+                raise Unsupported(AS_TIMES)
         if self._kind == "dt" and getattr(series, "_periods", None) is not None:
             return _of_periods(series, name)
         if series._expr is None:
