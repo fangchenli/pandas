@@ -17,6 +17,7 @@ from pandas.lazy.optimize.cardinality import (
     compute_column_stats,
     estimate_selectivity,
 )
+from pandas.lazy.plan import ParquetSource
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -221,3 +222,18 @@ def test_different_texts_of_a_file(tmp_path):
 
     few = scan(str(folder), format="parquet").filter(col("state") == "state 7")
     assert few._get_optimized_plan().estimate_row_count() == 2 * rows // 50
+
+
+@pytest.mark.parametrize("kind", ["folder", "pattern", "url", "url pattern"])
+def test_filter_of_files_by_any_path(tmp_path, kind):
+    # (the filter was left out for patterns and URLs, and with it the plans that
+    # small tables get)
+    for i in range(3):
+        frame = pd.DataFrame({"k": np.arange(1000) + 1000 * i, "v": 1.0})
+        frame.to_parquet(tmp_path / f"{i}.parquet")
+    path = tmp_path.as_uri() if kind.startswith("url") else str(tmp_path)
+    if kind.endswith("pattern"):
+        path += "/*.parquet"
+    source = ParquetSource(path, predicate=col("k") < 30)
+    assert source.estimate_row_count() <= 100
+    assert ParquetSource(path).estimate_row_count() == 3000

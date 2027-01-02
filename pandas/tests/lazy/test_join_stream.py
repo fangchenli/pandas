@@ -323,7 +323,9 @@ class TestGroupBy:
 
         expected = query(frame.lazy()).collect()
         memory = MemoryBudget(parse_size("17MB"))
-        got = query(scan(str(out))).collect(memory_budget=memory)
+        # (the rows that are held depend on how many threads read)
+        with pd.option_context("compute.lazy.threads", 4):
+            got = query(scan(str(out))).collect(memory_budget=memory)
         tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-9)
         assert True in compacted
         assert memory.spilled_bytes == 0

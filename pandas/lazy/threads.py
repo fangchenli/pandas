@@ -33,6 +33,7 @@ from typing import (
     TypeVar,
 )
 
+from pandas.lazy.control_groups import control_groups
 from pandas.lazy.cost import MAX_WORKERS
 
 if TYPE_CHECKING:
@@ -51,13 +52,32 @@ _lock = threading.Lock()
 
 
 def usable_cpus() -> int:
-    """CPUs this process may run on (its affinity mask where the platform
-    has one: a container or ``taskset`` often allows fewer than the
-    machine has)."""
+    """CPUs this process may run on (its affinity mask where the platform has one, and
+    the processor time that its container gets: often fewer than the machine has)."""
     try:
-        return max(1, len(os.sched_getaffinity(0)))
+        n = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
-        return os.cpu_count() or 1
+        n = os.cpu_count() or 1
+    return max(1, min(n, _cpus_of_container() or n))
+
+
+@cache
+def _cpus_of_container() -> int | None:
+    """How many CPUs the limits of this process's control groups are worth, rounded up;
+    None without one. With more threads, all of them stop once the time is used up."""
+    found = []
+    for group in control_groups("cpu"):
+        try:
+            if (group / "cpu.max").exists():
+                time, period = (group / "cpu.max").read_text(encoding="ascii").split()
+            else:
+                time = (group / "cpu.cfs_quota_us").read_text(encoding="ascii")
+                period = (group / "cpu.cfs_period_us").read_text(encoding="ascii")
+            if int(time) > 0:
+                found.append(-(-int(time) // int(period)))
+        except (OSError, ValueError):  # no limit: "max"
+            continue
+    return min(found, default=None)
 
 
 @cache
@@ -73,7 +93,7 @@ def usable_cores() -> int:
         }
     except (AttributeError, OSError):
         return usable_cpus()
-    return max(1, len(cores))
+    return max(1, min(len(cores), usable_cpus()))
 
 
 def thread_count() -> int:

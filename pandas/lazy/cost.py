@@ -26,9 +26,10 @@ from pandas._config import get_option
 # ``compute.lazy.morsel_size`` option (None = use this default).
 MORSEL_SIZE = 131_072
 
-# 4P+4E Apple Silicon measured ~5.5x at 8 threads on compute-bound
-# kernels; more threads add nothing.
-MAX_WORKERS = 8
+# The engine was measured on up to 16 CPUs (8 cores with two hardware threads each),
+# where steps over whole columns take one thread a core (``threads.threads_for``). More
+# than these mostly wait for each other at Python's lock.
+MAX_WORKERS = 32
 
 
 def get_morsel_size() -> int:

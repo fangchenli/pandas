@@ -128,7 +128,7 @@ lazy_concurrent_pipelines_doc = """
 lazy_threads_doc = """
 : int or None
     Number of threads the lazy engine's parallel stages use. None (the
-    default) uses the CPUs available to the process, at most 8.
+    default) uses the CPUs available to the process, at most 32.
 """
 
 

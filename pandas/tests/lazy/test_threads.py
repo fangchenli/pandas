@@ -116,6 +116,31 @@ def test_usable_cores():
     assert 1 <= threads.usable_cores() <= threads.usable_cpus()
 
 
+@pytest.mark.parametrize(
+    "limits, expected",
+    [
+        ({"cpu.max": "150000 100000\n"}, 2),
+        ({"cpu.max": "max 100000\n"}, None),
+        ({"cpu.cfs_quota_us": "300000\n", "cpu.cfs_period_us": "100000\n"}, 3),
+        ({"cpu.cfs_quota_us": "-1\n", "cpu.cfs_period_us": "100000\n"}, None),
+        ({}, None),
+    ],
+)
+def test_cpus_of_a_container(monkeypatch, tmp_path, limits, expected):
+    inner = tmp_path / "pod"
+    inner.mkdir()
+    for name, value in limits.items():
+        (inner / name).write_text(value, encoding="ascii")
+    monkeypatch.setattr(threads, "control_groups", lambda kind: [inner, tmp_path])
+    found = threads._cpus_of_container.__wrapped__()
+    assert found == expected
+    monkeypatch.setattr(threads, "_cpus_of_container", lambda: found)
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: range(64), raising=False)
+    assert threads.usable_cpus() == (expected or 64)
+    assert threads.thread_count() == (expected or MAX_WORKERS)
+
+
 def test_arrow_use_threads():
     from concurrent.futures import ThreadPoolExecutor
 

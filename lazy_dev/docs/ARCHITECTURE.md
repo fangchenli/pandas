@@ -320,6 +320,8 @@ from happening:
 - **One thread for each core** for steps over whole columns
   (`threads.usable_cores`): they wait for memory, and a core's second hardware
   thread only adds to the wait. Morsels fit in the cache and use every thread.
+- **As many threads as there are CPUs**, at most 32 (`cost.MAX_WORKERS`), and no more than
+  a container's limit of processor time is worth (`threads.usable_cpus`).
 - **Long morsels in parts.** A date filter may keep all rows of a few morsels and
   none of the others, which left the work to a few threads. A long morsel runs its
   first rows, and if many are kept the rest goes back in smaller parts. This

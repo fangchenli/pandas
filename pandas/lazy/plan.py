@@ -1049,18 +1049,13 @@ class ParquetSource(LogicalPlan):
         """Estimate row count from Parquet metadata."""
         try:
             path = self.path
-            if self.pieces is None and (is_url(path) or is_pattern(path)):
+            if self.pieces is not None:
+                row_count = self.pieces.num_rows
+            elif is_url(path) or is_pattern(path):
                 files = self._files()
                 if not files:
                     return None
-                # Sum row counts from all files
-                total = 0
-                for f in files:
-                    total += footer(f).num_rows
-                return total
-
-            if self.pieces is not None:
-                row_count = self.pieces.num_rows
+                row_count = sum(footer(f).num_rows for f in files)
             elif os.path.isdir(path):
                 # Directory: ParquetFile rejects it; count via the Dataset API.
                 row_count = ds.dataset(path, format="parquet").count_rows()

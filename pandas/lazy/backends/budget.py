@@ -36,6 +36,8 @@ from pandas._config import get_option
 from pandas._libs import lazy_memory
 from pandas.errors import PerformanceWarning
 
+from pandas.lazy.control_groups import control_groups
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -103,30 +105,15 @@ def available_memory() -> int | None:
     return free
 
 
-_CONTROL_GROUPS = Path("/sys/fs/cgroup")
-
-
 @functools.cache
 def _memory_limits() -> list[tuple[Path, int]]:
     """Linux's control groups that this process is in and that have a memory limit,
     with that."""
-    try:
-        own = Path("/proc/self/cgroup").read_text(encoding="ascii")
-    except (OSError, ValueError):
-        return []
     found = []
-    for line in own.splitlines():
-        _, names, path = line.split(":", 2)
-        if names and "memory" not in names.split(","):
-            continue
-        root = _CONTROL_GROUPS / "memory" if names else _CONTROL_GROUPS
-        group = root / path.strip("/")
-        for at in (group, *group.parents):
-            most = _number_in(at, "memory.max", "memory.limit_in_bytes")
-            if 0 < most < 1 << 60:
-                found.append((at, most))
-            if at == root:
-                break
+    for group in control_groups("memory"):
+        most = _number_in(group, "memory.max", "memory.limit_in_bytes")
+        if 0 < most < 1 << 60:
+            found.append((group, most))
     return found
 
 

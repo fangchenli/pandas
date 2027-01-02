@@ -72,11 +72,12 @@ All answers are equal. The first runs download as much as before.
 
 - **q2 and q16** take 1.8 and 1.6 s on three machines against 1.5 and 1.4 s alone.
 - **Workers download files again for every query.** The engine on one machine keeps them.
-- **The engine uses at most 8 threads** (`cost.MAX_WORKERS`), and the machine has 16
-  hardware threads, so half of the CPU is the most that it can use when nothing is being
-  downloaded. Whether `compute.lazy.threads` of 16 is faster here has not been measured. The
-  processor time is about that of DuckDB (660 and 690 core-seconds for the fastest runs).
-- **q17, q20 and q3** take 2 to 5 times as long as DuckDB with the files in memory.
+- **Two causes of the distance to DuckDB are fixed since** and not measured on Azure yet. The
+  engine used at most 8 threads, and the machine has 16 hardware threads. And for files at
+  URLs the planner left filters out when it estimated how large a table is, so q2, q4, q9,
+  q17 and q20 got other plans than from local files (at scale 10 on 4 cores q17 takes 0.7 s
+  instead of 1.4, q20 0.7 instead of 1.2). The processor time was about that of DuckDB before
+  (660 and 690 core-seconds for the fastest runs).
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after

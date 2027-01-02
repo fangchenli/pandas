@@ -68,7 +68,8 @@ SQL: [SQL.md](SQL.md) lists what is refused.
 - **Small frames.** A query costs about half a millisecond to plan and start. A single
   filter is faster than eager pandas only from some hundred thousand rows on; a group-by
   or a join is about level at 1,000 rows.
-- **More than 8 threads** help little: short steps on one thread lie between the long ones.
+- **More than 8 threads** help little in memory: short steps on one thread lie between the
+  long ones. Decoding files takes all of them.
 - **What is still read whole**, see [LARGER_THAN_MEMORY.md](LARGER_THAN_MEMORY.md).
 - **Several machines** ([DISTRIBUTED.md](DISTRIBUTED.md)): run in one process and in
   containers on one host, not yet on a cluster.
