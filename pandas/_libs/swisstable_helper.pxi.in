@@ -123,40 +123,18 @@ cdef bint find_range_{{dtype}}(
     """
     Whether values cover a range of at most limit integers, which is then written.
 
-    Runs without the GIL. Scattered values are found after a few of them.
+    values must be contiguous. Runs without the GIL. Scattered values are found
+    after a few of them.
     """
     cdef:
-        Py_ssize_t i = 0, n = len(values), block = 64, end
-        {{c_type}} val, lo, hi
-        {{'u' + c_type.lstrip('u')}} width = 0
-        bint found = True
+        size_t n = len(values)
+        bint found
 
     # The table for a range has 32-bit values
     if n == 0 or n >= UINT32_MAX:
         return False
     with nogil:
-        if values.strides[0] == sizeof({{c_type}}):
-            found = swiss_{{table}}_range_find_range(
-                &values[0], n, limit, low, capacity
-            )
-        else:
-            # As swiss_{{table}}_range_find_range, through the stride
-            lo = hi = values[0]
-            while i < n:
-                end = min(i + block, n)
-                while i < end:
-                    val = values[i]
-                    lo = val if val < lo else lo
-                    hi = val if val > hi else hi
-                    i += 1
-                width = <{{'u' + c_type.lstrip('u')}}>hi - <{{'u' + c_type.lstrip('u')}}>lo
-                if width >= limit:
-                    found = False
-                    break
-                block = 4096
-            if found:
-                low[0] = lo
-                capacity[0] = <size_t>width + 1
+        found = swiss_{{table}}_range_find_range(&values[0], n, limit, low, capacity)
     return found
 
 {{endif}}
@@ -258,6 +236,10 @@ cdef class Swiss{{name}}Map(SwissMap):
         result_mask : ndarray[uint8], if mask is given
             True for the missing value in the uniques.
         """
+        # One copy is faster than several loops with strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
+
         {{if has_range}}
         cdef:
             {{c_type}} low
@@ -301,9 +283,6 @@ cdef class Swiss{{name}}Map(SwissMap):
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
             intp_t[::1] labels
 
-        # The loops are faster without strides
-        if values.strides[0] != sizeof({{c_type}}):
-            values = np.ascontiguousarray(values)
         data = &values[0]
         if uses_mask:
             if len(mask) != n:
@@ -418,6 +397,10 @@ cdef class Swiss{{name}}Map(SwissMap):
         uniques : ndarray[{{dtype}}]
         labels : ndarray[intp]
         """
+        # One copy is faster than several loops with strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
+
         {{if has_range}}
         cdef:
             {{c_type}} low
@@ -462,9 +445,6 @@ cdef class Swiss{{name}}Map(SwissMap):
             {{c_type}}[::1] uniques = np.empty(n, dtype=np.{{dtype}})
             intp_t[::1] labels = np.empty(n, dtype=np.intp)
 
-        # The loops are faster without strides
-        if values.strides[0] != sizeof({{c_type}}):
-            values = np.ascontiguousarray(values)
         data = &values[0]
         if uses_mask:
             if len(mask) != n:
@@ -540,6 +520,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     """
     Return whether each element of arr is in values, NaNs being equal.
     """
+    # One copy is faster than several loops with strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+
     {{if has_range}}
     cdef:
         {{c_type}} low
@@ -638,6 +622,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     Returns None if values has a value twice or a NaN: a join on such keys
     is not a lookup.
     """
+    # One copy is faster than several loops with strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+
     {{if has_range}}
     cdef:
         {{c_type}} low
@@ -747,6 +735,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     na_pos : int
         Position in keys of the masked values, -1 if there are none.
     """
+    # One copy is faster than several loops with strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+
     {{if has_range}}
     cdef:
         {{c_type}} low
@@ -783,9 +775,6 @@ cdef class Swiss{{name}}Map(SwissMap):
         int64_t[::1] counts
         {{endif}}
 
-    # The loops are faster without strides
-    if values.strides[0] != sizeof({{c_type}}):
-        values = np.ascontiguousarray(values)
     data = &values[0]
     if uses_mask:
         if len(mask) != n:
@@ -925,6 +914,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     if keep not in ("first", "last", False):
         raise ValueError('keep must be either "first", "last" or False')
 
+    # One copy is faster than several loops with strides
+    if values.strides[0] != sizeof({{c_type}}):
+        values = np.ascontiguousarray(values)
+
     {{if has_range}}
     if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
         try:
@@ -933,9 +926,6 @@ cdef class Swiss{{name}}Map(SwissMap):
             pass
 
     {{endif}}
-    # The loops are faster without strides
-    if values.strides[0] != sizeof({{c_type}}):
-        values = np.ascontiguousarray(values)
     data = &values[0]
     if uses_mask:
         if len(mask) != n:
@@ -1107,6 +1097,10 @@ cdef class Swiss{{name}}Locations(HashTable):
         self.filled = True
         if uses_mask and len(mask) != n:
             raise ValueError("mask and values differ in length")
+
+        # One copy is faster than several loops with strides
+        if values.strides[0] != sizeof({{c_type}}):
+            values = np.ascontiguousarray(values)
 
         {{if has_range}}
         if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
