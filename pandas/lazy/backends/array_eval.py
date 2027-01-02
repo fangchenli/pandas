@@ -2248,6 +2248,10 @@ class ArrayEvaluator:
                     if pa.types.is_decimal(arr.type):
                         floats = decimals_as_floats(getattr(arr, "_pa_array", arr))
                         return floats.astype(dtype, copy=False)
+                if kind == "b" and pa.types.is_boolean(arr.type):
+                    # (a NumPy bool for what follows: Arrow's is three-valued, and
+                    # eager has no product of one with objects)
+                    return copied_to_numpy(getattr(arr, "_pa_array", arr), "values")
                 to = self._dtype_to_arrow(resolved)
                 if kind in "iu" and not rounds:
                     return _to_plain_integers(arr, to)

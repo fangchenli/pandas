@@ -163,7 +163,9 @@ or `decimal.Decimal` objects:
   (`backends/arrow/decimals.py`: the nearest float, as `float(Decimal)`; Arrow's own
   cast is off in the last bit for 13% of values);
 - the functions under `.dt`: `dt.date` gives the dates, any other works on a cast to
-  `datetime64[s]`, the timestamp at midnight.
+  `datetime64[s]`, the timestamp at midnight;
+- sums, differences, products, negations and absolute values of decimals, and their
+  `sum` and `mean`, as far as the digits go (below).
 
 Two decimal columns meet (a comparison, `coalesce`, a join key, a concat) only if their
 Arrow types are equal: Arrow has no type for both in every case.
@@ -174,9 +176,32 @@ under "and" and "or" stay as they are there. Any other condition is completed on
 (`fill_null`, with True for `!=`, and a cast to a NumPy bool), so what follows, such as a
 negation or a sum, is the same as for objects. A rank becomes `float64` in the same way.
 
+**Arithmetic on decimals.** Python's `Decimal` keeps 28 digits and rounds beyond them;
+an Arrow decimal keeps 38, and the type of a result has room for the digits of both
+types (`decimal128(15, 2)` times itself is `decimal128(31, 4)`), so a third factor would
+not fit. The analysis therefore follows the smallest and the largest value that each
+column and each result can have, as whole numbers of the last place. They start from
+the statistics in the files' footers (`ParquetSource.decimal_extremes`), or from the
+digits of the type for a file without them. Before `+`, `-` or `*` each operand is cast
+to the digits its values have, and a result stays Arrow if
+
+- its largest value has at most 28 digits, so Python would not round it either;
+- the other operand is such a column or result, a whole number or a `Decimal` with all
+  its digits written (`Decimal("1.5")`, not `Decimal("1E+2")` or `Decimal("-0.00")`);
+- a product cannot be a zero below zero (`Decimal("-1.5") * Decimal("0.00")` is
+  `Decimal("-0.000")`, which Arrow does not have): one side is never zero, or the other
+  never below it.
+
+The result is a value like a column's for all the uses above, with its own Arrow type.
+
+A `sum` stays Arrow if the values have at most 19 digits: fewer than 2**63 of them add
+up within 38. The pass puts a projection above the aggregate or window, which makes the
+objects' result of it: the whole number 0 where no value was there, and for a `mean` the
+float nearest to the sum, divided by the count (a count added next to the sum).
+
 Any other use makes the column objects from the read on: a difference of dates, a
-comparison with text, an index; for decimals a sum, a mean, any arithmetic, a comparison
-with a float, a cast to text. The analysis runs for dates and then for decimals, each
+comparison with text, an index; for decimals a division, a power, arithmetic with a
+float or with a column of whole numbers, a running sum, a cast to text. The analysis runs for dates and then for decimals, each
 twice: first to find the columns, then to rewrite the expressions. `held_in_arrow` also
 returns the declared types, to which the result is converted. It does nothing if another
 column's type would change, for `optimize=False`, a `dtype_backend`, `preserve_index`

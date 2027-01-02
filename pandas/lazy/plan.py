@@ -679,6 +679,44 @@ def _parquet_decimal_columns(files: list[str]) -> dict[str, pa.DataType]:
     }
 
 
+def _parquet_decimal_extremes(files: list[str]) -> dict[str, tuple[int, int]]:
+    """The smallest and the largest value of decimal columns of ``files``, as whole
+    numbers of the last place, by the statistics of the footers (no data is read).
+    Without the columns of which a row group does not tell."""
+    names = set(_parquet_decimal_columns(files))
+    found: dict[str, tuple[int, int]] = {}
+    unknown = set()
+    for path in files:
+        meta = footer(path)
+        at = {
+            meta.schema.column(c).path: c
+            for c in range(meta.num_columns)
+            if meta.schema.column(c).path in names
+        }
+        for rg in range(meta.num_row_groups):
+            group = meta.row_group(rg)
+            for name, c in at.items():
+                column = group.column(c)
+                told = column.statistics
+                if told is None or not told.has_min_max:
+                    if told is None or told.null_count != column.num_values:
+                        unknown.add(name)
+                    continue
+                low, high = (_whole_number(v) for v in (told.min_raw, told.max_raw))
+                if name in found:
+                    low, high = min(low, found[name][0]), max(high, found[name][1])
+                found[name] = low, high
+    return {name: found[name] for name in found if name not in unknown}
+
+
+def _whole_number(stored: object) -> int:
+    """A decimal of a footer's statistics as Parquet stores it."""
+    if isinstance(stored, bytes):
+        return int.from_bytes(stored, "big", signed=True)
+    assert isinstance(stored, int)
+    return stored
+
+
 def _parquet_null_columns(files: list[str]) -> tuple[frozenset[str], frozenset[str]]:
     """Columns with a null in any row group, and columns of which a file does not
     tell, from the Parquet footers (no data is read)."""
@@ -938,6 +976,14 @@ class ParquetSource(LogicalPlan):
             return {}
         kinds = kept("decimals", files, lambda: _parquet_decimal_columns(files))
         return {n: kind for n, kind in kinds.items() if _holds_objects(schema, n)}
+
+    def decimal_extremes(self) -> dict[str, tuple[int, int]]:
+        """The smallest and largest value of ``decimal_columns`` as whole numbers of
+        the last place, where the footers tell."""
+        files = self._files()
+        if not files:
+            return {}
+        return kept("decimal extremes", files, lambda: _parquet_decimal_extremes(files))
 
     def held_in_arrow(self, types: Mapping[str, pa.DataType]) -> ParquetSource:
         """This source with the dates or decimals of some of its columns left in

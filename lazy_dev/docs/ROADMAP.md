@@ -24,7 +24,20 @@ SQL: [SQL.md](SQL.md) lists what is refused.
 
 ## Engine
 
-- **Python objects** (decimals, mixed columns) go through pandas, on one thread.
+- **Python objects** (mixed columns, decimals made in Python or divided) go through
+  pandas, on one thread. Decimal columns of Parquet files stay Arrow for most uses
+  ([OPTIMIZER.md](OPTIMIZER.md)); a division, a power and a running sum do not yet.
+- **Decimals held in Arrow beside objects.** A rank of a decimal column of a file, times
+  a column of `Decimal` objects, gives numbers where eager raises `TypeError` (a float
+  times a `Decimal`); a missing rank compared with a `Decimal` gives False where eager
+  raises `InvalidOperation`.
+- **Arrow decimals, `dtype_backend="pyarrow"`.** The planned type is Arrow's for `+`, `-`,
+  `*` and a grouped sum. It is still not what runs for `p / 2` (planned `double`, a
+  decimal runs), `p ** 2` (planned `int64`, a `double` runs) and a grouped mean (planned
+  `double`, a decimal runs); the digits of an aggregate over a whole frame depend on
+  the values.
+- **TPC-H q21, the scans of the two group-bys by `l_orderkey`** read every row. The keys
+  of the orders that the join keeps could go to them as a filter.
 - **An engine kernel** for as-of joins and windows by time, which use pandas' own.
 - **Partitioned folders** (`year=2026/`): the columns in the path are not read.
 - **Files of one folder** take the columns and types of the first file. A later file that

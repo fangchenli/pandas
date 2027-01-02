@@ -212,13 +212,120 @@ QUERIES = {
     ),
     "text": (lambda s, o: s.select(p.cast(str).alias("x")), []),
     "running": (lambda s, o: s.select(p.cum_max().alias("x"), "q"), ["q"]),
-    "sum": (lambda s, o: s.group_by("k").agg(p.sum().alias("x")).sort("k"), []),
-    "mean": (lambda s, o: s.agg(p.mean().alias("x"), q.min().alias("y")), ["q"]),
-    "arithmetic": (
-        lambda s, o: s.select((p * (1 - q)).alias("x"), (c + 1).alias("y"), "w"),
-        ["w"],
+    "division": (lambda s, o: s.select((p / (q + 1)).alias("x"), "c"), ["c"]),
+    "times a float": (lambda s, o: s.filter(i > 100).select((p * 0.5).alias("x")), []),
+    "times a column of whole numbers": (
+        lambda s, o: s.select((p * i).alias("x"), "c"),
+        ["c"],
     ),
-    "negative": (lambda s, o: s.select((-p).alias("x"), c.abs().alias("y")), []),
+    # sums, differences and products
+    "sum": (lambda s, o: s.group_by("k").agg(p.sum().alias("x")).sort("k"), ["p"]),
+    "sums": (
+        lambda s, o: s.agg(p.sum().alias("x"), q.sum().alias("y"), c.sum().alias("z")),
+        ["c", "p", "q"],
+    ),
+    "sum of no values": (
+        lambda s, o: (
+            s.with_columns(when(q < 0).then(p).otherwise(None).alias("n"))
+            .group_by("k")
+            .agg(col("n").sum().alias("x"), col("n").count().alias("y"))
+            .sort("k")
+        ),
+        ["p", "q"],
+    ),
+    "sum of no rows": (
+        lambda s, o: s.filter(i < 0).group_by("k").agg(p.sum().alias("x")),
+        ["p"],
+    ),
+    "sum over": (lambda s, o: s.select(p.sum().over("k").alias("x"), "i"), ["p"]),
+    "arithmetic": (
+        lambda s, o: s.select(
+            (p * (1 - q)).alias("x"), (c + 1).alias("y"), (p - q).alias("z"), "w"
+        ),
+        ["c", "p", "q", "w"],
+    ),
+    "with decimals": (
+        lambda s, o: s.select((p * D("1.5") + D("0.001") - c).alias("x")),
+        ["c", "p"],
+    ),
+    "negative": (
+        lambda s, o: s.select((-p).alias("x"), c.abs().alias("y")),
+        ["c", "p"],
+    ),
+    "sum of products": (
+        lambda s, o: (
+            s.with_columns((p * (1 - q)).alias("v"))
+            .with_columns((col("v") * (1 + q)).alias("u"))
+            .group_by("k")
+            .agg(
+                col("v").sum().alias("x"),
+                col("u").sum().alias("y"),
+                col("u").max().alias("z"),
+            )
+            .sort("k")
+        ),
+        ["p", "q"],
+    ),
+    "product compared": (
+        lambda s, o: s.filter(p * (1 + q) > D("1.0000")).select(
+            "i", (p * (1 + q)).alias("x")
+        ),
+        ["p", "q"],
+    ),
+    "product as floats": (
+        lambda s, o: s.select((p * (1 - q)).cast("float64").alias("x")),
+        ["p", "q"],
+    ),
+    "product as a key": (
+        lambda s, o: s.select((c * (1 + q)).alias("v"), "i").sort("v", "i").head(9),
+        ["c", "q"],
+    ),
+    "filled product": (
+        lambda s, o: s.select((p * (1 + q)).fill_null(D("0.0000")).alias("x")),
+        ["p", "q"],
+    ),
+    # a product may be a zero below zero, which Arrow does not have
+    "signs": (lambda s, o: s.select((p * q).alias("x"), "w"), ["w"]),
+    "signs of both": (lambda s, o: s.select((p * c).alias("y"), "q"), ["q"]),
+    # more than the 28 digits of Python's context, or than Arrow adds up
+    "many digits": (lambda s, o: s.select((w * w).alias("x"), "q"), ["q"]),
+    "sum of many digits": (
+        lambda s, o: s.agg(w.sum().alias("x"), q.max().alias("y")),
+        ["q"],
+    ),
+    "constant without ones": (lambda s, o: s.select((p * D("1E+2")).alias("x")), []),
+    "constant zero below zero": (
+        lambda s, o: s.select((p + D("-0.00")).alias("x")),
+        [],
+    ),
+}
+
+# name: the query, the decimal columns held, and the columns of means
+MEANS = {
+    "of groups": (
+        lambda s, o: (
+            s.group_by("k").agg(p.mean().alias("m"), q.min().alias("y")).sort("k")
+        ),
+        ["p", "q"],
+    ),
+    "of all": (
+        lambda s, o: s.agg(p.mean().alias("m"), c.mean().alias("n")),
+        ["c", "p"],
+    ),
+    "of no values": (
+        lambda s, o: (
+            s.with_columns(p.shift(1000).alias("n"))
+            .group_by("k")
+            .agg(col("n").mean().alias("m"))
+            .sort("k")
+        ),
+        ["p"],
+    ),
+    "of a product": (
+        lambda s, o: s.group_by("k").agg((p * (1 - q)).mean().alias("m")).sort("k"),
+        ["p", "q"],
+    ),
+    "over": (lambda s, o: s.select(p.mean().over("k").alias("m"), "i"), ["p"]),
 }
 
 
@@ -229,6 +336,111 @@ def test_same_as_objects(paths, name, mode):
     lazy = query(*map(scan, paths))
     assert _held(lazy) == held
     _same(lazy.collect(**MODES[mode]), lazy.collect(optimize=False))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name", MEANS)
+def test_means(paths, name, mode):
+    # the float nearest to the sum, divided by the number of values: what eager
+    # gives for a column, and to the last places for groups, where it adds floats
+    query, held = MEANS[name]
+    lazy = query(*map(scan, paths))
+    assert _held(lazy) == held
+    result = lazy.collect(**MODES[mode])
+    expected = lazy.collect(optimize=False)
+    means = [name for name in result.columns if name in ("m", "n")]
+    assert (result[means].dtypes == "float64").all()
+    expected = expected.astype(dict.fromkeys(means, "float64"))
+    tm.assert_frame_equal(result, expected, rtol=1e-13, atol=1e-13)
+
+
+def test_mean_is_of_the_exact_sum(tmp_path):
+    values = [D("0.1"), D("0.2"), D("0.3"), None] * 25
+    table = pa.table({"k": [1] * 100, "p": pa.array(values, pa.decimal128(9, 1))})
+    pq.write_table(table, tmp_path / "a.parquet")
+    lazy = scan(str(tmp_path / "a.parquet"))
+    grouped = lazy.group_by("k").agg(p.mean().alias("m")).collect()
+    assert grouped["m"].tolist() == [float(D("15.0")) / 75]
+    assert lazy.agg(p.mean().alias("m")).collect()["m"].tolist() == [0.2]
+
+
+def test_sum_of_no_values_is_the_whole_number(paths):
+    lazy = scan(paths[0]).with_columns(p.shift(1000).alias("n"))
+    result = lazy.group_by("k").agg(col("n").sum().alias("x")).collect()
+    assert [type(v) for v in result["x"]] == [int] * 4
+    assert result["x"].tolist() == [0] * 4
+    # (of a whole frame too; the objects are then of the type of their values, int64)
+    total = scan(paths[0]).filter(i < 0).agg(p.sum().alias("x"))
+    tm.assert_frame_equal(total.collect(), pd.DataFrame({"x": [0]}, dtype=object))
+    # (a sum that is zero has the places of its values)
+    zero = scan(paths[0]).select((p - p).alias("v")).agg(col("v").sum().alias("x"))
+    assert repr(zero.collect()["x"][0]) == "Decimal('0.00')"
+
+
+@pytest.mark.parametrize(
+    "low, high, held",
+    [
+        # (28 digits in the product: the most that Python keeps)
+        (D("-999999999999.99"), D("99999999999999"), True),
+        (D("-9999999999999.99"), D("99999999999999"), False),
+    ],
+)
+def test_products_of_as_many_digits_as_python_keeps(tmp_path, low, high, held):
+    table = pa.table(
+        {
+            "a": pa.array([low, D("1.25"), None], pa.decimal128(20, 2)),
+            "b": pa.array([high, D(3), D(7)], pa.decimal128(20, 0)),
+        }
+    )
+    pq.write_table(table, tmp_path / "a.parquet")
+    a, b = col("a"), col("b")
+    lazy = scan(str(tmp_path / "a.parquet")).select(
+        (a * b).alias("x"), (b - a).alias("y")
+    )
+    assert _held(lazy) == (["a", "b"] if held else [])
+    _same(lazy.collect(), lazy.collect(optimize=False))
+    assert lazy.collect()["x"][0] == low * high
+
+
+def test_columns_are_in_the_digits_they_hold(tmp_path):
+    # (Arrow's type of a product has the digits of both types: 15 + 15 + 15 are more
+    # than its 38)
+    table = pa.table(
+        {
+            name: pa.array([D("104949.50"), D("0.05"), None, D("1.00")], kind)
+            for name, kind in zip("abc", [pa.decimal128(15, 2)] * 3, strict=True)
+        }
+    )
+    pq.write_table(table, tmp_path / "a.parquet")
+    a, b, c = col("a"), col("b"), col("c")
+    lazy = scan(str(tmp_path / "a.parquet")).select((a * (1 - b) * (1 + c)).alias("x"))
+    assert _held(lazy) == ["a", "b", "c"]
+    _same(lazy.collect(), lazy.collect(optimize=False))
+    # (a file without statistics: the digits of the type, which are too many)
+    pq.write_table(table, tmp_path / "b.parquet", write_statistics=False)
+    blind = scan(str(tmp_path / "b.parquet")).select((a * (1 - b) * (1 + c)).alias("x"))
+    assert _held(blind) == []
+    assert _held(scan(str(tmp_path / "b.parquet")).select((a + b).alias("x"))) == [
+        "a",
+        "b",
+    ]
+    _same(blind.collect(), lazy.collect())
+
+
+def test_a_value_filled_in_counts_for_the_digits(tmp_path):
+    table = pa.table(
+        {"a": pa.array([D("1.50"), None, D("2.25")], pa.decimal128(12, 2))}
+    )
+    pq.write_table(table, tmp_path / "a.parquet")
+    a = col("a")
+    filled = a.fill_null(D("987654321.25"))
+    lazy = scan(str(tmp_path / "a.parquet")).select((filled * filled).alias("x"))
+    assert _held(lazy) == ["a"]
+    assert lazy.collect()["x"].tolist() == [
+        D("2.2500"),
+        D("987654321.25") ** 2,
+        D("5.0625"),
+    ]
 
 
 def test_same_as_eager(paths):
@@ -290,12 +502,58 @@ def test_sink_of_objects_with_more_digits_in_later_rows(tmp_path, places):
     ]
     table = pa.table({"i": list(range(n)), "p": pa.array(values, pa.decimal128(20, 4))})
     pq.write_table(table, tmp_path / "in.parquet")
-    lazy = scan(str(tmp_path / "in.parquet")).with_columns((p + p).alias("s"))
+    # (a division is of objects)
+    lazy = scan(str(tmp_path / "in.parquet")).with_columns((p / 1 * 2).alias("s"))
     target = tmp_path / "out.parquet"
     lazy.sink_parquet(target, row_group_size=500)
     assert pq.read_schema(target).field("s").type == pa.decimal128(38, 4)
     result = pd.read_parquet(target)
     assert result["s"].tolist() == [2 * v for v in values]
+
+
+def test_a_test_of_dates_times_decimals(tmp_path):
+    # (the test is a NumPy bool where it is made, not Arrow's)
+    import datetime
+
+    day = datetime.date(2020, 1, 17)
+    table = pa.table(
+        {
+            "d": pa.array([datetime.date(2020, 1, 20), None, day], pa.date32()),
+            "w": pa.array([D("0.5"), D("1.25"), None], pa.decimal128(38, 6)),
+        }
+    )
+    pq.write_table(table, tmp_path / "a.parquet")
+    lazy = scan(str(tmp_path / "a.parquet")).with_columns((col("d") > day).alias("b"))
+    lazy = lazy.select((col("b") * (1 - w) / 1).alias("x"))
+    for mode in MODES.values():
+        _same(lazy.collect(**mode), lazy.collect(optimize=False))
+
+
+ARROW_DECIMALS = {
+    "p + q": p + q,
+    "p - q": p - q,
+    "p * q": p * q,
+    "p + 1": p + 1,
+    "1 - q": 1 - q,
+    "p * 2": p * 2,
+    "p + Decimal": p + D("1.5"),
+    "p * Decimal": p * D(2),
+    "p + i": p + i,
+    "in fewer digits": p.cast(pd.ArrowDtype(pa.decimal128(8, 2))) * (D(1) - q),
+    "-p": -p,
+}
+
+
+@pytest.mark.parametrize("name", ARROW_DECIMALS)
+def test_planned_types_of_arrow_decimals(paths, name):
+    lazy = scan(paths[0], dtype_backend="pyarrow")
+    rows = lazy.select(ARROW_DECIMALS[name].alias("x"))
+    groups = lazy.group_by("k").agg(ARROW_DECIMALS[name].sum().alias("x"))
+    for query in (rows, groups):
+        planned = query.schema["x"].to_pandas_dtype()
+        assert pa.types.is_decimal(planned.pyarrow_dtype)
+        for mode in MODES.values():
+            assert query.collect(**mode)["x"].dtype == planned
 
 
 # ----------------------------------------------------------------------

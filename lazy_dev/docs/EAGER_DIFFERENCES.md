@@ -115,9 +115,15 @@ decision.
   missing dates is `None` in an object column (eager: `NaN`, `float64`). The dates are
   Arrow dates until the result is made.
 - Decimal columns of Parquet files follow the same rule where the engine holds them as
-  Arrow decimals (comparisons, casts to floats, smallest and largest, keys; see
-  OPTIMIZER.md): a missing one is `None` in the result, also where eager computes `NaN`.
-  A sum, a mean or arithmetic works on the `Decimal` objects, as before.
+  Arrow decimals (comparisons, casts to floats, smallest and largest, keys, sums,
+  differences and products; see OPTIMIZER.md): a missing one is `None` in the result,
+  also where eager computes `NaN`, as in `price * (1 - discount)`.
+- A mean of such a column is the float nearest to the exact sum, divided by the count,
+  in a `float64` column. Eager does the same for a whole column; for groups it adds the
+  values as floats, which differs in the last places (442.14374999999995 for
+  442.14375), and gives an object column.
+- A sum of such a column that has more than 28 digits keeps them all. Python rounds a
+  `Decimal` to 28 digits at each addition.
 - `sink_parquet` writes a decimal column in the type of the file it was read from
   (`decimal128(15, 2)`), and `Decimal` objects that a query computed in the type of
   their first rows; if later rows have more digits the file is written once more with

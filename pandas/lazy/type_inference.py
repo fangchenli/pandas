@@ -25,6 +25,7 @@ import weakref
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas._libs import (
     NaT,
@@ -713,6 +714,9 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
             # an Arrow integer column times a text literal
             return LazyDtype("string", None, pa.string(), True, "arrow")
 
+    decimals = _decimal_arith_dtype(node, [left_dtype, right_dtype])
+    if decimals is not None:
+        return decimals
     if any(
         d.arrow_type is None and d.numpy_dtype == np.dtype("object")
         for d in (left_dtype, right_dtype)
@@ -748,6 +752,40 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
     return LazyDtype(
         "numeric", np.dtype("int64"), pa.int64() if arrow else None, nullable
     )
+
+
+def _decimal_arith_dtype(node: Call, dtypes: list[LazyDtype]) -> LazyDtype | None:
+    """The type of a sum, difference or product with an Arrow decimal: Arrow's, which
+    has the digits of any result. None for other operands."""
+    if node.function not in ("add", "subtract", "multiply") or len(node.args) != 2:
+        return None
+    kinds = []
+    for arg, dtype in zip(node.args, dtypes, strict=True):
+        if isinstance(arg, Literal):
+            if type(arg.value) is not int and not isinstance(arg.value, Decimal):
+                return None
+            try:
+                kinds.append(pa.scalar(arg.value).type)
+            except (pa.ArrowInvalid, OverflowError):
+                return None
+        elif dtype.arrow_type is None:
+            return None
+        else:
+            kinds.append(dtype.arrow_type)
+    of = [dtype for dtype in dtypes if _is_arrow_decimal(dtype)]
+    if not of or not all(
+        pa.types.is_decimal(k) or pa.types.is_integer(k) for k in kinds
+    ):
+        return None
+    try:
+        result = pc.call_function(node.function, [pa.nulls(0, k) for k in kinds]).type
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return None  # (more digits than a decimal has: the run raises)
+    return replace(of[0], arrow_type=result, nullable=True, objects=None)
+
+
+def _is_arrow_decimal(dtype: LazyDtype) -> bool:
+    return dtype.arrow_type is not None and pa.types.is_decimal(dtype.arrow_type)
 
 
 def _dtype_string_to_string(node: Call, schema: Schema) -> LazyDtype:
@@ -1342,6 +1380,10 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
             # eager sums booleans as integers
             arrow = pa.int64() if of.arrow_type is not None else None
             of = LazyDtype("numeric", np.dtype("int64"), arrow, of.nullable)
+        elif _is_arrow_decimal(of):
+            # (Arrow's type: from 21 on all the digits that a decimal may have)
+            summed = pc.sum(pa.nulls(0, of.arrow_type)).type
+            of = replace(of, arrow_type=summed, nullable=True)
         else:
             whole = _whole_sum_dtype(of)
             if whole is not None:
