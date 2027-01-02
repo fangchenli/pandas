@@ -23,6 +23,7 @@ from pandas.lazy.backends.arrow.core import parallel_elementwise
 from pandas.lazy.backends.arrow.regex_compat import (
     PythonRows,
     answer_in_python,
+    counts_as_eager,
     python_semantics,
 )
 from pandas.lazy.backends.arrow.regex_tail import cached_split_tail
@@ -169,6 +170,8 @@ def arrow_str_count(
 ) -> PyArrowArray:
     """How often ``pattern`` is found (``python_regex``: see ``regex_compat``)."""
     if regex:
+        if python_regex and not counts_as_eager(pattern):
+            raise KernelUnavailable("a count that Arrow starts again in the text")
         rows, pattern_re2 = _regex_semantics(pattern, python_regex)
         result = pc.count_substring_regex(arr, pattern=pattern_re2)
         if rows is not None:

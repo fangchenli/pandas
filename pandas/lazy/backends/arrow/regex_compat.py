@@ -9,15 +9,16 @@ runs its regex methods with Arrow's kernels (RE2) where RE2 and Python's
 kernels of the physical engine called RE2 on every row and answered
 differently for, among others, a text ending in a newline under ``$``,
 non-ASCII text under ``\\w`` / ``\\d`` / ``\\b``, and ``\\s`` (RE2 misses
-``\\x0b``); ``\\Z`` is spelled ``\\z`` in RE2.
+``\\x0b`` and ``\\x1c`` to ``\\x1f``); ``\\Z`` is spelled ``\\z`` in RE2.
 
 This module applies the same rule, but by row where the difference
 depends on the row: RE2 answers every row, then the rows where the two
 engines can differ (a non-ASCII text for the Unicode-aware classes, a text
 ending in a newline for ``$``) are answered again with Python's ``re``. A
 pattern RE2 cannot run at all, or one whose difference does not depend on
-the row (``\\s``, lookarounds, backreferences, ``\\u`` escapes), is left to
-eager pandas for the whole column.
+the row (lookarounds, backreferences, ``\\u`` escapes), is left to eager
+pandas for the whole column. ``\\s`` is written for RE2 as the class of
+Python's whitespace below 128, so it is one of the Unicode-aware classes.
 
 An ``ArrowDtype`` string column is not concerned: eager runs RE2 on it
 as it is, and so does lazy.
@@ -25,6 +26,7 @@ as it is, and so does lazy.
 
 from __future__ import annotations
 
+import re
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -152,10 +154,14 @@ def python_rows(pattern: str) -> PythonRows:
     categories = {arg for op, arg in nodes if op == parser.CATEGORY}
     at = {arg for op, arg in nodes if op == parser.AT}
     if categories & {parser.CATEGORY_SPACE, parser.CATEGORY_NOT_SPACE}:
-        return _ALWAYS
+        # (under the flag "a" Python's own class is another)
+        if re.compile(pattern).flags & re.ASCII or _with_spaces(pattern) is None:
+            return _ALWAYS
     unicode_aware = bool(
         categories
         & {
+            parser.CATEGORY_SPACE,
+            parser.CATEGORY_NOT_SPACE,
             parser.CATEGORY_WORD,
             parser.CATEGORY_NOT_WORD,
             parser.CATEGORY_DIGIT,
@@ -169,9 +175,73 @@ def python_rows(pattern: str) -> PythonRows:
     return PythonRows(non_ascii=unicode_aware, trailing_newline=trailing)
 
 
+def counts_as_eager(pattern: str) -> bool:
+    """Whether Arrow's count of ``pattern`` is what eager pandas gives.
+
+    Arrow searches on from the end of each match as if the text began there, so
+    ``^`` and ``\\b`` are found again ("77" has two ``^\\d``). Eager has the same
+    count where it asks Arrow, but not for a pattern with ``\\s``, which it gives
+    to Python.
+    """
+    parser = ArrowStringArrayMixin._re_parser()
+    nodes = ArrowStringArrayMixin._regex_nodes(pattern)
+    spaces = {parser.CATEGORY_SPACE, parser.CATEGORY_NOT_SPACE}
+    found_again = {
+        parser.AT_BEGINNING,
+        parser.AT_BEGINNING_STRING,
+        parser.AT_BOUNDARY,
+        parser.AT_NON_BOUNDARY,
+    }
+    return not (
+        any(op == parser.CATEGORY and arg in spaces for op, arg in nodes)
+        and any(op == parser.AT and arg in found_again for op, arg in nodes)
+    )
+
+
 def re2_pattern(pattern: str) -> str:
-    """``pattern`` in RE2's spelling: Python's ``\\Z`` is RE2's ``\\z``."""
-    return _unescaped_end_anchor.sub(r"\1\\z", pattern)
+    """``pattern`` in RE2's spelling: Python's ``\\Z`` is RE2's ``\\z``, and its
+    ``\\s`` a class."""
+    pattern = _unescaped_end_anchor.sub(r"\1\\z", pattern)
+    return _with_spaces(pattern) or pattern
+
+
+# Python's ``\s`` below 128, inside a class. RE2's own leaves out \x0b and \x1c to
+# \x1f.
+_SPACES = r"\t-\r\x1c-\x20"
+
+
+def _with_spaces(pattern: str) -> str | None:
+    """``pattern`` with ``\\s`` and ``\\S`` written as classes of ``_SPACES``; None
+    if a class cannot say it (``[\\S,]``)."""
+    out = []
+    at = 0
+    in_class = False
+    while at < len(pattern):
+        char = pattern[at]
+        if char == "\\" and at + 1 < len(pattern):
+            escaped = pattern[at + 1]
+            if escaped == "s":
+                out.append(_SPACES if in_class else f"[{_SPACES}]")
+            elif escaped == "S" and in_class:
+                return None
+            elif escaped == "S":
+                out.append(f"[^{_SPACES}]")
+            else:
+                out.append(char + escaped)
+            at += 2
+            continue
+        out.append(char)
+        at += 1
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            # ("^" and a first "]" belong to the class)
+            for first in "^]":
+                if pattern.startswith(first, at):
+                    out.append(first)
+                    at += 1
+    return "".join(out)
 
 
 def answer_in_python(

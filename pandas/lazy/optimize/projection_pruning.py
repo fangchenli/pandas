@@ -8,6 +8,7 @@ import operator
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.unseen_sort import unique_on
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
     extract_output_name,
@@ -124,6 +125,25 @@ def _names_change(join: Join, pruned: Join, needed: set[str]) -> bool:
     return any(
         before.left_columns.get(name) != left.get(name)
         or before.right_columns.get(name) != right.get(name)
+        for name in needed
+    )
+
+
+def _adds_nothing(join: Join, needed: set[str]) -> bool:
+    """Whether ``needed`` of a left join are the columns of its left table as they
+    are: nothing of the right one is read, and it has each key once, so every row
+    of the left comes out once (a lookup whose value nobody reads)."""
+    if join.how != "left":
+        return False
+    keys = frozenset(right for _, right in join.key_pairs())
+    if not keys or not unique_on(join.right, keys):
+        return False
+    origin = build_join_column_mapping(join)
+    before, after = join.left.resolve_schema(), join.resolve_schema()
+    return all(
+        origin.left_columns.get(name) == name
+        and name in before
+        and before[name] == after[name]
         for name in needed
     )
 
@@ -282,6 +302,8 @@ class ProjectionPruning(PlanVisitor):
             return with_inputs(plan, lambda child: self._prune(child, child_needed))
 
         elif isinstance(plan, Join):
+            if _adds_nothing(plan, needed):
+                return self._prune(plan.left, set(needed))
             left_needed, right_needed = self._compute_join_required(plan, needed)
 
             new_left = self._prune(plan.left, left_needed)

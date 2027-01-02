@@ -34,7 +34,7 @@ name, or the one given).
 | 5d.1 | `JoinsOfUnions` (`optimize/joins_of_unions.py`) | A selective inner or semi join above a union → the same join in each input, where the rows it drops are left out of what comes after, and only the kept ones are put together (TPC-DS q5 at scale 10: 230 → 170 ms). From 100,000 rows; the table joined must be small next to the union, as it is before the joins that already went into it: a file is read once, at the keys of them all (q54 at scale 10: 465 → 385 ms). Keys that the union turned into floats still match those of a table or file whose whole numbers floats tell apart (q5 from files: 870 → 627 ms). The join goes below the columns that an input computes for the union, such as zeros for those that only another input has, and before a left join in it (q5 at scale 10: 360 → 205 ms, with the short left join of `physical/join/members.py`) |
 | 5e | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1). In Arrow and masked columns a missing `x` is not unequal to the others and a missing `k` joins, so there both must have no missing value. An inner join there of which only keys are read takes both sides as sets, and the left side of a semi or anti join below is a set too, so a `DISTINCT` in them goes (TPC-DS q14: three of them) |
 | 5f | `ComputedEarly` (`optimize/computed_early.py`) | A column computed from texts of a joined table (`fill_null`, `is_null`, `upper`, `substr`) is computed in that table, if the join has 4 rows or more for each of its rows, 20,000 at least. SQL makes two such columns of each key that may be missing; the group-by can then work with the numbers of the texts in the table (TPC-DS q67 at scale 10: 3.5 → 2.9 s). Nothing that can fail, not for the right side of a left join, and not below a node that is read twice |
-| 6 | `ProjectionPruning` | Drop columns and aggregates not needed downstream; push column selection into file scans |
+| 6 | `ProjectionPruning` | Drop columns and aggregates not needed downstream; push column selection into file scans; leave out a left join to a table with each key once of which nothing is read |
 | 7 | `LimitPushdown` | Push `Limit` through `Project`; merge consecutive limits |
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
 | 8.1 | `FirstRows` (`optimize/first_rows.py`) | `ROW_NUMBER()` or `RANK() OVER (PARTITION BY p ORDER BY o) <= k`: rows that have `k` smaller `o` in their `p` are dropped before the sort by a filter `may_be_first`, which finds them with a small heap for each group and may keep more, as the filter above the sort stays (TPC-DS q67: 660 → 430 ms) |
@@ -130,6 +130,13 @@ aggregation inputs, sort keys, and distinct subsets all contribute.
 nothing is pruned below it. For joins, downstream (possibly suffixed) names
 are mapped back through provenance to per-side required sets. An empty
 requirement set keeps at least one column so row count is preserved.
+
+A left join of which nothing of the right table is read is left out, if that table
+has each key once (`unique_on`: a group-by or a distinct by the keys): every row of the
+left table comes out once, as it is. A notebook that fills in a description by a
+lookup and then computes totals that never read it plans the lookup, and whatever
+text cleaning feeds it, for nothing. Kept where a column that is read would come out
+under another name or type.
 
 ### Expression Reordering: Dependency DAG
 

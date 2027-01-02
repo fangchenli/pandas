@@ -32,7 +32,10 @@ from pandas import (
     to_datetime,
 )
 from pandas.core.arrays._arrow_string_mixins import ArrowStringArrayMixin
-from pandas.lazy.backends.arrow.regex_compat import python_rows
+from pandas.lazy.backends.arrow.regex_compat import (
+    python_rows,
+    re2_pattern,
+)
 from pandas.lazy.threads import (
     in_parts,
     on_threads,
@@ -376,6 +379,7 @@ def groups_of(values: Series, pat: object, flags: object = 0) -> list[Series] | 
     others = differ.mask(text) if differ.any_rows() else None  # for Python's re
     if others is not None and others.mean() > 0.5:
         return None
+    pattern = re2_pattern(pattern)
     try:
         parts = _in_parts(text, lambda part: pc.extract_regex(part, pattern))
     except pa.ArrowInvalid:

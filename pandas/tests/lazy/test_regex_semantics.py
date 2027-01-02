@@ -14,9 +14,13 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.backends.arrow import core as arrow_core
-from pandas.lazy.backends.arrow.regex_compat import python_rows
+from pandas.lazy.backends.arrow.regex_compat import (
+    python_rows,
+    re2_pattern,
+)
 
 pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
 
 # eager's advice for ``contains`` of a pattern with groups
 pytestmark = pytest.mark.filterwarnings(
@@ -45,6 +49,9 @@ TEXTS = [
     "foo.bar\n",
     "日本語2",
     "cat\n\n",
+    "a\x1cb \x1f",
+    "a\xa0b\x85 c",
+    "p,  q\t;r",
 ]
 
 PATTERNS = [
@@ -66,6 +73,15 @@ PATTERNS = [
     r"\u00e9",
     r"a.*b",
     r"^(\w+)\s.*$",
+    r"\s+",
+    r"\S+",
+    r"[\s,;]+",
+    r"[^\s]",
+    r"[\S]",
+    r"^\S",
+    r"\b\s",
+    r"(?a)\s",
+    r"\\s",
 ]
 
 STORAGES = ["str", "string[pyarrow]", "string[python]", object]
@@ -151,7 +167,10 @@ class TestPythonRows:
             (r"[\d]", False, True, False),
             (r"\bx", False, True, False),
             (r"\w+$", False, True, True),
-            (r"\s", True, False, False),
+            (r"\s", False, True, False),
+            (r"[^\s,]+$", False, True, True),
+            (r"[\S]", True, False, False),
+            (r"(?a)\s", True, False, False),
             (r"a(?!b)", True, False, False),
             (r"(a)\1", True, False, False),
             (r"\u00e9", True, False, False),
@@ -164,6 +183,25 @@ class TestPythonRows:
             non_ascii,
             trailing,
         )
+
+    @pytest.mark.parametrize(
+        "pattern, for_re2",
+        [
+            (r"\s+", r"[\t-\r\x1c-\x20]+"),
+            (r"a\S", r"a[^\t-\r\x1c-\x20]"),
+            (r"[\s,]", r"[\t-\r\x1c-\x20,]"),
+            (r"[^]\s]\s", r"[^]\t-\r\x1c-\x20][\t-\r\x1c-\x20]"),
+            (r"\\s[\\]\s", r"\\s[\\][\t-\r\x1c-\x20]"),
+            (r"b\Z", r"b\z"),
+        ],
+    )
+    def test_pattern_for_re2(self, pattern, for_re2):
+        assert re2_pattern(pattern) == for_re2
+
+    def test_spaces_below_128_are_pythons(self):
+        texts = pa.array([chr(code) for code in range(128)])
+        found = pc.match_substring_regex(texts, re2_pattern(r"\s")).to_pylist()
+        assert found == [re.match(r"\s", chr(code)) is not None for code in range(128)]
 
     def test_mask_skips_missing_rows(self):
         arr = pa.array(["é", None, "a\n", "a"], type=pa.large_string())

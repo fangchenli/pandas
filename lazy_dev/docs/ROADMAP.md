@@ -56,6 +56,15 @@ SQL: [SQL.md](SQL.md) lists what is refused.
   Arrow cannot filter them while it reads, so the scan filters after it has read, and a
   group-by numbers each row's text instead of reading codes. TPC-H q1 over 7.5M such rows
   takes about 210 ns of CPU a row, against 90 ns for the same files with plain strings.
+- **Totals of a query inside it** (`totals.py`: `x > x.mean()`, the edges of
+  `pd.qcut` in captured code) run before the query, each set as a query of its own,
+  so the rows that they share with the query are computed once for each: a notebook
+  with a date total and two `qcut` runs its filters four times. The values could come
+  from one run that keeps the shared rows, where they fit in memory.
+- **`str.count` of a pattern with `^` or `\b`** counts the place again after each
+  match ("77" has two `^\d`), as eager pandas does: both ask Arrow's
+  `count_substring_regex`, which searches on as if the text began there. Python's
+  `re` finds one.
 - **Small frames.** A query costs about half a millisecond to plan and start. A single
   filter is faster than eager pandas only from some hundred thousand rows on; a group-by
   or a join is about level at 1,000 rows.
