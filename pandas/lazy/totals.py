@@ -10,6 +10,7 @@ which can prune the row groups of a file, and workers and budgets apply as ever.
 from __future__ import annotations
 
 from dataclasses import replace
+import itertools
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -95,12 +96,29 @@ def with_values(
 ) -> LogicalPlan:
     """``plan`` with the values of its totals, which ``run`` computes."""
     values: dict[int, IRNode] = {}
+    found: dict[int, object] = {}
+    binned: list[list[Total]] = []
     for ready in _in_turn(plan):
         put_in = _Values(values)
         plans = [put_in.plan(total.plan) for total in ready]
         for total, value in zip(ready, _computed(plans, run), strict=True):
+            found[id(total)] = value
+            if total.edges is not None:
+                binned.append(total.edges)
             values[id(total)] = _constant(value, _dtype_of(total))
+    for bins in {id(bins): bins for bins in binned}.values():
+        _check_edges([found[id(edge)] for edge in bins])
     return _Values(values).plan(plan)
+
+
+def _check_edges(edges: list[object]) -> None:
+    if None in edges or any(map(isna, edges)):  # type: ignore[arg-type]
+        return  # of no values
+    if any(high <= low for low, high in itertools.pairwise(edges)):  # type: ignore[operator]
+        raise ValueError(
+            f"Bin edges must be unique: {edges}.\n"
+            "You can drop duplicate edges by setting the 'duplicates' kwarg"
+        )
 
 
 def with_names(plan: LogicalPlan) -> tuple[LogicalPlan, list[LogicalPlan]]:
@@ -153,6 +171,10 @@ def _constant(value: object, dtype: LazyDtype) -> IRNode:
                 value = np.timedelta64("NaT", "us")
         else:
             value = np.nan if kind in "biuf" else None
+    elif type(value) in (np.int64, np.float64, np.bool_):
+        # (Python's number has the same type in a column, and never makes that of a
+        # column it is computed with a wider one)
+        value = value.item()
     return lit(value)._ir
 
 

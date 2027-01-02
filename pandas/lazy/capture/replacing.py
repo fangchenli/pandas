@@ -56,6 +56,10 @@ class Replacements:
         calls it, if it is none of the arguments."""
         if id(value) in self._known:
             return self._known[id(value)][1]
+        for module in (pd, np):  # as after ``from pandas import concat``
+            name_there = getattr(value, "__name__", None)
+            if type(name_there) is str and vars(module).get(name_there) is value:
+                return self._keep(value, getattr(self.of(module), name_there))
         if isinstance(value, types.FunctionType):
             return value if _is_left_alone(value.__module__) else self._copied(value)
         if isinstance(value, types.MethodType):

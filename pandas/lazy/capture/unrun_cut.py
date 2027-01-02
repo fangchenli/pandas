@@ -80,7 +80,7 @@ def qcut_unrun(
 ) -> Any:
     """Bins at quantiles, by their number or by labels that the code gives.
 
-    Quantiles that are equal are no error, as they are for eager.
+    If two quantiles are equal, the query raises as eager does; the SQL does not.
     """
     if labels is None:
         raise NeedsRows("the names of the bins of pandas.qcut (pass labels=)")
@@ -102,7 +102,11 @@ def qcut_unrun(
         if not holds_numbers(x._dtype()):
             raise Unsupported("bins of a column that is not numbers")
         names, dtype = _names_of(like, len(places) - 1)
-        edges = [literal(x.quantile(place)) for place in places.tolist()]
+        found = [x.quantile(place) for place in places.tolist()]
+        totals = [edge.ir.value for edge in found]
+        for total in totals:
+            total.edges = totals
+        edges = [edge.expr for edge in found]
         out: Any = when(value < edges[0]).then(lit(None))
         for name, edge in zip(names, edges[1:], strict=True):
             out = out.when(value <= edge).then(lit(name))

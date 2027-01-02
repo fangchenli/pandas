@@ -11,7 +11,10 @@ import pytest
 
 import pandas as pd
 from pandas.lazy import SQLWriteError
-from pandas.lazy.capture import CaptureError
+from pandas.lazy.capture import (
+    CaptureError,
+    capture,
+)
 from pandas.tests.lazy import sql_cases
 from pandas.tests.lazy.capture_cases import sql_of
 from pandas.tests.lazy.plan_cases import rows
@@ -408,12 +411,12 @@ def _growth(df):
     return out
 
 
-def write(code, *args, **options):
-    """The text, with the values for the columns that the code makes."""
+def with_values(trace, code, *args, **options):
+    """What ``trace`` gives, with the values for the columns that the code makes."""
     values = {}
     while True:
         try:
-            return sql_of(code, *args, column_values=values, **options)
+            return trace(code, *args, column_values=values, **options)
         except CaptureError as err:
             named = re.search("values of '(.+?)' become columns", str(err))
             if named is None or named[1] in values:
@@ -458,7 +461,8 @@ def test_random_code(seed, ordered):
     code = program(seed, ordered)
     order = {"df": "row", "other": "name"} if ordered else None
     try:
-        text = write(
+        text = with_values(
+            sql_of,
             code,
             df,
             other,
@@ -494,3 +498,35 @@ def test_random_code(seed, ordered):
     if not ordered:
         known, read = map(sql_cases.in_any_order, (known, read))
     assert read == known, text
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_random_code_as_one_plan(seed, ordered):
+    """The engine gives for the query what eager pandas gives for the code."""
+    rng = np.random.default_rng(seed)
+    df = example(rng)
+    other = other_table(df)
+    code = program(seed, ordered)
+    try:
+        query = with_values(capture, code, df, other)
+    except CaptureError as err:
+        pytest.skip(str(err).replace("\n", " "))
+    try:
+        result = code(df, other)
+    except KeyError:
+        pytest.skip("a column for a value that no row has")
+    except (ValueError, IndexError, TypeError) as err:
+        if "Setting a MultiIndex dtype" in str(err):
+            pytest.skip("eager pandas fails to resample no rows of some groups")
+        with pytest.raises((ValueError, IndexError, TypeError)):
+            query.collect()
+        pytest.skip(str(err))
+    if isinstance(result, dict):
+        result = pd.DataFrame({name: [value] for name, value in result.items()})
+    expected = as_table(result)
+    got = without_unseen_values(query.collect(), expected)
+    if len(got) == len(expected) == 0:
+        return
+    assert list(got.columns) == [str(name) for name in expected.columns]
+    assert rows(got) == rows(expected)

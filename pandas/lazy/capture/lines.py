@@ -43,6 +43,12 @@ def calling_line() -> Line:
     return frame.f_code.co_filename, frame.f_lineno
 
 
+def shown_line(file: str, number: int) -> str:
+    """The line under the text of an error; empty if it is not at hand."""
+    code = " ".join(linecache.getline(file, number).split())
+    return f"\n  {Path(file).name}:{number}  {code}" if code else ""
+
+
 class Lines:
     """What each line of the caller's code ran, and the time that it took.
 

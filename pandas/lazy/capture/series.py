@@ -28,7 +28,10 @@ from pandas import (
     Series,
     StringDtype,
 )
-from pandas.api.types import is_number
+from pandas.api.types import (
+    is_number,
+    pandas_dtype,
+)
 from pandas.lazy.backends import text_reading as parse
 from pandas.lazy.capture import (
     bins,
@@ -57,6 +60,7 @@ from pandas.lazy.capture.base import (
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import table
+from pandas.lazy.capture.later_errors import cast_here
 from pandas.lazy.capture.numbered import (
     holds_numbers,
 )
@@ -100,6 +104,7 @@ from pandas.lazy.capture.unrun import (
 from pandas.lazy.capture.unrun_filled import interpolated
 from pandas.lazy.capture.unrun_text import as_category
 from pandas.lazy.capture.values import (
+    FLOAT64,
     MAX_LISTED,
     MAX_MAPPED,
     can_store,
@@ -780,6 +785,7 @@ class CaptureSeries(Proxy):
         if not (dtype.is_numeric() or dtype.is_string()):
             raise Unsupported("a column that is not numbers or text")
         test = cond._plan()[1]
+        stored = dtype.to_pandas_dtype()
         if isinstance(other, CaptureSeries):
             if other._plan()[0] is not rows or (
                 other._dtype().to_pandas_dtype() != dtype.to_pandas_dtype()
@@ -787,8 +793,10 @@ class CaptureSeries(Proxy):
                 raise Unsupported("replacements of other rows or another type")
             value = other._plan()[1]
         elif is_missing(other):
-            stored = dtype.to_pandas_dtype()
-            if not (dtype.is_string() or getattr(stored, "kind", "") == "f"):
+            if UNRUN.get() and isinstance(stored, np.dtype) and stored.kind in "iu":
+                # (eager pandas keeps the type if no row is left out)
+                expr, stored = expr.cast(FLOAT64), FLOAT64
+            elif not (dtype.is_string() or getattr(stored, "kind", "") == "f"):
                 raise Unsupported("a type without missing values")
             value = missing_value(stored)
         elif can_store(dtype, other):
@@ -797,7 +805,6 @@ class CaptureSeries(Proxy):
             raise Unsupported("a replacement of another type")
         first, second = (expr, value) if keep else (value, expr)
         chosen = when(test).then(first).otherwise(second)
-        stored = dtype.to_pandas_dtype()
         if dtype.is_string():
             schema = rows.reading([chosen]).schema
             return self._with(stored_as(chosen, stored, schema), self.name)
@@ -897,14 +904,14 @@ class CaptureSeries(Proxy):
             out = self._parsed("Series.astype", categories.as_text)
             if out is not None:
                 return out
+        if UNRUN.get():
+            return self._cast_unrun(have, dtype)
         want = (
             np.dtype(dtype)
             if dtype in (int, float)
             or (isinstance(dtype, (str, np.dtype)) and dtype != "category")
             else None
         )
-        if UNRUN.get():
-            return self._cast_unrun(want, have, dtype)
         if want is not None and have.is_string():
             out = self._parsed("Series.astype", lambda s: parse.numbers(s, want))
             if out is not None:
@@ -919,9 +926,9 @@ class CaptureSeries(Proxy):
             return self._row_by_row("astype", want)
         return self._with(self._plan()[1].cast(want), self.name)
 
-    def _cast_unrun(self, want: Any, have: LazyDtype, dtype: Any) -> CaptureSeries:
-        """``astype`` as a plan. A value that cannot be cast is an error of the
-        database, or NULL."""
+    def _cast_unrun(self, have: LazyDtype, dtype: Any) -> CaptureSeries:
+        """``astype`` as a plan. A value that cannot be cast is an error when the query
+        runs; a database raises too, or gives NULL."""
         old = have.to_pandas_dtype()
         if not isinstance(dtype, type) and dtype == old:
             return self
@@ -941,13 +948,22 @@ class CaptureSeries(Proxy):
             return self._with(as_category(self._plan()[1]), self.name)
         if have.categorical is not None and is_text(dtype):
             return self._with(self._plan()[1].cast(dtype), self.name)
-        if want is not None and want.kind == "M" and have.is_datetime():
+        try:
+            want = pandas_dtype(dtype)
+        except TypeError as err:
+            raise Unsupported(f"astype({dtype!r}): {err}") from None
+        if isinstance(want, np.dtype) and want.kind == "M" and have.is_datetime():
             zone = getattr(getattr(old, "pyarrow_dtype", old), "tz", None)
             if zone is None:
                 return self._with(self._plan()[1].cast(want), self.name)
-        if want is None or want.kind not in "if" or not (numbers or have.is_string()):
+        masked = isinstance(want, BaseMaskedDtype)
+        if not (
+            (masked and numbers and (want.kind != "b" or have.is_boolean()))
+            or (isinstance(want, np.dtype) and want.kind in "iuf")
+            or (want == bool and whole and not may_miss(have))
+        ) or not (numbers or have.is_string()):
             raise Unsupported(f"astype({dtype!r}) from {old}")
-        return self._with(self._plan()[1].cast(want), self.name)
+        return self._with(cast_here(self._plan()[1], want, "astype"), self.name)
 
     def rename(self, index: Any = None, **kwargs: Any) -> Any:
         if kwargs or not (index is None or isinstance(index, str)):
@@ -1015,7 +1031,9 @@ class CaptureSeries(Proxy):
 
     def _quantiles(self, places: list[float]) -> Any:
         if UNRUN.get():
-            return RowOfTotals({place: self.quantile(place) for place in places})
+            return RowOfTotals(
+                {place: self.quantile(place) for place in places}, self.name
+            )
         rows, expr = self._plan()
         if self._dtype().to_pandas_dtype() not in (np.float64, np.int64):
             raise Unsupported("several quantiles of another type")

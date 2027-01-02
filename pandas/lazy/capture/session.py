@@ -39,6 +39,7 @@ from pandas.lazy.capture.concat import stack_rows
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.joins import asof_unrun
+from pandas.lazy.capture.later_errors import cast_here
 from pandas.lazy.capture.lines import Lines
 from pandas.lazy.backends.text_reading import (
     any_numbers,
@@ -312,6 +313,14 @@ class CapturedPandas(_CapturedModule):
             return asof_unrun(left, right, **kwargs)
         return super().__getattr__("merge_asof")(left, right, *args, **kwargs)
 
+    def isna(self, obj: Any) -> Any:
+        return obj.isna() if isinstance(obj, (CaptureFrame, CaptureSeries)) else pd.isna(obj)
+
+    def notna(self, obj: Any) -> Any:
+        return obj.notna() if isinstance(obj, (CaptureFrame, CaptureSeries)) else pd.notna(obj)
+
+    isnull, notnull = isna, notna
+
     def melt(self, frame: Any, *args: Any, **kwargs: Any) -> Any:
         return self._of_frame("melt", frame, args, kwargs)
 
@@ -406,7 +415,9 @@ def _dates_unrun(
         return text
     if not dtype.is_string():
         raise NeedsRows("pandas.to_datetime of something that is not text")
-    return text._with(text._plan()[1].cast("datetime64[us]"), text.name)
+    return text._with(
+        cast_here(text._plan()[1], "datetime64[us]", "to_datetime"), text.name
+    )
 
 
 def _captured(session: Session, value: Any) -> Any:

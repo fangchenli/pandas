@@ -1334,7 +1334,11 @@ class ArrayEvaluator:
                     result = pa.repeat(pa.scalar(result, pa.large_string()), length)
                 else:
                     result = broadcast_scalar(result, length, source)
-            return self._cast_array(result, node.target_dtype, source, node.rounds)
+            try:
+                return self._cast_array(result, node.target_dtype, source, node.rounds)
+            except Exception as err:
+                node.note(err)
+                raise
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
@@ -2152,6 +2156,9 @@ class ArrayEvaluator:
             # no Arrow kernel for these input types (e.g. bool - int16,
             # which eager computes on its masked arrays)
             return self._eager_call(node, args, f"{backend} kernel: {err}")
+        if type(result) in (np.int64, np.float64, np.bool_):
+            # of two constants: Python's number beside a column, as they are
+            return result.item()
         return arrow_nan_to_null(result) if arrow_arith else result
 
     def _fallback_evaluate_call(

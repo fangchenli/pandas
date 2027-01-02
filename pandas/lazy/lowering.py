@@ -240,7 +240,7 @@ def _with_found(
         Schema({key: schema["key"], name: schema["value"]}),
     )
     keyed = Project(below, (*_all_of(below), Expr(call.args[0]).alias(key)))
-    joined = Join(keyed, source, (key,), (key,), "left")
+    joined = Join(keyed, source, on=(key,), how="left")
     return Project(joined, (*_all_of(below), col(name)))
 
 

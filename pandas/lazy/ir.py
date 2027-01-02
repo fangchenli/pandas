@@ -49,7 +49,7 @@ class Literal(IRNode):
         return f"Literal({self.value!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Total:
     """The one value of a plan of one column and at most one row; missing without a row.
 
@@ -58,6 +58,8 @@ class Total:
     """
 
     plan: LogicalPlan
+    # all edges of the bins that it is one of: a query with two equal ones raises
+    edges: list[Total] | None = None
 
     def __repr__(self) -> str:
         return f"<the value of {self.plan!r}>"
@@ -111,6 +113,13 @@ class Cast(IRNode):
     target_dtype: Any  # Can be LazyDtype or string
     # integers that a float cannot hold are rounded, which Arrow refuses otherwise
     rounds: bool = False
+    # the line of captured code that an error is to name
+    line: str = field(default="", compare=False)
+
+    def note(self, err: Exception) -> None:
+        """Say in ``err``, which the cast raised, where the cast was made."""
+        if self.line and self.line not in getattr(err, "__notes__", ()):
+            err.add_note(self.line)
 
     def __repr__(self) -> str:
         rounds = ", rounds=True" if self.rounds else ""

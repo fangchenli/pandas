@@ -8,6 +8,7 @@ needs rows raises ``NeedsRows`` here, and a total is an ``Unknown``.
 
 from __future__ import annotations
 
+import contextlib
 from contextvars import ContextVar
 import functools
 import numbers
@@ -40,16 +41,37 @@ if TYPE_CHECKING:
     from pandas.lazy.types import LazyDtype
 
 UNRUN: ContextVar[bool] = ContextVar("unrun", default=False)
+# what was refused of the code that is traced
+_REFUSED: ContextVar[list[NeedsRows] | None] = ContextVar("refused", default=None)
 
 
 class NeedsRows(BaseException):
     """The code needs rows, or something without a plan was asked of them.
 
     Not an ``Exception``: neither capture nor the code itself is to go on from it
-    by another way.
+    by another way. (After a bare ``except:`` the code does, see ``noted_refusals``.)
     """
 
     line: tuple[str, int] | None = None  # if it is not where this was raised
+
+    def __init__(self, what: str) -> None:
+        super().__init__(what)
+        refused = _REFUSED.get()
+        if refused is not None:
+            refused.append(self)
+
+
+@contextlib.contextmanager
+def noted_refusals() -> Iterator[None]:
+    """Raise at the end what the code within caught and should not have."""
+    refused: list[NeedsRows] = []
+    token = _REFUSED.set(refused)
+    try:
+        yield
+    finally:
+        _REFUSED.reset(token)
+    if refused:
+        raise refused[0]
 
 
 def check_may_run(what: str) -> None:

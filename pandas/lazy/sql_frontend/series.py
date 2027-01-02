@@ -136,8 +136,8 @@ def _series(
         rest = start - month
         if (rest >= np.timedelta64(_DAYS_OF_EVERY_MONTH, "D")).any():
             raise SQLError("a series of months from the end of a month")
-        by = step.months
-        count = (last - month).astype("int64") // by + 1
+        by = np.timedelta64(step.months, "M")
+        count = (last - month) // by + 1
     else:
         rest = None
         by = step.rest.to_timedelta64() if isinstance(step, Interval) else step

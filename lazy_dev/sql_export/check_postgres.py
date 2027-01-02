@@ -21,7 +21,8 @@ import psycopg2
 
 import pandas as pd
 from pandas.lazy import SQLWriteError
-from pandas.lazy.capture import to_query
+from pandas.lazy.capture import CaptureError
+from pandas.tests.lazy.capture_cases import sql_of
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "benchmarks"))
 sys.path.insert(0, str(Path(__file__).parents[1] / "capture"))
@@ -62,7 +63,7 @@ def tpch(cur, data, eager):
         if eager:
             # (nation has one row for each name, of which q20 takes the first)
             order = {"nation": "n_nationkey"}
-            text = to_query(
+            text = sql_of(
                 EAGER[n],
                 tables,
                 dialect="postgres",
@@ -113,7 +114,7 @@ def random_plans(cur, first, last):
         try:
             text = query.to_query(tables, dialect="postgres")
             cur.execute(text)
-        except SQLWriteError as err:
+        except (SQLWriteError, CaptureError) as err:
             count[f"refused: {str(err)[:60]}"] += 1
             continue
         except psycopg2.Error as err:
@@ -146,7 +147,7 @@ def random_code(cur, first, last):
         try:
             text = cases.write(code, **tables, dialect="postgres", row_order=order)
             cur.execute(text)
-        except SQLWriteError as err:
+        except (SQLWriteError, CaptureError) as err:
             count[f"refused: {str(err).splitlines()[0][:80]}"] += 1
             continue
         except psycopg2.Error as err:

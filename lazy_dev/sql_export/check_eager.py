@@ -1,4 +1,4 @@
-"""Eager pandas code, exported by ``capture.to_query`` and run by DuckDB.
+"""Eager pandas code, made one query by ``capture``, exported and run by DuckDB.
 
 python check_eager.py tpch DIR [N ...]        the TPC-H queries as eager code
 python check_eager.py scripts [NAME ...]      the typical scripts: which can be written
@@ -16,7 +16,8 @@ import duckdb
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import SQLWriteError
-from pandas.lazy.capture import to_query
+from pandas.lazy.capture import CaptureError
+from pandas.tests.lazy.capture_cases import sql_of
 
 here = Path(__file__).parents[1]
 sys.path[:0] = [str(here / "benchmarks"), str(here / "capture")]
@@ -75,7 +76,7 @@ def tpch(data, shown):
         con.register(name, df)
     for n, func in sorted(queries_tpch.QUERIES.items()):
         # (nation has one row for each name, of which q20 takes the first)
-        text = to_query(func, tables, row_order={"nation": "n_nationkey"})
+        text = sql_of(func, tables, row_order={"nation": "n_nationkey"})
         want = as_table(func(tables))
         results = [con.execute(text).df(), files.execute(text).df()]
         for got in results:
@@ -116,14 +117,14 @@ def scripts(shown):
         con.register(name, df)
     for func in typical_scripts.SCRIPTS:
         try:
-            text = to_query(
+            text = sql_of(
                 func,
                 pd,
                 tables,
                 row_order=ROW_ORDER.get(func.__name__),
                 column_values=COLUMN_VALUES.get(func.__name__),
             )
-        except SQLWriteError as err:
+        except (SQLWriteError, CaptureError) as err:
             print(f"{func.__name__}: refused, {err}")
             count["refused"] += 1
             continue

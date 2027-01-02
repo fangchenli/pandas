@@ -41,7 +41,10 @@ from pandas.lazy.capture.unrun_text import (
 from pandas.lazy.capture.values import (
     dtype_of,
 )
-from pandas.lazy.expr import lit
+from pandas.lazy.expr import (
+    lit,
+    when,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -242,7 +245,10 @@ def _periods_unrun(series: CaptureSeries, freq: Any = None) -> CaptureSeries:
     sorts, groups and joins as they do."""
     times = series._plan()[1].dt
     if freq == "Q":
-        text = times.year.cast("str") + lit("Q") + times.quarter.cast("str")
+        quarter = times.quarter
+        text = times.strftime("%Y") + when(quarter == lit(1)).then(lit("Q1")).when(
+            quarter == lit(2)
+        ).then(lit("Q2")).when(quarter == lit(3)).then(lit("Q3")).otherwise(lit("Q4"))
     elif freq in ("M", "Y", "D"):
         text = times.strftime({"M": "%Y-%m", "Y": "%Y", "D": "%Y-%m-%d"}[freq])
     else:

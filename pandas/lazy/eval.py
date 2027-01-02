@@ -362,7 +362,11 @@ class Evaluator:
             if node.rounds and not isinstance(result.dtype, np.dtype):
                 floats = result.to_numpy(node.target_dtype, na_value=np.nan)
                 return self._column_of(result._constructor(floats, result.index))
-            return self._column_of(result.astype(node.target_dtype))
+            try:
+                return self._column_of(result.astype(node.target_dtype))
+            except Exception as err:
+                node.note(err)
+                raise
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")

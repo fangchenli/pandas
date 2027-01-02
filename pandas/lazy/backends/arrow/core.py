@@ -330,7 +330,9 @@ def _is_int_arrow(x: Any) -> bool:
 
 def _both_integer(left: Any, right: Any) -> bool:
     def _int(x: Any) -> bool:
-        return _is_int_arrow(x) or (isinstance(x, int) and not isinstance(x, bool))
+        return _is_int_arrow(x) or (
+            isinstance(x, (int, np.integer)) and not isinstance(x, bool)
+        )
 
     return _int(left) and _int(right)
 

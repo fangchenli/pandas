@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import linecache
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -14,7 +12,10 @@ import pandas as pd
 from pandas.lazy.capture.base import planned_method
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.frame import CaptureFrame
-from pandas.lazy.capture.lines import in_pandas
+from pandas.lazy.capture.lines import (
+    in_pandas,
+    shown_line,
+)
 from pandas.lazy.capture.replacing import Replacements
 from pandas.lazy.capture.rows import (
     REFUSALS,
@@ -33,6 +34,7 @@ from pandas.lazy.capture.unrun import (
     RowOfTotals,
     TableOfTotals,
     Unknown,
+    noted_refusals,
 )
 from pandas.lazy.capture.unrun_wide import (
     COLUMN_VALUES,
@@ -156,7 +158,9 @@ def capture(
     try:
         replacements = Replacements(session)
         positional = map(replacements.of, bound.args)
-        out = _queries_of(replacements.of(func)(*positional, **bound.kwargs))
+        with noted_refusals():
+            result = replacements.of(func)(*positional, **bound.kwargs)
+        out = _queries_of(result)
     except (NeedsRows, Unsupported) as err:
         raise CaptureError(_with_line(err)) from None
     finally:
@@ -205,22 +209,17 @@ class _Unrun(Session):
 def _with_line(err: BaseException) -> str:
     """Its message, and the line of the code that led to it."""
     if isinstance(err, NeedsRows) and err.line is not None:
-        return f"{err}{_shown(*err.line)}"
+        return f"{err}{shown_line(*err.line)}"
     trace, line = err.__traceback__, ""
     while trace is not None:
         file, number = trace.tb_frame.f_code.co_filename, trace.tb_lineno
-        shown = _shown(file, number)
+        shown = shown_line(file, number)
         if not in_pandas(file) and shown:
             line = shown
         elif line:
             break  # what the code called
         trace = trace.tb_next
     return f"{err}{line}"
-
-
-def _shown(file: str, number: int) -> str:
-    code = " ".join(linecache.getline(file, number).split())
-    return f"\n  {Path(file).name}:{number}  {code}" if code else ""
 
 
 class _Given:

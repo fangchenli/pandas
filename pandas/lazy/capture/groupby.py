@@ -16,6 +16,7 @@ from pandas import (
     CategoricalDtype,
     DataFrame,
     Grouper,
+    NamedAgg,
     Series,
 )
 from pandas.api.typing import (
@@ -423,10 +424,14 @@ class CaptureGroupBy:
                 return self.size()  # also of a frame, for which it is one count
             if func is None and self._selection is None:
                 return group_functions.summarize(
-                    self, {out: (c, f) for out, (c, f) in kwargs.items()}
+                    self, {out: _column_and_function(f) for out, f in kwargs.items()}
                 )
+            if kwargs and not (func is None and self._one_column()):
+                raise Unsupported("arguments of the aggregate")
             if kwargs:
-                raise Unsupported("named aggregates of a column")
+                return group_functions.summarize(
+                    self, {out: (self._selection, f) for out, f in kwargs.items()}
+                )
             if isinstance(func, dict) and not self._one_column():
                 return group_functions.summarize(
                     self, {c: (c, f) for c, f in func.items()}
@@ -911,6 +916,17 @@ class CaptureGroupBy:
         session = self._session
         session._record("fallback", "GroupBy.__iter__", "not captured")
         return iter(EagerObject(session, self._eager_grouped()))
+
+
+def _column_and_function(named: Any) -> tuple[Hashable, Any]:
+    """Those of ``agg(out=named)``."""
+    if isinstance(named, NamedAgg):
+        if named.args or named.kwargs:
+            raise Unsupported("arguments of the aggregate")
+        return named.column, named.aggfunc
+    if type(named) is not tuple or len(named) != 2:
+        raise Unsupported("something other than a column and its function")
+    return named
 
 
 def _names_of(funcs: list[object]) -> list[str]:
