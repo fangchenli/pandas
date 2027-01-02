@@ -26,8 +26,13 @@ from pandas import (
     StringDtype,
 )
 from pandas.lazy.distributed.exchange import (
+    SLICE,
     in_order,
+    in_slices,
+    on_threads,
     order_of,
+    taken,
+    values_at,
 )
 from pandas.lazy.distributed.frames import (
     check_types,
@@ -114,15 +119,29 @@ def _numbers(values: np.ndarray) -> tuple[np.ndarray, Numbers] | None:
         if unit in _PER_UNIT and count == 1:
             day = _DAY_NS // _PER_UNIT[unit]
             if not (numbers[:_SAMPLE] % day).any():
-                days = numbers // day
-                # (a missing time is not at a whole day)
-                if np.array_equal(days * day, numbers):
+                days = np.empty_like(numbers)
+
+                def whole_days(lo: int, hi: int) -> bool:
+                    np.floor_divide(numbers[lo:hi], day, out=days[lo:hi])
+                    # (a missing time is not at a whole day)
+                    return np.array_equal(days[lo:hi] * day, numbers[lo:hi])
+
+                if all(in_slices(whole_days, len(numbers))):
                     numbers, scale = days, day
-    low, high = int(numbers.min()), int(numbers.max())
+
+    def ends(lo: int, hi: int) -> tuple[int, int]:
+        return int(numbers[lo:hi].min()), int(numbers[lo:hi].max())
+
+    found = in_slices(ends, len(numbers))
+    low, high = min(low for low, _ in found), max(high for _, high in found)
     for bits in (8, 16, 32):
         if bits < dtype.itemsize * 8 and high - low < 1 << bits:
             small = np.empty(len(numbers), dtype=f"u{bits // 8}")
-            np.subtract(numbers, low, out=small, casting="unsafe")
+
+            def write(lo: int, hi: int) -> None:
+                np.subtract(numbers[lo:hi], low, out=small[lo:hi], casting="unsafe")
+
+            in_slices(write, len(numbers))
             return small, Numbers(dtype, low * scale, scale)
     return None
 
@@ -165,8 +184,13 @@ def unpacked(parts: Sequence[Stored], positions: tuple[str, ...]) -> DataFrame:
     rest = []
     for name in names:
         hows = [part.packing.get(name) for part in parts]
-        if isinstance(types[0][name], np.dtype) and any(hows):
-            columns[name] = _as_numbers(parts, name, types[0][name])
+        dtype = types[0][name]
+        if (
+            isinstance(dtype, np.dtype)
+            and dtype.kind in "biufmM"
+            and dtype.itemsize < 9
+        ):
+            columns[name] = _as_numbers(parts, name, dtype)
         elif all(isinstance(how, Texts) for how in hows):
             coded[name] = _one_coding(parts, name)
         else:
@@ -182,17 +206,17 @@ def unpacked(parts: Sequence[Stored], positions: tuple[str, ...]) -> DataFrame:
             for name in positions
         ]
         order = order_of([np.asarray(key) for key in keys])
-        if rest:
-            others = others.take(order).reset_index(drop=True)
+        if rest and order is not None:
+            others = taken(others, order)
     result: dict[str, object] = {}
     for name in names:
         if name in columns:
             values = columns[name]
-            result[name] = values if order is None else values.take(order)
+            result[name] = values if order is None else values_at(values, order)
         elif name in coded:
             codes, texts = coded[name]
             if order is not None:
-                codes = codes.take(order)
+                codes = values_at(codes, order)
             result[name] = _of_codes(codes, texts, types[0][name])
         else:
             result[name] = others[name]
@@ -202,24 +226,28 @@ def unpacked(parts: Sequence[Stored], positions: tuple[str, ...]) -> DataFrame:
 
 
 def _as_numbers(parts: Sequence[Stored], name: str, dtype: np.dtype) -> np.ndarray:
-    """The values of a column that some parts have packed."""
+    """The values of a column that some parts may have packed."""
     whole = np.empty(sum(len(part.frame) for part in parts), dtype)
     numbers = whole.view(f"i{dtype.itemsize}")
-    at = 0
-    for part in parts:
-        values = part.frame[name].to_numpy()
-        into = numbers[at : at + len(values)]
-        at += len(values)
-        how = part.packing.get(name)
+    ends = np.cumsum([len(part.frame) for part in parts])
+
+    def write(i: int) -> None:
+        values = parts[i].frame[name].to_numpy()
+        into = numbers[ends[i] - len(values) : ends[i]]
+        how = parts[i].packing.get(name)
         if how is None:
             into[:] = values.view(into.dtype)
-            continue
+            return
         assert isinstance(how, Numbers)
-        into[:] = values
-        if how.scale != 1:
-            into *= how.scale
-        if how.base:
-            into += how.base
+        for lo in range(0, len(into), SLICE):
+            some = into[lo : lo + SLICE]
+            some[:] = values[lo : lo + SLICE]
+            if how.scale != 1:
+                some *= how.scale
+            if how.base:
+                some += how.base
+
+    list(on_threads(write, range(len(parts))))
     return whole
 
 

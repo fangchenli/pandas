@@ -191,6 +191,11 @@ def test_random_query(files, first_seed, largest_small_input, monkeypatch):
     monkeypatch.setattr(csv_pieces, "MIN_BYTES_TO_CUT", 0)
     monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", largest_small_input)
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", largest_small_input)
+    if largest_small_input < 45:
+        # look up the rows of every join that may lose some before they move
+        monkeypatch.setattr(cost, "KEYS_FIRST_MIN_ROWS", 0)
+        monkeypatch.setattr(cost, "MATCHES_MOST", 1)
+        monkeypatch.setattr(cost, "KEYS_SENT_MOST", 1_000)
     refused = 0
     for seed in range(first_seed, first_seed + 10):
         query = _RandomQuery(files, seed)

@@ -47,6 +47,11 @@ def tables(tmp_path_factory):
 def test_same_rows_as_one_process(workers, tables, name, n, monkeypatch):
     monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
+    if n > 1:
+        # look up the rows of every join that may lose some before they move
+        monkeypatch.setattr(cost, "KEYS_FIRST_MIN_ROWS", 0)
+        monkeypatch.setattr(cost, "MATCHES_MOST", 1)
+        monkeypatch.setattr(cost, "KEYS_SENT_MOST", 1_000)
     query = QUERIES[name](*tables)
     expected = query.collect(use_physical_planner=True)
     plan = plan_distributed(query._get_optimized_plan())

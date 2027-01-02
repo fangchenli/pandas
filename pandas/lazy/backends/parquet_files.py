@@ -23,12 +23,11 @@ import pyarrow.parquet as pq
 
 from pandas.lazy.backends.types import is_text_type
 from pandas.lazy.files import (
-    REQUESTS_AT_ONCE,
     changed_at,
     filesystem_of,
     is_url,
+    on_each,
 )
-from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -126,9 +125,7 @@ def read_footers(files: Sequence[str]) -> None:
     """Read the footers of ``files`` at URLs that are not kept yet, side by side."""
     new = [file for file in files if is_url(file) and ("footer", (file,)) not in _kept]
     if len(new) > 1:
-        pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
-        for done in [pool.submit(footer, file) for file in new]:
-            done.result()
+        on_each(footer, new, True)
 
 
 def footer(path: str) -> pq.FileMetaData:
@@ -138,7 +135,8 @@ def footer(path: str) -> pq.FileMetaData:
 
 def arrow_schema(path: str) -> pa.Schema:
     """The schema of the file ``path``."""
-    return kept("schema", [path], lambda: parquet_file(path, footer(path)).schema_arrow)
+    # (from the footer, and the file is not opened for it)
+    return kept("schema", [path], lambda: footer(path).schema.to_arrow_schema())
 
 
 def group_rows(fragment: ds.ParquetFileFragment) -> list[tuple[int, int]]:

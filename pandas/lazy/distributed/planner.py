@@ -219,6 +219,26 @@ class Planner:
         self._ordering = {i: s for i, s in self._ordering.items() if s in kept}
         self._apart &= kept
 
+    def few_match(self, large: Step, other: Step) -> bool:
+        """Whether to look which rows of ``large`` have a match in ``other``, whose
+        rows are known, before they move to be joined: when it is likely that few
+        have one."""
+        ours, theirs = self._sizes.of(large.node), self._sizes.of(other.node)
+        if (
+            ours is None
+            or theirs is None
+            or self._n is None
+            or ours.rows < cost.KEYS_FIRST_MIN_ROWS
+            # (all keys go to every partition)
+            or theirs.rows * self._n > ours.rows * cost.KEYS_SENT_MOST
+        ):
+            return False
+        if ours.unfiltered >= theirs.unfiltered:
+            matches = theirs.kept
+        else:
+            matches = theirs.rows / max(ours.rows, 1)
+        return matches <= cost.MATCHES_MOST
+
     def step(self, node: LogicalPlan) -> Step:
         """The last step of ``node``."""
         if (scans := self._alike.get(id(node))) is not None:

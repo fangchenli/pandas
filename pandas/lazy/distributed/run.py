@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         DistributedPlan,
         Stage,
     )
+    from pandas.lazy.distributed.planner import Planner
     from pandas.lazy.distributed.stored import Store
     from pandas.lazy.distributed.tasks import Report
     from pandas.lazy.plan import LogicalPlan
@@ -250,8 +251,7 @@ class Run:
                 started.add(stage.number)
                 if planner is not None:
                     planner.start(stage)
-                known = None if planner is None else finished
-                running[self._start(tasks, stage, known)] = stage
+                running[self._start(tasks, stage, planner)] = stage
             if not running:
                 return tasks
             done, _ = wait(running, return_when=FIRST_COMPLETED)
@@ -276,21 +276,38 @@ class Run:
         return tasks
 
     def _start(
-        self, tasks: Tasks, stage: Stage, finished: set[int] | None
+        self, tasks: Tasks, stage: Stage, planner: Planner | None
     ) -> Future[int]:
-        cut_for = tasks.cut_at_once(stage, finished)
-        return self.runtime.beside(lambda: self._run_stage(tasks, stage, cut_for))
+        finished = self._finished_stages
+        cut_for = tasks.cut_at_once(stage, None if planner is None else finished)
+        keys_of = None
+        if planner is not None and cut_for is not None:
+            keys_of = tasks.may_drop(stage, cut_for, finished)
+        if planner is not None and keys_of is not None:
+            other = self.plan.exchanges[keys_of].input
+            if planner.few_match(stage.root, other):
+                self._held[tasks.stage_of(other).number].add(tasks.keys_as(keys_of))
+            else:
+                keys_of = None
+        return self.runtime.beside(
+            lambda: self._run_stage(tasks, stage, keys_of, cut_for)
+        )
 
-    def _run_stage(self, tasks: Tasks, stage: Stage, cut_for: int | None) -> int:
+    def _run_stage(
+        self, tasks: Tasks, stage: Stage, keys_of: int | None, cut_for: int | None
+    ) -> int:
         """Get the exchanges ready that ``stage`` reads, and run it. Returns
         the number of its rows."""
+        if keys_of is not None:
+            senders = tasks.partitions(tasks.sender(tasks.plan.exchanges[keys_of]))
+            self.runtime.on_all(tasks, "keys", (keys_of,), senders)
         for exchange in tasks.exchanges_into(stage):
             self._prepare(tasks, exchange)
         self._drop_cut(tasks, stage)
         partitions = tasks.partitions(stage)
         if self._output is not None and stage.root is tasks.plan.root:
             return self._write_stage(tasks, stage, self._output)
-        work = (stage.number, tasks.cut_before(stage), cut_for)
+        work = (stage.number, tasks.cut_before(stage), keys_of, cut_for)
         runs = self.runtime.on_all(tasks, "run_stage", work, partitions)
         self._held[stage.number] = {f"stage-{stage.number}-"}
         done = cast("list[StageRun]", runs)

@@ -53,6 +53,8 @@ if TYPE_CHECKING:
 # range is read in several at a time.
 _REQUEST_BYTES = 1 << 23
 REQUESTS_AT_ONCE = 32
+# ... for a few bytes of each file, which is waiting and nothing else
+SMALL_REQUESTS_AT_ONCE = 128
 # ... and for each thread of the engine, so that those that wait for a store keep up
 # with it
 _REQUESTS_A_THREAD = 8
@@ -287,7 +289,7 @@ def on_each[T, U](work: Callable[[T], U], of: Sequence[T], at_url: bool) -> list
     if len(of) < 2 or not at_url:
         return list(map(work, of))
     # (it may itself use the threads that send requests)
-    return list(shared_pool("lazy-files", workers=REQUESTS_AT_ONCE).map(work, of))
+    return list(shared_pool("lazy-files", workers=SMALL_REQUESTS_AT_ONCE).map(work, of))
 
 
 def starts_of(paths: Sequence[str], n_bytes: int) -> list[bytes]:

@@ -23,12 +23,11 @@ from pyarrow.fs import LocalFileSystem
 import pyarrow.parquet as pq
 
 from pandas.lazy.files import (
-    REQUESTS_AT_ONCE,
     files_at,
     insides,
     is_url,
+    on_each,
 )
-from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -230,9 +229,7 @@ def _kind(kind: pa.DataType) -> str:
 def _read_footers(fragments: list[ds.ParquetFileFragment]) -> None:
     """Read the footers of files in a store side by side, as whoever needs them
     asks for one after the other. The fragments keep them."""
-    pool = shared_pool("lazy-requests", workers=REQUESTS_AT_ONCE)
-    for done in [pool.submit(f.ensure_complete_metadata) for f in fragments]:
-        done.result()
+    on_each(lambda fragment: fragment.ensure_complete_metadata(), fragments, True)
 
 
 def has_view_types(schema: pa.Schema, names: Iterable[str] | None = None) -> bool:

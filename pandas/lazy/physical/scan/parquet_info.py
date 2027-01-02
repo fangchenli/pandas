@@ -159,18 +159,24 @@ class ParquetInfo(PhysicalPlan):
         if self.pieces is not None:
             return self.pieces.dataset()
 
-        def opened() -> tuple[ds.Dataset, dict[str, str]]:
-            dataset = open_dataset(self.path)
-            twice = check_kinds_agree(dataset, self.path)
-            if has_view_types(dataset.schema):
-                # read view columns as plain large strings (see without_view_types)
-                schema = without_view_types(dataset.schema)
-                dataset = open_dataset(self.path, schema)
-            return dataset, twice
-
-        dataset, twice = kept("dataset", files_at(self.path), opened)
+        dataset, twice, _ = self._whole()
         self.spelled_twice.update(twice)
         return dataset
+
+    def _whole(self) -> tuple[ds.Dataset, dict[str, str], bool]:
+        """All files at the path, the columns they spell in two ways, and whether they
+        store string or binary views. Known until the files change."""
+
+        def opened() -> tuple[ds.Dataset, dict[str, str], bool]:
+            dataset = open_dataset(self.path)
+            twice = check_kinds_agree(dataset, self.path)
+            views = has_view_types(dataset.schema)
+            if views:
+                # read view columns as plain large strings (see without_view_types)
+                dataset = dataset.replace_schema(without_view_types(dataset.schema))
+            return dataset, twice, views
+
+        return kept("dataset", files_at(self.path), opened)
 
     def _row_groups(self) -> Iterator[tuple[pq.FileMetaData, list[int]]]:
         """Each file's footer with the row groups of it that are scanned."""
@@ -465,11 +471,7 @@ class ParquetInfo(PhysicalPlan):
             if self.pieces is not None:
                 cached = has_view_types(self.pieces.schema)
             else:
-                cached = kept(
-                    "view types",
-                    files_at(self.path),
-                    lambda: has_view_types(open_dataset(self.path).schema),
-                )
+                cached = self._whole()[2]
             object.__setattr__(self, "_view_types", cached)
         return cached
 

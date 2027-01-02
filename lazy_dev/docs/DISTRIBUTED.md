@@ -187,6 +187,34 @@ whose keys are broadcast. It does so only when that input is expected to keep at
 35% of the rows. TPC-H q9 at SF-10 stores 1.3 GB instead of 3.9 and takes 2.9 s
 instead of 7.0.
 
+## Rows without a match stay
+
+The keys of a larger input cannot go to every worker as a table. When both inputs of a
+join move, the smaller one is known before the larger one starts (`run.py`). The workers
+then get half of the hash of each of its keys (4 bytes), make a Bloom filter of them, and
+send only those rows of the larger input that pass (`KeyFilter` in `exchange.py`, `keys`
+and `_with_keys` in `tasks.py`). Only rows that the join drops anyway may be left out, so
+not the left rows of a left join, and not rows that something else reads too. It is done
+when at most half of the rows are expected to match (`MATCHES_MOST`) and the copies of the
+keys are not too many (`KEYS_SENT_MOST`). `explain` does not show it, as it is decided
+while the query runs. Stored for exchanges at SF-10 with the broadcast limits that SF-100
+has: q5 0.4 GB instead of 1.7, q3 0.05 instead of 0.8, q9 0.35 instead of 0.8.
+
+## Cutting rows on all threads
+
+Hashing the keys, sorting rows by worker, copying and packing them, and putting received
+rows together ran on one thread, and took up to 90% of the time of a query that moves large
+tables. They now work on slices of 131,072 rows on all threads of the task (`in_slices`
+in `exchange.py`). The four queries that suffered most took 2 to 3 times as long before,
+at SF-10 with 4 partitions after each other on 4 threads, in seconds:
+
+| | before | now | with rows left out |
+|---|---|---|---|
+| q3 | 5.1 | 2.6 | 2.1 |
+| q5 | 9.5 | 4.1 | 3.4 |
+| q18 | 4.9 | 2.8 | 2.8 |
+| q21 | 9.0 | 3.3 | 3.3 |
+
 ## Fewer bytes to move
 
 - A text column with few distinct values moves as their numbers, whole numbers as the

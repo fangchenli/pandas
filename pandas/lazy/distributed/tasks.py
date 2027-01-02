@@ -39,9 +39,12 @@ from pandas.lazy.distributed.exchange import (
     by_hash,
     by_position,
     by_range,
+    KeyFilter,
     in_order,
+    keys_in,
     range_ends,
     sample,
+    taken,
 )
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.output import Written
@@ -78,6 +81,7 @@ from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,
+    Join,
     ParquetSource,
     Project,
     ResetIndex,
@@ -105,6 +109,10 @@ if TYPE_CHECKING:
 
 
 _SORT_KEY = "__sort_key__"
+
+# The joins that do not need the rows of one input without a match in the other
+_LEFT_MAY_DROP = ("inner", "right", "semi")
+_RIGHT_MAY_DROP = ("inner", "left", "semi", "anti")
 
 
 @dataclass(frozen=True)
@@ -148,6 +156,8 @@ class Tasks:
         # the exchange that a stage stored its rows for; only the coordinator
         # knows
         self._cut_for: dict[int, Exchange] = {}
+        # in a worker, the keys last looked for (``_with_keys``)
+        self._filters: dict[str, KeyFilter] = {}
         # in a worker, the exchanges whose rows were cut like that
         self._ready: set[int] = set()
         if before is None:
@@ -227,6 +237,10 @@ class Tasks:
     def reads(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
         """What the method ``task`` may get from the store, for a store that
         has to bring it there first."""
+        if task == "keys":
+            exchange = self.plan.exchanges[cast("int", args[0])]
+            names = self._stage_names(self.sender(exchange), partition)
+            return [name for name in names if not name.endswith("-worker")]
         if task not in ("run_stage", "write_stage"):
             exchange = self.plan.exchanges[cast("int", args[0])]
             return self._stage_names(self.sender(exchange), partition)
@@ -249,6 +263,9 @@ class Tasks:
                     names.append(self._name(exchange, i, partition))
         for read in in_place:
             names += self._stage_names(read, partition if read.split else 0)
+        if task == "run_stage" and (keys_of := cast("int | None", args[2])) is not None:
+            senders = self.partitions(self.sender(self.plan.exchanges[keys_of]))
+            names += [self._keys_name(keys_of, i) for i in senders]
         return list(dict.fromkeys(names))
 
     def writes(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
@@ -256,6 +273,8 @@ class Tasks:
         number = cast("int", args[0])
         if task in ("report", "write_stage"):
             return []
+        if task == "keys":
+            return [self._keys_name(number, partition)]
         if task == "run_stage":
             name = f"stage-{number}-{partition}"
             return [name] if args[-1] is None else self._cut_names(name)
@@ -328,17 +347,21 @@ class Tasks:
         self,
         number: int,
         cut_before: tuple[int, ...],
+        keys_of: int | None,
         cut_for: int | None,
         partition: int,
     ) -> StageRun:
         """Run a stage on a partition and store its rows, cut for the
         exchange ``cut_for``. ``cut_before`` has the exchanges whose rows the
-        stage before has stored cut."""
+        stage before has stored cut. Of the rows only those are stored whose keys
+        are among those of the exchange ``keys_of`` (``keys``)."""
         start = time.perf_counter()
         self._ready.update(cut_before)
         stage = self._by_number[number]
         rows = self._fragment(stage, stage.root, partition)
         result = Stored(self._run(rows.plan), rows.positions)
+        if keys_of is not None and cut_for is not None:
+            result = self._with_keys(result, cut_for, keys_of, partition)
         n_rows = len(result.frame)
         name = f"stage-{number}-{partition}"
         if cut_for is None:
@@ -347,6 +370,77 @@ class Tasks:
             self._put_cut(name, self.plan.exchanges[cut_for], result, partition)
         seconds = time.perf_counter() - start
         return StageRun(number, partition, seconds, n_rows)
+
+    def keys(self, number: int, partition: int) -> None:
+        """Store what the keys of a partition's rows are, by which the exchange
+        ``number`` moves them, for the rows that are joined to them."""
+        exchange = self.plan.exchanges[number]
+        name = f"stage-{self.sender(exchange).number}-{partition}"
+        names = [name]
+        if isinstance(self.store.get(name), Cut):
+            names = [f"{name}-{to}" for to in range(self.n)]
+        found = []
+        for part in map(self._stored, names):
+            wanted = list(exchange.keys)
+            packing = {k: part.packing[k] for k in wanted if k in part.packing}
+            only = Stored(part.frame[wanted], packing=packing)
+            found.append(keys_in(unpacked([only], ()), exchange.keys))
+        self.store.put(self._keys_name(number, partition), np.concatenate(found))
+
+    def keys_as(self, number: int) -> str:
+        """What the names that ``keys`` stores start with."""
+        return f"keys-{self.version}-{number}-"
+
+    def _keys_name(self, number: int, partition: int) -> str:
+        return f"{self.keys_as(number)}{partition}"
+
+    def _with_keys(
+        self, rows: Stored, cut_for: int, keys_of: int, partition: int
+    ) -> Stored:
+        """Those of ``rows`` that have a match, by what ``keys`` stored."""
+        name = self._keys_name(keys_of, 0)
+        if name not in self._filters:
+            senders = self.partitions(self.sender(self.plan.exchanges[keys_of]))
+            parts = [self.store.get(self._keys_name(keys_of, i)) for i in senders]
+            self._filters = {name: KeyFilter(cast("list[np.ndarray]", parts))}
+        exchange = self.plan.exchanges[cut_for]
+        chosen = self._filters[name].rows(rows.frame, exchange.keys)
+        # (the same positions as without this)
+        cut = cut_as(exchange, not rows.positions)
+        if cut.numbered:
+            rows = numbered(rows, partition)
+        return Stored(taken(rows.frame, chosen), rows.positions)
+
+    def may_drop(self, stage: Stage, cut_for: int, finished: set[int]) -> int | None:
+        """The exchange that brings the rows that those of ``stage`` are joined to, if
+        they are known already, and if a row without a match among them is not needed:
+        they move only for this join."""
+        exchange = self.plan.exchanges[cut_for]
+        root = stage.root
+        readers = [
+            item
+            for step in self.plan.steps
+            for item in step.inputs
+            if item is root or (isinstance(item, Exchange) and item.input is root)
+        ]
+        if root is self.plan.root or len(readers) != 1:
+            return None
+        reader = self._reader(exchange)
+        node = reader.node
+        if not isinstance(node, Join) or len(reader.inputs) != 2:
+            return None
+        left, right = reader.inputs
+        other = right if left is exchange else left
+        hows = _LEFT_MAY_DROP if left is exchange else _RIGHT_MAY_DROP
+        if (
+            node.how not in hows
+            or not isinstance(other, Exchange)
+            or other.kind != "hash"
+            or other.input is root
+            or self.sender(other).number not in finished
+        ):
+            return None
+        return self.number(other)
 
     def write_stage(
         self,
