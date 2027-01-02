@@ -95,6 +95,7 @@ NumPy 2.5.3.
 | P58 | `int64[pyarrow]` with a value above 2**53: `* 0.5`, `+ 0.5` and `/ 2.0` raise `ArrowInvalid: Integer value ... not in range`; `/ 2`, `> 0.5` and `Int64` work (rounded). 3.1.2 and `main` | error | 2 | searched 2026-12-29: #56645 (closed) was the division by a whole number; #72568 (open) is `describe` with the same error |
 | P59 | `isin` of 32-bit floats compares in another width than `==`: `pd.Series([0.1], dtype=d).isin([0.1])` is `False` for `Float32` and `float32`, where `== 0.1` is `True`; for `float32[pyarrow]` it is the other way round. 3.1.2 and `main` | wrong value | 3 | searched 2026-12-29, none found |
 | P60 | `str.repeat` and `str.replace` of a categorical of `str` give `str`; `str.upper`, `str.strip` and `str.slice` give object. 3.1.2 and `main` | result dtype | 3 | searched 2026-12-29, none found |
+| P61 | `pd.Series([0, 2, 3]).floordiv(pd.Series([0, 0, 2]))` is `[0, 0, 1]`; `//` gives `[NaN, inf, 1.0]`, and so do `DataFrame.floordiv` and a scalar. The same for `mod`, `rfloordiv`, `rmod`, with a list, an array or `fill_value`, for NumPy integers only (floats and `truediv` are right, `Int64` gives 0 both ways). `Series._binop` applies the operator to the bare arrays and so misses the filling of zeros. 1.5.3, 2.2.3, 3.1.2 and `main` | wrong value | 2 | searched 2027-01-02, none found |
 
 ### Output
 
