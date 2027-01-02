@@ -26,6 +26,11 @@ import weakref
 import numpy as np
 import pyarrow as pa
 
+from pandas._libs import (
+    NaT,
+    missing as libmissing,
+)
+
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import ELEMENT_INTERPOLATIONS
 from pandas.lazy.expr_props import child_nodes
@@ -1631,7 +1636,11 @@ def _objects_given_by(node: Call, schema: Schema) -> ObjectKind | None:
         return "date"
     if node.function not in _GIVE_ARGUMENTS and node.function not in _OF_DECIMALS:
         return None
-    dtypes = [infer_expr_dtype(arg, schema) for arg in _values_of(node)]
+    values = _values_of(node)
+    if node.function in _GIVE_ARGUMENTS:
+        # (a constant None or NaN is a missing value of any kind)
+        values = (v for v in values if not _is_missing_constant(v))
+    dtypes = [infer_expr_dtype(arg, schema) for arg in values]
     if node.function in _OF_DECIMALS:
         # (a whole number that can be missing is a float in NumPy)
         dtypes = [
@@ -1644,6 +1653,18 @@ def _objects_given_by(node: Call, schema: Schema) -> ObjectKind | None:
         return None
     (kind,) = kinds
     return kind if kind == "decimal" or node.function in _GIVE_ARGUMENTS else None
+
+
+def _is_missing_constant(node: IRNode) -> bool:
+    if not isinstance(node, Literal):
+        return False
+    value = node.value
+    return (
+        value is None
+        or value is libmissing.NA
+        or value is NaT
+        or (isinstance(value, float) and value != value)
+    )
 
 
 def _values_of(node: Call) -> Iterator[IRNode]:

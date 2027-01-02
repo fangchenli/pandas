@@ -114,6 +114,13 @@ EXPRESSIONS = {
     "when": (when(p > q).then(p).otherwise(q), "decimal"),
     "when d": (when(i > 3).then(d).otherwise(d.shift(1)), "date"),
     "when p, 0": (when(p > q).then(p).otherwise(0), None),
+    "when p, None": (when(p > q).then(p).otherwise(None), "decimal"),
+    "when p, NaN": (when(p > q).then(p).otherwise(float("nan")), "decimal"),
+    "when None, d": (when(i > 3).then(None).otherwise(d), "date"),
+    "coalesce p, None": (coalesce(p, None), "decimal"),
+    "fill_null None": (p.fill_null(None), "decimal"),
+    "shift filled with NA": (d.shift(1, fill_value=pd.NA), "date"),
+    "when None, None": (when(i > 3).then(None).otherwise(None), None),
     "when p, d": (when(i > 3).then(p).otherwise(d), None),
     "sum over": (p.sum().over("k"), "decimal"),
     "min over": (d.min().over("k"), "date"),
@@ -148,7 +155,7 @@ def _kinds(values):
     return {
         KINDS.get(type(value), type(value).__name__)
         for value in values
-        if not (value is None or value is pd.NaT or value != value)
+        if not (value is None or value is pd.NaT or value is pd.NA or value != value)
     }
 
 
