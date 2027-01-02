@@ -3,6 +3,10 @@ The functions of hashtable_func_helper.pxi for integers that cover a small range
 
 Each integer of the range has a slot in an array: there is nothing to hash, and
 no other key to compare with.
+
+The values are read again after their range was found, without the GIL. Another
+thread may have written to them in between, so each slot is checked: the functions
+then return None, as if the range was not small.
 """
 
 ctypedef fused range_int_t:
@@ -72,6 +76,7 @@ def factorize_range(
         const range_int_t *data
         bint use_mask = mask is not None and ignore_na
         bint use_na_value = na_value is not None and ignore_na and mask is None
+        bint changed = False
         # position in the uniques + 1, 0 if not seen yet
         uint32_t[::1] table
         uint32_t position
@@ -97,6 +102,9 @@ def factorize_range(
                 codes[i] = -1
                 continue
             slot = <uint64_t>data[i] - base
+            if slot >= size:
+                changed = True
+                break
             position = table[slot]
             if position == 0:
                 uniques[count] = data[i]
@@ -105,6 +113,8 @@ def factorize_range(
                 table[slot] = position
             codes[i] = <intp_t>position - 1
 
+    if changed:
+        return None
     return _shrink(uniques.base, count), codes.base
 
 
@@ -121,6 +131,7 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
         uint64_t slot, base
         const range_int_t *data
         bint use_mask = mask is not None
+        bint changed = False
         uint8_t[::1] seen
         range_int_t[::1] uniques
 
@@ -144,11 +155,16 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
                     count += 1
                 continue
             slot = <uint64_t>data[i] - base
+            if slot >= size:
+                changed = True
+                break
             if not seen[slot]:
                 seen[slot] = True
                 uniques[count] = data[i]
                 count += 1
 
+    if changed:
+        return None
     result = _shrink(uniques.base, count)
     if not use_mask:
         return result
@@ -173,6 +189,7 @@ cdef value_count_range(
         uint64_t slot, base
         const range_int_t *data
         bint use_mask = mask is not None
+        bint changed = False
         # position in the keys + 1, 0 if not seen yet
         uint32_t[::1] table
         uint32_t position
@@ -204,6 +221,9 @@ cdef value_count_range(
                 counts[na_pos] += 1
                 continue
             slot = <uint64_t>data[i] - base
+            if slot >= size:
+                changed = True
+                break
             position = table[slot]
             if position == 0:
                 keys[count] = data[i]
@@ -213,6 +233,8 @@ cdef value_count_range(
             else:
                 counts[position - 1] += 1
 
+    if changed:
+        return None
     return _shrink(keys.base, count), _shrink(counts.base, count), na_pos
 
 
@@ -232,6 +254,7 @@ cdef duplicated_range(
         uint64_t slot, base
         const range_int_t *data
         bint use_mask = mask is not None
+        bint changed = False
         uint8_t[::1] seen
         uint8_t[::1] out
 
@@ -257,13 +280,22 @@ cdef duplicated_range(
                     n_missing += 1
                 else:
                     slot = <uint64_t>data[i] - base
+                    if slot >= size:
+                        changed = True
+                        break
                     seen[slot] = 1 + (seen[slot] != 0)
             for i in range(n):
+                if changed:
+                    break
                 if use_mask and mask[i]:
                     out[i] = n_missing > 1
                 else:
-                    out[i] = seen[<uint64_t>data[i] - base] > 1
-        return result
+                    slot = <uint64_t>data[i] - base
+                    if slot >= size:
+                        changed = True
+                        break
+                    out[i] = seen[slot] > 1
+        return None if changed else result
 
     if keep == "last":
         start, step = n - 1, -1
@@ -275,10 +307,13 @@ cdef duplicated_range(
                 n_missing += 1
             else:
                 slot = <uint64_t>data[i] - base
+                if slot >= size:
+                    changed = True
+                    break
                 out[i] = seen[slot]
                 seen[slot] = True
             i += step
-    return result
+    return None if changed else result
 
 
 @cython.wraparound(False)
@@ -292,6 +327,7 @@ cdef ismember_range(const range_int_t[:] arr, const range_int_t[:] values):
         range_int_t low = 0
         uint64_t size
         uint64_t slot, base
+        bint changed = False
         uint8_t[::1] seen
         uint8_t[::1] out
 
@@ -306,11 +342,17 @@ cdef ismember_range(const range_int_t[:] arr, const range_int_t[:] values):
 
     with nogil:
         for i in range(len(values)):
-            seen[<uint64_t>values[i] - base] = True
+            slot = <uint64_t>values[i] - base
+            if slot >= size:
+                changed = True
+                break
+            seen[slot] = True
         for i in range(n):
             # values below low wrap around to large numbers
             slot = <uint64_t>arr[i] - base
             out[i] = slot < size and seen[slot]
+    if changed:
+        return None
     return out.base.view(bool)
 
 
