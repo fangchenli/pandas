@@ -79,6 +79,8 @@ What a query downloads stays in memory for the next ones (`pandas/lazy/file_cach
 - The option `compute.lazy.file_cache` limits it: 30% of the memory that is free without
   it by default, 0 for off. Parts not used for the longest time go first. The default
   budget of a query counts this memory as free, and a query that needs it gets it.
+- Columns read through Arrow's dataset (many texts) are fetched before any is decoded, and
+  kept, up to half of the limit. More than that is read past these parts.
 - Files on local disks are not kept: the operating system does that.
 
 ## What is still read whole

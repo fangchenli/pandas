@@ -62,8 +62,10 @@ _FILES_KEPT_OPEN = 32
 _LITTLE_BYTES = 1 << 23
 # What Arrow reads of the end of a file, where the footer is
 _FOOTER_BYTES = 1 << 16
-# What is fetched before any of it is decoded
+# What is fetched before any of it is decoded: so much, or the share of what may be kept
+# between queries, in which it stays anyway
 _MOST_AT_ONCE = 1 << 28
+_SHARE_AT_ONCE = 0.5
 
 
 # A read of a file's row groups: (file fragment, row group ids, the number
@@ -258,7 +260,8 @@ def fetched_dataset(
         ranges.append(Range(max(size - end, 0), size))
         n_bytes += sum(stop - start for start, stop in ranges)
         wanted.append((fragment, groups, ranges))
-    if n_bytes > min(_MOST_AT_ONCE, file_cache.limit()):
+    may_keep = file_cache.limit()
+    if n_bytes > min(max(_MOST_AT_ONCE, int(may_keep * _SHARE_AT_ONCE)), may_keep):
         return dataset
     fetched = [
         Fetched(

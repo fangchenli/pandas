@@ -16,6 +16,7 @@ import pandas._testing as tm
 pytest.importorskip("pyarrow")
 
 import pyarrow as pa
+import pyarrow.dataset as ds
 import pyarrow.fs as pafs
 
 from pandas.lazy import (
@@ -162,6 +163,28 @@ def test_second_query_downloads_nothing(tmp_path, downloads, ending, monkeypatch
         tm.assert_frame_equal(query.collect(), expected)
         assert sum(downloads) == 0
     tm.assert_frame_equal(rows.collect(), frame)
+
+
+@pytest.mark.parametrize("share", [0, 0.5])
+def test_dataset_larger_than_what_is_fetched_at_once(
+    tmp_path, downloads, monkeypatch, share
+):
+    # kept if it may stay between queries anyway (TPC-H q10's customer texts)
+    monkeypatch.setattr(tasks, "_MOST_AT_ONCE", 1)
+    monkeypatch.setattr(tasks, "_SHARE_AT_ONCE", share)
+    frame = _frame()
+    url = _write(frame, tmp_path / "t.parquet")
+    store, path = tasks.filesystem_of(url)
+    dataset = ds.dataset(path, filesystem=store, format="parquet")
+    for fragment in dataset.get_fragments():
+        fragment.ensure_complete_metadata()
+    for _ in range(2):
+        downloads.clear()
+        table = tasks.fetched_dataset(dataset, ["name", "x"], url).to_table(
+            columns=["name", "x"]
+        )
+        assert table.num_rows == len(frame)
+    assert (sum(downloads) == 0) is (share > 0)
 
 
 def test_only_new_columns_are_downloaded(tmp_path, downloads, monkeypatch):

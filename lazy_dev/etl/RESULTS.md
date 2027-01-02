@@ -76,8 +76,12 @@ than DuckDB in q2, q11 and q18.
 - **Workers download files again for every query.** The engine on one machine keeps them.
 - **DuckDB is 1.55 times as fast** with the files in memory. q6, which only reads, filters and
   adds up, takes 2.0 s against 0.9; q3, q5, q10, q12, q19 and q21 also take 1.7 to 2.3 times as
-  long.
-- **q10 downloads 1.1 GB again** in each run, the other queries 0.4 GB or less.
+  long. Of q6's CPU time, Arrow's Parquet reader is 70% here (40% is Snappy), and that alone
+  is more than DuckDB needs for the whole query. Files with LZ4 instead of Snappy have the same
+  size (2% more): q6 then takes 32% less CPU time, and 22% less in DuckDB (one thread, two
+  files of scale 10).
+- **q10 downloaded 1.1 GB again** in each run above. Its customer texts were over a limit of
+  256 MB. Now up to half of the file cache is kept; not measured on Azure.
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after
