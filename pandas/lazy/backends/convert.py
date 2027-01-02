@@ -463,6 +463,10 @@ def array_to_pandas(
         zoned = _as_zoned_times(arr, dtype)
         if zoned is not None:
             return zoned
+    if dtype is not None and _is_numpy_time_in_arrow(arr, dtype):
+        # (a cast of Arrow dates: pandas reads a text beside NumPy times as a time)
+        times = copied_to_numpy(arr, "values")
+        return times.astype(dtype.numpy_dtype, copy=False)
     if dtype is not None and dtype.na_semantics != "nan":
         wrapped = _wrap_declared(arr, dtype)
         if wrapped is not None:
@@ -490,6 +494,18 @@ def array_to_pandas(
             return ArrowStringArray(arr).astype(pd.StringDtype(na_value=np.nan))
         return pd.arrays.ArrowExtensionArray(arr)
     return arr
+
+
+def _is_numpy_time_in_arrow(
+    arr: ArrayLike, dtype: LazyDtype
+) -> TypeGuard[pa.Array | pa.ChunkedArray]:
+    """Whether ``arr`` holds in Arrow the times without a zone that a plan has as
+    NumPy's (``dtype``)."""
+    if dtype.arrow_type is not None or dtype.numpy_dtype is None:
+        return False
+    if np.dtype(dtype.numpy_dtype).kind != "M":
+        return False
+    return is_arrow(arr) and pa.types.is_timestamp(arr.type) and arr.type.tz is None
 
 
 def is_zoned_timestamp(arr: ArrayLike) -> TypeGuard[pa.Array | pa.ChunkedArray]:

@@ -397,6 +397,32 @@ def test_dates_as_other_types(target):
     tm.assert_series_equal(result.collect()["d"], column.astype(target))
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_dates_as_times_beside_text(files, unit):
+    # (as pd.to_datetime of the dates: the text is read as a time)
+    paths, frames = files
+    tests = {
+        ">=": (lambda t: t >= "1970-02-01", 0),
+        "==": (lambda t: t == "1970-02-01", 0),
+        "!=": (lambda t: t != "1970-02-01", 0),
+        "isin": (lambda t: t.isin(["1970-02-01", "1970-01-05"]), 0),
+        "no time": (lambda t: t > "x", TypeError),
+    }
+    eager = pd.concat(frames, ignore_index=True)
+    eager["t"] = eager["d"].astype(f"datetime64[{unit}]")
+    both = concat([scan(path) for path in paths])
+    lazy = both.with_columns(col("d").cast(f"datetime64[{unit}]").alias("t"))
+    for test, raises in tests.values():
+        query = lazy.filter(test(col("t"))).select("x")
+        for mode in ({}, {"use_physical_planner": False}, {"optimize": False}):
+            if raises:
+                with pytest.raises(raises):
+                    query.collect(**mode)
+                continue
+            expected = eager.loc[test(eager["t"]), "x"].tolist()
+            assert query.collect(**mode)["x"].tolist() == expected
+
+
 PARTS = [
     *("year", "month", "day", "hour", "minute", "second", "weekday", "dayofyear"),
     *("quarter", "days_in_month", "is_month_start", "is_month_end"),
