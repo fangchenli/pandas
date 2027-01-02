@@ -105,6 +105,10 @@ class ParquetPieces:
         for piece, fragment in zip(self.files, fragments, strict=True):
             yield fragment.metadata, piece.row_groups
 
+    def only(self, files: tuple[FilePiece, ...]) -> ParquetPieces:
+        """Some of these row groups."""
+        return replace(self, files=files)
+
     def split(self, n: int) -> list[ParquetPieces]:
         """``n`` parts of about equally many rows, each a run of consecutive
         row groups. A part is empty when there are too few row groups."""

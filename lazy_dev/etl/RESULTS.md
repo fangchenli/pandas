@@ -47,13 +47,14 @@ after its first run, and the others read the files each time.
 
 ## What is left
 
-- **q18 loses on three machines**: 15.4 s against 5.9 s for the engine alone. The machines
-  send 10.6 GB. The groups by order are made on each worker and then moved to be merged,
-  although the files are in the order of that key, so nearly all groups are whole already
-  (at SF-10, 15,000,002 partial groups for 15,000,000 orders). All orders then move for the
-  join to customers, before the few large orders are known.
+- **q18 lost on three machines**: 15.4 s against 5.9 s for the engine alone. The machines
+  sent 10.6 GB: groups by order that were whole already, as the files are in the order of
+  that key, and all orders before the few large ones were known. Neither moves any more,
+  but that has only been measured on one machine: at scale 10 with Ray, 1.6 s instead of
+  3.6.
 - **q2 and q16** take 1.8 and 1.5 s against 1.3 s each.
-- **q21** reads and moves `lineitem` twice: 12.2 s against 14.0 s.
+- **q21** moved `lineitem` twice: 12.2 s against 14.0 s. The same change lets it stay, also
+  measured at scale 10 only: 2.8 s instead of 4.1.
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after

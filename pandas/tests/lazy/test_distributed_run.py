@@ -637,8 +637,9 @@ def test_row_groups_that_cannot_match_are_not_divided(tmp_path, test, groups):
     query = scan(str(tmp_path / "f.parquet")).filter(test())
     plan = plan_distributed(query._get_optimized_plan())
     tasks = Tasks(plan, 2, None)
-    (source,) = [s.node for s in plan.steps if isinstance(s.node, ParquetSource)]
-    counts = [sum(len(f.row_groups) for f in p.files) for p in tasks._parts(source)]
+    (step,) = [s for s in plan.steps if isinstance(s.node, ParquetSource)]
+    parts = tasks._parts(step.node, step)
+    counts = [sum(len(f.row_groups) for f in p.files) for p in parts]
     assert groups is None or sum(counts) == groups
     assert max(counts) - min(counts) <= 1
     tm.assert_frame_equal(simulate(plan, 3), query.collect(use_physical_planner=True))

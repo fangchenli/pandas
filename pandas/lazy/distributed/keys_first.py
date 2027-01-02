@@ -19,6 +19,11 @@ input has few of the keys. In TPC-H q9 all of ``lineitem`` moves for the join to
 The parts are read once and sent to every worker. In one process there is no need
 for this: the engine gives the keys of finished joins to the scans itself, also where
 a stage has both.
+
+How many groups pass a filter on their aggregates is not known before they are made. In
+TPC-H q18 they are 1 order in 24,000, and without them all orders move to meet their
+customers. The join of such a table is *optional*: the scan waits for the table, and the
+planner leaves the join out when the table turns out to have many rows.
 """
 
 from __future__ import annotations
@@ -62,11 +67,15 @@ _READS_MOST = 0.5
 _KEPT_MOST = 0.35
 
 
-def with_keys_first(root: LogicalPlan) -> dict[int, LogicalPlan]:
+def with_keys_first(
+    root: LogicalPlan,
+) -> tuple[dict[int, LogicalPlan], list[LogicalPlan]]:
     """By ``id``, what each node of ``root`` becomes with semi joins at the scans of
-    large files. Nodes without one below them stay the same."""
+    large files, and the joins that are optional. Nodes without one below them stay the
+    same."""
     found = _Finder(root).found
     new: dict[int, LogicalPlan] = {}
+    optional: list[LogicalPlan] = []
 
     def visit(node: LogicalPlan) -> LogicalPlan:
         if id(node) not in new:
@@ -80,11 +89,13 @@ def with_keys_first(root: LogicalPlan) -> dict[int, LogicalPlan]:
                     right_on=keys.of_table,
                     how="semi",
                 )
+                if keys.optional:
+                    optional.append(made)
             new[id(node)] = made
         return new[id(node)]
 
     visit(root)
-    return new
+    return new, optional
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,7 @@ class _Keys:
     table: LogicalPlan
     columns: tuple[str, ...]
     of_table: tuple[str, ...]
+    optional: bool = False
 
 
 class _Finder:
@@ -132,6 +144,8 @@ class _Finder:
         of_table: tuple[str, ...],
     ) -> bool:
         """Note the files of ``large`` that the keys of ``table`` are applied to."""
+        if self._add_optional(large, columns, table, of_table):
+            return True
         size = self._sizes.of(table)
         if (
             size is None
@@ -149,17 +163,37 @@ class _Finder:
         moves = size.rows > cost.BROADCAST_MAX_ROWS
         for scan, names in self._files(large, columns, moves):
             rows = self._rows(scan)
-            schema, keys = scan.resolve_schema(), table.resolve_schema()
             if (
                 rows >= cost.KEYS_FIRST_MIN_ROWS
                 and size.rows <= rows * _KEYS_MOST
                 and max(reads, default=0) <= rows * _READS_MOST
-                and all(
-                    schema[a].to_pandas_dtype() == keys[b].to_pandas_dtype()
-                    for a, b in zip(names, of_table, strict=True)
-                )
+                and _same_types(scan, names, table, of_table)
             ):
                 new = _Keys(table, names, of_table)
+                self.found.setdefault(id(scan), []).append(new)
+                added = True
+        return added
+
+    def _add_optional(
+        self,
+        large: LogicalPlan,
+        columns: tuple[str, ...],
+        table: LogicalPlan,
+        of_table: tuple[str, ...],
+    ) -> bool:
+        """The same for the groups of a file that pass a filter on their aggregates."""
+        source = _source_of_chosen_groups(table)
+        if source is None:
+            return False
+        added = False
+        for scan, names in self._files(large, columns, False):
+            if (
+                self._rows(scan) >= cost.KEYS_FIRST_MIN_ROWS
+                # (rows of one file are read, and can be moved, once for both)
+                and scan.path != source.path
+                and _same_types(scan, names, table, of_table)
+            ):
+                new = _Keys(table, names, of_table, optional=True)
                 self.found.setdefault(id(scan), []).append(new)
                 added = True
         return added
@@ -174,7 +208,7 @@ class _Finder:
 
     def _files(
         self, node: LogicalPlan, columns: tuple[str, ...], moves: bool
-    ) -> Iterator[tuple[LogicalPlan, tuple[str, ...]]]:
+    ) -> Iterator[tuple[ParquetSource | CSVSource, tuple[str, ...]]]:
         """The scans below ``node`` whose rows move before they get there, and which
         may lose those with other keys than ``node`` needs, with the names of its
         ``columns`` there."""
@@ -203,14 +237,14 @@ class _Finder:
         exprs: tuple[Expr, ...],
         columns: tuple[str, ...],
         moves: bool,
-    ) -> Iterator[tuple[LogicalPlan, tuple[str, ...]]]:
+    ) -> Iterator[tuple[ParquetSource | CSVSource, tuple[str, ...]]]:
         names = {name: column for column, name in plain_columns(exprs)}
         if names.keys() >= set(columns):
             yield from self._files(node, tuple(names[c] for c in columns), moves)
 
     def _through_join(
         self, join: Join, columns: tuple[str, ...], moves: bool
-    ) -> Iterator[tuple[LogicalPlan, tuple[str, ...]]]:
+    ) -> Iterator[tuple[ParquetSource | CSVSource, tuple[str, ...]]]:
         origins = build_join_column_mapping(join)
         left, right = dict(origins.left_columns), dict(origins.right_columns)
         if join.how in ("inner", "semi"):
@@ -228,3 +262,30 @@ class _Finder:
         ):
             if join.how in sides and names.keys() >= set(columns):
                 yield from self._files(node, tuple(names[c] for c in columns), moves)
+
+
+def _same_types(
+    scan: LogicalPlan,
+    columns: tuple[str, ...],
+    table: LogicalPlan,
+    of_table: tuple[str, ...],
+) -> bool:
+    ours, theirs = scan.resolve_schema(), table.resolve_schema()
+    return all(
+        ours[a].to_pandas_dtype() == theirs[b].to_pandas_dtype()
+        for a, b in zip(columns, of_table, strict=True)
+    )
+
+
+def _source_of_chosen_groups(node: LogicalPlan) -> ParquetSource | CSVSource | None:
+    """The file whose groups ``node`` is, if a filter on them may leave only a few."""
+    filtered = False
+    while isinstance(node, (Project, Filter)):
+        filtered = filtered or isinstance(node, Filter)
+        node = node.input
+    if not filtered or not isinstance(node, Aggregate):
+        return None
+    node = node.input
+    while isinstance(node, (Project, Filter)):
+        node = node.input
+    return node if isinstance(node, (ParquetSource, CSVSource)) else None

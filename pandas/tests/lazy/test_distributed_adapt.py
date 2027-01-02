@@ -118,7 +118,7 @@ def test_input_that_turns_out_small_is_broadcast(tables, small_limits):
 
 def test_groups_that_turn_out_many_are_not_merged_on_one_worker(tables, small_limits):
     fact, _ = tables
-    query = fact.group_by("x").agg(col("j").sum().alias("s"))
+    query = fact.group_by("k", "j").agg(col("x").sum().alias("s"))
     planner = Planner(query._get_optimized_plan(), n_partitions=4)
     for expected, kind in ((10, "gather"), (4000, "hash")):
         planner = planner.again(4)

@@ -46,7 +46,7 @@ STEPS = {
 FOR_ANY_COLUMNS = {"join", "semi_join", "distinct", "sort", "slice", "tail"}
 
 
-@pytest.fixture(scope="module", params=["parquet", "csv"])
+@pytest.fixture(scope="module", params=["parquet", "sorted parquet", "csv"])
 def files(tmp_path_factory, request):
     path = tmp_path_factory.mktemp("random")
     rng = np.random.default_rng(5)
@@ -59,12 +59,15 @@ def files(tmp_path_factory, request):
                 value: rng.normal(size=n).round(1),
             }
         )
+        if request.param == "sorted parquet":
+            # partitions can be cut where a value of k ends
+            df = df.sort_values("k", ignore_index=True)
         df.loc[::5, value] = np.nan
         if request.param == "csv":
             df.to_csv(path / f"{value}.csv", index=False)
         else:
-            df.to_parquet(path / f"{value}.parquet", row_group_size=7)
-    return [str(path / f"{value}.{request.param}") for value in "xyz"]
+            df.to_parquet(path / f"{value}.parquet", row_group_size=2)
+    return [str(path / f"{value}.{request.param.split()[-1]}") for value in "xyz"]
 
 
 class _RandomQuery:

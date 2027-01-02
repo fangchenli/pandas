@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from pandas.lazy import cost
 from pandas.lazy.distributed.csv_files import with_csv_pieces
+from pandas.lazy.distributed.file_parts import apart_by
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.keys_first import with_keys_first
 from pandas.lazy.distributed.placement import (
@@ -78,9 +79,11 @@ if TYPE_CHECKING:
         Callable,
         Iterable,
         Mapping,
+        Sequence,
     )
 
     from pandas.lazy.distributed.csv_files import NullColumns
+    from pandas.lazy.distributed.placement import Apart
     from pandas.lazy.distributed.plan import (
         ExchangeKind,
         Role,
@@ -111,11 +114,14 @@ def plan_distributed(
     raised ``ColumnHasNulls``.
     """
     nodes = with_csv_pieces(plan, null_columns or {})
+    optional: list[LogicalPlan] = []
     if rows is None:
-        keyed = with_keys_first(nodes[id(plan)])
+        keyed, optional = with_keys_first(nodes[id(plan)])
         nodes = {i: keyed.get(id(node), node) for i, node in nodes.items()}
     rows = {id(nodes[node]): n for node, n in (rows or {}).items() if node in nodes}
-    return Planner(nodes[id(plan)], rows, ordered=ordered, strict=strict).plan()
+    return Planner(
+        nodes[id(plan)], rows, ordered=ordered, strict=strict, optional=optional
+    ).plan()
 
 
 class Planner:
@@ -134,8 +140,11 @@ class Planner:
         *,
         ordered: bool = True,
         strict: bool = False,
+        optional: Sequence[LogicalPlan] = (),
     ) -> None:
         self._root = root
+        # semi joins that may be left out (``keys_first.py``)
+        self._optional = optional
         self._ordered = ordered
         self._strict = strict
         self._n = n_partitions
@@ -161,6 +170,8 @@ class Planner:
         # by the node that groups rows, what its result is joined to, and the columns
         # it is joined by
         self._joined_by = _joined_by(root)
+        # how the files are divided, by the id of the scan
+        self._cuts: dict[int, Apart | None] = {}
         # steps whose size decides whether another input has to move
         self._apart: set[Step] = set()
 
@@ -172,8 +183,11 @@ class Planner:
             n_partitions,
             ordered=self._ordered,
             strict=self._strict,
+            optional=self._optional,
         )
         planner._sizes = Sizes(self._given, self._sizes)
+        if n_partitions == self._n:
+            planner._cuts = self._cuts
         return planner
 
     def plan(self) -> DistributedPlan:
@@ -260,7 +274,10 @@ class Planner:
             split = not isinstance(node, DataFrameSource) and not (
                 isinstance(node, CSVSource) and node.n_rows is not None
             )
-            return self._whole(node, (), Placement(split))
+            placement = Placement(split)
+            if isinstance(node, ParquetSource):
+                placement = replace(placement, apart=self._apart_by(node))
+            return self._whole(node, (), placement)
         if isinstance(node, KeptSource):
             return self._whole(node, (), node.kept.placement)
         inputs = [self.step(child) for child in node.children()]
@@ -270,6 +287,13 @@ class Planner:
         if strategy is None:
             return self._on_one(node, f"no strategy for {type(node).__name__}")
         return strategy(self, node)
+
+    def _apart_by(self, source: ParquetSource) -> Apart | None:
+        if self._n is None:
+            return None
+        if id(source) not in self._cuts:
+            self._cuts[id(source)] = apart_by(source, self._n)
+        return self._cuts[id(source)]
 
     # -- building blocks ---------------------------------------------------
 
@@ -487,6 +511,12 @@ class Planner:
     def _join(self, node: Join) -> Step:
         left, right = self.step(node.left), self.step(node.right)
         pairs = node.key_pairs()
+        if any(node is join for join in self._optional):
+            most = min(cost.BROADCAST_MAX_ROWS, self._size(left) * cost.KEYS_KEPT_MOST)
+            if self._rows.get(right, 0) > most:
+                return left
+            # (the rows of ``left`` wait until it is known)
+            return self._joined(node, left, self.move(right, "broadcast"), pairs)
         if not pairs and node.how != "cross":
             return self._on_one(node, "a join without keys")
 

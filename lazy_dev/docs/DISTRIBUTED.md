@@ -150,6 +150,7 @@ own rows between those points.
 | `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
 | `summary.py` | A step whose functions read other rows: what each partition returns, how the summaries are combined, and what each partition gets back. |
 | `kept.py` | Results whose rows stay on the workers for later queries. |
+| `file_parts.py` | Which row groups of a file each partition reads, and whether a key is whole on one. |
 | `keys_first.py` | Which joins send their keys to a scan of a large file before its rows move. |
 | `output.py` | The files of a table that the workers write, and making them visible at the end. |
 | `csv_files.py` | The types of CSV files, and reading again with others. |
@@ -186,6 +187,11 @@ away from the scan, and all rows of the scan would move to find out that few mat
 whose keys are broadcast. It does so only when that input is expected to keep at most
 35% of the rows. TPC-H q9 at SF-10 stores 1.3 GB instead of 3.9 and takes 2.9 s
 instead of 7.0.
+
+Groups of another file that pass a filter on their aggregates (q18) are not estimated.
+Their semi join is optional: the scan waits until they are known, and the planner leaves
+the join out when they are more than `KEYS_KEPT_MOST` of its rows or too many to
+broadcast. In q18 they are 624 of 15 million orders, and the other orders do not move.
 
 ## Rows without a match stay
 
@@ -255,6 +261,19 @@ row groups a scan reads. It is the only change the engine needed: a stage is a
 normal plan whose scans are restricted to a partition's row groups. The pieces
 carry the whole source's schema, because the type of an integer column depends
 on whether any file has a null in it.
+
+Each partition reads about as many rows (`file_parts.py`). When the statistics of the row
+groups say that a whole number or date column never goes down and is never missing, the
+file is cut where one value of it ends. `Placement.apart` says so: group-bys, distincts
+and windows by that column need no exchange, and two scans cut at the same values are
+joined where they are. This needs row groups that end together with a value, which with
+four lines an order is one in four, and no partition with more than 1.25 times the average
+rows. With too few row groups for that the file is cut by rows alone: `lineitem` at SF-10
+has 70, enough for 4 partitions and not for 12. CSV files have no statistics.
+
+At SF-10 with 4 partitions q18 stores 48 MB for exchanges instead of 592, and q21, which
+joins `lineitem` to its own groups by order, nothing instead of 891. On Ray with 4 cores
+they take 1.6 s instead of 3.6, and 2.8 s instead of 4.1.
 
 ## Parts of a CSV file
 
@@ -418,8 +437,6 @@ has the numbers of a cluster on Azure.
 | ClickBench, 2M rows | 5.1 | 10.6 | |
 
 - Ray adds a roughly fixed cost for each stage.
-- q21 is the slowest query at SF-10 (6.5 s, engine 2.8 s). It hashes 98 million
-  rows that the engine does not have to move.
 - A worker reads its whole part of a file at once, so more partitions need less
   memory. Each partition builds its own lookup for a broadcast table, so more
   partitions cost more there.

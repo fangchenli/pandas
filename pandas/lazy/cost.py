@@ -88,3 +88,7 @@ KEYS_FIRST_MIN_ROWS = 1_000_000
 # when all copies of the keys (4 bytes each) are at most this many times as many.
 MATCHES_MOST = 0.5
 KEYS_SENT_MOST = 4
+
+# Groups that pass a filter on their aggregates are applied to the scan of another file
+# when they turn out to be at most this share of its rows (``keys_first.py``).
+KEYS_KEPT_MOST = 0.1

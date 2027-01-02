@@ -2,13 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from pandas.lazy.plan import Join
+
+
+@dataclass(frozen=True)
+class Apart:
+    """No value of ``columns``, which are equal in every row, is on two workers, and
+    none is missing: a worker has the values from one of ``cuts`` up to the next one.
+    Two inputs with the same cuts have equal values on the same worker."""
+
+    columns: frozenset[str]
+    cuts: tuple[object, ...]
+
+    def named(self, renames: list[tuple[str, str]]) -> Apart | None:
+        """This for renamed columns, None when there are none of them."""
+        names = frozenset(name for column, name in renames if column in self.columns)
+        return replace(self, columns=names) if names else None
 
 
 @dataclass(frozen=True)
@@ -29,11 +47,15 @@ class Placement:
         placed alike.
     in_order : bool
         True when each partition is a run of consecutive rows.
+    apart : Apart, optional
+        What is known of partitions of a file in the order of a key
+        (``file_parts.py``). No exchange puts other rows there.
     """
 
     split: bool
     keys: tuple[frozenset[str], ...] = ()
     in_order: bool = True
+    apart: Apart | None = None
 
 
 ONE_WORKER = Placement(split=False)
@@ -42,6 +64,8 @@ ONE_WORKER = Placement(split=False)
 def placed_within(placement: Placement, columns: Iterable[str]) -> bool:
     """True if rows with equal values in all of ``columns`` share a worker."""
     columns = set(columns)
+    if placement.apart is not None and placement.apart.columns & columns:
+        return True
     return bool(placement.keys) and all(entry & columns for entry in placement.keys)
 
 
@@ -53,14 +77,26 @@ def renamed(placement: Placement, renames: list[tuple[str, str]]) -> Placement:
         frozenset(name for column, name in renames if column in entry)
         for entry in placement.keys
     )
-    return Placement(placement.split, keys if all(keys) else (), placement.in_order)
+    apart = placement.apart and placement.apart.named(renames)
+    return replace(placement, keys=keys if all(keys) else (), apart=apart)
+
+
+def cut_alike(left: Placement, right: Placement, pairs: list[tuple[str, str]]) -> bool:
+    """True if both inputs are parts of sorted files, cut at the same values of a pair
+    of keys."""
+    return (
+        left.apart is not None
+        and right.apart is not None
+        and left.apart.cuts == right.apart.cuts
+        and any(a in left.apart.columns and b in right.apart.columns for a, b in pairs)
+    )
 
 
 def placed_alike(
     left: Placement, right: Placement, pairs: list[tuple[str, str]]
 ) -> bool:
     """True if the rows of both inputs that match are on the same worker."""
-    return (
+    return cut_alike(left, right, pairs) or (
         bool(left.keys)
         and len(left.keys) == len(right.keys)
         and all(
@@ -97,6 +133,17 @@ def join_placement(
     in_order = ordered_by and stays.in_order
 
     left_names, right_names = _output_names(node)
+    if cut_alike(left, right, pairs):
+        # each worker has a run of the rows of both inputs
+        if node.how == "right":
+            kept, new = right, {**right_names, **{on: on for on in node.on or ()}}
+        elif node.how == "outer":
+            return Placement(True, in_order=False)
+        else:
+            kept, new = left, left_names
+        assert kept.apart is not None
+        apart = kept.apart.named(list(new.items()))
+        return Placement(True, in_order=kept.in_order, apart=apart)
     # the columns that hold a row's key value: not those of an input whose
     # rows can be missing from a result row
     from_left = node.how in ("inner", "left", "semi", "anti", "cross")
@@ -123,7 +170,11 @@ def join_placement(
         elif node.how == "outer":
             names |= ours & theirs & merged
         keys.append(frozenset(names))
-    return Placement(True, tuple(keys) if all(keys) else (), in_order)
+    apart = None
+    if stays.apart is not None and (from_right if left_broadcast else from_left):
+        kept_names = right_names if left_broadcast else left_names
+        apart = stays.apart.named(list(kept_names.items()))
+    return Placement(True, tuple(keys) if all(keys) else (), in_order, apart)
 
 
 def _output_names(node: Join) -> tuple[dict[str, str], dict[str, str]]:

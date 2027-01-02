@@ -46,6 +46,7 @@ from pandas.lazy.distributed.exchange import (
     sample,
     taken,
 )
+from pandas.lazy.distributed.file_parts import parts_of
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.output import Written
 from pandas.lazy.distributed.packed import (
@@ -76,8 +77,6 @@ from pandas.lazy.distributed.summary import (
 from pandas.lazy.expr import col
 from pandas.lazy.files import look_again
 from pandas.lazy.frame import LazyDataFrame
-from pandas.lazy.parquet_pieces import find_pieces
-from pandas.lazy.physical.scan.parquet import PhysicalParquetScan
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,
@@ -147,7 +146,6 @@ class Tasks:
         self._stages = {id(stage.root): stage for stage in plan.stages}
         self._by_number = {stage.number: stage for stage in plan.stages}
         self._numbers = {id(e): i for i, e in enumerate(plan.exchanges)}
-        self._files: dict[str, ParquetPieces] = {}
         # by the identity of the source, which is kept alive beside them
         self._pieces: dict[int, tuple[ParquetSource, list[ParquetPieces]]] = {}
         self._csv_pieces: dict[CSVPieces, list[CSVPieces]] = {}
@@ -164,7 +162,6 @@ class Tasks:
             # (an earlier query may have written what this one reads)
             look_again()
         else:
-            self._files = before._files
             self._pieces, self._everywhere = before._pieces, before._everywhere
             self._csv_pieces = before._csv_pieces
             self._cut_for = before._cut_for
@@ -666,7 +663,7 @@ class Tasks:
         this partition's share of what the stage reads."""
         node = step.node
         if isinstance(node, ParquetSource):
-            return Rows(node.part(self._parts(node)[partition]))
+            return Rows(node.part(self._parts(node, step)[partition]))
         if isinstance(node, CSVSource) and step.placement.split:
             return Rows(node.part(self._csv_parts(node)[partition]))
         if isinstance(node, (DataFrameSource, CSVSource)):
@@ -725,23 +722,12 @@ class Tasks:
             return self._stage_rows(read, partition).rows()
         return self._fragment(stage, item, partition)
 
-    def _parts(self, source: ParquetSource) -> list[ParquetPieces]:
-        """The share of the file that each partition reads. Row groups in
-        which nothing passes the filter are left out before the rest is
-        divided: in a sorted file the others would all go to a few."""
+    def _parts(self, source: ParquetSource, step: Step) -> list[ParquetPieces]:
+        """The share of the file that each partition reads."""
         if id(source) not in self._pieces:
-            if source.path not in self._files:
-                self._files[source.path] = find_pieces(source.path)
-            scan = PhysicalParquetScan(
-                source.path,
-                source.resolve_schema(),
-                predicate=source.predicate,
-                limit=source.limit,
-                dtype_backend=source.dtype_backend,
-                pieces=self._files[source.path],
-            )
-            parts = scan.pieces_that_can_match().split(self.n)
-            self._pieces[id(source)] = (source, parts)
+            apart = step.placement.apart
+            by = None if apart is None else next(iter(apart.columns))
+            self._pieces[id(source)] = (source, parts_of(source, self.n, by))
         return self._pieces[id(source)][1]
 
     def _csv_parts(self, source: CSVSource) -> list[CSVPieces]:
