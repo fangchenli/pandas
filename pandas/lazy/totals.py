@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 import itertools
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    cast,
+)
 
 import numpy as np
 
@@ -111,10 +115,10 @@ def with_values(
     return _Values(values).plan(plan)
 
 
-def _check_edges(edges: list[object]) -> None:
-    if None in edges or any(map(isna, edges)):  # type: ignore[arg-type]
+def _check_edges(edges: list[Any]) -> None:
+    if any(map(isna, edges)):
         return  # of no values
-    if any(high <= low for low, high in itertools.pairwise(edges)):  # type: ignore[operator]
+    if any(high <= low for low, high in itertools.pairwise(edges)):
         raise ValueError(
             f"Bin edges must be unique: {edges}.\n"
             "You can drop duplicate edges by setting the 'duplicates' kwarg"
@@ -127,7 +131,7 @@ def with_names(plan: LogicalPlan) -> tuple[LogicalPlan, list[LogicalPlan]]:
     Each total is a call of ``total_value`` with its number in the list, from 1.
     """
     names: dict[int, IRNode] = {}
-    plans = []
+    plans: list[LogicalPlan] = []
     for ready in _in_turn(plan):
         put_in = _Values(names)
         plans.extend(put_in.plan(total.plan) for total in ready)
@@ -173,7 +177,7 @@ def _constant(value: object, dtype: LazyDtype) -> IRNode:
                 value = np.timedelta64("NaT", "us")
         else:
             value = np.nan if kind in "biuf" else None
-    elif type(value) in (np.int64, np.float64, np.bool_):
+    elif isinstance(value, (np.int64, np.float64, np.bool_)):
         # (Python's number has the same type in a column, and never makes that of a
         # column it is computed with a wider one)
         value = value.item()
@@ -270,7 +274,7 @@ def _side_by_side(plans: list[LogicalPlan]) -> LogicalPlan:
             (column,) = plan.resolve_schema().names
             found[i] = Project(plan, (Expr(Alias(FieldRef(column), name)),))
     parts = [Aggregate(rows, (), tuple(exprs)) for rows, exprs in by_rows.values()]
-    joined, *others = [*parts, *found.values()]
+    joined, *others = cast("list[LogicalPlan]", [*parts, *found.values()])
     for other in others:
         joined = Join(joined, other, how="cross")
     names = [f"total{i}" for i in range(len(plans))]

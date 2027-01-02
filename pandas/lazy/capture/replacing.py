@@ -149,8 +149,7 @@ def _reads(code: types.CodeType) -> Iterator[tuple[str, tuple[str, int]]]:
     in, which the code and the functions in it read, and the line of each."""
     for step in dis.get_instructions(code):
         if step.opname in ("LOAD_GLOBAL", "LOAD_NAME", "LOAD_DEREF"):
-            line = code.co_firstlineno if step.positions is None else None
-            line = line or step.positions.lineno or code.co_firstlineno
+            line = (step.positions and step.positions.lineno) or code.co_firstlineno
             yield step.argval, (code.co_filename, line)
     for constant in code.co_consts:
         if isinstance(constant, types.CodeType):

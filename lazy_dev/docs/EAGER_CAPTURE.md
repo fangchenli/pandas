@@ -64,7 +64,8 @@ rows, and raise `CaptureError` with the line:
 
 - `if`, `for`, `print`, `float` and `int` of a total, a loop over rows, `to_numpy`;
 - a library that is given a table, and writing a file (use the query's `sink_parquet`);
-- a method that has no plan. The message says which.
+- a method that has no plan. The message says which. Sums of DECIMAL columns and `.dt` of
+  DATE columns, as files may have them, are among these;
 - a cast of text (`astype`, `to_datetime`) in a `try` with an `except`. The error would
   come when the query runs, too late for the handler (`later_errors.py`). A `finally` or
   `with` is no problem.

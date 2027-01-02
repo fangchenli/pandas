@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    cast,
 )
 
 import numpy as np
@@ -286,7 +287,8 @@ class _Windows(RowsWhenRun):
     def _run(self) -> DataFrame:
         shown, given = self.frame.columns, {}
         for name, call in self.calls.items():
-            ((value, time), by) = call.args[0].args, call.kwargs["partition_by"]
+            value, time = cast("Call", call.args[0]).args
+            by = call.kwargs["partition_by"]
             for i, ir in enumerate((value, time, *by)):
                 given[f"{name}_{i}"] = Expr(ir)
         rows = collected(
@@ -296,9 +298,8 @@ class _Windows(RowsWhenRun):
         for name, call in self.calls.items():
             n_keys = len(call.kwargs["partition_by"])
             value, time, *by = (f"{name}_{i}" for i in range(2 + n_keys))
-            found = _rolled(
-                rows[[value, time, *by]], value, time, by, **call.args[0].kwargs
-            )
+            how = cast("Call", call.args[0]).kwargs
+            found = _rolled(rows[[value, time, *by]], value, time, by, **how)
             out = out.assign(**{name: found.array})
         return out
 
@@ -402,7 +403,7 @@ class _EveryBin(RowsWhenRun):
         number, unit = node.step
         kept = "M" if unit == "MONTH" else "us"
         start, end = (x.astype(f"datetime64[{kept}]") for x in (start, end))
-        by = np.timedelta64(number, {"MONTH": "M", "DAY": "D"}.get(unit, "s"))
+        by = np.timedelta64(number, {"MONTH": "M", "DAY": "D"}.get(unit, "s"))  # type: ignore[call-overload]
         by = by.astype(f"timedelta64[{kept}]")
         count = (end - start) // by + 1
         at = np.repeat(np.arange(len(rows)), count)
