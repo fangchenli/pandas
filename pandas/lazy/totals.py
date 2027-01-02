@@ -168,7 +168,7 @@ def _in_turn(plan: LogicalPlan) -> Iterator[list[Total]]:
 
 def _constant(value: object, dtype: LazyDtype) -> IRNode:
     """``value`` as it would stand in a query written with it."""
-    if value is None or isna(value):  # type: ignore[call-overload]
+    if value is None or isna(value):
         stored = dtype.to_pandas_dtype()
         kind = stored.kind if isinstance(stored, np.dtype) else "O"
         if kind in "mM":

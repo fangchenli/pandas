@@ -297,9 +297,9 @@ class _Windows(RowsWhenRun):
         out = rows[shown]
         for name, call in self.calls.items():
             n_keys = len(call.kwargs["partition_by"])
-            value, time, *by = (f"{name}_{i}" for i in range(2 + n_keys))
+            names = [f"{name}_{i}" for i in range(2 + n_keys)]
             how = cast("Call", call.args[0]).kwargs
-            found = _rolled(rows[[value, time, *by]], value, time, by, **how)
+            found = _rolled(rows[names], names[0], names[1], names[2:], **how)
             out = out.assign(**{name: found.array})
         return out
 
