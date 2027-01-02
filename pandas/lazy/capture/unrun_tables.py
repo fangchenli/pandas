@@ -8,6 +8,8 @@ from typing import (
     cast,
 )
 
+import numpy as np
+
 import pandas as pd
 from pandas import DataFrame
 from pandas.lazy.capture import kinds
@@ -63,24 +65,31 @@ def summary(frame: CaptureFrame, names: list[Any]) -> TableOfTotals:
     )
 
 
-def described(frame: CaptureFrame) -> TableOfTotals:
+def described(frame: CaptureFrame, percentiles: Any = None) -> TableOfTotals:
     """``describe``: eager says for which columns, and in which order."""
     rows, columns = frame._plan()
     stored = {
         label: dtype_of(rows, expr).to_pandas_dtype() for label, expr in columns.items()
     }
     like = DataFrame({label: _none_of(dtype) for label, dtype in stored.items()})
-    names = like.describe()
-    if not {*names.index} <= {*DESCRIBED}:
+    names = like.describe(percentiles=percentiles)
+    asked: dict[Any, Any] = {name: name for name in DESCRIBED}
+    if percentiles is not None:
+        places = np.unique(np.asarray(percentiles, dtype=float)).tolist()
+        labels = pd.Series([0.0]).describe(percentiles=percentiles).index[4:-1]
+        asked = {name: name for name in DESCRIBED if name not in QUANTILES}
+        asked |= dict(zip(labels, places, strict=True))
+    if not {*names.index} <= {*asked}:
         raise Unsupported("describe of text")
     lines: dict[Hashable, list[object]] = {}
     for label in names.columns:
         lines[label] = [NotWritten("describe of a column of times")] * len(names)
         if holds_numbers(dtype_of(rows, columns[label])):
             one = summary(
-                kinds.frame(frame._session, rows, {label: columns[label]}), DESCRIBED
+                kinds.frame(frame._session, rows, {label: columns[label]}),
+                [*asked.values()],
             )
-            by_name = dict(zip(DESCRIBED, one.columns[label], strict=True))
+            by_name = dict(zip(asked, one.columns[label], strict=True))
             lines[label] = [by_name[name] for name in names.index]
     return TableOfTotals(names.index.tolist(), lines)
 

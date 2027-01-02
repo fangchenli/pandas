@@ -6,6 +6,9 @@ import re
 
 # by what the reason says, the first that fits
 _BY_REASON = (
+    (r"DataFrame\.pivot has", 'use pivot_table, with an aggregate such as "first"'),
+    (r"\.sample has", "sample the tables before the function"),
+    (r"validate=", "test the keys of the table on its own, outside the function"),
     (r"from outside the function|column_values|: use |use pandas\.|use column\.", ""),
     (r"^``(format|str)``|^len has no plan", "leave it out, or return the value"),
     (

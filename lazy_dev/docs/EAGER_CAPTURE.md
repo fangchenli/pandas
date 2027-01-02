@@ -100,6 +100,13 @@ and whole numbers that `where` may leave out are floats also if it leaves out no
 `pivot_table`, `get_dummies` and the like make columns of values, which only the rows
 know: name them with `capture(..., column_values={"status": ["open", "paid"]})`.
 
+`merge(..., validate="m:1")` is planned where the plan itself tells that the keys are
+there once, as after a `groupby` by them. Else it is refused: a query does not test its
+rows, so leaving the test out without a word would lose it. Test such a table on its own.
+
+`str.contains(case=False)` takes patterns of ASCII letters, as the engine and eager have
+other rules for the case of `ß` or `İ`.
+
 **How totals run.** A total is a node of an expression (`ir.Total`) with a plan of its
 own. Before the query runs, the engine computes its totals, those over the same rows
 in one query, and puts the values in (`totals.py`). A step that has no kernel, such as
@@ -213,6 +220,7 @@ pandas would have changed it. Return the frame to get the change.
 | `session.py` | `Session`, the captured `pandas` module |
 | `base.py` | what stand-ins share: `captured`, the way to eager pandas and back, names of columns |
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
+| `derived.py` | steps made of other steps: `pct_change`, `div` and the like, `filter`, `select_dtypes` |
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `time_bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
 | `udf.py`, `group_columns.py`, `group_values.py`, `group_functions.py` | functions of a group, traced: the call, the stand-ins for its rows and for one value, and the plan that comes of it |
 | `rowwise.py` | functions of a value or a row, traced |

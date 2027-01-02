@@ -65,7 +65,7 @@ def _many(orders, path):
     df["text"] = df["price"].map(lambda p: f"{p:.1f}")
     if df["price"].max() > 3:
         df = df.assign(big=df["price"] > 3)
-    df["next"] = df["price"].pct_change()
+    df["next"] = df["price"].ewm(span=2).mean()
     df["both"] = df["next"] + df["price"]
     df.to_csv(path)
     return df[["id", "big", "next", "both"]]
@@ -130,7 +130,7 @@ def test_loops_over_rows(orders):
     def code(orders):
         seen = []
         for city, part in orders.groupby("city"):
-            seen.append(part["price"].pct_change().sum())
+            seen.append(part["price"].ewm(span=2).mean().sum())
         total = 0
         for row in orders.itertuples():
             total += row.id
@@ -154,9 +154,9 @@ def test_the_rest_of_the_line_goes_on(orders):
     """What eager pandas made has the rows that the plan has, and labels."""
 
     def code(orders):
-        sums = orders.groupby("city")["price"].sum().pct_change()
+        sums = orders.groupby("city")["price"].sum().ewm(span=2).mean()
         high = sums[sums > 1]
-        top = orders["price"].pct_change().max()
+        top = orders["price"].ewm(span=2).mean().max()
         by = orders.pivot_table(index="city", columns="id", values="price")
         by = by.reset_index()
         return high.reset_index().assign(top=top)
@@ -169,7 +169,7 @@ def test_tables_from_outside(orders):
 
     def code(orders):
         out = orders.merge(cities, on="city")
-        out["price"] = out["price"].pct_change()
+        out["price"] = out["price"].ewm(span=2).mean()
         return out
 
     found = problems(code, orders)
@@ -187,7 +187,7 @@ def test_columns_that_the_values_name(orders):
 
 
 def _adds(df):
-    return df.assign(price=df["price"].pct_change())
+    return df.assign(price=df["price"].ewm(span=2).mean())
 
 
 def test_in_a_helper(orders):

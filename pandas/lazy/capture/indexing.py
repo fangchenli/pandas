@@ -14,6 +14,7 @@ from pandas import (
     Series,
     Timestamp,
 )
+from pandas.api import types as api
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.base import (
     Naming,
@@ -260,6 +261,20 @@ class Indexer:
     def _assign_where(owner: CaptureFrame, key: Any, value: Any) -> None:
         """``df.loc[mask, "column"] = value``"""
         mask, label = key
+        if UNRUN.get() and type(label) is list and api.is_scalar(value):
+            rows, columns = owner._plan()
+            if not {*label} <= {*columns}:
+                raise Unsupported("a column that is not there")
+            # (all of them first: the mask may be one of these columns)
+            new = [
+                kinds.series(owner._session, name, rows, columns[name])._choose(
+                    mask, value, keep=False
+                )
+                for name in label
+            ]
+            for name, one in zip(label, new, strict=True):
+                owner[name] = one
+            return
         if not isinstance(mask, kinds.series) or not owner._has_columns(label):
             raise Unsupported("a key that is not a mask and a column")
         rows, columns = owner._plan()
