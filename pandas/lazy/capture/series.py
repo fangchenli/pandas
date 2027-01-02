@@ -58,12 +58,12 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.columns import col
-from pandas.lazy.capture.indexing import Indexer
-from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.file_objects import (
     holds_dates,
     holds_decimals,
 )
+from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.later_errors import cast_here
 from pandas.lazy.capture.numbered import (
     holds_numbers,
@@ -131,11 +131,11 @@ from pandas.lazy.capture.values import (
     may_miss,
     missing_value,
     refuse_numbered,
-    stored_literal,
     replacements,
     share_dtype,
     split_missing,
     stored_as,
+    stored_literal,
     stored_type,
     with_every_category,
 )
