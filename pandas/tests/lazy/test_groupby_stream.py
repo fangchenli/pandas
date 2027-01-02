@@ -4,6 +4,8 @@ Group-bys over a file's batches with more groups than the budget holds
 cut into runs where the file is in the order of the first key.
 """
 
+import gc
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -102,6 +104,22 @@ class TestPartAggregates:
     def test_left_to_the_whole_group_by(self, key):
         arrays = {"k": key, "v": np.arange(len(key))}
         assert part_aggregates(arrays, ["k"], [("s", "v", "sum")], {}, {}) is None
+
+
+def test_raw_file_goes_with_its_owner(tmp_path):
+    # (the rows of a query that ended early: no file left open or on disk)
+    file = RawFile(tmp_path / "x")
+    file.write([np.arange(9)])
+    holder = [file]
+    holder.append(holder)  # (found by the collector only)
+    del file, holder
+    with tm.assert_produces_warning(None):
+        gc.collect()
+    assert not (tmp_path / "x").exists()
+    again = RawFile(tmp_path / "y")
+    again.remove()
+    again.remove()
+    assert not (tmp_path / "y").exists()
 
 
 def test_raw_file(tmp_path):
