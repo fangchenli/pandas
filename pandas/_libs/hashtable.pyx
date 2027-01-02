@@ -145,7 +145,9 @@ cdef class ObjectFactorizer(Factorizer):
 # functions then return None, as if the range was not small.
 
 # Integers are looked up in an array if they cover a range of at most this many
-# times the number of values
+# times the number of values. The array of factorize_range then takes up to 16
+# bytes for each value, which a hash table for all distinct values takes as well,
+# but one for few distinct values does not.
 cdef enum:
     RANGE_LIMIT = 4
 
@@ -232,7 +234,8 @@ def factorize_range(
         range_int_t[::1] uniques
         intp_t[::1] codes
 
-    size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
+    with nogil:
+        size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
         return None
     if use_na_value:
@@ -240,10 +243,10 @@ def factorize_range(
     try:
         table = np.zeros(size, dtype=np.uint32)
         uniques = np.empty(min(<uint64_t>n, size), dtype=np.asarray(values).dtype)
-    except MemoryError:
+        codes = np.empty(n, dtype=np.intp)
+    except (MemoryError, ValueError):
         # the hash table needs less for few distinct values
         return None
-    codes = np.empty(n, dtype=np.intp)
     base = <uint64_t>low
 
     with nogil:
@@ -284,7 +287,8 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
         uint8_t[::1] seen
         range_int_t[::1] uniques
 
-    size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
+    with nogil:
+        size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
     if size == 0:
         return None
     try:
@@ -293,7 +297,7 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
         uniques = np.empty(
             min(<uint64_t>n, size + 1), dtype=np.asarray(values).dtype
         )
-    except MemoryError:
+    except (MemoryError, ValueError):
         # the hash table needs less for few distinct values
         return None
     base = <uint64_t>low

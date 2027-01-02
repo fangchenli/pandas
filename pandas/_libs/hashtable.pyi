@@ -253,10 +253,16 @@ def factorize_range(
     mask: npt.NDArray[np.bool_] | None = ...,
     ignore_na: bool = ...,
 ) -> tuple[np.ndarray, npt.NDArray[np.intp]] | None: ...
+@overload
 def unique_range(
     values: np.ndarray,  # np.ndarray[integer]
-    mask: npt.NDArray[np.bool_] | None = ...,
-) -> np.ndarray | tuple[np.ndarray, npt.NDArray[np.uint8]] | None: ...
+    mask: None = ...,
+) -> np.ndarray | None: ...
+@overload
+def unique_range(
+    values: np.ndarray,  # np.ndarray[integer]
+    mask: npt.NDArray[np.bool_],
+) -> tuple[np.ndarray, npt.NDArray[np.bool_]] | None: ...
 def duplicated(
     values: np.ndarray,
     keep: Literal["last", "first", False] = ...,

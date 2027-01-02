@@ -520,17 +520,19 @@ def unique_with_mask(values, mask: npt.NDArray[np.bool_] | None = None):
     original = values
     hashtable, values = _get_hashtable_algo(values)
 
-    result = None
-    if values.dtype.kind in "iu" and values.ndim == 1:
-        result = htable.unique_range(values, mask)
-    if result is None:
-        result = hashtable(len(values)).unique(values, mask=mask)
+    # integers of a small range are looked up without a hash table
+    try_range = values.dtype.kind in "iu" and values.ndim == 1
     if mask is None:
-        uniques = result
+        uniques = htable.unique_range(values) if try_range else None
+        if uniques is None:
+            uniques = hashtable(len(values)).unique(values)
         uniques = _reconstruct_data(uniques, original.dtype, original)
         return uniques
 
     else:
+        result = htable.unique_range(values, mask) if try_range else None
+        if result is None:
+            result = hashtable(len(values)).unique(values, mask=mask)
         uniques, mask = result
         uniques = _reconstruct_data(uniques, original.dtype, original)
         assert mask is not None  # for mypy
