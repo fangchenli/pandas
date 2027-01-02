@@ -34,6 +34,7 @@ from pandas.lazy.backends.arrow.core import (
     time_test,
     with_both_zeros,
 )
+from pandas.lazy.backends.arrow.decimals import held_by
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -469,13 +470,8 @@ def _as_decimal(value: object, objects: bool, stored: pa.DataType | None) -> obj
     # (a Decimal does not compare with a NumPy integer)
     if isinstance(value, (int, bool) if objects else (int, bool, np.integer)):
         value = Decimal(int(value))
-    if not isinstance(value, Decimal) or not value.is_finite() or stored is None:
-        return None
-    _, digits, exponent = value.normalize().as_tuple()
-    assert isinstance(exponent, int)
-    whole = len(digits) + exponent if value else 0
-    if -exponent > stored.scale or whole > stored.precision - stored.scale:
-        # digits that the column does not hold: Arrow may have no type for both
+    if not isinstance(value, Decimal) or stored is None or not held_by(value, stored):
+        # (digits that the column does not hold: Arrow may have no type for both)
         return None
     return pa.scalar(value, stored)
 

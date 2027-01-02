@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 from decimal import Decimal
+import math
 from typing import (
     TYPE_CHECKING,
     ClassVar,
@@ -39,6 +40,7 @@ from pandas.core.dtypes.common import pandas_dtype
 from pandas.core.dtypes.dtypes import ArrowDtype
 
 from pandas.core.arrays.string_ import StringDtype
+from pandas.lazy.backends.arrow.decimals import held_by
 from pandas.lazy.expr import (
     Expr,
     when,
@@ -91,6 +93,17 @@ _NONE: Origins = frozenset()
 
 # What is the same for dates and objects where a missing result counts as False
 _COMPARISONS = {"equal", "less", "less_equal", "greater", "greater_equal"}
+# Comparisons of order, and what each says from the other side
+_ORDERS = {name: name for name in _COMPARISONS - {"equal"}}
+_TURNED = {
+    "less": "greater",
+    "less_equal": "greater_equal",
+    "greater": "less",
+    "greater_equal": "less_equal",
+}
+# What ``between`` asks of each of its ends
+_ENDS = {"left": "greater", "right": "less"}
+_KNOWN = {"is_null", "is_not_null"}
 _KEEP_THE_TYPE = {"min", "max", "first", "last"}
 _COUNTS = {"count", "n_unique"}
 # Calls that give values of their arguments, if all of those are of the kind
@@ -129,9 +142,12 @@ class _Dates:
         """Whether a constant among the values is one of them."""
         return type(value) is datetime.date
 
-    def compared(self, value: object, kind: pa.DataType) -> object:
+    def compared(
+        self, value: object, kind: pa.DataType, how: str | None = None
+    ) -> object:
         """A constant as it is compared with the values; None if Arrow would not
-        answer as the objects do."""
+        answer as the objects do. ``how`` is the comparison of the values with it,
+        if it is one of order."""
         return value if type(value) is datetime.date else None
 
     def casts_alike(self, target: object) -> bool:
@@ -168,17 +184,15 @@ class _Decimals:
         sign, _, exponent = value.as_tuple()
         return exponent == -kind.scale and not (sign and not value)
 
-    def compared(self, value: object, kind: pa.DataType) -> object:
-        # (a float is compared exactly by Python and rounded by Arrow; a NumPy
-        # integer does not compare with a Decimal)
-        if isinstance(value, int):
+    def compared(
+        self, value: object, kind: pa.DataType, how: str | None = None
+    ) -> object:
+        # (a NumPy integer does not compare with a Decimal)
+        if isinstance(value, float) and how is not None:
+            value = _beside_float(value, kind.scale, how)
+        elif isinstance(value, int):
             value = Decimal(int(value))
-        if not isinstance(value, Decimal) or not value.is_finite():
-            return None
-        _, digits, exponent = value.normalize().as_tuple()
-        assert isinstance(exponent, int)
-        whole = len(digits) + exponent if value else 0
-        if -exponent > kind.scale or whole > kind.precision - kind.scale:
+        if not isinstance(value, Decimal) or not held_by(value, kind):
             return None  # (Arrow may have no type for both)
         return value
 
@@ -469,7 +483,7 @@ class _Uses:
         if isinstance(node, Call):
             if node.function in ("and_", "or_"):
                 return with_child_nodes(node, lambda arg: self._test(arg, columns))
-            if node.function in _COMPARISONS or node.function in ("isin", "between"):
+            if node.function in _COMPARISONS | _KNOWN | {"isin", "between"}:
                 return self._call(node, columns)[0]
         node, dates = self._value(node, columns)
         self._as_objects([dates])
@@ -542,8 +556,9 @@ class _Uses:
                 if not held:
                     return new, _NONE, None
                 return compared, _NONE, lambda x: _complete(x, False)
-        elif function in ("is_null", "is_not_null"):
-            return new, _NONE, None
+        elif function in _KNOWN:
+            # (a NumPy bool, as of objects: what follows may not take Arrow's)
+            return new, _NONE, (_as_numpy_bool if held else None)
         elif function == "case_when":
             cases = node.kwargs["cases"]
             values = [value for _, value in cases]
@@ -697,9 +712,11 @@ class _Uses:
         if kind is None or not all(columns):
             return None
         args = []
-        for arg in node.args:
+        for place, arg in enumerate(node.args):
             if isinstance(arg, Literal):
-                value = self._kind.compared(arg.value, kind)
+                # (of order: the values on the left, the constant on the right)
+                how = (_ORDERS if place else _TURNED).get(node.function)
+                value = self._kind.compared(arg.value, kind, how)
                 if value is None:
                     return None
                 if value is not arg.value:
@@ -730,7 +747,9 @@ class _Uses:
                     return None
                 kwargs[name] = type(given)(values)
             else:
-                kwargs[name] = self._kind.compared(given, kind)
+                ends = node.kwargs.get("inclusive", "both")
+                how = _ENDS[name] + ("_equal" if ends in ("both", name) else "")
+                kwargs[name] = self._kind.compared(given, kind, how)
                 if kwargs[name] is None:
                     return None
         return dataclasses.replace(node, kwargs=kwargs)
@@ -773,6 +792,27 @@ def _in_place_of(node: IRNode, arg: IRNode) -> IRNode:
 def _complete(node: IRNode, missing: bool) -> IRNode:
     """An Arrow condition as a NumPy one, ``missing`` where a date is missing."""
     return Cast(Call("fill_null", (node, Literal(missing))), "bool")
+
+
+def _as_numpy_bool(node: IRNode) -> IRNode:
+    return Cast(node, "bool")
+
+
+def _beside_float(value: float, scale: int, how: str) -> Decimal | None:
+    """The decimal of ``scale`` places that answers a comparison of such decimals
+    with a float as the float does. Python compares the two exactly, and 0.05 as a
+    float is a little more than 0.05: ``>= 0.05`` is ``>= Decimal("0.06")`` for
+    hundredths."""
+    if not math.isfinite(value):
+        return None
+    above, below = value.as_integer_ratio()
+    above *= 10**scale
+    # (the whole numbers of the last place at and next to the float)
+    low = above // below
+    high = -(-above // below)
+    whole = low if how in ("greater", "less_equal") else high
+    digits = tuple(int(digit) for digit in str(abs(whole)))
+    return Decimal((int(whole < 0), digits, -scale))
 
 
 def _as_decimal(value: object) -> Decimal | None:

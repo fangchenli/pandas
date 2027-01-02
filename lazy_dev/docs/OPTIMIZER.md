@@ -158,7 +158,10 @@ or `decimal.Decimal` objects:
   among hundredths, not `Decimal(0)` or `Decimal("-0.00")`, which would show);
 - comparisons, `between`, `isin`, `is_null` and `is_not_null` with such values, `count`,
   `n_unique` and `rank`. A decimal column is also compared with a whole number or a
-  `Decimal` of other digits, if the column's type holds the value;
+  `Decimal` of other digits, if the column's type holds the value. Beside a float, `<`,
+  `<=`, `>`, `>=` and `between` take the decimal next to it that answers the same:
+  Python compares the two exactly, and the float 0.05 is a little more than 0.05, so
+  `discount >= 0.05` is `discount >= Decimal("0.06")` for hundredths;
 - casts: of dates to timestamps or text, of decimals to NumPy floats
   (`backends/arrow/decimals.py`: the nearest float, as `float(Decimal)`; Arrow's own
   cast is off in the last bit for 13% of values);
@@ -174,7 +177,8 @@ Arrow types are equal: Arrow has no type for both in every case.
 missing for Arrow. A filter takes a missing result for False, so `==`, `<`, `<=`, `>`, `>=`
 under "and" and "or" stay as they are there. Any other condition is completed on the spot
 (`fill_null`, with True for `!=`, and a cast to a NumPy bool), so what follows, such as a
-negation or a sum, is the same as for objects. A rank becomes `float64` in the same way.
+negation or a sum, is the same as for objects. A rank becomes `float64` in the same way,
+and `is_null` a NumPy bool outside a filter.
 
 **Arithmetic on decimals.** Python's `Decimal` keeps 28 digits and rounds beyond them;
 an Arrow decimal keeps 38, and the type of a result has room for the digits of both
@@ -201,7 +205,8 @@ float nearest to the sum, divided by the count (a count added next to the sum).
 
 Any other use makes the column objects from the read on: a difference of dates, a
 comparison with text, an index; for decimals a division, a power, arithmetic with a
-float or with a column of whole numbers, a running sum, a cast to text. The analysis runs for dates and then for decimals, each
+float or with a column of whole numbers, `==`, `!=` or `isin` with a float, a running
+sum, a cast to text. The analysis runs for dates and then for decimals, each
 twice: first to find the columns, then to rewrite the expressions. `held_in_arrow` also
 returns the declared types, to which the result is converted. It does nothing if another
 column's type would change, for `optimize=False`, a `dtype_backend`, `preserve_index`
