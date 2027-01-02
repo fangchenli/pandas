@@ -119,16 +119,45 @@ cdef inline {{key_t}} {{to_key}}({{c_type}} val) noexcept nogil:
 
 cdef bint find_range_{{dtype}}(
     const {{c_type}}[:] values, size_t limit, {{c_type}} *low, size_t *capacity
-) noexcept nogil:
+) noexcept:
     """
     Whether values cover a range of at most limit integers, which is then written.
+
+    Runs without the GIL. Scattered values are found after a few of them.
     """
-    cdef size_t n = len(values)
+    cdef:
+        Py_ssize_t i = 0, n = len(values), block = 64, end
+        {{c_type}} val, lo, hi
+        {{'u' + c_type.lstrip('u')}} width = 0
+        bint found = True
 
     # The table for a range has 32-bit values
-    if n == 0 or n >= UINT32_MAX or values.strides[0] != sizeof({{c_type}}):
+    if n == 0 or n >= UINT32_MAX:
         return False
-    return swiss_{{table}}_range_find_range(&values[0], n, limit, low, capacity)
+    with nogil:
+        if values.strides[0] == sizeof({{c_type}}):
+            found = swiss_{{table}}_range_find_range(
+                &values[0], n, limit, low, capacity
+            )
+        else:
+            # As swiss_{{table}}_range_find_range, through the stride
+            lo = hi = values[0]
+            while i < n:
+                end = min(i + block, n)
+                while i < end:
+                    val = values[i]
+                    lo = val if val < lo else lo
+                    hi = val if val > hi else hi
+                    i += 1
+                width = <{{'u' + c_type.lstrip('u')}}>hi - <{{'u' + c_type.lstrip('u')}}>lo
+                if width >= limit:
+                    found = False
+                    break
+                block = 4096
+            if found:
+                low[0] = lo
+                capacity[0] = <size_t>width + 1
+    return found
 
 {{endif}}
 
@@ -240,12 +269,18 @@ cdef class Swiss{{name}}Map(SwissMap):
         if find_range_{{dtype}}(
             values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
         ):
-            range_map = Swiss{{name}}RangeMap(low, capacity, return_inverse)
-            range_result = range_map.unique(
-                values, return_inverse=return_inverse, mask=mask
-            )
-            self.n_keys = range_map.n_keys
-            return range_result
+            # Without the memory for the array, a hash table may still fit
+            try:
+                range_map = Swiss{{name}}RangeMap(low, capacity, return_inverse)
+                range_result = range_map.unique(
+                    values, return_inverse=return_inverse, mask=mask
+                )
+            except MemoryError:
+                # frees the array
+                range_map = None
+            else:
+                self.n_keys = range_map.n_keys
+                return range_result
         self._make_table(return_inverse)
 
         {{elif not args}}
@@ -394,12 +429,17 @@ cdef class Swiss{{name}}Map(SwissMap):
         if find_range_{{dtype}}(
             values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
         ):
-            range_map = Swiss{{name}}RangeMap(low, capacity, True)
-            range_result = range_map.factorize(
-                values, na_sentinel, na_value, mask, ignore_na
-            )
-            self.n_keys = range_map.n_keys
-            return range_result
+            try:
+                range_map = Swiss{{name}}RangeMap(low, capacity, True)
+                range_result = range_map.factorize(
+                    values, na_sentinel, na_value, mask, ignore_na
+                )
+            except MemoryError:
+                # frees the array
+                range_map = None
+            else:
+                self.n_keys = range_map.n_keys
+                return range_result
         self._make_table(True)
 
         {{elif not args}}
@@ -508,7 +548,11 @@ cdef class Swiss{{name}}Map(SwissMap):
     # For few values too, if the array stays in the cache and arr is not small
     limit = max(<size_t>RANGE_LIMIT * len(values), <size_t>min(len(arr), 2**16))
     if find_range_{{dtype}}(values, limit, &low, &capacity):
-        return ismember_{{dtype}}_range(arr, values, low, capacity)
+        try:
+            return ismember_{{dtype}}_range(arr, values, low, capacity)
+        except MemoryError:
+            # a hash table may still fit
+            pass
 
     {{endif}}
     cdef:
@@ -602,7 +646,10 @@ cdef class Swiss{{name}}Map(SwissMap):
     if find_range_{{dtype}}(
         values, <size_t>RANGE_LIMIT * len(values), &low, &capacity
     ):
-        return match_{{dtype}}_range(arr, values, low, capacity)
+        try:
+            return match_{{dtype}}_range(arr, values, low, capacity)
+        except MemoryError:
+            pass
 
     {{endif}}
     cdef:
@@ -706,7 +753,10 @@ cdef class Swiss{{name}}Map(SwissMap):
         size_t capacity
 
     if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * len(values), &low, &capacity):
-        return value_count_{{dtype}}_range(values, low, capacity, dropna, mask)
+        try:
+            return value_count_{{dtype}}_range(values, low, capacity, dropna, mask)
+        except MemoryError:
+            pass
 
     {{endif}}
     cdef:
@@ -877,7 +927,10 @@ cdef class Swiss{{name}}Map(SwissMap):
 
     {{if has_range}}
     if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
-        return duplicated_{{dtype}}_range(values, low, capacity, keep, mask)
+        try:
+            return duplicated_{{dtype}}_range(values, low, capacity, keep, mask)
+        except MemoryError:
+            pass
 
     {{endif}}
     # The loops are faster without strides
@@ -1057,9 +1110,9 @@ cdef class Swiss{{name}}Locations(HashTable):
 
         {{if has_range}}
         if find_range_{{dtype}}(values, <size_t>RANGE_LIMIT * n, &low, &capacity):
+            # NULL without the memory: a hash table may still fit
             self.range_table = swiss_{{table}}_range_init(low, capacity, True)
-            if self.range_table == NULL:
-                raise MemoryError()
+        if self.range_table != NULL:
             with nogil:
                 for i in range(n):
                     if uses_mask and mask[i]:

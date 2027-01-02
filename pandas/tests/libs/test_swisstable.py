@@ -578,8 +578,10 @@ def test_unique_inverse_mask(dtype):
 @pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64"])
 @pytest.mark.parametrize("end", ["min", "max", "both"])
 @pytest.mark.parametrize("width", [1, 19, 40, 41])
-def test_range_of_integers(dtype, end, width):
-    # An array is used for ranges of up to 4 times the number of values
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "reversed"])
+def test_range_of_integers(dtype, end, width, layout):
+    # An array is used for ranges of up to 4 times the number of values,
+    # also for values with a stride, such as a column of a 2D array
     info = np.iinfo(dtype)
     values = np.arange(10, dtype=dtype) * 7 % width
     values[1] = width - 1
@@ -590,6 +592,10 @@ def test_range_of_integers(dtype, end, width):
     else:
         values[3:5] = info.min, info.max
     arr = np.array([info.min, info.max, values[0], values[1], 5], dtype=dtype)
+    if layout == "strided":
+        values = np.stack([values, values[::-1]], axis=1)[:, 0]
+    elif layout == "reversed":
+        values = values[::-1]
 
     for func in (
         algos.factorize_array,
