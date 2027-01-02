@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pandas import CategoricalDtype
+from pandas.lazy.capture.file_objects import holds_decimals
 from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.values import dtype_of
@@ -107,6 +108,8 @@ def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
     ):
         raise Unsupported(f"aggregate {func!r}")
     dtype = dtype_of(rows, expr)
+    if holds_decimals(dtype) and not isinstance(func, float):
+        return aggregated(expr, func)
     if (
         (func in _NUMBERS_ONLY or isinstance(func, float)) and not holds_numbers(dtype)
     ) or (

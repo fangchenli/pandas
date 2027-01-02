@@ -64,13 +64,22 @@ rows, and raise `CaptureError` with the line:
 
 - `if`, `for`, `print`, `float` and `int` of a total, a loop over rows, `to_numpy`;
 - a library that is given a table, and writing a file (use the query's `sink_parquet`);
-- a method that has no plan. The message says which. Sums of DECIMAL columns and `.dt` of
-  DATE columns, as files may have them, are among these;
+- a method that has no plan. The message says which;
 - a cast of text (`astype`, `to_datetime`) in a `try` with an `except`. The error would
   come when the query runs, too late for the handler (`later_errors.py`). A `finally` or
   `with` is no problem.
 
 An `except:` in the code cannot hide such an error: `capture` raises it at the end.
+
+**DECIMAL and DATE columns of files.** pandas reads them as `Decimal` and
+`datetime.date` objects, and the query has the same values. So `sum` is an exact
+`Decimal`, and `mean` is a float. A column compares with a `Decimal`, a number or a
+`datetime.date`. `astype(float)` and `pd.to_datetime` give numbers and times, which most
+code wants first. What is an error in pandas is refused, and the message names the cast
+that helps: `price * 1.5`, `.dt` of dates, and dates beside a `Timestamp` or text
+(`file_objects.py`). One difference: `fillna(0)` and `where(..., 0)` put a `Decimal` 0
+into a column of decimals, where pandas has the int. Only a plan that reads the file
+knows these types, a DataFrame's column of objects is refused as before.
 
 **What comes out.**
 

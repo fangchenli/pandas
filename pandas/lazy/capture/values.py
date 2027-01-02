@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -60,7 +61,10 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
-from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.type_inference import (
+    infer_expr_dtype,
+    kind_of_object,
+)
 from pandas.lazy.types import LazyDtype
 
 if TYPE_CHECKING:
@@ -82,8 +86,9 @@ _SCALARS = (
     float,
     str,
     np.generic,
-    datetime.datetime,
+    datetime.date,  # a datetime too
     datetime.timedelta,
+    Decimal,
 )
 
 
@@ -228,6 +233,8 @@ def fits(dtype: LazyDtype, value: object) -> bool:
         return False
     if isinstance(value, Unknown):
         same = value.dtype.to_pandas_dtype() == dtype.to_pandas_dtype()
+        if same and dtype.objects is not None:
+            return value.dtype.objects == dtype.objects
         return same or (
             getattr(dtype.numpy_dtype, "kind", "") == "f" and value.dtype.is_numeric()
         )
@@ -235,6 +242,9 @@ def fits(dtype: LazyDtype, value: object) -> bool:
         return dtype.is_boolean()
     if isinstance(value, str):
         return dtype.is_string()
+    if dtype.objects is not None:
+        whole = dtype.objects == "decimal" and type(value) is int
+        return whole or kind_of_object(value) == dtype.objects
     if not isinstance(value, (int, float, np.integer, np.floating)):
         return False
     kind = getattr(dtype.numpy_dtype, "kind", None)
@@ -251,6 +261,14 @@ def can_store(dtype: LazyDtype, value: object) -> bool:
     if isinstance(stored, CategoricalDtype) and value not in stored.categories:
         return False
     return fits(dtype, value)
+
+
+def stored_literal(dtype: LazyDtype, value: object) -> Expr:
+    """``value`` for a column of this type that ``can_store`` it: 0 beside decimals is
+    a Decimal, where eager has an int of the same value in the column of objects."""
+    if dtype.objects == "decimal" and type(value) is int:
+        value = Decimal(value)
+    return literal(value)
 
 
 def refuse_numbered(dtype: LazyDtype) -> None:

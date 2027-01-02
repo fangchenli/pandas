@@ -67,6 +67,9 @@ and may pick differently in two windows.
 - Sums of integers are 64 bits wide. A database raises where pandas wraps around.
 - Text sorts by the collation of the database.
 - A database may keep values that a frame does not: decimals, or longer texts.
+- A DECIMAL column beside a float column, or beside a mean, is compared as a float. pandas
+  compares a `Decimal` with a float exactly, so a tie can come out the other way. A float
+  constant that is not exact, as in `rate >= 0.05`, is refused: `Decimal("0.05")` is right.
 
 ## Not written
 
