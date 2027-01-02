@@ -53,15 +53,30 @@ q7 4.6. q18 takes 3.6 s against 6.4, and sends 0.04 GB instead of 10.6 since fil
 order of a key are cut where its values end (`DISTRIBUTED.md`, "Parts of a file"). q21 takes
 8.8 s against 15.2, and sends 1.8 GB instead of 7.5.
 
+## Files kept in memory
+
+The engine on one machine keeps the parts of files that it downloaded
+(`pandas/lazy/file_cache.py`), measured at commit 41bee3101c, all runs one after the other
+on the same machine. Every query runs three times in a process of its own.
+
+| | First runs | Fastest runs | CPU used | Most memory | Read in the fastest runs |
+|---|---|---|---|---|---|
+| DuckDB | 103 | 52 | 83% | 30 GB | 1.3 GB |
+| Lazy pandas | 196 | 99 | 42% | 47 GB | 1.4 GB |
+| Lazy pandas once more | 180 | 99 | 42% | 47 GB | 1.6 GB |
+| Lazy pandas, no files kept | 201 | 147 | 60% | 35 GB | 158 GB |
+
+All answers are equal. The first runs download as much as before.
+
 ## What is left
 
 - **q2 and q16** take 1.8 and 1.6 s on three machines against 1.5 and 1.4 s alone.
-- **Files were downloaded again for every query** in these runs. DuckDB keeps them in
-  memory: its fastest runs take half as long as its first ones. The engine on one machine
-  does so since (`pandas/lazy/file_cache.py`), which has not been measured on Azure. With
-  a slow store on a 4-core container, the second pass of the 22 queries at scale 1 takes
-  4 s instead of 17, of seven queries at scale 10 9.9 instead of 17.2. Workers still
-  download files again.
+- **Workers download files again for every query.** The engine on one machine keeps them.
+- **The engine uses at most 8 threads** (`cost.MAX_WORKERS`), and the machine has 16
+  hardware threads, so half of the CPU is the most that it can use when nothing is being
+  downloaded. Whether `compute.lazy.threads` of 16 is faster here has not been measured. The
+  processor time is about that of DuckDB (660 and 690 core-seconds for the fastest runs).
+- **q17, q20 and q3** take 2 to 5 times as long as DuckDB with the files in memory.
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after
@@ -69,4 +84,5 @@ order of a key are cut where its values end (`DISTRIBUTED.md`, "Parts of a file"
   A machine that dies at once has not been tried.
 
 The cluster existed for 53 minutes for lazy pandas, about $2.50, and for about 2 hours 45
-minutes with all engines, about $9 (estimates, not the bill).
+minutes with all engines, about $9. The runs with files kept took 59 minutes with one
+worker machine, about $1.20 (estimates, not the bill).
