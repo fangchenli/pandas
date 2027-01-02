@@ -65,10 +65,31 @@ cdef Py_ssize_t START_SIZE = 200_000
 
 
 # Number of values from which on a table may start with START_SIZE elements, and
-# the number of values that are looked at to decide, see start_size_* in
-# hashtable_func_helper.pxi
+# the number of values that are looked at to decide, see get_start_size_hint
 cdef Py_ssize_t MANY_VALUES = 2_000_000
 cdef Py_ssize_t N_SAMPLE = 8192
+
+
+def get_start_size_hint(ndarray values) -> int:
+    """
+    Number of elements to make room for before the values are looked at.
+
+    There may be far fewer distinct values than values. A table for all of many
+    values is then slow, as it does not fit in the CPU cache: if a sample from
+    all over the values repeats itself, start with a table that does. It grows
+    to the size that seems needed, see kh_estimated_n_buckets.
+    """
+    cdef Py_ssize_t n = len(values), step, n_repeated
+
+    if n < MANY_VALUES or values.dtype == object:
+        return n
+    # Positions in no order, so that it does not matter if the values are sorted
+    step = <Py_ssize_t>(0.6180339887 * n) | 1
+    sample = values[(np.arange(N_SAMPLE, dtype=np.intp) * step) % n]
+    n_repeated = N_SAMPLE - len(np.unique(sample))
+    # Of N_SAMPLE values drawn from d distinct ones, about N_SAMPLE**2 / (2 * d)
+    # repeat an earlier one: this many if d is about 260,000
+    return START_SIZE if n_repeated >= N_SAMPLE // 64 else n
 
 
 cdef Py_ssize_t _INIT_VEC_CAP = 128

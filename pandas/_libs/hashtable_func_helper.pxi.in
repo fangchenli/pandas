@@ -80,53 +80,6 @@ cdef extern from "pandas/vendored/klib/khash_python.h":
 
 {{for name, dtype, ttype, c_type, to_c_type, set_ttype in dtypes}}
 
-{{if dtype != 'object'}}
-
-@cython.wraparound(False)
-@cython.boundscheck(False)
-@cython.cdivision(True)
-cdef Py_ssize_t start_size_{{dtype}}(const {{dtype}}_t[:] values) noexcept nogil:
-    """
-    Number of elements to make room for before the values are looked at.
-
-    There may be far fewer distinct values than values. A table for all of many
-    values is then slow, as it does not fit in the CPU cache: if a sample from
-    all over the values repeats itself, start with a table that does. It grows
-    to the size that seems needed, see kh_estimated_n_buckets.
-    """
-    cdef:
-        Py_ssize_t j, n = len(values)
-        uint64_t position = 0, step
-        kh_{{set_ttype}}_t *seen
-        uint32_t n_repeated
-        int ret = 0
-
-    if n < MANY_VALUES:
-        return n
-    seen = kh_init_{{set_ttype}}()
-    if seen is NULL:
-        return n
-    if kh_resize_{{set_ttype}}(seen, N_SAMPLE) < 0:
-        kh_destroy_{{set_ttype}}(seen)
-        return n
-    # Positions in no order, so that it does not matter if the values are sorted
-    step = <uint64_t>(0.6180339887 * <double>n) | 1
-    for j in range(N_SAMPLE):
-        kh_put_{{set_ttype}}(seen, {{to_c_type}}(values[position]), &ret)
-        if ret < 0:
-            break
-        position = (position + step) % <uint64_t>n
-    n_repeated = N_SAMPLE - seen.size
-    kh_destroy_{{set_ttype}}(seen)
-    # Of N_SAMPLE values drawn from d distinct ones, about N_SAMPLE**2 / (2 * d)
-    # repeat an earlier one: this many if d is about 260,000
-    if ret >= 0 and n_repeated >= N_SAMPLE // 64:
-        return START_SIZE
-    return n
-
-{{endif}}
-
-
 @cython.wraparound(False)
 @cython.boundscheck(False)
 {{if dtype == 'object'}}
@@ -149,12 +102,19 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
         bint isna_entry = False
 
         int64_t[::1] result_counts
+        {{if dtype != 'object'}}
+        Py_ssize_t start_size = n
+        {{endif}}
 
     # we track the order in which keys are first seen (GH39009),
     # khash-map isn't insertion-ordered, thus:
     #    table maps keys to counts
     #    result_keys remembers the original order of keys
 
+    {{if dtype != 'object'}}
+    if n >= MANY_VALUES:
+        start_size = get_start_size_hint(np.asarray(values))
+    {{endif}}
     result_keys = {{name}}Vector()
     table = kh_init_{{ttype}}()
     try:
@@ -178,7 +138,7 @@ cdef value_count_{{dtype}}(const {{dtype}}_t[:] values, bint dropna, const uint8
                     table.vals[k] = 1
                     result_keys.append(val)
         {{else}}
-        if kh_resize_{{ttype}}(table, start_size_{{dtype}}(values)) < 0:
+        if kh_resize_{{ttype}}(table, start_size) < 0:
             raise MemoryError()
 
         for i in range(n):
@@ -569,38 +529,6 @@ ctypedef fused htfunc_t:
     numeric_object_t
     complex128_t
     complex64_t
-
-
-cpdef Py_ssize_t get_start_size_hint(ndarray[htfunc_t] values):
-    """
-    Number of elements to make room for in a table for the values.
-    """
-    if htfunc_t is complex128_t:
-        return start_size_complex128(values)
-    elif htfunc_t is complex64_t:
-        return start_size_complex64(values)
-    elif htfunc_t is float64_t:
-        return start_size_float64(values)
-    elif htfunc_t is float32_t:
-        return start_size_float32(values)
-    elif htfunc_t is uint64_t:
-        return start_size_uint64(values)
-    elif htfunc_t is uint32_t:
-        return start_size_uint32(values)
-    elif htfunc_t is uint16_t:
-        return start_size_uint16(values)
-    elif htfunc_t is uint8_t:
-        return start_size_uint8(values)
-    elif htfunc_t is int64_t:
-        return start_size_int64(values)
-    elif htfunc_t is int32_t:
-        return start_size_int32(values)
-    elif htfunc_t is int16_t:
-        return start_size_int16(values)
-    elif htfunc_t is int8_t:
-        return start_size_int8(values)
-    else:
-        return len(values)
 
 
 cpdef value_count(ndarray[htfunc_t] values, bint dropna, const uint8_t[:] mask=None):

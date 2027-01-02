@@ -769,8 +769,11 @@ def isin(comps: ListLike, values: ListLike) -> npt.NDArray[np.bool_]:
             common = np.dtype(object)
         values = values.astype(common, copy=False)
         comps_array = comps_array.astype(common, copy=False)
-        if common.kind in "iu":
-            result = htable.ismember_range(comps_array, values)
+        if common.kind in "iub":
+            result = htable.ismember_range(
+                comps_array.view(np.uint8) if common.kind == "b" else comps_array,
+                values.view(np.uint8) if common.kind == "b" else values,
+            )
             if result is not None:
                 return result
         f = htable.ismember
