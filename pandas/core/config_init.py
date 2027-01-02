@@ -186,6 +186,16 @@ lazy_memory_budget_doc = """
     Valid values: a positive int, a size string, None
 """
 
+lazy_file_cache_doc = """
+: int, str or None
+    The memory for parts of files at URLs that lazy queries downloaded, kept for
+    the next ones, in bytes or as a size such as ``"2GB"`` (default None: 30% of
+    the memory that is free without them, less when queries need it). 0 keeps
+    nothing. A file that changed is downloaded again. This memory is not part of
+    ``compute.lazy.memory_budget``, and workers keep nothing.
+    Valid values: 0, a positive int, a size string, None
+"""
+
 lazy_spill_dir_doc = """
 : str or None
     The folder in which a lazy query that passes its memory budget makes its
@@ -193,6 +203,18 @@ lazy_spill_dir_doc = """
     for temporary files).
     Valid values: a path, None
 """
+
+
+def _is_file_cache_size(value: object) -> None:
+    """Validate ``compute.lazy.file_cache``: a memory budget, or 0."""
+    if value != 0 or isinstance(value, bool):
+        _is_memory_budget(value)
+
+
+def _lazy_file_cache_changed(key: str) -> None:
+    from pandas.lazy import file_cache
+
+    file_cache.make_room()
 
 
 def _is_memory_budget(value: object) -> None:
@@ -278,6 +300,13 @@ with cf.config_prefix("compute.lazy"):
         None,
         lazy_memory_budget_doc,
         validator=_is_memory_budget,
+    )
+    cf.register_option(
+        "file_cache",
+        None,
+        lazy_file_cache_doc,
+        validator=_is_file_cache_size,
+        cb=_lazy_file_cache_changed,
     )
     cf.register_option(
         "spill_dir",

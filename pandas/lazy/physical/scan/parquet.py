@@ -88,9 +88,11 @@ from pandas.lazy.physical.scan.row_groups import comparisons
 from pandas.lazy.physical.scan.tasks import (
     READ_AHEAD,
     Task,
+    fetched_dataset,
     placed_tasks,
     read_in_order,
     row_numbers,
+    sampled_file,
     tasks_of,
 )
 from pandas.lazy.threads import (
@@ -287,11 +289,7 @@ class PhysicalParquetScan(ParquetInfo):
             place: tuple[ds.ParquetFileFragment, int, int],
         ) -> tuple[pa.Table, int]:
             fragment, group, _ = place
-            file = pq.ParquetFile(
-                fragment.path,
-                filesystem=fragment.filesystem,
-                metadata=fragment.metadata,
-            )
+            file = sampled_file(fragment, group, read, self.path)
             # (the first batch only: its pages, not the whole row group)
             batches = file.iter_batches(rows, [group], read, use_threads=False)
             table = pa.Table.from_batches([next(batches)]).select(read)
@@ -469,6 +467,11 @@ class PhysicalParquetScan(ParquetInfo):
         if columns and self.predicate is not None and filter_expr is None:
             tested = get_referenced_columns(self.predicate)
             columns += sorted(tested.difference(columns))
+        if self.limit is None:
+            read = set(columns or dataset.schema.names)
+            if self.predicate is not None:
+                read |= get_referenced_columns(self.predicate)
+            dataset = fetched_dataset(dataset, sorted(read), self.path)
         scanner = dataset.scanner(
             columns=columns,
             filter=filter_expr,
@@ -776,6 +779,7 @@ class PhysicalParquetScan(ParquetInfo):
                 *self.coded,
             ],
             [*needed, *(key.column for key in keys)],
+            self.path,
         )
 
     def _usable_keys(
@@ -943,7 +947,7 @@ class PhysicalParquetScan(ParquetInfo):
                 if not put_values(column, out[name], start):
                     failed.append(name)
 
-        for _ in read_in_order(tasks, read, lambda task: None, names):
+        for _ in read_in_order(tasks, read, lambda task: None, names, self.path):
             pass
         # (missing integers that the file's statistics do not tell of)
         return {} if failed else out
@@ -976,7 +980,7 @@ class PhysicalParquetScan(ParquetInfo):
 
         tasks, _ = placed_tasks(list(dataset.get_fragments()))
         chunks: dict[str, list[pa.DictionaryArray]] = {name: [] for name in names}
-        for part in read_in_order(tasks, read, lambda task: names, names):
+        for part in read_in_order(tasks, read, lambda task: names, names, self.path):
             for name in names:
                 chunks[name] += part[name].chunks  # type: ignore[union-attr]
         return {name: texts_of(chunks.pop(name)) for name in names}
@@ -1011,8 +1015,10 @@ class PhysicalParquetScan(ParquetInfo):
         tested_width = sum(self.fragment_size(f, tuple(tested)) for f in fragments)
         if width < parquet_late.LATE_MIN_WIDTH * max(tested_width, 1):
             return None
-        table = dataset.to_table(columns=tested, use_threads=arrow_use_threads())
-        file_rows = parquet_late.ParquetRows.of(dataset, self._convert_read)
+        table = fetched_dataset(dataset, tested, self.path).to_table(
+            columns=tested, use_threads=arrow_use_threads()
+        )
+        file_rows = parquet_late.ParquetRows.of(dataset, self._convert_read, self.path)
         if table.num_rows != file_rows.num_rows:
             return None
         filter_expr = (

@@ -298,6 +298,8 @@ def _start_worker(
     pd.set_option("compute.lazy.memory_budget", memory)
     pd.set_option("compute.lazy.spill_dir", spill_dir)
     share_budget(n_workers)
+    # (another worker may get the same part of a file in the next query)
+    pd.set_option("compute.lazy.file_cache", 0)
 
 
 def _end_with_the_caller() -> None:

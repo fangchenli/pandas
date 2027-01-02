@@ -67,6 +67,20 @@ Arrow decodes; the engine decides what is decoded (`physical/scan/`).
 thread. Types are planned from the first block. If a later value does not fit, the query
 starts again with a type that holds both.
 
+## Files at URLs
+
+What a query downloads stays in memory for the next ones (`pandas/lazy/file_cache.py`).
+
+- Kept are the bytes as the file has them, compressed: a column of a row group, or a
+  range of a CSV file. So another query reads only the columns that are new.
+- Each query asks the store for the time of change and the size of its files, as before.
+  Parts of a file with another time or size are not used. Nothing is kept of a file that
+  changed less than 2 seconds ago, or of a store that does not tell the time.
+- The option `compute.lazy.file_cache` limits it: 30% of the memory that is free without
+  it by default, 0 for off. Parts not used for the longest time go first. The default
+  budget of a query counts this memory as free, and a query that needs it gets it.
+- Files on local disks are not kept: the operating system does that.
+
 ## What is still read whole
 
 - A sort by a categorical, or by a key that depends on other rows.

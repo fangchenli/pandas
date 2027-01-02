@@ -56,8 +56,12 @@ order of a key are cut where its values end (`DISTRIBUTED.md`, "Parts of a file"
 ## What is left
 
 - **q2 and q16** take 1.8 and 1.6 s on three machines against 1.5 and 1.4 s alone.
-- **Files are downloaded again for every query.** DuckDB keeps them in memory: its fastest
-  runs take half as long as its first ones.
+- **Files were downloaded again for every query** in these runs. DuckDB keeps them in
+  memory: its fastest runs take half as long as its first ones. The engine on one machine
+  does so since (`pandas/lazy/file_cache.py`), which has not been measured on Azure. With
+  a slow store on a 4-core container, the second pass of the 22 queries at scale 1 takes
+  4 s instead of 17, of seven queries at scale 10 9.9 instead of 17.2. Workers still
+  download files again.
 - **Ray on one machine** takes 1.6 times as long as the engine alone for the queries
   (fastest runs), and holds more than twice the memory.
 - **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after

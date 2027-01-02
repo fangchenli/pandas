@@ -42,6 +42,7 @@ from pandas.lazy.parquet_pieces import (
     open_dataset,
     without_view_types,
 )
+from pandas.lazy.physical.scan.tasks import sampled_file
 from pandas.lazy.physical.base import (
     PhysicalPlan,
 )
@@ -413,11 +414,7 @@ class ParquetInfo(PhysicalPlan):
                 return None
             group, _ = all_groups[0]
         try:
-            file = pq.ParquetFile(
-                fragment.path,
-                filesystem=fragment.filesystem,
-                metadata=fragment.metadata,
-            )
+            file = sampled_file(fragment, group, keys, self.path)
             # (the first batch only: its pages, not the whole row group)
             batch = next(file.iter_batches(rows, [group], keys, use_threads=False))
             # (Arrow joins no categories of two groups' samples: it takes the codes

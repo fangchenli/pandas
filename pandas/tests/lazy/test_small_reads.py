@@ -131,12 +131,12 @@ def test_reader_that_stops_early(files):
     tasks = _tasks(files["sales"])
     assert len(tasks) == 6
     for _ in range(3):
-        rows = read_in_order(tasks, read, lambda task: None, ["a"])
+        rows = read_in_order(tasks, read, lambda task: None, ["a"], "")
         next(rows)
         rows.close()
         assert running == []
     alive = threading.active_count()
-    whole = [r["a"] for r in read_in_order(tasks, read, lambda task: None, ["a"])]
+    whole = [r["a"] for r in read_in_order(tasks, read, lambda task: None, ["a"], "")]
     assert [len(part) for part in whole] == [500] * 6
     assert threading.active_count() <= alive
 
@@ -149,7 +149,7 @@ def test_error_of_a_task(files, name, n_tasks):
     tasks = _tasks(files[name])
     assert len(tasks) == n_tasks
     with pytest.raises(RuntimeError, match="no such luck"):
-        list(read_in_order(tasks, read, lambda task: None, ["a"]))
+        list(read_in_order(tasks, read, lambda task: None, ["a"], ""))
 
 
 def test_columns_of_a_file_are_found_once(tmp_path, monkeypatch):

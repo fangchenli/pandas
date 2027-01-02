@@ -64,7 +64,9 @@ them.
 - A query asks for the sizes, footers and first rows of its files once, for many files at
   the same time, also when it is planned again.
 - A listing is used for two seconds. Files that change in between are not seen.
-- Footers and rows of remote files are not kept from one query to the next.
+- A query on one machine keeps the parts that it downloaded for the next ones
+  (`pandas/lazy/file_cache.py`, "Files at URLs" in `LARGER_THAN_MEMORY.md`). Workers keep
+  nothing: the next query may send the same part to another worker.
 
 ## Writing from the workers
 

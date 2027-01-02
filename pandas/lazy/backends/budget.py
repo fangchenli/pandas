@@ -239,12 +239,16 @@ class MemoryBudget:
             return value
         if value is not None:
             return cls(parse_size(value))
+        from pandas.lazy import file_cache
+
         option = _option("memory_budget")
         if option is not None:
             return cls(max(parse_size(option) // _shared_by, 1))
         free = available_memory()
         if free is None:
             return None
+        # (parts of files kept for later queries give way)
+        free += file_cache.held()
         return cls(max(int(free * DEFAULT_SHARE / _shared_by), 1), explicit=False)
 
     @property
@@ -283,6 +287,11 @@ class MemoryBudget:
         """Give freed heap memory back to the system (``trim_heap``) when
         the query holds much: always under a budget the user set, else
         past half the budget (a small query does not pay for it)."""
+        from pandas.lazy import file_cache
+
+        if file_cache.make_room():
+            trim_heap()
+            return
         if self.explicit:
             trim_heap()
             return
