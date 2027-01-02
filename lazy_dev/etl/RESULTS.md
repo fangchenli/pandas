@@ -1,9 +1,10 @@
 # TPC-H scale 100 on Azure
 
-January 1, 2027. Lazy pandas at commit 945e6b4ed6 (the job with Ray on one machine at
-7fd1c87724), the other engines some hours earlier on the same kind of cluster. Workers Standard_E16ads_v6 (16 vCPUs, 128 GB, of which
-a pod gets 108), files in Blob storage in the same region. Daft 0.7.26, DuckDB 2.0.1,
-Polars 2.2.0 with its streaming engine. `usage.py` measured the machines each second.
+January 1, 2027. Lazy pandas at commit 945e6b4ed6 (its job with Ray on one machine at
+7fd1c87724), the other engines some hours earlier on the same kind of cluster: workers
+Standard_E16ads_v6 (16 vCPUs, 128 GB, of which a pod gets 108), files in Blob storage in
+the same region. Daft 0.7.26, DuckDB 2.0.1, Polars 2.2.0 with its streaming engine.
+`usage.py` measured the machines each second.
 
 The other engines run as `other_engines.py` has them, with their own settings but for
 Daft's recommended way to move more than 10 GB. Nobody who knows them well has tuned them.
