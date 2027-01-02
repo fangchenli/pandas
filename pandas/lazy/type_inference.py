@@ -14,6 +14,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import date
+from decimal import Decimal
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -32,10 +34,14 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+    IRNode,
     Literal,
     unaliased,
 )
-from pandas.lazy.types import LazyDtype
+from pandas.lazy.types import (
+    LazyDtype,
+    ObjectKind,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -49,7 +55,6 @@ if TYPE_CHECKING:
         TimeUnit,
     )
 
-    from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
 
 
@@ -135,7 +140,7 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
                 return LazyDtype(
                     "object", np.dtype(f"m8[{node.value.unit}]"), None, False
                 )
-            return LazyDtype("object", np.dtype("object"), None, False)
+            return replace(_OBJECT, nullable=False, objects=kind_of_object(node.value))
 
     elif isinstance(node, Cast):
         target = _cast_target(node.target_dtype)
@@ -661,10 +666,12 @@ def _dtype_divide(node: Call, schema: Schema) -> LazyDtype:
     node = _beside_a_value(node, schema)
     if _arrow_operand(node, schema):
         return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
+    dtypes = [infer_expr_dtype(a, schema) for a in node.args]
+    if any(d.arrow_type is None and d.numpy_dtype == object for d in dtypes):
+        # Python objects divide to objects (decimals to a Decimal)
+        return _OBJECT
     # float32 / 2 stays float32 (NEP 50); ints divide to float64
-    np_dt = _numpy_arith_dtype(
-        node.args, [infer_expr_dtype(a, schema) for a in node.args]
-    )
+    np_dt = _numpy_arith_dtype(node.args, dtypes)
     width = np_dt if np_dt is not None and np_dt.kind == "f" else np.dtype("float64")
     return LazyDtype(
         "numeric", width, None, True, "na" if _na_operand(node, schema) else None
@@ -1598,8 +1605,70 @@ _CALL_DTYPE_RULES = {
 }
 
 
+def kind_of_object(value: object) -> ObjectKind | None:
+    """What ``LazyDtype.objects`` says of a column of values like ``value``."""
+    if isinstance(value, Decimal):
+        return "decimal"
+    # (a Timestamp is a date too, and compares otherwise)
+    return "date" if type(value) is date else None
+
+
+# Calls whose values are those of their arguments
+_GIVE_ARGUMENTS = {
+    *("min", "max", "first", "last", "shift", "fill_null", "coalesce"),
+    *("cum_min", "cum_max", "window", "case_when"),
+}
+# Calls that give a Decimal for decimals, and for decimals with whole numbers
+_OF_DECIMALS = {
+    *("add", "subtract", "multiply", "divide", "floor_divide", "modulo", "power"),
+    *("negate", "abs", "sum", "cum_sum", "cum_prod"),
+}
+
+
+def _objects_given_by(node: Call, schema: Schema) -> ObjectKind | None:
+    """What the Python objects that ``node`` gives are, if that is known."""
+    if node.function == "dt_date":
+        return "date"
+    if node.function not in _GIVE_ARGUMENTS and node.function not in _OF_DECIMALS:
+        return None
+    dtypes = [infer_expr_dtype(arg, schema) for arg in _values_of(node)]
+    if node.function in _OF_DECIMALS:
+        # (a whole number that can be missing is a float in NumPy)
+        dtypes = [
+            dtype
+            for dtype in dtypes
+            if not (_is_numpy_number(dtype, "iu") and not dtype.nullable)
+        ]
+    kinds = {dtype.objects for dtype in dtypes}
+    if len(kinds) != 1:
+        return None
+    (kind,) = kinds
+    return kind if kind == "decimal" or node.function in _GIVE_ARGUMENTS else None
+
+
+def _values_of(node: Call) -> Iterator[IRNode]:
+    """The arguments of ``node`` of which its values are made."""
+    if node.function == "case_when":
+        yield from (value for _, value in node.kwargs["cases"])
+        if node.kwargs.get("otherwise") is not None:
+            yield node.kwargs["otherwise"]
+        return
+    yield from node.args
+    fill = node.kwargs.get("fill_value") if node.function == "shift" else None
+    if fill is not None:
+        yield fill if isinstance(fill, IRNode) else Literal(fill)
+
+
 def _infer_call_dtype(node: Call, schema: Schema) -> LazyDtype:
     """Infer dtype for function calls."""
+    dtype = _dtype_of_call(node, schema)
+    if dtype.category != "object" or dtype.arrow_type is not None:
+        return dtype
+    objects = _objects_given_by(node, schema)
+    return dtype if dtype.objects == objects else replace(dtype, objects=objects)
+
+
+def _dtype_of_call(node: Call, schema: Schema) -> LazyDtype:
     rule = _CALL_DTYPE_RULES.get(node.function)
     if rule is not None:
         result = rule(node, schema)

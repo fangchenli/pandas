@@ -484,7 +484,8 @@ class ParquetInfo(PhysicalPlan):
         """
         if self._reads_view_types():
             return None
-        return ArrowFilter(self.read_schema, self.dtype_backend).of(predicate)
+        types = lambda: self.dataset().schema
+        return ArrowFilter(self.read_schema, self.dtype_backend, types).of(predicate)
 
     def pruning_filter(self) -> pc.Expression | None:
         """The conditions of the predicate that Arrow's filter can express,

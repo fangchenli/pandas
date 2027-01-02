@@ -37,6 +37,11 @@ Two questions have to be answered separately:
 | `arrow_type` | the Arrow type, when the column is stored in Arrow; `storage_backend` is `"arrow"` exactly when this is set |
 | `nullable` | whether a missing value is possible; advisory (see below) |
 | `na_semantics` | `"nan"`, `"na"` or `"arrow"` |
+| `object_in_eager` | a masked boolean here that eager pandas holds as objects (True, False, NaN); for capture, see EAGER_CAPTURE.md |
+| `objects` | `"decimal"` or `"date"` where the plan knows what a column of Python objects holds (below) |
+
+The last two are left out when two types are compared (`==`): no rewrite or kernel
+depends on them. `Schema.same_as` does look at them.
 
 `na_semantics` is the part the storage does not tell:
 
@@ -82,6 +87,31 @@ Notes on the odd rows:
   Arrow aggregates dictionary keys several times faster than strings).
   `to_pandas_dtype` cannot name its categories, so it maps back to
   `object`; the output side restores the real categorical from the array.
+
+### What the objects are
+
+A DECIMAL or DATE column of a file is a column of `decimal.Decimal` or `datetime.date`
+objects in eager pandas, and here (`dt.date` of NumPy times gives dates too). The plan
+keeps track of that in `LazyDtype.objects`, so that a planner of pandas code (capture)
+can tell such a column from one of lists or of anything else:
+
+- a plan node passes it on; a concat keeps it if all inputs say the same;
+- `min`, `max`, `first`, `last`, `shift`, `fill_null`, `coalesce`, `when`, running
+  extremes and those over a window keep it if every value among them is of the kind (a
+  `Decimal` or `datetime.date` constant is);
+- `+`, `-`, `*`, `/`, `//`, `%`, `**`, negation, `abs`, `sum`, `cum_sum` and `cum_prod`
+  of decimals, also with whole numbers that cannot be missing, give decimals. A float
+  beside a `Decimal` raises `TypeError`, as in Python;
+- anything else says nothing (None): a mean or a median (floats), a comparison, a cast.
+
+As in eager pandas, a sum over no values is the whole number 0 among the decimals, and
+what is computed from it is a number too (`0 / 1`).
+
+A filter of a decimal column that goes to Arrow's reader (`scan/arrow_filter.py`) has
+to answer as the objects do. A `Decimal` compares exactly, so a whole number or a
+`Decimal` constant is given in the column's own type, and a float, a NumPy integer or a
+constant with digits that the column does not hold gets no Arrow filter: the engine's
+own answers, or raises what Python raises.
 
 ### `nullable` is advisory
 
