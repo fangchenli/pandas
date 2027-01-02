@@ -903,7 +903,7 @@ class TestSmallIntegerRange:
     # integers that cover a small range are looked up in an array, without hashing
 
     @pytest.fixture(params=["min", "zero", "max"])
-    def values(self, any_int_numpy_dtype, request):
+    def contiguous_values(self, any_int_numpy_dtype, request):
         # 60 distinct values of a range of 100, also at the limits of the dtype
         info = np.iinfo(any_int_numpy_dtype)
         rng = np.random.default_rng(2)
@@ -911,16 +911,29 @@ class TestSmallIntegerRange:
         low = {"min": info.min, "zero": 0, "max": info.max - 99}[request.param]
         return np.array([low + int(i) for i in positions], dtype=any_int_numpy_dtype)
 
+    @pytest.fixture(params=["contiguous", "reversed", "every second", "read-only"])
+    def values(self, contiguous_values, request):
+        if request.param == "reversed":
+            return contiguous_values[::-1]
+        if request.param == "every second":
+            return contiguous_values[::2]
+        if request.param == "read-only":
+            contiguous_values.flags.writeable = False
+        return contiguous_values
+
     @pytest.fixture(params=[True, False])
     def mask(self, values, request):
         if request.param:
             return np.random.default_rng(3).random(len(values)) < 0.1
         return None
 
-    def test_factorize(self, values, mask):
-        uniques, codes = ht.factorize_range(values, mask=mask)
+    @pytest.mark.parametrize("ignore_na", [True, False])
+    def test_factorize(self, values, mask, ignore_na):
+        uniques, codes = ht.factorize_range(values, mask=mask, ignore_na=ignore_na)
         table = type_to_table(values.dtype)(len(values))
-        expected_uniques, expected_codes = table.factorize(values, mask=mask)
+        expected_uniques, expected_codes = table.factorize(
+            values, mask=mask, ignore_na=ignore_na
+        )
         tm.assert_numpy_array_equal(uniques, expected_uniques)
         tm.assert_numpy_array_equal(codes, expected_codes)
 
@@ -945,6 +958,25 @@ class TestSmallIntegerRange:
         assert ht.factorize_range(values) is None
         assert ht.unique_range(values) is None
         assert ht.unique_range(values[:0]) is None
+
+    def test_not_a_small_range_not_contiguous(self):
+        # found out from the first values, without a copy of all of them
+        values = (np.arange(20_000, dtype=np.int64) * 1009)[::2]
+        assert ht.factorize_range(values) is None
+        assert ht.unique_range(values) is None
+
+    def test_small_range_after_the_first_values(self):
+        values = np.arange(20_000, dtype=np.int64)[::-2].copy()
+        values[-1] = 10**9
+        values = values[::-1][::2]
+        assert ht.factorize_range(values) is None
+        assert ht.unique_range(values) is None
+
+    @pytest.mark.parametrize("func", [pd.unique, pd.factorize])
+    def test_two_dimensions_raise(self, func):
+        values = np.zeros((2, 2), dtype=np.int64)
+        with pytest.raises(ValueError, match="Buffer has wrong number of dimensions"):
+            func(values)
 
 
 def type_to_table(dtype):
@@ -1324,11 +1356,10 @@ def test_base_exception_from_eq_propagates_from_public_api():
 
 
 # Keys occur twice, so an insert that failed unnoticed shows up in the result
-# Scattered: a small range of integers would be looked up without a hash table
-_INTS = np.tile(np.arange(1000, dtype=np.int64) * 1009, 2)
+_INTS = np.tile(np.arange(1000, dtype=np.int64), 2)
 _OBJS = np.tile(np.array([f"s{num}" for num in range(1000)], dtype=object), 2)
 # More than kh_resize(table, len(keys)) holds at its load factor, so inserts grow it
-_DISTINCT_INTS = np.arange(2000, dtype=np.int64) * 1009
+_DISTINCT_INTS = np.arange(2000, dtype=np.int64)
 # In the map methods a second occurrence would redo a failed insert
 _DISTINCT_OBJS = _OBJS[:1000]
 _CSV = "a\n" + "\n".join(_OBJS) + "\n"
@@ -1348,7 +1379,7 @@ _N_PAST_SIZE_HINT = 1_700_000
 
 
 def _many_ints():
-    return np.arange(_N_PAST_SIZE_HINT, dtype=np.int64) * 1009
+    return np.arange(_N_PAST_SIZE_HINT, dtype=np.int64)
 
 
 def _map_locations(table, keys):

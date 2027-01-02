@@ -61,13 +61,7 @@ SIZE_HINT_LIMIT = (1 << 20) + 7
 
 cdef Py_ssize_t _INIT_VEC_CAP = 128
 
-# Integers are looked up in an array instead of a hash table if they cover a range
-# of at most this many times the number of values, see hashtable_range_helper.pxi
-cdef enum:
-    RANGE_LIMIT = 4
-
 include "hashtable_class_helper.pxi"
-include "hashtable_range_helper.pxi"
 include "hashtable_func_helper.pxi"
 
 
@@ -139,3 +133,229 @@ cdef class ObjectFactorizer(Factorizer):
                                        self.count, na_sentinel, na_value)
         self.count = len(self.uniques)
         return labels
+
+# -----------------------------------------------------------------------------
+# Integers that cover a small range
+#
+# Each integer of the range has a slot in an array: there is nothing to hash, and
+# no other key to compare with. The callers try these functions first.
+#
+# The values are read again after their range was found, without the GIL. Another
+# thread may have written to them in between, so each slot is checked: the
+# functions then return None, as if the range was not small.
+
+# Integers are looked up in an array if they cover a range of at most this many
+# times the number of values
+cdef enum:
+    RANGE_LIMIT = 4
+
+# Number of values that are looked at before values that are not contiguous
+# are copied
+cdef enum:
+    RANGE_PEEK = 4096
+
+
+ctypedef fused range_int_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+    uint8_t
+    uint16_t
+    uint32_t
+    uint64_t
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
+cdef uint64_t find_range(
+    const range_int_t[:] values, uint64_t limit, range_int_t *low
+) noexcept nogil:
+    """
+    Number of integers from the smallest to the largest value, 0 if over limit.
+
+    low is set to the smallest value. Returns after a few values if they are
+    scattered. values must be contiguous.
+    """
+    cdef:
+        Py_ssize_t i, start = 0, stop, block = 64, n = len(values)
+        const range_int_t *data
+        range_int_t val, lo, hi
+        uint64_t width = 0
+
+    # The slots hold positions as uint32
+    if n == 0 or n >= UINT32_MAX:
+        return 0
+    data = &values[0]
+    lo = hi = data[0]
+    while start < n:
+        stop = min(start + block, n)
+        for i in range(start, stop):
+            val = data[i]
+            lo = val if val < lo else lo
+            hi = val if val > hi else hi
+        width = <uint64_t>hi - <uint64_t>lo
+        if width >= limit:
+            return 0
+        start = stop
+        block = 4096
+    low[0] = lo
+    return width + 1
+
+
+cdef const range_int_t[:] as_contiguous(const range_int_t[:] values):
+    """
+    The values, copied if they are not contiguous, None if their range is not small.
+
+    Only for values that are not contiguous: a copy of all of them would cost more
+    than to find out from the first ones that their range is not small.
+    """
+    cdef:
+        Py_ssize_t n = len(values)
+        range_int_t low = 0
+
+    if n == 0 or values.strides[0] == sizeof(range_int_t):
+        return values
+    if n > RANGE_PEEK and find_range[range_int_t](
+        np.ascontiguousarray(values[:RANGE_PEEK]), RANGE_LIMIT * <uint64_t>n, &low
+    ) == 0:
+        return None
+    return np.ascontiguousarray(values)
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
+def factorize_range(
+    const range_int_t[:] values,
+    object na_value=None,
+    const uint8_t[:] mask=None,
+    bint ignore_na=True,
+):
+    """
+    Codes and uniques as of HashTable.factorize, None if the range is not small.
+    """
+    cdef:
+        Py_ssize_t i, n = len(values), count = 0
+        range_int_t low = 0, na_val = 0
+        uint64_t size
+        uint64_t slot, base
+        const range_int_t *data
+        bint use_mask = mask is not None and ignore_na
+        bint use_na_value = na_value is not None and ignore_na and mask is None
+        bint changed = False
+        # position in the uniques + 1, 0 if not seen yet
+        uint32_t[::1] table
+        uint32_t position
+        range_int_t[::1] uniques
+        intp_t[::1] codes
+
+    values = as_contiguous(values)
+    if values is None:
+        return None
+    size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
+    if size == 0:
+        return None
+    if use_na_value:
+        na_val = na_value
+    try:
+        table = np.zeros(size, dtype=np.uint32)
+        uniques = np.empty(min(<uint64_t>n, size), dtype=np.asarray(values).dtype)
+    except MemoryError:
+        # the hash table needs less for few distinct values
+        return None
+    codes = np.empty(n, dtype=np.intp)
+    data = &values[0]
+    base = <uint64_t>low
+
+    with nogil:
+        for i in range(n):
+            if (use_mask and mask[i]) or (use_na_value and data[i] == na_val):
+                codes[i] = -1
+                continue
+            slot = <uint64_t>data[i] - base
+            if slot >= size:
+                changed = True
+                break
+            position = table[slot]
+            if position == 0:
+                uniques[count] = data[i]
+                count += 1
+                position = <uint32_t>count
+                table[slot] = position
+            codes[i] = <intp_t>position - 1
+
+    if changed:
+        return None
+    return _shrink(uniques.base, count), codes.base
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
+def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
+    """
+    Uniques as of HashTable.unique, None if the range is not small.
+    """
+    cdef:
+        Py_ssize_t i, n = len(values), count = 0, na_pos = -1
+        range_int_t low = 0
+        uint64_t size
+        uint64_t slot, base
+        const range_int_t *data
+        bint use_mask = mask is not None
+        bint changed = False
+        uint8_t[::1] seen
+        range_int_t[::1] uniques
+
+    values = as_contiguous(values)
+    if values is None:
+        return None
+    size = find_range(values, RANGE_LIMIT * <uint64_t>n, &low)
+    if size == 0:
+        return None
+    try:
+        seen = np.zeros(size, dtype=np.uint8)
+        # one more for a missing value
+        uniques = np.empty(
+            min(<uint64_t>n, size + 1), dtype=np.asarray(values).dtype
+        )
+    except MemoryError:
+        # the hash table needs less for few distinct values
+        return None
+    data = &values[0]
+    base = <uint64_t>low
+
+    with nogil:
+        for i in range(n):
+            if use_mask and mask[i]:
+                if na_pos < 0:
+                    na_pos = count
+                    uniques[count] = data[i]
+                    count += 1
+                continue
+            slot = <uint64_t>data[i] - base
+            if slot >= size:
+                changed = True
+                break
+            if not seen[slot]:
+                seen[slot] = True
+                uniques[count] = data[i]
+                count += 1
+
+    if changed:
+        return None
+    result = _shrink(uniques.base, count)
+    if not use_mask:
+        return result
+    result_mask = np.zeros(count, dtype=np.uint8)
+    if na_pos >= 0:
+        result_mask[na_pos] = 1
+    return result, result_mask
+
+
+cdef ndarray _shrink(ndarray arr, Py_ssize_t size):
+    """
+    Cut arr, which nothing else refers to, in place.
+    """
+    if size < len(arr):
+        arr.resize(size, refcheck=False)
+    return arr

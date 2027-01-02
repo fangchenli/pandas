@@ -521,7 +521,7 @@ def unique_with_mask(values, mask: npt.NDArray[np.bool_] | None = None):
     hashtable, values = _get_hashtable_algo(values)
 
     result = None
-    if values.dtype.kind in "iu":
+    if values.dtype.kind in "iu" and values.ndim == 1:
         result = htable.unique_range(values, mask)
     if result is None:
         result = hashtable(len(values)).unique(values, mask=mask)
@@ -821,7 +821,7 @@ def factorize_array(
     hash_klass, values = _get_hashtable_algo(values)
 
     result = None
-    if values.dtype.kind in "iu":
+    if values.dtype.kind in "iu" and values.ndim == 1:
         result = htable.factorize_range(
             values, na_value=na_value, mask=mask, ignore_na=use_na_sentinel
         )
