@@ -14,7 +14,6 @@ import io
 import threading
 from typing import (
     TYPE_CHECKING,
-    NamedTuple,
     Self,
 )
 
@@ -22,6 +21,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from pandas.lazy import file_cache
+from pandas.lazy.file_cache import Range
 from pandas.lazy.files import request_pool
 from pandas.lazy.threads import thread_count
 
@@ -45,15 +46,10 @@ _HOLE_BYTES = 1 << 18
 AHEAD_BYTES = 1 << 25
 
 
-class Range(NamedTuple):
-    start: int
-    stop: int
-
-
 def ranges_of(
     metadata: pq.FileMetaData, groups: Iterable[int], columns: Sequence[str]
 ) -> list[Range]:
-    """Where the ``columns`` of row groups are in a file, close ones together."""
+    """Where the ``columns`` of row groups are in a file, each by itself."""
     wanted = set(columns)
     places = [
         i
@@ -70,20 +66,20 @@ def ranges_of(
             if chunk.has_dictionary_page and chunk.dictionary_page_offset:
                 start = min(start, chunk.dictionary_page_offset)
             found.append(Range(start, start + chunk.total_compressed_size))
-    found.sort()
-    joined: list[Range] = []
-    for at in found:
-        if joined and at.start - joined[-1].stop <= _HOLE_BYTES:
-            last = joined.pop()
-            at = Range(last.start, max(last.stop, at.stop))
-        joined.append(at)
-    return joined
+    return found
 
 
 class StoredFile:
     """A file of a store, opened by the first request for it."""
 
-    def __init__(self, filesystem: pafs.FileSystem, path: str) -> None:
+    def __init__(
+        self,
+        filesystem: pafs.FileSystem,
+        path: str,
+        version: file_cache.Version | None = None,
+    ) -> None:
+        # (None: nothing of it is kept for other queries)
+        self.version = version
         self._filesystem = filesystem
         self._path = path
         self._lock = threading.Lock()
@@ -96,7 +92,8 @@ class StoredFile:
             return self._opened
 
     def size(self) -> int:
-        return int(self.opened().size())
+        # (opening it takes a request)
+        return self.version.size if self.version else int(self.opened().size())
 
     def read(self, at: int, n: int) -> pa.Buffer:
         data = self.opened().get_stream(at, n).read_buffer(n)
@@ -104,21 +101,55 @@ class StoredFile:
             raise OSError(f"{self._path} ends before its footer says")
         return data
 
+    def read_and_keep(self, part: Range) -> pa.Buffer:
+        """Like ``read``, of a small part that later queries ask for again."""
+        if self.version is None:
+            return self.read(part.start, part.stop - part.start)
+        data = file_cache.find(self.version, part)
+        if data is None:
+            data = self.read(part.start, part.stop - part.start)
+            file_cache.keep(self.version, part.start, data, [part])
+        return data
+
 
 class Fetched:
-    """The bytes of some ranges of a file, on their way."""
+    """The bytes of some parts of a file, on their way or kept from an earlier query."""
 
-    def __init__(self, file: StoredFile, ranges: list[Range]) -> None:
+    def __init__(self, file: StoredFile, parts: list[Range]) -> None:
         self.file = file
-        self._ranges = ranges
-        self.n_bytes = sum(stop - start for start, stop in ranges)
-        self._buffers = [pa.allocate_buffer(stop - start) for start, stop in ranges]
+        # what is read: kept parts, and new ones, of which close ones are one range
+        self._ranges: list[Range] = []
+        self._buffers: list[pa.Buffer] = []
+        # by the number of a range, the parts in it that are fetched
+        self._new: dict[int, list[Range]] = {}
+        for part in sorted(set(parts)):
+            self._add(part)
+        ranges = [(i, self._ranges[i]) for i in self._new]
+        for i, (start, stop) in ranges:
+            self._buffers[i] = pa.allocate_buffer(stop - start)
+        self.n_bytes = sum(stop - start for start, stop in self._ranges)
         pool = request_pool()
         self._requests: list[Future[None]] = [
             pool.submit(self._request, i, at)
-            for i, (start, stop) in enumerate(ranges)
+            for i, (start, stop) in ranges
             for at in range(start, stop, _REQUEST_BYTES)
         ]
+
+    def _add(self, part: Range) -> None:
+        version = self.file.version
+        data = None if version is None else file_cache.find(version, part)
+        last = len(self._ranges) - 1
+        if data is not None:
+            self._ranges.append(part)
+            self._buffers.append(data)
+        elif last in self._new and part.start - self._ranges[last].stop <= _HOLE_BYTES:
+            start, stop = self._ranges[last]
+            self._ranges[last] = Range(start, max(stop, part.stop))
+            self._new[last].append(part)
+        else:
+            self._new[last + 1] = [part]
+            self._ranges.append(part)
+            self._buffers.append(None)
 
     def _request(self, i: int, at: int) -> None:
         start, stop = self._ranges[i]
@@ -130,15 +161,25 @@ class Fetched:
         """The bytes of each range. Waits for them."""
         for request in self._requests:
             request.result()
+        version = self.file.version
+        if version is not None:
+            while self._new:
+                i, parts = self._new.popitem()
+                start = self._ranges[i].start
+                file_cache.keep(version, start, self._buffers[i], parts)
         return self._buffers
+
+    def file_like(self) -> pa.PythonFile:
+        """The file, to read these ranges of. Waits for them."""
+        self.buffers()
+        return pa.PythonFile(_Ranges(self), mode="r")
 
     def parquet(
         self, metadata: pq.FileMetaData, read_dictionary: list[str]
     ) -> pq.ParquetFile:
         """The file, for a reader of these ranges. Waits for them."""
-        self.buffers()
         return pq.ParquetFile(
-            pa.PythonFile(_Ranges(self), mode="r"),
+            self.file_like(),
             metadata=metadata,
             read_dictionary=read_dictionary,
             pre_buffer=False,

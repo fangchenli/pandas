@@ -26,15 +26,20 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
+import pyarrow.dataset as ds
 
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.distinct import sorted_distinct
 from pandas.lazy.backends.parquet_files import group_rows
 from pandas.lazy.backends.types import INDEX_COL_NAME
+from pandas.lazy.files import is_url
 from pandas.lazy.physical.late import (
     LateColumn,
     stats,
+)
+from pandas.lazy.physical.scan.tasks import (
+    few_rows_file,
+    fetched_dataset,
 )
 from pandas.lazy.threads import (
     arrow_use_threads,
@@ -43,8 +48,6 @@ from pandas.lazy.threads import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import pyarrow.dataset as ds
 
     from pandas.lazy.backends.types import (
         ArrayDict,
@@ -80,7 +83,10 @@ class ParquetRows:
         groups: list[_RowGroup],
         starts: np.ndarray,
         convert: Callable[[pa.Table, list[str]], ArrayDict],
+        scanned: str = "",
     ) -> None:
+        # the path of the scan
+        self.scanned = scanned
         self.groups = groups
         self.starts = starts
         self.convert = convert
@@ -93,6 +99,7 @@ class ParquetRows:
         cls,
         dataset: ds.Dataset,
         convert: Callable[[pa.Table, list[str]], ArrayDict],
+        scanned: str = "",
     ) -> ParquetRows:
         groups = []
         starts = []
@@ -103,7 +110,7 @@ class ParquetRows:
                 starts.append(at)
                 at += rows
         starts.append(at)
-        return cls(groups, np.asarray(starts, dtype=np.int64), convert)
+        return cls(groups, np.asarray(starts, dtype=np.int64), convert, scanned)
 
     @property
     def num_rows(self) -> int:
@@ -155,7 +162,7 @@ class ParquetRows:
             by_fragment[key][1].append(group.row_group)
         for fragment, row_groups in by_fragment.values():
             parts.append(
-                fragment.subset(row_group_ids=row_groups).to_table(
+                self._fetched(fragment, row_groups, names).to_table(
                     columns=names, use_threads=arrow_use_threads()
                 )
             )
@@ -163,6 +170,21 @@ class ParquetRows:
             parts.append(self.groups[0].fragment.head(0, columns=names))
         table = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
         return take_sorted(table, local)
+
+    def _fetched(
+        self, fragment: ds.ParquetFileFragment, groups: list[int], names: list[str]
+    ) -> ds.Dataset | ds.Fragment:
+        """Row groups of a file, at a URL with the bytes of the columns ``names``."""
+        part = fragment.subset(row_group_ids=groups)
+        if not is_url(self.scanned):
+            return part
+        whole = ds.FileSystemDataset(
+            [part],
+            fragment.physical_schema,
+            fragment.format,
+            filesystem=fragment.filesystem,
+        )
+        return fetched_dataset(whole, names, self.scanned)
 
     def _read_few(
         self, names: list[str], wanted: np.ndarray, group_of: np.ndarray, used: Any
@@ -191,17 +213,14 @@ class ParquetRows:
             at, first = task
             group = groups[at]
             local = wanted[group_of == used[at]] - group.start
-            file = pq.ParquetFile(
-                group.fragment.path,
-                filesystem=group.fragment.filesystem,
-                metadata=group.fragment.metadata,
-            )
+            columns = names[first::n_tasks]
+            file = few_rows_file(group.fragment, group.row_group, columns, self.scanned)
             found = []
             start = 0
             for batch in file.iter_batches(
                 _BATCH_ROWS,
                 [group.row_group],
-                names[first::n_tasks],
+                columns,
                 use_threads=False,
             ):
                 lo, hi = np.searchsorted(local, (start, start + batch.num_rows))

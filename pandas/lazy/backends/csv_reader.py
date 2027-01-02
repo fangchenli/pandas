@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 from pandas._libs import lib
 from pandas.errors import ParserError
 
+from pandas.lazy import file_cache
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.ledger import copied_to_arrow
 from pandas.lazy.backends.parquet_files import kept
@@ -340,6 +341,7 @@ class CSVReader:
         # parsers no thread uses at the moment, with their buffers
         self._idle: dict[tuple[str, ...], list[_Parser]] = {}
         self._files_at_url: dict[str, StoredFile] = {}
+        self._versions: dict[str, file_cache.Version] | None = None
 
     def _all_ranges(self) -> Iterator[tuple[str, int, int]]:
         if self.ranges is not None:
@@ -487,8 +489,9 @@ class CSVReader:
             """The end of the line that the last byte is in."""
             file = self._stored(part.file)
             at, end = part.stop - 1, file.size()
-            while at < end:
-                bytes_ = file.read(at, min(_PLACE_BYTES, end - at)).to_pybytes()
+            while at < end - 1:
+                few = Range(at, min(at + _PLACE_BYTES, end))
+                bytes_ = file.read_and_keep(few).to_pybytes()
                 if (found := bytes_.find(b"\n")) >= 0:
                     return at + found + 1
                 at += len(bytes_)
@@ -504,7 +507,11 @@ class CSVReader:
 
     def _stored(self, file: str) -> StoredFile:
         if file not in self._files_at_url:
-            self._files_at_url[file] = StoredFile(*filesystem_of(file))
+            if self._versions is None:
+                urls = [f for f in self.files if is_url(f)]
+                self._versions = file_cache.versions(urls)
+            version = self._versions.get(file)
+            self._files_at_url[file] = StoredFile(*filesystem_of(file), version)
         return self._files_at_url[file]
 
     def _fetched(self, part: _Part) -> Fetched | None:

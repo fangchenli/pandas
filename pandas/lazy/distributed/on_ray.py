@@ -392,6 +392,8 @@ def _run_task(
     threads, at_a_time, memory = share
     pd.set_option("compute.lazy.memory_budget", memory)
     share_budget(at_a_time)
+    # (another process may get the same part of a file in the next query)
+    pd.set_option("compute.lazy.file_cache", 0)
     if pd.get_option("compute.lazy.threads") != threads:
         pd.set_option("compute.lazy.threads", threads)
         pa.set_cpu_count(threads)

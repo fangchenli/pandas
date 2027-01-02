@@ -31,8 +31,8 @@ if TYPE_CHECKING:
     # the smallest and largest value of a column, by file and row group
     Ranges = dict[tuple[str, int], tuple[object, object]]
 
-# The largest partition has at most this many times the rows of the average one. With too
-# few places to cut, the others would wait for it longer than an exchange takes.
+# The largest partition has at most this many times the rows of the average one. With
+# too few places to cut, the others would wait for it longer than an exchange takes.
 _MOST_UNEVEN = 1.25
 
 
