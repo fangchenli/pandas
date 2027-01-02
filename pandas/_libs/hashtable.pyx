@@ -60,15 +60,15 @@ def _set_khash_alloc_fail_countdown(int countdown) -> int:
 SIZE_HINT_LIMIT = (1 << 20) + 7
 
 
-cpdef Py_ssize_t get_start_size_hint(Py_ssize_t n) noexcept:
-    """
-    Number of elements to make room for before n values are looked at.
+# Number of elements of the table that many values start with
+cdef Py_ssize_t START_SIZE = 200_000
 
-    There may be far fewer distinct values than values. A table for all of many
-    values is then slow, as it does not fit in the CPU cache: start with one that
-    does. It grows to the size that seems needed, see kh_estimated_n_buckets.
-    """
-    return 200_000 if n >= 2_000_000 else n
+
+# Number of values from which on a table may start with START_SIZE elements, and
+# the number of values that are looked at to decide, see start_size_* in
+# hashtable_func_helper.pxi
+cdef Py_ssize_t MANY_VALUES = 2_000_000
+cdef Py_ssize_t N_SAMPLE = 8192
 
 
 cdef Py_ssize_t _INIT_VEC_CAP = 128

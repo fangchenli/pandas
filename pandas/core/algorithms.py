@@ -769,6 +769,10 @@ def isin(comps: ListLike, values: ListLike) -> npt.NDArray[np.bool_]:
             common = np.dtype(object)
         values = values.astype(common, copy=False)
         comps_array = comps_array.astype(common, copy=False)
+        if common.kind in "iu":
+            result = htable.ismember_range(comps_array, values)
+            if result is not None:
+                return result
         f = htable.ismember
 
     return f(comps_array, values)
@@ -826,9 +830,7 @@ def factorize_array(
             values, na_value=na_value, mask=mask, ignore_na=use_na_sentinel
         )
     if result is None:
-        size_hint = size_hint or len(values)
-        if values.dtype != object:
-            size_hint = htable.get_start_size_hint(size_hint)
+        size_hint = min(size_hint or len(values), htable.get_start_size_hint(values))
         table = hash_klass(size_hint)
         result = table.factorize(
             values,
@@ -1199,7 +1201,12 @@ def value_counts_arraylike(
     original = values
     values = _ensure_data(values)
 
-    keys, counts, na_pos = htable.value_count(values, dropna, mask=mask)
+    result = None
+    if values.dtype.kind in "iu":
+        result = htable.value_count_range(values, dropna, mask=mask)
+    if result is None:
+        result = htable.value_count(values, dropna, mask=mask)
+    keys, counts, na_pos = result
 
     if needs_i8_conversion(original.dtype):
         # datetime, timedelta, or period
@@ -1238,6 +1245,10 @@ def duplicated(
     duplicated : ndarray[bool]
     """
     values = _ensure_data(values)
+    if values.dtype.kind in "iu":
+        result = htable.duplicated_range(values, keep=keep, mask=mask)
+        if result is not None:
+            return result
     return htable.duplicated(values, keep=keep, mask=mask)
 
 

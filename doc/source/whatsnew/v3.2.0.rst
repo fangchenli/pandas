@@ -255,7 +255,6 @@ Performance improvements
 - Performance improvement in :func:`eval`, :meth:`DataFrame.eval` and :meth:`DataFrame.query` with ``engine="numexpr"`` (:issue:`71806`)
 - Performance improvement in :func:`factorize`, :func:`unique`, :meth:`Series.value_counts`, :meth:`Series.duplicated`, :meth:`Series.isin` and :meth:`DataFrame.groupby` for integers and booleans that cover a small range, such as ids (:issue:`XXXXX`)
 - Performance improvement in :func:`factorize`, :func:`unique`, :meth:`Series.value_counts` and :meth:`DataFrame.groupby` for numeric and datetimelike data with millions of rows (:issue:`XXXXX`)
-- Performance improvement in :meth:`Series.value_counts` for data with many distinct values (:issue:`XXXXX`)
 - Performance improvement in :func:`infer_freq` and :meth:`DatetimeIndex.union` for values with no regular frequency (:issue:`70884`)
 - Performance improvement in :func:`read_csv` with a dict ``dtype`` on wide files or with a small ``chunksize`` (:issue:`70769`)
 - Performance improvement in :func:`read_csv` with many duplicate column names (:issue:`73173`)

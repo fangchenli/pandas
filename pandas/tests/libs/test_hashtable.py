@@ -1016,7 +1016,7 @@ class TestSmallIntegerRange:
 
     @pytest.mark.parametrize("dropna", [True, False])
     def test_value_count(self, values, mask, dropna):
-        keys, counts, na_pos = ht.value_count(values, dropna, mask=mask)
+        keys, counts, na_pos = ht.value_count_range(values, dropna, mask=mask)
         present = values if mask is None else values[~mask]
         assert (na_pos >= 0) == (mask is not None and not dropna)
         if na_pos >= 0:
@@ -1031,7 +1031,7 @@ class TestSmallIntegerRange:
 
     @pytest.mark.parametrize("keep", ["first", "last", False])
     def test_duplicated(self, values, mask, keep):
-        result = ht.duplicated(values, keep, mask=mask)
+        result = ht.duplicated_range(values, keep, mask=mask)
         keys = values.astype(object)
         if mask is not None:
             keys[mask] = "missing"
@@ -1043,7 +1043,7 @@ class TestSmallIntegerRange:
         info = np.iinfo(values.dtype)
         arr = np.append(values, np.array([info.min, info.max], dtype=values.dtype))
         lookup = np.unique(values)[20:40]
-        result = ht.ismember(arr, lookup)
+        result = ht.ismember_range(arr, lookup)
         tm.assert_numpy_array_equal(result, np.isin(arr, lookup))
 
     def test_not_a_small_range(self, any_int_numpy_dtype):
@@ -1052,6 +1052,9 @@ class TestSmallIntegerRange:
         assert ht.factorize_range(values) is None
         assert ht.unique_range(values) is None
         assert ht.unique_range(values[:0]) is None
+        assert ht.value_count_range(values, True) is None
+        assert ht.duplicated_range(values) is None
+        assert ht.ismember_range(values, values) is None
 
 
 def type_to_table(dtype):

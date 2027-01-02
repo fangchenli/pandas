@@ -1,6 +1,9 @@
 """
 The functions of hashtable_func_helper.pxi for integers that cover a small range
 
+They are functions of their own, which the callers try first: as a part of the
+functions with the hash tables, they made the loops of these slower.
+
 Each integer of the range has a slot in an array: there is nothing to hash, and
 no other key to compare with.
 
@@ -176,8 +179,8 @@ def unique_range(const range_int_t[:] values, const uint8_t[:] mask=None):
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef value_count_range(
-    const range_int_t[:] values, bint dropna, const uint8_t[:] mask
+def value_count_range(
+    const range_int_t[:] values, bint dropna, const uint8_t[:] mask=None
 ):
     """
     Result of value_count, None if the range is not small.
@@ -240,8 +243,8 @@ cdef value_count_range(
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef duplicated_range(
-    const range_int_t[:] values, object keep, const uint8_t[:] mask
+def duplicated_range(
+    const range_int_t[:] values, object keep="first", const uint8_t[:] mask=None
 ):
     """
     Result of duplicated, None if the range is not small.
@@ -318,7 +321,7 @@ cdef duplicated_range(
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
-cdef ismember_range(const range_int_t[:] arr, const range_int_t[:] values):
+def ismember_range(const range_int_t[:] arr, const range_int_t[:] values):
     """
     Result of ismember, None if the range of values is not small.
     """

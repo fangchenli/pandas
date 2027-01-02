@@ -1406,11 +1406,17 @@ class TestIsin:
                 seen.append(comps.dtype) or real_ismember(comps, values)
             ),
         )
+        # integers of a small range are looked up without a hash table
+        monkeypatch.setattr(
+            algos.htable,
+            "ismember_range",
+            lambda comps, values: seen.append(comps.dtype),
+        )
         ser = pd.Series([635554097106142143], dtype="uint64")
 
         ser.isin(np.array([635554097106142079], dtype="int64"))
 
-        assert seen == [np.dtype("uint64")]
+        assert seen == [np.dtype("uint64")] * 2
 
     def test_isin_uint64_vs_int64_agrees_across_size_branch(self, monkeypatch):
         # GH#59609: comps longer than _MINIMUM_COMP_ARR_LEN go to np.isin
