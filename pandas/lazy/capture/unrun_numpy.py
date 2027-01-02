@@ -180,7 +180,9 @@ def _choose(
             # (to text, NumPy writes numbers as text)
             raise Unsupported("choices of several types, or only missing ones")
         if kinds_found == {"number"} and any(map(is_missing, (*choices, default))):
-            expr = expr.cast("float64")  # as NumPy's integers beside NaN
+            stored = dtype_of(rows, expr).to_pandas_dtype()
+            if stored not in (np.float32, np.float64):
+                expr = expr.cast("float64")  # as NumPy's integers beside NaN
         return ByPosition(first._with(expr, None))
     except REFUSALS as err:
         raise NeedsRows(f"numpy.{name} has no plan: {reason(err)}") from None

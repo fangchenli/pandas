@@ -353,8 +353,8 @@ def _outputs(result: Any) -> LazyDataFrame:
     if type(result) not in (CaptureFrame, CaptureSeries):
         kind = type(result).__name__
         raise NeedsRows(
-            f"the function returns something of type {kind}: it has to return a DataFrame, a Series, "
-            "a total of a table, or several of these"
+            f"the function returns something of type {kind}: it has to return a "
+            "DataFrame, a Series, a total of a table, or several of these"
         )
     try:
         if isinstance(result, CaptureSeries):

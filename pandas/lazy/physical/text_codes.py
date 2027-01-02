@@ -118,11 +118,12 @@ class TextCodes:
             known = self.values[name] = pa.concat_arrays([known, fresh])
             found = pc.index_in(values, value_set=known)
         # (a missing value of the dictionary itself stays missing)
-        place = np.append(copied_to_numpy(found.fill_null(-1), "codes"), -1)
+        places = copied_to_numpy(found.fill_null(-1), "codes")
+        place = np.concatenate((places, [-1]), dtype=np.int32)
         indices = chunk.indices
         if indices.null_count:
             indices = indices.cast(pa.int64()).fill_null(-1)
-        return place.astype(np.int32)[copied_to_numpy(indices, "codes")]
+        return place[copied_to_numpy(indices, "codes")]
 
     def decode(self, arrays: ArrayDict, dictionaries: bool = False) -> ArrayDict:
         """``arrays`` with the values of the coded columns: a categorical as

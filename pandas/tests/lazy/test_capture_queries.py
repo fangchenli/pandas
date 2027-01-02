@@ -9,7 +9,6 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
     Session,
-    capture,
 )
 from pandas.lazy.plan import Join
 from pandas.tests.lazy.capture_cases import (

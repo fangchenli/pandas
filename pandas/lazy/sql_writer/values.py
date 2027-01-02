@@ -27,8 +27,8 @@ from pandas.lazy.ir import (
     FieldRef,
     IRNode,
     Literal,
-    unaliased,
     Total,
+    unaliased,
 )
 from pandas.lazy.sql_writer.block import Column
 from pandas.lazy.sql_writer.errors import SQLWriteError

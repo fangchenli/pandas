@@ -154,7 +154,9 @@ def _in_turn(plan: LogicalPlan) -> Iterator[list[Total]]:
     done: set[int] = set()
     while len(done) < len(totals):
         ready = [
-            number for number in totals if number not in done and below[number].keys() <= done
+            number
+            for number in totals
+            if number not in done and below[number].keys() <= done
         ]
         yield [totals[number] for number in ready]
         done.update(ready)
@@ -242,9 +244,7 @@ def _computed(
     for i in set(range(len(plans))).difference(together):
         out = run(plans[i])
         if len(out) > 1:
-            raise ValueError(
-                f"a query used as a value gives {len(out)} rows, not one"
-            )
+            raise ValueError(f"a query used as a value gives {len(out)} rows, not one")
         values[i] = out.iloc[0, 0] if len(out) else None
     return values
 

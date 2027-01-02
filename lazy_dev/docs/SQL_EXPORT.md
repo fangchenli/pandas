@@ -80,22 +80,23 @@ so neither is `replace([np.inf, -np.inf], np.nan)`.
 
 ## Eager code
 
-`pandas.lazy.capture.to_query` writes a function of eager pandas code. The function
-is called with stand-ins for its frames, as `capture` does, and they note a plan:
+`capture(function, tables)` makes one lazy query of eager pandas code (see
+[EAGER_CAPTURE.md](EAGER_CAPTURE.md#one-plan-capturefunction-tables)), and `to_query`
+writes it like any other:
 
 ```python
-from pandas.lazy.capture import to_query
+from pandas.lazy.capture import capture
 
 def above_average(orders):
     large = orders[orders["price"] > orders["price"].mean()]
     return large.groupby("city")["price"].sum()
 
-print(to_query(above_average, orders, not_null="data"))
+print(capture(above_average, orders).to_query(not_null="data"))
 ```
 
-A frame stands for the table that has the name of its parameter. A dict of frames
-names several tables. The options are those of the method, and all that is said
-above holds.
+A table has the name of its parameter, or its key in a dict. `tables_1`, `tables_2` are
+those of a list `tables`. The query may be used in other lazy queries first. All that is
+said above holds.
 
 **Nothing is run, and no value is looked at.** Frames without rows, but with the
 right columns and types, give the same text. What a look at the rows had decided
@@ -116,7 +117,7 @@ would be wrong for other rows, so the code cannot depend on it:
   `~flag` and `df[flag]` are NULL for the rows without a partner, which are then
   left out; eager pandas raises an error if there is one.
 - `if`, `int`, `float` and `print` of such a value raise
-  `SQLWriteError`, as does all that capture would leave to eager pandas. The error
+  `CaptureError`, as does all that a session would leave to eager pandas. The error
   names the line of the code. `except` in the code does not catch it.
 
 **The result** may be a frame, a Series or a single value (a column `value`), or
@@ -124,7 +125,7 @@ several totals in a dict or in a frame of one row. Group keys and other labels w
 a meaning become the first columns. Row numbers are left out.
 
 A function that returns several results in a tuple, a list or a dict gives as many
-texts, in a list or a dict, if one of them is a table.
+queries, in the same.
 
 **Row labels** are data once `set_index` or a group-by made them. Labels that are the
 number of the row need an order of the rows, as `shift` does. They can be used to drop
@@ -136,7 +137,7 @@ comparisons, and to put a column of some of the rows beside all of them.
 rows know, so the caller names them:
 
 ```python
-to_query(report, orders, column_values={"status": ["open", "paid", "void"]})
+capture(report, orders, column_values={"status": ["open", "paid", "void"]})
 ```
 
 Each named value gets a column, in the order that pandas gives them, also if no row
@@ -220,7 +221,6 @@ The package is `pandas/lazy/sql_writer/`:
 | `values.py` | expressions, aggregates and windows |
 | `pieces.py` | small parts of SQL |
 | `totals.py` | a value that a plan of its own gives, in an expression |
-| `all_bins.py` | the step that makes a row for each bin of time |
 
 Each step adds its clause to the `SELECT` so far. SQL applies the clauses in one
 order, so a step that comes too late for its clause closes the `SELECT` as a CTE
@@ -231,7 +231,7 @@ output does not hold it. A step with windows passes its row numbers on
 (`__place_1`), so that the windows of a later step see ties in the same order.
 Hidden columns that nothing reads are left out at the end.
 
-For eager code, `capture/writing.py` calls the function and hands over the plan.
+For eager code, `capture/one_plan.py` calls the function and hands over the plan.
 `capture/unrun.py` has the switch that keeps capture from running anything, and the
 stand-in for a total, whose expression holds the plan of the total.
 

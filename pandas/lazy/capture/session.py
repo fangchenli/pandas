@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import Counter
-import functools
 import inspect
 import types
 from typing import (
@@ -14,6 +13,10 @@ from typing import (
 import numpy as np
 
 import pandas as pd
+from pandas.lazy.backends.text_reading import (
+    any_numbers,
+    dates,
+)
 
 # These two are not called from here, but the stand-ins need them.
 from pandas.lazy.capture import (  # noqa: F401
@@ -41,10 +44,6 @@ from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.joins import asof_unrun
 from pandas.lazy.capture.later_errors import cast_here
 from pandas.lazy.capture.lines import Lines
-from pandas.lazy.backends.text_reading import (
-    any_numbers,
-    dates,
-)
 from pandas.lazy.capture.query import with_names
 from pandas.lazy.capture.rows import (
     REFUSALS,
@@ -314,10 +313,18 @@ class CapturedPandas(_CapturedModule):
         return super().__getattr__("merge_asof")(left, right, *args, **kwargs)
 
     def isna(self, obj: Any) -> Any:
-        return obj.isna() if isinstance(obj, (CaptureFrame, CaptureSeries)) else pd.isna(obj)
+        return (
+            obj.isna()
+            if isinstance(obj, (CaptureFrame, CaptureSeries))
+            else pd.isna(obj)
+        )
 
     def notna(self, obj: Any) -> Any:
-        return obj.notna() if isinstance(obj, (CaptureFrame, CaptureSeries)) else pd.notna(obj)
+        return (
+            obj.notna()
+            if isinstance(obj, (CaptureFrame, CaptureSeries))
+            else pd.notna(obj)
+        )
 
     isnull, notnull = isna, notna
 

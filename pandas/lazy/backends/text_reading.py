@@ -41,7 +41,10 @@ from pandas.lazy.threads import (
 from pandas.tseries.api import guess_datetime_format
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Hashable,
+    )
 
 # fewer rows are not worth a thread
 _MIN_ROWS_OF_A_PART = 50_000
@@ -65,7 +68,7 @@ def _text_of(values: Series) -> pa.Array | None:
     return None if len(text) == text.null_count else text
 
 
-def _in_parts(text: pa.Array, read: Callable[[pa.Array], Any]) -> list[Any]:
+def _in_parts[T](text: pa.Array, read: Callable[[pa.Array], T]) -> list[T]:
     """``read`` of slices of the text, side by side."""
     return in_parts(
         len(text), lambda lo, hi: read(text[lo:hi]), 2 * _MIN_ROWS_OF_A_PART
@@ -167,7 +170,7 @@ def any_numbers(values: Series) -> Series | None:
 
 
 def times_as_text(
-    values: Series, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    values: Series, name: str, args: tuple[object, ...], kwargs: dict[str, object]
 ) -> Series | None:
     """``values.dt.strftime(...)`` and the like: of each time once, or of each day if
     the text does not tell the hour."""
@@ -248,7 +251,7 @@ def _of_each(
     return Series(out, index=values.index, name=values.name, copy=False)
 
 
-def text_of_array(values: Any) -> Any:
+def text_of_array(values: object) -> object:
     """A long array of NumPy text, as ``np.select`` gives, as an array of pandas; other
     values as they are. Eager pandas reads each text as an object (2M: 130 ms, 20)."""
     if (
@@ -297,7 +300,7 @@ class Pieces:
 
     @classmethod
     def of(
-        cls, values: Series, pat: Any = None, *, n: Any = -1, regex: Any = None
+        cls, values: Series, pat: object = None, *, n: object = -1, regex: object = None
     ) -> Pieces | None:
         """``values.str.split(pat, n=n)`` for a separator that is plain text."""
         text = _text_of(values)
@@ -319,7 +322,7 @@ class Pieces:
             _in_parts(text, lambda part: pc.split_pattern(part, pat, max_splits=most)),
         )
 
-    def _column(self, make: Callable[[pa.Array], pa.Array], name: Any) -> Series:
+    def _column(self, make: Callable[[pa.Array], pa.Array], name: Hashable) -> Series:
         parts = on_threads(make, self._lists)
         return _as_stored(pa.chunked_array(parts), self._values, name)
 
@@ -351,14 +354,14 @@ SPECIAL = frozenset(".^$*+?{}[]\\|()")
 _MAX_PIECES = 64
 
 
-def _as_stored(text: pa.ChunkedArray, like: Series, name: Any) -> Series:
+def _as_stored(text: pa.ChunkedArray, like: Series, name: Hashable) -> Series:
     """Text as a column stored as ``like`` is."""
     array: Any = like.array
     out = type(array)(text.cast(pa.large_string()), dtype=like.dtype)
     return Series(out, index=like.index, name=name, copy=False)
 
 
-def groups_of(values: Series, pat: Any, flags: Any = 0) -> list[Series] | None:
+def groups_of(values: Series, pat: object, flags: object = 0) -> list[Series] | None:
     """The columns of ``values.str.extract(pat)``, named by their place."""
     text = _text_of(values)
     if text is None or not isinstance(pat, str) or flags != 0:

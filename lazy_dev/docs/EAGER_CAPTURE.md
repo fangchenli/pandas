@@ -2,25 +2,36 @@
 
 Code written for eager pandas can run on the lazy engine without a change: it is
 traced. `pandas/lazy/capture/` hands the code stand-ins for DataFrames. A method
-call on one adds to a plan of `pandas.lazy`, and the plan runs when the code
-needs a value.
+call on one adds to a plan of `pandas.lazy`. There are two ways to use this:
+
+| | `capture(function, *args)` | `Session().run(function, *args)` |
+|---|---|---|
+| What comes back | a `LazyDataFrame`: one plan, nothing has run | what pandas would return |
+| When queries run | at `collect`, `sink_parquet` or never (`to_query`, `explain`) | whenever the code needs a value |
+| A step without a plan | raises `CaptureError` with the line | eager pandas does it, and the report says so |
+| For | a job that is scheduled, reviewed or sent to a database | a notebook or script that is to be faster |
 
 ```python
-from pandas.lazy.capture import capture, Capture
+from pandas.lazy import scan
+from pandas.lazy.capture import Session, capture
 
-@capture                      # DataFrame arguments in, ordinary results out
-def report(orders, customers): ...
+def revenue(orders, customers, least=0):
+    large = orders[orders["price"] > least]
+    both = large.merge(customers, on="customer")
+    return both.groupby("city")["price"].sum()
 
-@capture(ignore_index=True)   # results numbered 0, 1, 2 ... instead of eager's labels
-def top_ten(orders): ...
+query = capture(revenue, scan("orders/*.parquet"), scan("customers.parquet"), least=5)
+query.sink_parquet("revenue.parquet")       # or collect(), explain() ...
+print(query.to_query(dialect="postgres"))   # the tables are named as the parameters
 
-cap = Capture()               # or by hand
-df = cap.frame(orders)        # looks like a DataFrame
-pd = cap.pandas               # pandas module functions that take captured frames
-print(cap.report())           # the lines that ran something, why, and the time
+session = Session()                         # Session(ignore_index=True): rows numbered
+session.run(revenue, orders, customers)     # 0, 1, 2 ... instead of eager's labels
+print(session.report())                     # lines that ran something, why, the time
+df = session.frame(orders)                  # or by hand: looks like a DataFrame
+pd = session.pandas                         # pandas' functions, for captured frames
 ```
 
-`cap.pandas.read_parquet` reads a file as a scan, and `Capture(workers=...)` runs
+`session.pandas.read_parquet` reads a file as a scan, and `Session(workers=...)` runs
 the queries over it on several workers: see "Code written for eager pandas" in
 [DISTRIBUTED.md](DISTRIBUTED.md).
 
@@ -28,7 +39,68 @@ This file says what holds now. The study that led here, the approaches that were
 compared and the numbers of each round are in its git history (until
 2026-12-22).
 
+## One plan: `capture(function, tables)`
+
+The function is an ordinary one: nothing marks it, and it still runs in eager pandas
+when it is called. `capture` calls it once with stand-ins and returns the plan.
+
+**What goes in.** Each DataFrame and `LazyDataFrame` among the arguments is a table, also
+in a dict, a list or a tuple. Every other argument is a fixed value and part of the plan.
+
+- A DataFrame from outside the function (a global, a variable of an outer function, one
+  in another module) is refused: "the table 'rates' is from outside the function: pass
+  it as an argument". So the arguments are all that a query reads, beside files that
+  the function names itself (`pd.read_parquet(path)`) and small tables that it writes out.
+- A DataFrame with an index of its own is refused too, with the advice to call
+  `reset_index()`.
+- The caller's DataFrames stay as they are. `orders["x"] = 1` in the function is seen in
+  the query only.
+
+**What happens inside.** All of the code is traced, with the functions that it calls in
+other modules (`replacing.py` copies them on demand, nothing of the caller changes).
+Totals stay unknown: `orders["price"].mean()` is a value of the plan, and can be used
+in arithmetic, comparisons, `fillna`, `assign` and so on. These need a real value, or
+rows, and raise `CaptureError` with the line:
+
+- `if`, `for`, `print`, `float` and `int` of a total, a loop over rows, `to_numpy`;
+- a library that is given a table, and writing a file (use the query's `sink_parquet`);
+- a method that has no plan. The message says which.
+- a cast of text (`astype`, `to_datetime`) in a `try` with an `except`. The error would
+  come when the query runs, too late for the handler (`later_errors.py`). A `finally` or
+  `with` is no problem.
+
+An `except:` in the code cannot hide such an error: `capture` raises it at the end.
+
+**What comes out.**
+
+| The function returns | The query has |
+|---|---|
+| a DataFrame | its columns. Group keys and labels with a meaning come first, row numbers are left out |
+| a Series | its labels as columns, and a column with its name, or `value`. Labels of totals (`describe()`) are the column `index` |
+| a total | one row with a column `value` |
+| a dict of totals | one row with a column for each |
+| a tuple, a list, or a dict with tables in it | the same with a query for each item |
+
+**When it runs** the values, the order of rows and the errors are eager's: a date that
+cannot be read, a label that is there twice in `map`, bin edges that are equal. The
+error says which line of the function made the step. Types are lazy's (see "The
+contract"), and these differ from eager's: text made into categories comes out as text,
+and whole numbers that `where` may leave out are floats also if it leaves out none.
+
+`pivot_table`, `get_dummies` and the like make columns of values, which only the rows
+know: name them with `capture(..., column_values={"status": ["open", "paid"]})`.
+
+**How totals run.** A total is a node of an expression (`ir.Total`) with a plan of its
+own. Before the query runs, the engine computes its totals, those over the same rows
+in one query, and puts the values in (`totals.py`). A step that has no kernel, such as
+windows by time in groups or a lookup in another table, is turned into joins and
+sources whose rows are made when the plan runs (`lowering.py`, `when_run.py`). `to_query`
+writes subqueries and its own SQL for the same nodes.
+
 ## The contract
+
+From here on this file is about code that runs step by step, in a `Session`, except where
+it says otherwise. The plans are the same in both.
 
 **The same values, row order and index as eager; lazy's types; stable ties.**
 
@@ -94,7 +166,8 @@ pandas would have changed it. Return the frame to get the change.
 
 | Module | What it has |
 |---|---|
-| `session.py` | `capture`, `Capture`, the captured `pandas` module |
+| `one_plan.py` | `capture`: the arguments, the call, what comes out |
+| `session.py` | `Session`, the captured `pandas` module |
 | `base.py` | what stand-ins share: `captured`, the way to eager pandas and back, names of columns |
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `time_bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
@@ -108,16 +181,19 @@ pandas would have changed it. Return the frame to get the change.
 | `numbered.py` | the numbers that stand for intervals and other categories in a plan |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
-| `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
+| `values.py` | types, labels and literals |
 | `rows.py` | `Rows`: a set of rows, their index and their plans |
 | `running.py`, `top_rows.py` | running a query and keeping results; labels of top rows |
 | `later.py` | what the calling code still reads after a call, from its bytecode |
 | `columns.py` | `col`, cached, for all modules here |
 | `files.py`, `reads.py`, `lines.py` | files and workers; the report |
-| `writing.py`, `unrun.py`, `unrun_numpy.py` | `to_query`: the code as SQL, with nothing run (see [SQL_EXPORT.md](SQL_EXPORT.md#eager-code)) |
+| `unrun.py`, `unrun_*.py` | totals, labels, arrays and bins where nothing runs, and what raises there |
+| `replacing.py` | copies of the functions that the code calls, which use stand-ins for `pd` and `np` |
+| `later_errors.py` | casts that can fail when the query runs: their line, and `try` |
 | `kinds.py` | the classes, for modules that cannot import each other |
 
 Capture uses the lazy API and plan nodes. Nothing in the engine imports it.
+Text is read by `backends/text_reading.py`, for the engine and for capture.
 
 ## How it works
 
@@ -210,8 +286,8 @@ gives floats.
 ### Text that is read
 
 `to_datetime`, `to_numeric` and `astype` of text can raise, and the error has to
-come from the line that made it. So they run at the call, on Arrow's casts
-(`parse.py`), where Arrow and pandas are sure to agree: ISO dates written in one
+come from the line that made it. So a session runs them at the call, on Arrow's casts
+(`backends/text_reading.py`), where Arrow and pandas are sure to agree: ISO dates written in one
 way, and numbers without `"+1"`, `"nan"` or values past int64. `str.split`,
 `str.extract` and `str.cat` use Arrow's kernels, and Python's `re` for the rows
 where the two differ. `day_name` and periods as text format each different value
@@ -370,8 +446,9 @@ or aligned if their labels are unique.
 A library gets stand-ins too, such as seaborn or scikit-learn. A stand-in says that
 it is an instance of `pd.DataFrame` or `pd.Series` (`__class__`), and gives pandas
 the private attributes that it reads. Capture itself asks `kinds.is_real_frame`.
-What pandas makes of one there is a real DataFrame, so tracing ends: use
-`cap.pandas` in place of functions imported straight from pandas. A pickled stand-in
+What pandas makes of one there is a real DataFrame, so tracing ends. In a session use
+`session.pandas` in place of functions imported straight from pandas; `capture` replaces
+them itself. A pickled stand-in
 is a DataFrame at the other end.
 
 ## How it is checked
@@ -381,6 +458,8 @@ is a DataFrame at the other end.
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
 | Steps on small tables: same types as a plan, writes after a group-by | `test_capture_small.py` |
+| One plan: what goes in, what is refused, what comes out | `test_capture_one_plan.py` |
+| Random programs as one plan, against eager pandas | `test_capture_to_query_duckdb.py`, `CAPTURE_SEEDS` too |
 | Random programs, 77 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |

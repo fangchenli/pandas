@@ -1,4 +1,4 @@
-# Checks of `LazyDataFrame.to_query` and `capture.to_query`
+# Checks of `LazyDataFrame.to_query` and of `capture` with it
 
 What the method does is in [SQL_EXPORT.md](../docs/SQL_EXPORT.md). These scripts
 need data or a server, so they are not tests:

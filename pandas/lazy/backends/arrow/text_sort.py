@@ -90,7 +90,8 @@ def _ordered_by_rank(
     order = "descending" if descending else "ascending"
     ranks = pc.rank(encoded.dictionary, sort_keys=order, tiebreaker="dense")
     count = len(encoded.dictionary)
-    of_code = np.append(ranks.to_numpy(), count + 1).astype(np.int64)
+    ranked = ranks.to_numpy().astype(np.int64)
+    of_code = np.concatenate((ranked, [count + 1]), dtype=np.int64)
     of_row = of_code[encoded.indices.fill_null(count).to_numpy()]
     by_rank = stable_argsort(of_row)
     return by_rank, _starts_run(of_row[by_rank])

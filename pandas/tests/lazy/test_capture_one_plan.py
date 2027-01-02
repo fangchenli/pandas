@@ -9,9 +9,10 @@ import functools
 import numpy as np
 import pytest
 
+from pandas.errors import InvalidIndexError
+
 import pandas as pd
 import pandas._testing as tm
-from pandas.errors import InvalidIndexError
 from pandas.lazy import (
     LazyDataFrame,
     col,

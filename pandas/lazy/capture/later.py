@@ -61,7 +61,7 @@ def used_later() -> Later | None:
     words: set[str] = set()
     for _ in range(_MAX_FRAMES):
         while frame is not None and frame.f_code.co_filename.startswith(_HERE):
-            if frame.f_code.co_name == "wrapper":  # of the decorated function
+            if frame.f_code.co_qualname == "Session.run":
                 return Later(
                     tuple(live.values()), frozenset(done - {*live}), frozenset(words)
                 )

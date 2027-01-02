@@ -88,11 +88,11 @@ file names.
 EAGER_CAPTURE.md), and with workers it runs those on them:
 
 ```python
-from pandas.lazy.capture import Capture
+from pandas.lazy.capture import Session
 from pandas.lazy.distributed import LocalWorkers
 
 with LocalWorkers(4) as workers:
-    session = Capture(workers=workers)
+    session = Session(workers=workers)
     pd = session.pandas  # instead of ``import pandas as pd``
     orders = pd.read_parquet("orders")  # a file or a directory
     print(orders[orders["price"] > 10].groupby("customer")["price"].sum())

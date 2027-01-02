@@ -29,6 +29,7 @@ from pandas.api.types import (
     is_list_like,
 )
 from pandas.core.methods.describe import reorder_columns
+from pandas.lazy.backends.text_reading import text_of_array
 from pandas.lazy.capture import (
     bins,
     joins,
@@ -63,7 +64,6 @@ from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.numbered import (
     holds_numbers,
 )
-from pandas.lazy.backends.text_reading import text_of_array
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,

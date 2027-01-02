@@ -29,8 +29,9 @@ result = (
 The same engine runs three other ways of writing a query:
 
 - **SQL:** `sql("SELECT region, sum(value) FROM events GROUP BY region", events=df)`.
-- **Eager pandas code as it is.** `capture` runs an ordinary function on stand-ins for its
-  frames and turns what it did into a query ([EAGER_CAPTURE.md](EAGER_CAPTURE.md)).
+- **Eager pandas code as it is.** `capture(function, tables)` calls an ordinary function with
+  stand-ins for its tables and gives one lazy query. `Session` runs such code step by step,
+  and leaves to eager pandas what has no plan ([EAGER_CAPTURE.md](EAGER_CAPTURE.md)).
 - **On several workers,** which each take a part of the rows
   ([DISTRIBUTED.md](DISTRIBUTED.md)).
 

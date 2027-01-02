@@ -22,7 +22,6 @@ from pandas.lazy.capture.unrun import (
     NeedsRows,
     Unknown,
 )
-from pandas.lazy.capture.values import literal
 from pandas.lazy.expr import (
     lit,
     when,

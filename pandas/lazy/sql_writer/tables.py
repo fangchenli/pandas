@@ -25,7 +25,6 @@ from pandas.lazy.plan import (
 from pandas.lazy.sql_frontend.tables import may_miss
 from pandas.lazy.sql_writer.errors import UnnamedTable
 
-
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -135,7 +134,8 @@ class Tables:
         columns = ", ".join(node.resolve_schema().names[:4])
         raise UnnamedTable(
             "the query reads a table that has no name, or that the code made itself "
-            f"(columns {columns}, ...). Name each one: to_query(orders=orders, customers=customers)"
+            f"(columns {columns}, ...). Name each one: to_query(orders=orders, "
+            "customers=customers)"
         )
 
     def may_miss(self, node: Source, table: str, column: str) -> bool:

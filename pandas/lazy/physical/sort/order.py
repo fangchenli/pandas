@@ -323,7 +323,8 @@ def _arrow_ranks(arr: PyArrowArray, descending: bool) -> np.ndarray:
             n_values = len(encoded.dictionary)
             if n_values <= _RANK_BY_VALUE_MAX_DISTINCT * len(arr):
                 codes = selection_to_numpy(encoded.indices.fill_null(n_values))
-                return np.append(ranks(encoded.dictionary), n_values + 1)[codes]
+                found = ranks(encoded.dictionary)
+                return np.concatenate((found, [n_values + 1]), dtype=np.int64)[codes]
     by_words = text_ranks(arr, descending)
     return ranks(arr) if by_words is None else by_words
 

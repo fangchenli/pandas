@@ -8,7 +8,6 @@ makes the block so far a CTE, and starts a new block that reads it.
 from __future__ import annotations
 
 from collections import Counter
-import itertools
 import re
 from typing import (
     TYPE_CHECKING,
@@ -26,8 +25,8 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
-    unaliased,
     Total,
+    unaliased,
 )
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (

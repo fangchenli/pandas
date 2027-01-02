@@ -13,6 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.core.arrays import ArrowExtensionArray
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -36,8 +37,6 @@ from pandas.lazy.threads import (
     on_elementwise_thread,
     threads_for,
 )
-
-from pandas.core.arrays import ArrowExtensionArray
 
 if TYPE_CHECKING:
     from collections.abc import Callable

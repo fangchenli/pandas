@@ -13,17 +13,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import numpy as np
+
+from pandas.errors import InvalidIndexError
 
 from pandas import (
     Index,
     Series,
     Timedelta,
 )
-from pandas.errors import InvalidIndexError
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 
 def lowered(plan: LogicalPlan) -> LogicalPlan:
-    """``plan`` without the steps that only ``to_query`` knows; itself if it has none."""
+    """``plan`` without the steps that only ``to_query`` knows, or itself."""
     if not any(map(_is_unknown, each_node(plan))):
         return plan
     done: dict[int, LogicalPlan] = {}
@@ -99,7 +99,8 @@ def _calls_in(ir: IRNode) -> Iterator[Call]:
     for child in child_nodes(ir) or ():
         yield from _calls_in(child)
     if isinstance(ir, Call) and (
-        ir.function in ("lookup", "corr", "as_category") or _window_by_time(ir) is not None
+        ir.function in ("lookup", "corr", "as_category")
+        or _window_by_time(ir) is not None
     ):
         yield ir
 
@@ -117,7 +118,9 @@ def _lowered_node(node: LogicalPlan) -> LogicalPlan:
     if isinstance(node, AllBins):
         return _source("bins", _EveryBin(node), node.resolve_schema())
     if isinstance(node, Aggregate) and any(
-        call.function == "corr" for expr in node.agg_exprs for call in _calls_in(expr._ir)
+        call.function == "corr"
+        for expr in node.agg_exprs
+        for call in _calls_in(expr._ir)
     ):
         return _with_correlations(node)
     names, out = node.resolve_schema().names, _without_categories(node)
@@ -191,19 +194,22 @@ def _free(base: str, taken: set[str]) -> str:
     return f"__{base}_{n}"
 
 
-def _replaced(value: Any, new: dict[int, IRNode]) -> Any:
-    """An expression, or a tuple with some, with ``new`` nodes, by the ids of old ones."""
-
-    def of(ir: IRNode) -> IRNode:
-        return of(new[id(ir)]) if id(ir) in new else with_child_nodes(ir, of)
-
+def _replaced(value: object, new: dict[int, IRNode]) -> object:
+    """An expression, or a tuple with some, with ``new`` nodes, by ids of old ones."""
     if type(value) is Expr:
-        ir = of(value._ir)
-        return value if ir is value._ir else Expr(ir)
+        return _with_nodes(value, new)
     if type(value) is tuple and any(type(item) is Expr for item in value):
         out = tuple(_replaced(item, new) for item in value)
         return value if all(map(_same, out, value)) else out
     return value
+
+
+def _with_nodes(expr: Expr, new: dict[int, IRNode]) -> Expr:
+    def of(ir: IRNode) -> IRNode:
+        return of(new[id(ir)]) if id(ir) in new else with_child_nodes(ir, of)
+
+    ir = of(expr._ir)
+    return expr if ir is expr._ir else Expr(ir)
 
 
 def _same(a: object, b: object) -> bool:
@@ -309,7 +315,9 @@ def _rolled(
     """``function`` of the rows less than ``length`` before each row."""
     one = "one"
     period = f"{length // Timedelta(microseconds=1)}us"
-    windows = rows.assign(**{one: 1.0}).lazy().rolling(time, period=period, by=by or None)
+    windows = (
+        rows.assign(**{one: 1.0}).lazy().rolling(time, period=period, by=by or None)
+    )
     counted = one if function == "count" else value
     out = collected(
         windows.agg(
@@ -350,9 +358,11 @@ def _with_correlations(node: Aggregate) -> LogicalPlan:
             name = f"__corr_{len(pairs)}"
             pairs[name] = pair[0], pair[1]
             found[id(call)] = FieldRef(name)
-        shown.append(_replaced(expr, found))
+        shown.append(_with_nodes(expr, found))
     given = tuple(expr.alias(name) for name, expr in columns.values())
-    first = next(iter(_calls_in(next(e for e in node.agg_exprs if e not in others)._ir)))
+    first = next(
+        iter(_calls_in(next(e for e in node.agg_exprs if e not in others)._ir))
+    )
     dtype = infer_expr_dtype(first, schema)
     out = _source(
         "correlations",

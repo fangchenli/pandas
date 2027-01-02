@@ -14,7 +14,7 @@ from pandas.errors import Pandas4Warning
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
-    capture,
+    Session,
 )
 from pandas.lazy.capture.rows import with_new_numbers
 from pandas.tests.lazy.capture_cases import (

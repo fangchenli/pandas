@@ -7,7 +7,6 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
     Session,
-    capture,
 )
 from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (

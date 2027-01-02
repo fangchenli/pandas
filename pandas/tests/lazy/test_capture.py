@@ -17,7 +17,6 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
     Session,
-    capture,
 )
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.running import slot_of
@@ -989,7 +988,9 @@ def test_column_from_eager_leaves_older_objects_alone():
         part["k"] = part["k"].map(lambda value: -value)
         return [part, other, twice]
 
-    for got, expected in zip(Session().run(program, df), program(df.copy()), strict=True):
+    for got, expected in zip(
+        Session().run(program, df), program(df.copy()), strict=True
+    ):
         tm.assert_equal(got, expected)
 
 
@@ -1017,7 +1018,9 @@ def test_numeric_only_where_eager_has_none(func):
         getattr(df.groupby("k"), func)(numeric_only=True)
     except TypeError:
         with pytest.raises(TypeError, match="numeric_only"):
-            Session().run(lambda df: getattr(df.groupby("k"), func)(numeric_only=True), df)
+            Session().run(
+                lambda df: getattr(df.groupby("k"), func)(numeric_only=True), df
+            )
 
 
 # --- text that is read, and times as text ---

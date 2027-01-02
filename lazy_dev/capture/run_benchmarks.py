@@ -20,7 +20,6 @@ import time
 import duckdb
 
 import pandas._testing as tm
-
 from pandas.lazy.capture import Session
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "benchmarks"))

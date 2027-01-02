@@ -556,7 +556,9 @@ def is_one_row_source(node: LogicalPlan) -> bool:
 
 def with_table_name(plan: LogicalPlan, name: str) -> LogicalPlan:
     """``plan``, if it only reads a table, with that one's name for ``to_query``."""
-    if isinstance(plan, Project) and all(isinstance(e._ir, FieldRef) for e in plan.exprs):
+    if isinstance(plan, Project) and all(
+        isinstance(e._ir, FieldRef) for e in plan.exprs
+    ):
         return with_inputs(plan, lambda node: with_table_name(node, name))
     if (
         isinstance(plan, (DataFrameSource, ParquetSource, CSVSource))
@@ -768,14 +770,15 @@ def _parquet_statistics(
 def _check_text_is_utf8(schema: pa.Schema, first: pa.RecordBatch | None) -> None:
     """Raise as ``read_csv`` does for text that is not UTF-8. (Arrow reads such a
     column as bytes, which no text compares equal to.)"""
-    for i, field in enumerate(schema):
-        if not (pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)):
+    for i, column in enumerate(schema):
+        kind = column.type
+        if not (pa.types.is_binary(kind) or pa.types.is_large_binary(kind)):
             continue
         for value in [] if first is None else first.column(i).to_pylist():
             if value is not None:
                 value.decode("utf-8")
         raise ValueError(
-            f"lazy: the text of CSV column {field.name!r} is not UTF-8; save the "
+            f"lazy: the text of CSV column {column.name!r} is not UTF-8; save the "
             "file as UTF-8 first"
         )
 
