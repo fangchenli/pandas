@@ -24,6 +24,7 @@ from pandas import (
     StringDtype,
     concat,
 )
+from pandas.api import types as api
 from pandas.api.types import (
     is_integer,
     is_list_like,
@@ -501,6 +502,9 @@ class CaptureFrame(Proxy):
                     for at, label in enumerate(key):
                         self[label] = value[at]
                     return
+                if UNRUN.get() and isinstance(key, list):
+                    self._set_columns(key, value)
+                    return
                 if not is_label(key):
                     raise Unsupported("a key that is not a column name")
                 if isinstance(value, ByPosition):
@@ -532,6 +536,24 @@ class CaptureFrame(Proxy):
             self._become(self.to_pandas())
 
     @timed
+    def _set_columns(self, names: list[Any], value: Any) -> None:
+        """``df[["a", "b"]] = ...``: by position, whatever the names of ``value``."""
+        rows, columns = self._plan()
+        if len({*names}) < len(names) or not all(map(is_label, names)):
+            raise Unsupported("keys that are not column names")
+        exprs: list[Any]
+        if api.is_scalar(value):  # (also a missing value)
+            exprs = [value] * len(names)
+        elif isinstance(value, CaptureFrame) and value._plan()[0] is rows:
+            given = value._plan()[1].values()
+            if len(given) != len(names):
+                raise Unsupported("another number of columns")
+            exprs = [CaptureSeries(self._session, None, rows, expr) for expr in given]
+        else:
+            raise Unsupported("columns of other rows")
+        for name, one in zip(names, exprs, strict=True):
+            self[name] = one
+
     def _attached(self, key: Hashable, value: Any) -> Expr:
         """A column that eager pandas makes of ``value`` for the labels here."""
         rows, _ = self._plan()
@@ -1052,9 +1074,11 @@ class CaptureFrame(Proxy):
         return CaptureFrame(self._session, eager=out)
 
     @captured
-    def describe(self) -> Any:
+    def describe(self, percentiles: Any = None) -> Any:
         if UNRUN.get():
-            return unrun_tables.described(self)
+            return unrun_tables.described(self, percentiles)
+        if percentiles is not None:
+            raise Unsupported("percentiles")
         rows, columns = self._plan()
         dtypes = {
             label: dtype_of(rows, expr).to_pandas_dtype()
@@ -1439,8 +1463,11 @@ class CaptureFrame(Proxy):
         right_on: Any = None,
         *,
         suffixes: Any = ("_x", "_y"),
+        indicator: Any = False,
+        validate: Any = None,
     ) -> Any:
-        return joins.merge(self, right, how, on, left_on, right_on, suffixes)
+        given = right, how, on, left_on, right_on, suffixes
+        return joins.merge(self, *given, indicator=indicator, validate=validate)
 
 
 kinds.frame = CaptureFrame

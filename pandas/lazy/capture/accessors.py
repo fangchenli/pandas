@@ -13,6 +13,8 @@ from typing import (
 
 import numpy as np
 
+from pandas._libs.lib import no_default
+
 from pandas import (
     ArrowDtype,
     CategoricalDtype,
@@ -240,6 +242,8 @@ class Accessor:
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
             return self.slice(key.start, key.stop)
+        if type(key) is int and self._kind == "str":
+            return self.get(key)
         return self._eager("__getitem__")(key)
 
 
@@ -376,8 +380,64 @@ class _StrMethods:
         return text.str.capitalize()
 
     @staticmethod
-    def contains(text: Expr, pat: str, *, regex: bool = True) -> Expr:
-        return text.str.contains(pat, regex=regex)
+    def contains(
+        text: Expr,
+        pat: str,
+        case: bool = True,
+        flags: int = 0,
+        na: Any = no_default,
+        regex: bool = True,
+    ) -> Expr:
+        flags = flags if regex else 0  # as eager does
+        if case is not True or flags:
+            if flags not in (0, re.IGNORECASE) or not isinstance(pat, str):
+                raise Unsupported("flags other than re.IGNORECASE")
+            # (the engine compares other letters than ASCII by rules of its own)
+            if not pat.isascii():
+                raise Unsupported("a pattern of other letters, whatever their case")
+            pat = f"(?i:{pat if regex else re.escape(pat)})"
+            regex = True
+        out = text.str.contains(pat, regex=regex)
+        if na is no_default:
+            return out
+        if type(na) is not bool:
+            raise Unsupported("an ``na`` that is not True or False")
+        return when(text.is_null()).then(lit(na)).otherwise(out)
+
+    @staticmethod
+    def count(text: Expr, pat: str, flags: int = 0) -> Expr:
+        if not isinstance(pat, str) or flags:
+            raise Unsupported("a compiled pattern, or flags")
+        re.compile(pat)
+        return text.str.count(pat)
+
+    @staticmethod
+    def zfill(text: Expr, width: int) -> Expr:
+        return text.str.zfill(width)
+
+    @staticmethod
+    def get(text: Expr, i: int) -> Expr:
+        if type(i) is not int:
+            raise Unsupported("a place that is no whole number")
+        # (missing where the text is too short)
+        one = text.str.slice(i, i + 1 if i != -1 else None)
+        return when(one != lit("")).then(one).otherwise(lit(None))
+
+    @staticmethod
+    def match(text: Expr, pat: str) -> Expr:
+        if not isinstance(pat, str) or re.match(r"\(\?[a-zA-Z]", pat):
+            raise Unsupported("a compiled pattern, or one with flags")
+        re.compile(pat)  # raises as eager does
+        return text.str.contains(f"^(?:{pat})", regex=True)
+
+    isalnum = staticmethod(lambda text: text.str.isalnum())
+    isalpha = staticmethod(lambda text: text.str.isalpha())
+    isdigit = staticmethod(lambda text: text.str.isdigit())
+    isdecimal = staticmethod(lambda text: text.str.isdecimal())
+    isnumeric = staticmethod(lambda text: text.str.isnumeric())
+    isspace = staticmethod(lambda text: text.str.isspace())
+    islower = staticmethod(lambda text: text.str.islower())
+    isupper = staticmethod(lambda text: text.str.isupper())
 
     @staticmethod
     def startswith(text: Expr, pat: str) -> Expr:

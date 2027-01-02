@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import dis
 import functools
 import sys
@@ -97,7 +98,8 @@ class Replacements:
     def _copied(self, func: types.FunctionType) -> types.FunctionType:
         old = func.__globals__
         if id(old) not in self._variables:
-            self._variables[id(old)] = {"len": length, **old}
+            own = {**vars(builtins), "__import__": self._imported}
+            self._variables[id(old)] = {"len": length, **old, "__builtins__": own}
         variables = self._variables[id(old)]
         cells = [types.CellType() for _ in func.__closure__ or ()]
         out = types.FunctionType(
@@ -117,6 +119,10 @@ class Replacements:
                 continue
             new.cell_contents = self._read_by(func, name, value)
         return out
+
+    def _imported(self, *args: Any, **kwargs: Any) -> Any:
+        """``import pandas as pd`` in the function itself."""
+        return self.of(builtins.__import__(*args, **kwargs))
 
     def _read_by(self, func: types.FunctionType, name: str, value: Any) -> Any:
         try:

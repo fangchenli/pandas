@@ -685,16 +685,18 @@ class CaptureSeries(Proxy):
     aggregate = agg
 
     @captured
-    def describe(self) -> Any:
+    def describe(self, percentiles: Any = None) -> Any:
+        if UNRUN.get():
+            table = unrun_tables.described(self._as_frame("value"), percentiles)
+            totals = dict(zip(table.labels, table.columns["value"], strict=True))
+            return RowOfTotals(totals, self.name)
+        if percentiles is not None:
+            raise Unsupported("percentiles")
         return self._summed_up("describe")
 
     def _summed_up(self, method: builtins.str, *args: Any) -> Any:
         if UNRUN.get() and method == "agg" and type(args[0]) is list:
             return RowOfTotals({name: self.agg(name) for name in args[0]}, self.name)
-        if UNRUN.get() and method == "describe":
-            table = unrun_tables.described(self._as_frame("value"))
-            totals = dict(zip(table.labels, table.columns["value"], strict=True))
-            return RowOfTotals(totals, self.name)
         planned = planned_method(kinds.frame, method)
         out = planned(self._as_frame(), *args).to_pandas()["value"]
         return CaptureSeries(self._session, self.name, eager=out)
@@ -715,10 +717,10 @@ class CaptureSeries(Proxy):
         rows, expr = self._plan()
         if isinstance(value, CaptureSeries) and value._rows is rows:
             other = value._plan()[1]
-            if (
-                dtype_of(rows, other).to_pandas_dtype()
-                != self._dtype().to_pandas_dtype()
-            ):
+            mine, given = self._dtype(), dtype_of(rows, other)
+            if mine.to_pandas_dtype() == np.float64 and is_whole(given):
+                other, given = other.cast("float64"), mine
+            if given.to_pandas_dtype() != mine.to_pandas_dtype():
                 raise Unsupported("values of another type")
             return self._with(expr.fill_null(other), self.name)
         if is_object_boolean(rows, expr) and type(value) in (bool, np.bool_):
@@ -1043,6 +1045,8 @@ class CaptureSeries(Proxy):
     ) -> Any:
         rows, value = self._plan()
         refuse_unranked(dtype_of(rows, value))
+        if method == "first":
+            value = rows.as_column("ranked", value)
         ranks = ranks_over(value, [], method, ascending, na_option, pct)
         return self._with(ranks, self.name)
 

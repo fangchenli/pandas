@@ -100,12 +100,55 @@ and whole numbers that `where` may leave out are floats also if it leaves out no
 `pivot_table`, `get_dummies` and the like make columns of values, which only the rows
 know: name them with `capture(..., column_values={"status": ["open", "paid"]})`.
 
+`merge(..., validate="m:1")` is planned where the plan itself tells that the keys are
+there once, as after a `groupby` by them. Else it is refused: a query does not test its
+rows, so leaving the test out without a word would lose it. Test such a table on its own.
+
+`str.contains(case=False)` takes patterns of ASCII letters, as the engine and eager have
+other rules for the case of `ß` or `İ`.
+
+`a.floordiv(b)` and `a.mod(b)` are `a // b` and `a % b`. In eager pandas they differ for
+whole numbers where `b` is a column with a 0: the methods give 0, the operators `inf` or
+`NaN`.
+
 **How totals run.** A total is a node of an expression (`ir.Total`) with a plan of its
 own. Before the query runs, the engine computes its totals, those over the same rows
 in one query, and puts the values in (`totals.py`). A step that has no kernel, such as
 windows by time in groups or a lookup in another table, is turned into joins and
 sources whose rows are made when the plan runs (`lowering.py`, `when_run.py`). `to_query`
 writes subqueries and its own SQL for the same nodes.
+
+### Before the handover: `check(function, tables)`
+
+`capture` stops at the first line without a plan. `check` takes the same arguments,
+with a sample as the tables, and lists all of them. Print what it returns:
+
+    customers: 2 lines to change
+
+    line 25  print(f"kept {len(df)} of {len(raw)} rows")
+        ``format`` needs a value that only the rows can tell
+        fix: leave it out
+
+    line 54  rfm.reset_index().to_csv("rfm.csv", index=False)
+        DataFrame.to_csv has no plan: result needed
+        fix: return the table, and let the job write it, as with sink_parquet
+
+If no line is left, it runs the query, compares the result with that of eager pandas,
+and tells the time of both and the columns. `check(...).ok` is for a test.
+
+- The function runs statement by statement in two ways at once, each with variables of
+  its own: in eager pandas on the sample, and traced as `capture` does (`checking.py`).
+  Where the trace is refused, the variables that the statement writes get stand-ins of
+  what eager pandas made: a column beside the rows it belongs to, or a table.
+- Eager pandas decides which branch runs, so a branch that the sample does not take is
+  not looked at. Of a loop over groups or rows, the first three turns are traced.
+- Of a line with two such steps the first is named. The second shows the next time.
+- The function really runs: what it writes to files is written, once.
+- A lambda, a generator, and a function without source or with a `return` in a `try` or
+  `with` cannot run in steps. Then the first line is named, and "There may be more".
+- The comparison (`compared.py`) takes numbers as equal up to rounding, and does not look
+  at types. Another order of the same rows is told, and is no reason against the query.
+  A column of a value that the sample lacks, from `column_values`, may be there.
 
 ## The contract
 
@@ -177,9 +220,11 @@ pandas would have changed it. Return the frame to get the change.
 | Module | What it has |
 |---|---|
 | `one_plan.py` | `capture`: the arguments, the call, what comes out |
+| `checking.py`, `advice.py`, `compared.py` | `check`: a function in steps, what to do about a line, and the comparison with eager pandas |
 | `session.py` | `Session`, the captured `pandas` module |
 | `base.py` | what stand-ins share: `captured`, the way to eager pandas and back, names of columns |
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
+| `derived.py` | steps made of other steps: `pct_change`, `div` and the like, `filter`, `select_dtypes` |
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `time_bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
 | `udf.py`, `group_columns.py`, `group_values.py`, `group_functions.py` | functions of a group, traced: the call, the stand-ins for its rows and for one value, and the plan that comes of it |
 | `rowwise.py` | functions of a value or a row, traced |

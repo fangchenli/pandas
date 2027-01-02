@@ -66,6 +66,7 @@ Searched on 2026-12-26 or on the date in the note. Wrong values and crashes firs
 | P48 | pandas: `isin` of `timestamp[ns][pyarrow]` drops the nanoseconds of a `Timestamp` (durations are right), as `pa.array` does (arrow #36035 (open)) | wrong values |
 | P56 | pandas: an Arrow time or duration in ns against a constant beyond the range of ns: **wrong answer** with NumPy before 2.5, `OverflowError` since | wrong values or error |
 | P54 | pandas (3.1.2 and `main`): an outer merge puts a missing time or duration (`NaT`) first; missing floats, `Int64`, text and Arrow times go last | wrong order |
+| P61 | pandas: `Series.floordiv`, `mod`, `rfloordiv` and `rmod` of NumPy integers by a column give 0 for a division by zero, where `//`, `%` and the `DataFrame` methods give `inf` or `NaN` | wrong values |
 | P59 | pandas: `isin` and `==` disagree on 32-bit floats: `[0.1]` is in `Float32` and `float32` by `==` only, in `float32[pyarrow]` by `isin` only | wrong values |
 | P24 | pandas: `fillna` of `timestamp[s][pyarrow]` drops the fraction | wrong values |
 | P45 | Arrow, through pandas: no clock changes after 2037 | wrong values |

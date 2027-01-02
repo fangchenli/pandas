@@ -8,6 +8,7 @@ from typing import (
     cast,
 )
 
+from pandas import CategoricalDtype
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.rows import (
@@ -17,11 +18,19 @@ from pandas.lazy.capture.rows import (
     free_names,
     stored_names,
 )
-from pandas.lazy.capture.unrun import NeedsRows
+from pandas.lazy.capture.unique import is_unique
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+)
 from pandas.lazy.capture.values import (
     as_names,
     dtype_of,
     is_label,
+)
+from pandas.lazy.expr import (
+    lit,
+    when,
 )
 
 if TYPE_CHECKING:
@@ -100,6 +109,9 @@ def merge(
     left_on: Any,
     right_on: Any,
     suffixes: Any,
+    *,
+    indicator: Any = False,
+    validate: Any = None,
 ) -> CaptureFrame:
     """``left.merge(right, ...)``: by columns of both."""
     if kinds.is_real_frame(right):
@@ -137,11 +149,72 @@ def merge(
         if keys[0] == keys[1]
         else {"left_on": keys[0], "right_on": keys[1]}
     )
+    _check_validated(validate, plans, keys)
+    marked = indicator is not False
+    if marked:
+        plans = _marked(plans, indicator)
     out = plans[0].join(
         plans[1], how=how, suffix=tuple(suffixes), **cast("dict[str, Any]", by)
     )
     columns: dict[Hashable, Expr] = {name: col(name) for name in out.columns}
-    return kinds.frame(left._session, Rows.unlabelled(out), columns)
+    joined = kinds.frame(left._session, Rows.unlabelled(out), columns)
+    return _with_sides(joined, indicator) if marked else joined
+
+
+# what ``indicator`` says, in the order of its categories
+_SIDES = CategoricalDtype(["left_only", "right_only", "both"])
+_MARKS = ("__of left", "__of right")
+
+
+def _marked(plans: list[LazyDataFrame], indicator: Any) -> list[LazyDataFrame]:
+    """Each side with a column that is missing where it has no row."""
+    if not UNRUN.get():
+        raise Unsupported("indicator")
+    name = "_merge" if indicator is True else indicator
+    if type(name) is not str or any(name in plan.columns for plan in plans):
+        raise Unsupported("an indicator with no name of its own")
+    return [
+        plan.with_columns(lit(1).alias(mark))
+        for plan, mark in zip(plans, _MARKS, strict=True)
+    ]
+
+
+def _with_sides(joined: CaptureFrame, indicator: Any) -> CaptureFrame:
+    rows, columns = joined._plan()
+    left, right = (columns.pop(mark) for mark in _MARKS)
+    side = (
+        when(right.is_null())
+        .then(lit("left_only"))
+        .when(left.is_null())
+        .then(lit("right_only"))
+        .otherwise(lit("both"))
+    )
+    name = "_merge" if indicator is True else indicator
+    return kinds.frame(joined._session, rows, {**columns, name: side.cast(_SIDES)})
+
+
+_UNIQUE_SIDES = {
+    **dict.fromkeys(["one_to_one", "1:1"], (0, 1)),
+    **dict.fromkeys(["one_to_many", "1:m"], (0,)),
+    **dict.fromkeys(["many_to_one", "m:1"], (1,)),
+    **dict.fromkeys(["many_to_many", "m:m"], ()),
+}
+
+
+def _check_validated(
+    validate: Any, plans: list[LazyDataFrame], keys: tuple[list[Any], list[Any]]
+) -> None:
+    """Raise unless the plans themselves tell that ``validate`` holds."""
+    if validate is None:
+        return
+    if validate not in _UNIQUE_SIDES:
+        raise Unsupported(f"validate={validate!r}")
+    for side in _UNIQUE_SIDES[validate]:
+        if not is_unique(plans[side]._plan, {*keys[side]}):
+            raise Unsupported(
+                f"validate={validate!r}, which takes the rows: whether the keys of "
+                f"the {('left', 'right')[side]} table are there once"
+            )
 
 
 def asof_unrun(

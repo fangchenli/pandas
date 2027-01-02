@@ -533,6 +533,8 @@ class CaptureGroupBy:
     ) -> Any:
         def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
             refuse_unranked(dtype)
+            if method == "first":
+                expr = self._plan()[0].as_column("ranked", expr)
             return ranks_over(expr, keys, method, ascending, na_option, pct)
 
         return self._windows(window)

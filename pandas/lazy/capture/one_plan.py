@@ -158,8 +158,9 @@ def capture(
     try:
         replacements = Replacements(session)
         positional = map(replacements.of, bound.args)
+        named = {name: replacements.of(v) for name, v in bound.kwargs.items()}
         with noted_refusals():
-            result = replacements.of(func)(*positional, **bound.kwargs)
+            result = replacements.of(func)(*positional, **named)
         out = _queries_of(result)
     except (NeedsRows, Unsupported) as err:
         raise CaptureError(_with_line(err)) from None

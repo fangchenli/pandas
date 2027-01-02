@@ -231,7 +231,11 @@ def _named_operator(name: str, operator_name: str) -> Callable[..., Any]:
     return captured(method)
 
 
-_NAMED = {"div": "truediv", **{name: name for name in ("add", "sub", "mul", "truediv")}}
+_NAMED = {
+    "div": "truediv",
+    **{name: name for name in ("add", "sub", "mul", "truediv", "floordiv", "mod")},
+    **{name: name for name in ("eq", "ne", "lt", "le", "gt", "ge")},
+}
 
 
 for _name, _operator in _NAMED.items():

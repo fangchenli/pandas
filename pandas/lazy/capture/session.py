@@ -20,6 +20,7 @@ from pandas.lazy.backends.text_reading import (
 
 # These two are not called from here, but the stand-ins need them.
 from pandas.lazy.capture import (  # noqa: F401
+    derived,
     groupby,
     kinds,
     operators,
