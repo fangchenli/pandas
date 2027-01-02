@@ -1,59 +1,59 @@
 # TPC-H scale 100 on Azure
 
-January 1, 2027, commit 84eb0d4dd5, workers Standard_E16ads_v6 (16 vCPUs, 128 GB), files
-in Blob storage in the same region. One run of each job. The queries ran three times, with
-Ray on one machine twice. `usage.py` measured the machines each second.
+January 1, 2027, commit 7fd1c87724, workers Standard_E16ads_v6 (16 vCPUs, 128 GB, of which
+a pod gets 108), files in Blob storage in the same region. Daft 0.7.26, DuckDB 2.0.1,
+Polars 2.2.0 with its streaming engine. `usage.py` measured the machines each second.
 
-## The daily job, 104.5 GB of raw files
+The other engines run as `other_engines.py` has them, with their own settings but for
+Daft's recommended way to move more than 10 GB. Nobody who knows them well has tuned them.
+The runs on one machine shared the storage account with up to two others at the same time.
 
-| | Seconds |
-|---|---|
-| Ray, 1 machine | 489 |
-| Ray, 3 machines | 176 |
-| Ray, 3 machines, one worker deleted after 66 s | 299 |
+## The daily job, 104.5 GB of raw files, one run each
 
-Every run gave 599,437,568 order lines and revenue 21,774,483,640,361.21. Three machines
-are 2.8 times as fast as one (92% efficiency). The number of partitions is the default, 60
-for 12 task slots.
+| | Seconds | `order_lines` | `daily_revenue` | Check of the raw files | CPU used | Most memory on a machine |
+|---|---|---|---|---|---|---|
+| Lazy pandas, Ray, 3 machines | 153 | 115 | 11 | 21 | 51% | 75 GB |
+| Lazy pandas alone, 1 machine | 448 | 361 | 21 | 62 | 37% | 103 GB |
+| Lazy pandas, Ray, 1 machine | 453 | 361 | 17 | 69 | 49% | 115 GB |
+| Daft, 3 machines | 560 | 459 | 28 | 65 | 41% | 7 GB |
+| DuckDB, 1 machine | 562 | 498 | 9 | 50 | 37% | 108 GB |
+| Daft, 1 machine | 1,628 | 1,351 | 78 | 181 | 40% | 8 GB |
+| Polars, 1 machine | out of memory after a minute | | | | | |
 
-The steps on three machines:
+Every run that ended counted 599,437,568 order lines. The revenue is 21,774,483,640,361.21;
+Daft on one machine is 0.01 higher and DuckDB 0.93, probably from adding in another order.
 
-| | Seconds | CPU used | Slots used |
-|---|---|---|---|
-| `order_lines` | 138.0 | 44% | 82% |
-| `daily_revenue` | 11.1 | 39% | 48% |
-| check of the raw files | 21.5 | 72% | 92% |
-| checks of the two tables | 1.4 | | |
-
-The most memory on a machine was 71 GB. Ray wrote nothing to disk.
+Three machines are 2.96 times as fast as one with Ray, and 2.9 times as fast as the
+engine alone.
 
 ## The 22 queries
 
-| | First runs | Fastest runs | CPU used |
-|---|---|---|---|
-| Engine alone, 1 machine | 328 | 270 | 35% |
-| Ray, 1 machine | | 494 | |
-| Ray, 3 machines | 306 | 293 | 22% |
-| DuckDB, 1 machine | 104 | 52 | 83% |
+Sums of the first and of the fastest runs of each query, of three runs (two with lazy pandas
+and Ray on one machine).
 
-Results on Ray equal the engine's. Three machines are slower than the engine on one.
+| | First runs | Fastest runs | CPU used | Most memory on a machine |
+|---|---|---|---|---|
+| DuckDB, 1 machine | 109 | 52 | 83% | 31 GB |
+| Lazy pandas, Ray, 3 machines | 137 | 132 | 47% | 49 GB |
+| Lazy pandas alone, 1 machine | 319 | 153 | 57% | 38 GB |
+| Polars, 1 machine | 176 | 161 | 68% | 33 GB |
+| Lazy pandas, Ray, 1 machine | 297 | 290 | 57% | 89 GB |
+| Daft, 3 machines | lost | 673 | 33% | 18 GB |
+| Daft, 1 machine | 1,862 | one run only | 33% | 21 GB |
 
-## What held the machines back
+All answers equal those of lazy pandas alone. DuckDB reads almost nothing from storage
+after its first run, and the others read the files each time.
 
-**Reading Parquet files on the workers.** The 12 tasks that read in q1 took about 11.6 s
-each, with the CPU 14% busy, and q6 took 11.9 s on three machines against 4.7 s with the
-engine on one. Each worker read the footers of its files one after the other, again in
-every query, and there are hundreds of files. That is fixed since (6ed5ef62fa): with a
-slowed store on one small machine, q6 on workers went from 11.3 to 1.8 s and q1 from 7.5 to
-2.7 s. It is the likely cause here too, but the fix has not been measured on Azure.
+## What is left
 
-Not in this run either: group-bys over a worker's part in batches (61169be3c7), and the
-engine's memory in `order_lines` (ea31aee7f4). The engine alone was not tried in the job.
+- **Queries that lose on three machines** against the engine alone: q2, q3, q5, q7, q16, q18
+  and q21. q18 takes 18.0 s against 6.0 s.
+- **Ray on one machine** takes 1.9 times as long as the engine alone for the queries
+  (fastest runs), and holds more than twice the memory.
+- **First runs of the engine alone** take twice as long as the next ones (q1: 19.5 and
+  6.6 s). The cause is not known.
+- **Losing a machine** was tried at commit 84eb0d4dd5: with a worker's pod deleted after
+  66 s, the job took 299 s instead of 176, with the right totals. Ray ran 143 tasks again.
+  A machine that dies at once has not been tried.
 
-## Machines
-
-After a worker pod was deleted, its replacement was ready in about 53 s, 30 of them for the
-old pod to stop, and Ray ran 143 tasks again. The job took 122 s longer. A machine that dies
-at once has not been tried.
-
-The cluster existed for 1 hour 35 minutes, for about $4 (an estimate, not the bill).
+The cluster existed for about 2 hours 45 minutes, for about $9 (an estimate, not the bill).
